@@ -1,15 +1,24 @@
-name: devops-lab
+# Cursus — pile locale.
+#
+#   docker compose up -d db                 base seule (pour `pnpm dev`)
+#   docker compose --profile app up -d      tout en Docker : base, service des labs, app
+#   docker compose --profile app down       tout arrêter (la base garde ses données)
+#
+# Dans Docker Desktop : le groupe « cursus » contient ces services ; les labs en cours
+# apparaissent dans un groupe à part, « cursus-labs » (controlplane, node01, poste).
+name: cursus
 
 services:
   db:
     image: postgres:17-alpine
+    container_name: cursus-db
     restart: unless-stopped
     environment:
       POSTGRES_USER: devops
       POSTGRES_PASSWORD: devops
       POSTGRES_DB: devops
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -18,8 +27,10 @@ services:
       timeout: 3s
       retries: 10
 
-  # Création / mise à jour du schéma de la base, puis arrêt.
+  # Crée ou met à jour le schéma de la base, puis s'arrête.
   migrate:
+    image: cursus/migrate
+    container_name: cursus-migrate
     build:
       context: .
       dockerfile: apps/web/Dockerfile
@@ -32,21 +43,50 @@ services:
         condition: service_healthy
     profiles: ["app"]
 
+  # Service des labs : crée les clusters kubeadm jetables (via le socket Docker).
+  # N'écoute que sur 127.0.0.1 : il pilote Docker, ne l'expose jamais sur le réseau.
+  sandbox:
+    image: cursus/sandbox
+    container_name: cursus-sandbox
+    build:
+      context: .
+      dockerfile: apps/sandbox/Dockerfile
+    restart: unless-stopped
+    environment:
+      ALLOWED_ORIGINS: http://localhost:3000
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./content:/repo/content:ro
+    profiles: ["app"]
+
   web:
+    image: cursus/web
+    container_name: cursus-web
     build:
       context: .
       dockerfile: apps/web/Dockerfile
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://devops:devops@db:5432/devops
+      SANDBOX_URL: http://sandbox:4000
+      # Assistant IA : ANTHROPIC_API_KEY dans un fichier .env à la racine (jamais commité).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ASSISTANT_MODEL: ${ASSISTANT_MODEL:-claude-opus-5-5}
+      ASSISTANT_EFFORT: ${ASSISTANT_EFFORT:-medium}
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       db:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      sandbox:
+        condition: service_started
     profiles: ["app"]
 
 volumes:
   pgdata:
+    # Nom d'origine conservé : la progression déjà enregistrée reste disponible.
+    name: devops-lab_pgdata
