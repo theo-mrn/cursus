@@ -1,17 +1,29 @@
 import Link from "next/link";
+import { ArrowLeft, FileQuestion } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 
 export default function NotFound() {
   return (
-    <main className="mx-auto flex max-w-md flex-col items-center gap-4 px-4 py-24 text-center">
-      <p className="font-mono text-sm text-primary">404 · NotFound</p>
-      <h1 className="text-2xl font-bold">Cette page n&apos;existe pas</h1>
-      <p className="text-muted-foreground">
-        Comme un Pod sans Service : on ne la trouve pas. Retourne au tableau de bord pour continuer.
-      </p>
-      <Link href="/" className={buttonVariants()}>
-        Retour au tableau de bord
-      </Link>
-    </main>
+    <div className="flex h-full min-h-[70vh] items-center justify-center p-6">
+      <Empty>
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <FileQuestion />
+          </EmptyMedia>
+          <EmptyTitle className="text-lg">Cette page n&apos;existe pas</EmptyTitle>
+          <EmptyDescription>
+            Le lien est peut-être ancien, ou la page a changé d&apos;adresse. Kubernetes dirait&nbsp;:{" "}
+            <code className="rounded-sm bg-muted px-1 py-px font-mono text-[0.85em] text-foreground">NotFound</code>.
+          </EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>
+          <Link href="/" className={buttonVariants()}>
+            <ArrowLeft data-icon="inline-start" />
+            Retour à mon espace
+          </Link>
+        </EmptyContent>
+      </Empty>
+    </div>
   );
 }
