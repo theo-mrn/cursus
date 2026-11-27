@@ -1,4 +1,5 @@
 import {
+  date,
   index,
   integer,
   jsonb,
@@ -44,4 +45,38 @@ export const quizAttempts = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("quiz_attempts_user_quiz_idx").on(t.userId, t.quizId)],
+);
+
+/** Tâches de labs validées (une ligne par tâche réussie). */
+export const labTaskResults = pgTable(
+  "lab_task_results",
+  {
+    userId: text("user_id").notNull().default(LOCAL_USER_ID),
+    labId: text("lab_id").notNull(),
+    taskIndex: integer("task_index").notNull(),
+    passedAt: timestamp("passed_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.labId, t.taskIndex] })],
+);
+
+/** Un jour où l'apprenant a fait quelque chose (sert au calcul de la série). */
+export const activityDays = pgTable(
+  "activity_days",
+  {
+    userId: text("user_id").notNull().default(LOCAL_USER_ID),
+    day: date("day").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.day] })],
+);
+
+/** Notes personnelles de l'apprenant, une par leçon. */
+export const lessonNotes = pgTable(
+  "lesson_notes",
+  {
+    userId: text("user_id").notNull().default(LOCAL_USER_ID),
+    lessonId: text("lesson_id").notNull(),
+    content: text("content").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.lessonId] })],
 );

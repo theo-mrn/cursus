@@ -1,33 +1,43 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
-import { TrackCard, UpcomingTrackCard } from "@/components/dashboard/track-card";
+import { CourseCard, UpcomingCourseCard } from "@/components/course/course-card";
+import { Page, PageHeading, SectionTitle } from "@/components/shell/page";
 import { getTracks } from "@/lib/content/loader";
+import { getProgress } from "@/lib/progress";
 import { siteConfig } from "@/lib/site";
 
-export const metadata: Metadata = { title: "Parcours" };
+export const metadata: Metadata = { title: "Catalogue" };
 
-export default function TracksPage() {
-  const tracks = getTracks();
+async function Courses() {
+  const progress = await getProgress();
   return (
-    <main className="mx-auto max-w-5xl px-4 py-10 sm:px-8 lg:py-14">
-      <header className="mb-10 space-y-2">
-        <h1 className="text-3xl font-bold tracking-tight">Parcours</h1>
-        <p className="text-muted-foreground">
-          Des parcours progressifs : cours, vidéos, QCM et labs pratiques sur de vrais clusters.
-        </p>
-      </header>
+    <>
+      {getTracks().map((t) => (
+        <CourseCard key={t.slug} track={t} done={t.lessons.filter((l) => progress.completed.has(l.id)).length} />
+      ))}
+    </>
+  );
+}
 
-      <div className="grid gap-4 md:grid-cols-2">
-        {tracks.map((track) => (
-          <TrackCard key={track.slug} track={track} />
-        ))}
+export default function CataloguePage() {
+  return (
+    <Page>
+      <PageHeading path="~/catalogue" title="Catalogue" description="Des cours en chapitres, avec des labs sur un vrai cluster et des vérifications automatiques." />
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <Suspense
+          fallback={getTracks().map((t) => (
+            <CourseCard key={t.slug} track={t} />
+          ))}
+        >
+          <Courses />
+        </Suspense>
       </div>
-
-      <h2 className="mt-14 mb-4 text-lg font-semibold">Prochainement</h2>
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <SectionTitle title="Bientôt" className="mt-4" />
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {siteConfig.upcomingTracks.map((t) => (
-          <UpcomingTrackCard key={t.title} {...t} />
+          <UpcomingCourseCard key={t.title} {...t} />
         ))}
       </div>
-    </main>
+    </Page>
   );
 }

@@ -1,187 +1,177 @@
 import { Suspense } from "react";
 import Link from "next/link";
-import { ArrowRight, BookCheck, CheckCircle2, CircleHelp, Clock, Flame, PartyPopper } from "lucide-react";
-import { TrackCard } from "@/components/dashboard/track-card";
-import { DbWarning } from "@/components/db-warning";
-import { LessonTypeIcon } from "@/components/lesson/lesson-type-icon";
-import { Skeleton } from "@/components/ui/skeleton";
+import { CourseCard, UpcomingCourseCard } from "@/components/course/course-card";
+import { ProgressBar } from "@/components/course/progress";
+import { Metrics, Page, PageHeading, SectionTitle } from "@/components/shell/page";
+import { ArrowRight, CheckCircle2, DatabaseZap, PartyPopper } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { buttonVariants } from "@/components/ui/button";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { getLabs } from "@/lib/content/labs";
 import { getAllLessons, getLessonMeta, getTrack, getTracks } from "@/lib/content/loader";
-import { LESSON_TYPE_LABELS } from "@/lib/content/types";
 import { formatDuration, formatRelative } from "@/lib/format";
-import { getProgress, getQuizStats, getRecentCompletions } from "@/lib/progress";
+import { nextStep } from "@/lib/next-step";
+import { getLabResults, getProgress, getQuizStats, getRecentCompletions, getStreak } from "@/lib/progress";
+import { siteConfig } from "@/lib/site";
 
-async function ResumeCard() {
-  const progress = await getProgress();
-  const lessons = getAllLessons();
-  if (lessons.length === 0) return null;
-
-  const last = progress.lastVisited && getLessonMeta(progress.lastVisited.lessonId);
-  let target = lessons.find((l) => !progress.completed.has(l.id));
-  let label = "Commence ton apprentissage";
-
-  if (last && !progress.completed.has(last.id)) {
-    target = last;
-    label = "Reprendre là où tu t'es arrêté";
-  } else if (last) {
-    const idx = lessons.findIndex((l) => l.id === last.id);
-    target = lessons.slice(idx + 1).find((l) => !progress.completed.has(l.id)) ?? target;
-    label = "Leçon suivante";
-  }
-
-  if (!target) {
-    return (
-      <div className="flex items-center gap-4 rounded-2xl border bg-card p-6">
-        <PartyPopper className="size-8 text-success" />
-        <div>
-          <p className="text-lg font-semibold">Tout est terminé, bravo !</p>
-          <p className="text-muted-foreground">De nouveaux modules arrivent bientôt.</p>
-        </div>
-      </div>
-    );
-  }
-
-  const track = getTrack(target.trackSlug)!;
-  const mod = track.modules.find((m) => m.slug === target.moduleSlug)!;
-
-  return (
-    <div className="space-y-3">
-      {!progress.available && <DbWarning />}
-      <Link
-        href={target.href}
-        className="group relative flex flex-col gap-6 overflow-hidden rounded-2xl border bg-card p-6 transition-colors hover:border-primary/50 sm:flex-row sm:items-center sm:p-7"
-      >
-        <div className="pointer-events-none absolute -top-24 -right-24 size-64 rounded-full bg-primary/10 blur-3xl" />
-        <div className="relative min-w-0 flex-1 space-y-2">
-          <p className="text-sm font-medium text-primary">{label}</p>
-          <h2 className="text-2xl font-semibold tracking-tight">{target.title}</h2>
-          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-            <span>
-              {track.title} · {mod.title}
-            </span>
-            <span className="flex items-center gap-1.5">
-              <LessonTypeIcon type={target.type} className="size-3.5" />
-              {LESSON_TYPE_LABELS[target.type]}
-            </span>
-            <span className="flex items-center gap-1.5">
-              <Clock className="size-3.5" />
-              {formatDuration(target.duration)}
-            </span>
-          </p>
-        </div>
-        <span className={buttonVariants({ size: "lg", className: "relative h-10 px-4" })}>
-          Continuer
-          <ArrowRight data-icon="inline-end" />
-        </span>
-      </Link>
-    </div>
-  );
-}
 
 async function Stats() {
-  const [progress, quiz] = await Promise.all([getProgress(), getQuizStats()]);
+  const [progress, quiz, streak] = await Promise.all([getProgress(), getQuizStats(), getStreak()]);
   const lessons = getAllLessons();
-  const done = lessons.filter((l) => progress.completed.has(l.id));
+  const done = lessons.filter((l) => progress.completed.has(l.id)).length;
+  const allLabs = getLabs();
+  const labs = await Promise.all(allLabs.map(async (lab) => ({ res: await getLabResults(lab.id), lab })));
+  const labsDone = labs.filter((l) => l.res.passed.size >= l.lab.tasks.length).length;
   const remaining = lessons.filter((l) => !progress.completed.has(l.id)).reduce((a, l) => a + l.duration, 0);
-  const pct = lessons.length ? Math.round((done.length / lessons.length) * 100) : 0;
-
-  const items = [
-    { icon: BookCheck, label: "Leçons terminées", value: `${done.length}`, hint: `sur ${lessons.length}` },
-    { icon: Flame, label: "Progression globale", value: `${pct} %`, hint: "tous parcours" },
-    {
-      icon: CircleHelp,
-      label: "QCM réussis",
-      value: `${quiz.passedQuizzes}`,
-      hint: quiz.averageScore !== null ? `moyenne ${quiz.averageScore} %` : "aucune tentative",
-    },
-    { icon: Clock, label: "Temps restant", value: formatDuration(remaining), hint: "estimé" },
-  ];
-
-  return <StatsGrid items={items} />;
-}
-
-function StatsGrid({ items }: { items: { icon: typeof Clock; label: string; value: string; hint: string }[] }) {
   return (
-    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-      {items.map(({ icon: Icon, label, value, hint }) => (
-        <div key={label} className="rounded-xl border bg-card p-4">
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Icon className="size-4" />
-            {label}
-          </div>
-          <p className="mt-2 text-2xl font-semibold tracking-tight tabular-nums">{value}</p>
-          <p className="text-xs text-muted-foreground">{hint}</p>
-        </div>
-      ))}
-    </div>
+    <Metrics
+      items={[
+        { label: "Série", value: streak, unit: streak > 1 ? "jours" : "jour" },
+        { label: "Leçons terminées", value: done, unit: `/ ${lessons.length}` },
+        { label: "Labs réussis", value: labsDone, unit: `/ ${allLabs.length}` },
+        { label: "Quiz réussis", value: quiz.passedQuizzes },
+        { label: "Temps restant", value: formatDuration(remaining) },
+      ]}
+    />
   );
 }
 
-async function RecentActivity() {
+/** « Reprendre » : la prochaine étape et le bouton principal. */
+async function Resume() {
+  const progress = await getProgress();
+  const { lesson, label } = nextStep(getAllLessons(), progress.completed, progress.lastVisited?.lessonId);
+  if (!progress.available) {
+    return (
+      <Alert variant="destructive">
+        <DatabaseZap />
+        <AlertTitle>Base de données injoignable</AlertTitle>
+        <AlertDescription>
+          Lance <code className="font-mono">pnpm db:up</code> pour retrouver ta progression.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  if (!lesson) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-lg">
+            <PartyPopper className="size-5 text-success" />
+            Tous tes cours sont terminés.
+          </CardTitle>
+        </CardHeader>
+      </Card>
+    );
+  }
+  const track = getTrack(lesson.trackSlug)!;
+  const mi = track.modules.findIndex((m) => m.slug === lesson.moduleSlug);
+  const mod = track.modules[mi];
+  const li = mod.lessons.findIndex((l) => l.id === lesson.id);
+  const done = track.lessons.filter((l) => progress.completed.has(l.id)).length;
+
+  return (
+    <Card aria-label="Reprendre" className="bg-gradient-to-br from-amber-soft/60 via-card to-card">
+      <CardHeader>
+        <CardDescription className="font-medium text-amber-text">{label}</CardDescription>
+        <CardTitle className="text-xl tracking-tight">{lesson.title}</CardTitle>
+        <CardDescription>
+          {track.title} · Chapitre {mi + 1}, {mod.title} · Étape {li + 1} sur {mod.lessons.length} · {formatDuration(lesson.duration)}
+        </CardDescription>
+        <CardAction>
+          <Link href={lesson.href} prefetch className={buttonVariants({ size: "lg" })}>
+            Continuer
+            <ArrowRight data-icon="inline-end" />
+          </Link>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        <ProgressBar value={(done / track.lessons.length) * 100} label={`${track.title} · ${done} étapes sur ${track.lessons.length}`} className="max-w-md" />
+      </CardContent>
+    </Card>
+  );
+}
+
+async function MyCourses() {
+  const progress = await getProgress();
+  return (
+    <>
+      {getTracks().map((t) => (
+        <CourseCard key={t.slug} track={t} done={t.lessons.filter((l) => progress.completed.has(l.id)).length} />
+      ))}
+    </>
+  );
+}
+
+async function Activity() {
   const rows = await getRecentCompletions(6);
   const now = new Date();
-  const items = rows
-    .map((r) => ({ lesson: getLessonMeta(r.lessonId), at: r.completedAt! }))
-    .filter((r) => r.lesson);
-
-  if (items.length === 0) {
-    return <p className="px-1 text-sm text-muted-foreground">Rien pour l&apos;instant. Ta première leçon terminée apparaîtra ici.</p>;
-  }
+  const items = rows.map((r) => ({ lesson: getLessonMeta(r.lessonId), at: r.completedAt! })).filter((r) => r.lesson);
+  if (items.length === 0) return <li className="px-4 py-3 text-sm text-muted-foreground">Aucune activité pour l&apos;instant.</li>;
   return (
-    <ul className="space-y-1">
+    <>
       {items.map(({ lesson, at }) => (
-        <li key={lesson!.id}>
-          <Link href={lesson!.href} className="flex items-center gap-3 rounded-lg px-2 py-2 text-sm hover:bg-muted/50">
-            <CheckCircle2 className="size-4 shrink-0 text-success" />
-            <span className="min-w-0 flex-1 truncate">{lesson!.title}</span>
-            <span className="shrink-0 text-xs text-muted-foreground">{formatRelative(at, now)}</span>
+        <li key={lesson!.id} className="flex items-start gap-3 px-4 py-3 text-sm">
+          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
+          <Link href={lesson!.href} className="flex-1 hover:underline">
+            {lesson!.title}
           </Link>
+          <span className="text-xs whitespace-nowrap text-muted-foreground">{formatRelative(at, now)}</span>
         </li>
       ))}
-    </ul>
+    </>
   );
 }
 
-export default function DashboardPage() {
-  const tracks = getTracks();
+export default function HomePage() {
   return (
-    <main className="mx-auto max-w-6xl space-y-10 px-4 py-10 sm:px-8 lg:py-12">
-      <header className="space-y-1.5">
-        <h1 className="text-3xl font-bold tracking-tight">Content de te revoir</h1>
-        <p className="text-muted-foreground">Un peu chaque jour, c&apos;est comme ça qu&apos;on maîtrise Kubernetes.</p>
-      </header>
+    <Page>
+      <PageHeading title="Salut" description="Reprends là où tu t'es arrêté." />
 
-      <Suspense fallback={<Skeleton className="h-36 rounded-2xl" />}>
-        <ResumeCard />
+      <Suspense fallback={<Skeleton className="h-40 rounded-xl" />}>
+        <Resume />
       </Suspense>
 
-      <Suspense fallback={<div className="grid grid-cols-2 gap-3 lg:grid-cols-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-27 rounded-xl" />)}</div>}>
+      <Suspense fallback={<Skeleton className="h-24 rounded-xl" />}>
         <Stats />
       </Suspense>
 
-      <div className="grid gap-8 lg:grid-cols-[1fr_340px]">
-        <section className="space-y-4">
-          <div className="flex items-baseline justify-between">
-            <h2 className="text-lg font-semibold">Tes parcours</h2>
-            <Link href="/parcours" className="text-sm text-muted-foreground hover:text-foreground">
-              Tout voir
-            </Link>
-          </div>
-          <div className="grid gap-4">
-            {tracks.map((t) => (
-              <TrackCard key={t.slug} track={t} />
+      <div className="grid items-start gap-8 lg:grid-cols-[1fr_340px]">
+        <section aria-label="Mes cours" className="flex min-w-0 flex-col gap-4">
+          <SectionTitle
+            title="Mes cours"
+            action={
+              <Link href="/parcours" className={buttonVariants({ variant: "ghost", size: "sm" })}>
+                Voir le catalogue
+                <ArrowRight data-icon="inline-end" />
+              </Link>
+            }
+          />
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Suspense
+              fallback={getTracks().map((t) => (
+                <CourseCard key={t.slug} track={t} />
+              ))}
+            >
+              <MyCourses />
+            </Suspense>
+            {siteConfig.upcomingTracks.slice(0, 1).map((t) => (
+              <UpcomingCourseCard key={t.title} {...t} />
             ))}
           </div>
         </section>
-        <section className="space-y-4">
-          <h2 className="text-lg font-semibold">Activité récente</h2>
-          <div className="rounded-xl border bg-card p-2">
-            <Suspense fallback={<Skeleton className="h-24" />}>
-              <RecentActivity />
-            </Suspense>
-          </div>
+
+        <section aria-label="Activité récente" className="flex flex-col gap-4">
+          <SectionTitle title="Activité récente" />
+          <Card className="py-1">
+            <ol className="divide-y">
+              <Suspense fallback={<li className="px-4 py-3 text-sm text-muted-foreground">Chargement…</li>}>
+                <Activity />
+              </Suspense>
+            </ol>
+          </Card>
         </section>
       </div>
-    </main>
+    </Page>
   );
 }
