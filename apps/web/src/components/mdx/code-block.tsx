@@ -1,53 +1,39 @@
 "use client";
 
-import { useRef, useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { useRef } from "react";
+import { FileCode2, SquareTerminal } from "lucide-react";
+import { CopyButton } from "@/components/ui/copy-button";
 import { cn } from "@/lib/utils";
 
-const LANG_LABELS: Record<string, string> = {
-  bash: "Terminal",
-  sh: "Terminal",
-  shell: "Terminal",
-  console: "Terminal",
-  yaml: "YAML",
-  yml: "YAML",
-  json: "JSON",
-  dockerfile: "Dockerfile",
-  go: "Go",
-  python: "Python",
-  plaintext: "Texte",
-  text: "Texte",
-};
+const TERMINAL = new Set(["bash", "sh", "shell", "console", "zsh"]);
 
-export function CodeBlock({ className, children, ...props }: React.ComponentProps<"pre"> & { "data-language"?: string }) {
+/** Bloc de code façon fenêtre de terminal (onglet mono, copie). */
+export function CodeBlock({ className, children, ...props }: React.ComponentProps<"pre"> & { "data-language"?: string; "data-title"?: string }) {
   const ref = useRef<HTMLPreElement>(null);
-  const [copied, setCopied] = useState(false);
-  const lang = props["data-language"];
+  const lang = props["data-language"] ?? "";
+  const title = props["data-title"] ?? (TERMINAL.has(lang) ? "terminal" : lang || "code");
 
-  async function copy() {
-    // Bloc terminal avec invites "$ " : on ne copie que les commandes (sans la sortie),
-    // prêtes à coller dans un terminal.
+  // Bloc terminal avec invites "$ " : on ne copie que les commandes, sans leur sortie.
+  // Une commande coupée par « \ » en fin de ligne continue sur les lignes suivantes : on les garde.
+  function copyText() {
     const raw = ref.current?.innerText ?? "";
-    const commands = raw.split("\n").filter((l) => l.startsWith("$ "));
-    const text = commands.length ? commands.map((l) => l.slice(2)).join("\n") : raw;
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    const commands: string[] = [];
+    let continuing = false;
+    for (const line of raw.split("\n")) {
+      if (line.startsWith("$ ")) commands.push(line.slice(2));
+      else if (continuing) commands.push(line);
+      else continue;
+      continuing = line.trimEnd().endsWith("\\");
+    }
+    return commands.length ? commands.join("\n") : raw;
   }
 
   return (
-    <div className="group relative overflow-hidden rounded-xl border bg-muted/40 dark:bg-black/25">
-      <div className="flex items-center justify-between border-b px-4 py-1.5">
-        <span className="font-mono text-xs text-muted-foreground">{lang ? (LANG_LABELS[lang] ?? lang) : "Code"}</span>
-        <button
-          type="button"
-          onClick={copy}
-          className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          aria-label="Copier le code"
-        >
-          {copied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
-          {copied ? "Copié" : "Copier"}
-        </button>
+    <div data-theme="dark" className="overflow-hidden rounded-xl border bg-term">
+      <div className="flex h-9 items-center gap-2 border-b px-3 text-xs text-muted-foreground">
+        {TERMINAL.has(lang) && !props["data-title"] ? <SquareTerminal className="size-3.5" /> : <FileCode2 className="size-3.5" />}
+        <span className="font-medium">{title}</span>
+        <CopyButton text={copyText} label="Copier le code" className="ml-auto rounded-md px-2 py-1 hover:bg-muted" />
       </div>
       <pre ref={ref} className={cn(className)} {...props}>
         {children}
