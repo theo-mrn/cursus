@@ -1,19 +1,14 @@
 export const siteConfig = {
-  name: "DevOps Lab",
-  description: "Ta plateforme perso pour apprendre Kubernetes et le DevSecOps, en français.",
-  nav: [
-    { href: "/", label: "Tableau de bord" },
-    { href: "/parcours", label: "Parcours" },
-    { href: "/glossaire", label: "Glossaire" },
-  ],
+  name: "Cursus",
+  description: "Apprendre, pas à pas. Kubernetes et le DevSecOps, en français, sur de vrais clusters.",
   /** Parcours prévus mais pas encore rédigés (affichés comme « à venir ») */
   upcomingTracks: [
-    { title: "Docker & conteneurs", tagline: "Images, réseaux, volumes, Compose" },
-    { title: "CI/CD", tagline: "GitLab CI, GitHub Actions, ArgoCD" },
-    { title: "DevSecOps", tagline: "Scan d'images, politiques, secrets, supply chain" },
-    { title: "Infrastructure as Code", tagline: "Terraform, Ansible, Helm" },
+    { title: "Docker en pratique", tagline: "Images, réseaux, volumes, Compose", category: "Conteneurs", command: "docker build -t api:1.0 ." },
+    { title: "CI/CD", tagline: "GitLab CI, GitHub Actions, ArgoCD", category: "Automatisation", command: "git push origin main" },
+    { title: "DevSecOps", tagline: "Scan d'images, politiques, secrets, supply chain", category: "Sécurité", command: "trivy image api:1.0" },
+    { title: "Infrastructure as Code", tagline: "Terraform, Ansible, Helm", category: "Infrastructure", command: "terraform plan" },
   ],
 } as const;
 
-/** Un QCM est considéré comme réussi à partir de ce ratio */
-export const QUIZ_PASS_RATIO = 0.7;
+/** Seuil de réussite par défaut d'un quiz (un quiz.yaml peut le changer avec `pass_ratio`). */
+export { DEFAULT_PASS_RATIO as QUIZ_PASS_RATIO } from "@cursus/content/constants";

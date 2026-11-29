@@ -1,8 +1,8 @@
 import "server-only";
 import { cache } from "react";
 import { connection } from "next/server";
-import { and, desc, eq, isNotNull } from "drizzle-orm";
-import { db, lessonProgress, LOCAL_USER_ID, quizAttempts } from "@/db";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import { activityDays, db, labTaskResults, lessonNotes, lessonProgress, LOCAL_USER_ID, quizAttempts } from "@/db";
 import { QUIZ_PASS_RATIO } from "@/lib/site";
 
 export interface ProgressSnapshot {
@@ -75,6 +75,110 @@ export async function getRecentCompletions(limit = 5) {
       .where(and(eq(lessonProgress.userId, LOCAL_USER_ID), isNotNull(lessonProgress.completedAt)))
       .orderBy(desc(lessonProgress.completedAt))
       .limit(limit);
+  } catch {
+    return [];
+  }
+}
+
+/** Tâches validées de tous les labs, en une requête par rendu de page. */
+const getAllLabResults = cache(async (): Promise<{ available: boolean; byLab: Map<string, Set<number>> }> => {
+  await connection();
+  try {
+    const rows = await db
+      .select({ labId: labTaskResults.labId, taskIndex: labTaskResults.taskIndex })
+      .from(labTaskResults)
+      .where(eq(labTaskResults.userId, LOCAL_USER_ID));
+    const byLab = new Map<string, Set<number>>();
+    for (const r of rows) byLab.set(r.labId, (byLab.get(r.labId) ?? new Set()).add(r.taskIndex));
+    return { available: true, byLab };
+  } catch {
+    return { available: false, byLab: new Map() };
+  }
+});
+
+/** Index des tâches validées pour un lab. */
+export async function getLabResults(labId: string): Promise<{ available: boolean; passed: Set<number> }> {
+  const { available, byLab } = await getAllLabResults();
+  return { available, passed: new Set(byLab.get(labId)) };
+}
+
+/**
+ * Série : nombre de jours consécutifs d'activité, en comptant aujourd'hui
+ * (ou hier, si rien n'a encore été fait aujourd'hui : la série n'est pas perdue).
+ */
+export const getStreak = cache(async (): Promise<number> => {
+  await connection();
+  try {
+    const rows = await db
+      .select({ day: activityDays.day })
+      .from(activityDays)
+      .where(eq(activityDays.userId, LOCAL_USER_ID))
+      .orderBy(desc(activityDays.day))
+      .limit(400);
+    const days = new Set(rows.map((r) => r.day));
+    const iso = (d: Date) => d.toISOString().slice(0, 10);
+    const cursor = new Date();
+    if (!days.has(iso(cursor))) cursor.setUTCDate(cursor.getUTCDate() - 1);
+    let streak = 0;
+    while (days.has(iso(cursor))) {
+      streak++;
+      cursor.setUTCDate(cursor.getUTCDate() - 1);
+    }
+    return streak;
+  } catch {
+    return 0;
+  }
+});
+
+/** Jours actifs depuis `days` jours (format AAAA-MM-JJ). */
+export async function getActivityDays(days = 120): Promise<Set<string>> {
+  await connection();
+  try {
+    const rows = await db
+      .select({ day: activityDays.day })
+      .from(activityDays)
+      .where(and(eq(activityDays.userId, LOCAL_USER_ID), sql`${activityDays.day} > current_date - ${days}::int`));
+    return new Set(rows.map((r) => r.day));
+  } catch {
+    return new Set();
+  }
+}
+
+export async function getQuizHistory(limit = 20) {
+  await connection();
+  try {
+    return await db
+      .select({ quizId: quizAttempts.quizId, lessonId: quizAttempts.lessonId, score: quizAttempts.score, total: quizAttempts.total, createdAt: quizAttempts.createdAt })
+      .from(quizAttempts)
+      .where(eq(quizAttempts.userId, LOCAL_USER_ID))
+      .orderBy(desc(quizAttempts.createdAt))
+      .limit(limit);
+  } catch {
+    return [];
+  }
+}
+
+export async function getLessonNote(lessonId: string): Promise<{ available: boolean; content: string }> {
+  await connection();
+  try {
+    const [row] = await db
+      .select({ content: lessonNotes.content })
+      .from(lessonNotes)
+      .where(and(eq(lessonNotes.userId, LOCAL_USER_ID), eq(lessonNotes.lessonId, lessonId)));
+    return { available: true, content: row?.content ?? "" };
+  } catch {
+    return { available: false, content: "" };
+  }
+}
+
+export async function getAllNotes() {
+  await connection();
+  try {
+    return await db
+      .select({ lessonId: lessonNotes.lessonId, content: lessonNotes.content, updatedAt: lessonNotes.updatedAt })
+      .from(lessonNotes)
+      .where(eq(lessonNotes.userId, LOCAL_USER_ID))
+      .orderBy(desc(lessonNotes.updatedAt));
   } catch {
     return [];
   }

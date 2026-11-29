@@ -1,8 +1,11 @@
+/** 7 → « 07 » (numéros de chapitre, minutes…). */
+export const pad = (n: number) => String(n).padStart(2, "0");
+
 export function formatDuration(minutes: number) {
   if (minutes < 60) return `${minutes} min`;
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
-  return m ? `${h} h ${m.toString().padStart(2, "0")}` : `${h} h`;
+  return m ? `${h} h ${pad(m)}` : `${h} h`;
 }
 
 const rtf = new Intl.RelativeTimeFormat("fr", { numeric: "auto" });
@@ -22,4 +25,12 @@ export function formatRelative(date: Date, now = new Date()) {
 
 export function pluralize(count: number, singular: string, plural = `${singular}s`) {
   return `${count} ${count > 1 ? plural : singular}`;
+}
+
+/** Durée en ms → « m:ss » ou « h:mm:ss » (minuteur des labs). */
+export function formatClock(ms: number) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
 }

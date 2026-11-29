@@ -1,33 +1,54 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, BookMarked, Eraser, Sparkles, X } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { ArrowUp, ArrowUpRight, CircleAlert, FileText, FlaskConical, SquarePen, Square, X } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Kbd } from "@/components/ui/kbd";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { useAssistant } from "./assistant-provider";
+import { AssistantMark } from "./assistant-mark";
+import { AssistantMarkdown } from "./assistant-markdown";
+import { useAssistant, useAssistantChat } from "./assistant-provider";
 
 const SUGGESTIONS_LESSON = [
   "Explique-moi cette leçon plus simplement",
   "Donne-moi un exemple concret en entreprise",
-  "Quelles sont les erreurs fréquentes sur ce sujet ?",
-  "Pose-moi 3 questions pour vérifier que j'ai compris",
+  "Quelles erreurs sont fréquentes sur ce sujet ?",
+  "Pose-moi trois questions pour vérifier",
 ];
 
-const SUGGESTIONS_GLOBAL = [
-  "Par où commencer pour apprendre Kubernetes ?",
-  "Quelle est la différence entre un Pod et un conteneur ?",
-  "Explique-moi le rôle du control plane",
-];
+const SUGGESTIONS_LAB = ["Je bloque sur cette question, une piste ?", "Que se passe-t-il dans mon cluster ?", "Explique-moi la commande à utiliser ici"];
 
+const SUGGESTIONS_GLOBAL = ["Par où commencer avec Kubernetes ?", "Différence entre un Pod et un conteneur ?", "À quoi sert le control plane ?"];
+
+/** Trois points qui s'animent pendant que l'assistant prépare sa réponse. */
+function Typing({ label }: { label: string }) {
+  return (
+    <div role="status" className="flex items-center gap-3">
+      <AssistantMark size="xs" />
+      <span className="flex items-center gap-1" aria-hidden>
+        {[0, 150, 300].map((d) => (
+          <span key={d} className="size-1.5 animate-bounce rounded-full bg-muted-foreground/70" style={{ animationDelay: `${d}ms` }} />
+        ))}
+      </span>
+      <span className="text-xs text-muted-foreground">{label}</span>
+    </div>
+  );
+}
+
+/** Panneau latéral à droite du contenu. Plein écran sur mobile. */
 export function AssistantPanel() {
-  const { open, setOpen, context, messages, pending, send, clear } = useAssistant();
+  const { open, setOpen, context } = useAssistant();
+  const { messages, pending, send, stop, clear } = useAssistantChat();
   const [input, setInput] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+    const viewport = scrollRef.current?.querySelector<HTMLElement>("[data-slot=scroll-area-viewport]");
+    viewport?.scrollTo({ top: viewport.scrollHeight, behavior: "smooth" });
   }, [messages, pending]);
 
   useEffect(() => {
@@ -40,110 +61,127 @@ export function AssistantPanel() {
     setInput("");
   }
 
-  const suggestions = context ? SUGGESTIONS_LESSON : SUGGESTIONS_GLOBAL;
+  const lab = context?.page.kind === "lab";
+  const suggestions = lab ? SUGGESTIONS_LAB : context ? SUGGESTIONS_LESSON : SUGGESTIONS_GLOBAL;
+  const last = messages[messages.length - 1];
+  const waiting = pending && last?.role !== "assistant";
+  const ContextIcon = lab ? FlaskConical : FileText;
 
   return (
     <aside
-      aria-label="Assistant IA"
+      aria-label="Assistant"
       aria-hidden={!open}
       inert={!open}
       className={cn(
-        "z-30 flex shrink-0 flex-col overflow-hidden border-l bg-sidebar transition-[width,opacity] duration-200 ease-out",
-        // Mobile/tablette : plein écran par-dessus le contenu. Desktop : colonne ancrée.
-        "fixed inset-x-0 top-14 bottom-0 lg:sticky lg:inset-auto lg:top-14 lg:h-[calc(100svh-3.5rem)]",
-        open ? "w-full opacity-100 lg:w-[400px]" : "pointer-events-none w-full opacity-0 lg:w-0",
+        "z-30 flex shrink-0 flex-col overflow-hidden bg-background transition-[width,opacity] duration-200",
+        "fixed inset-0 lg:static lg:border-l",
+        open ? "opacity-100 lg:w-[420px]" : "pointer-events-none opacity-0 lg:w-0",
       )}
     >
-      <div className="flex h-full w-full flex-col lg:w-[400px]">
-        <header className="flex items-center gap-2 border-b px-4 py-3">
-          <div className="flex size-7 items-center justify-center rounded-lg bg-primary/15">
-            <Sparkles className="size-4 text-primary" />
+      <div className="flex h-full w-full flex-col lg:w-[420px]">
+        {/* En-tête */}
+        <header className="flex h-14 shrink-0 items-center gap-3 border-b px-4">
+          <AssistantMark size="sm" />
+          <div className="flex min-w-0 flex-col leading-tight">
+            <span className="text-sm font-semibold">Assistant</span>
+            <span className="truncate text-xs text-muted-foreground">{lab ? "Voit ton lab et ton cluster" : context ? "A lu la leçon en cours" : "Kubernetes, en français"}</span>
           </div>
-          <p className="font-semibold">Assistant</p>
-          <Badge variant="secondary" className="ml-1">Bientôt</Badge>
-          <div className="ml-auto flex items-center">
+          <div className="ml-auto flex items-center gap-0.5">
             {messages.length > 0 && (
-              <Button variant="ghost" size="icon-sm" onClick={clear} aria-label="Effacer la conversation">
-                <Eraser />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger render={<Button variant="ghost" size="icon-sm" onClick={clear} aria-label="Nouvelle conversation" />}>
+                  <SquarePen />
+                </TooltipTrigger>
+                <TooltipContent>Nouvelle conversation</TooltipContent>
+              </Tooltip>
             )}
-            <Button variant="ghost" size="icon-sm" onClick={() => setOpen(false)} aria-label="Fermer l'assistant">
-              <X />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger render={<Button variant="ghost" size="icon-sm" onClick={() => setOpen(false)} aria-label="Fermer l'assistant" />}>
+                <X />
+              </TooltipTrigger>
+              <TooltipContent>
+                Fermer <Kbd>⌘J</Kbd>
+              </TooltipContent>
+            </Tooltip>
           </div>
         </header>
 
+        {/* Contexte : la leçon ou le lab que l'assistant connaît */}
         {context && (
-          <div className="flex items-center gap-2 border-b bg-muted/30 px-4 py-2 text-xs text-muted-foreground">
-            <BookMarked className="size-3.5 shrink-0" />
-            <span className="truncate">
-              Contexte : <span className="font-medium text-foreground">{context.lessonTitle}</span>
-            </span>
+          <div className="flex shrink-0 items-center gap-2 border-b bg-muted/30 px-4 py-2 text-xs text-muted-foreground">
+            <ContextIcon className="size-3.5 shrink-0" />
+            <span className="shrink-0">{lab ? "Lab" : "Leçon"}</span>
+            <span className="truncate font-medium text-foreground">{context.title}</span>
           </div>
         )}
 
-        <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4">
+        {/* Conversation */}
+        <ScrollArea ref={scrollRef} className="min-h-0 flex-1">
           {messages.length === 0 ? (
-            <div className="flex h-full flex-col justify-end gap-4">
-              <div className="space-y-1.5">
-                <p className="text-lg font-semibold">Une question ?</p>
-                <p className="text-sm text-muted-foreground">
-                  Je t&apos;explique en français, avec des exemples, à ton rythme.
-                  {context ? " Je connais la leçon que tu es en train de lire." : ""}
-                </p>
+            <div className="flex min-h-full flex-col justify-center gap-8 px-5 py-8">
+              <div className="flex flex-col items-center gap-3 text-center">
+                <AssistantMark size="lg" />
+                <div className="flex flex-col gap-1.5">
+                  <p className="text-lg font-semibold tracking-tight">Comment je peux t&apos;aider ?</p>
+                  <p className="mx-auto max-w-xs text-sm text-muted-foreground">
+                    {lab
+                      ? "Je vois la question en cours et l'état de ton cluster. Je te mets sur la piste, sans te donner la réponse d'emblée."
+                      : context
+                        ? "J'ai lu la leçon. Je t'explique en français, avec des exemples concrets."
+                        : "Pose-moi une question sur Kubernetes : je t'explique en français, avec des exemples."}
+                  </p>
+                </div>
               </div>
-              <div className="grid gap-2">
+              <div className="flex flex-col gap-2">
+                <span className="px-1 text-xs font-medium text-muted-foreground">Suggestions</span>
                 {suggestions.map((s) => (
                   <button
                     key={s}
                     type="button"
                     onClick={() => submit(s)}
-                    className="rounded-lg border bg-background px-3 py-2 text-left text-sm transition-colors hover:border-primary/50 hover:bg-accent/50"
+                    className="group/sugg flex items-center gap-3 rounded-xl border bg-card px-3.5 py-3 text-left text-sm transition-colors hover:border-primary/40 hover:bg-amber-soft"
                   >
-                    {s}
+                    <span className="flex-1">{s}</span>
+                    <ArrowUpRight className="size-4 shrink-0 text-muted-foreground transition-colors group-hover/sugg:text-primary" />
                   </button>
                 ))}
               </div>
             </div>
           ) : (
-            <div className="space-y-4">
-              {messages.map((m) => (
-                <div key={m.id} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
-                  <div
-                    className={cn(
-                      "max-w-[85%] rounded-2xl px-3.5 py-2.5 text-sm leading-6 whitespace-pre-wrap",
-                      m.role === "user"
-                        ? "rounded-br-md bg-primary text-primary-foreground"
-                        : "rounded-bl-md border bg-background",
-                    )}
-                  >
+            <div className="flex flex-col gap-6 px-4 py-5">
+              {messages.map((m) =>
+                m.role === "user" ? (
+                  <p key={m.id} className="max-w-[85%] self-end rounded-2xl rounded-br-sm bg-secondary px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap">
                     {m.content}
+                  </p>
+                ) : m.error ? (
+                  <Alert key={m.id} variant="destructive">
+                    <CircleAlert />
+                    <AlertDescription>
+                      <AssistantMarkdown content={m.content} className="text-destructive" />
+                    </AlertDescription>
+                  </Alert>
+                ) : (
+                  <div key={m.id} className="flex gap-3">
+                    <AssistantMark size="xs" className="mt-0.5" />
+                    <AssistantMarkdown content={m.content} className="min-w-0 flex-1" />
                   </div>
-                </div>
-              ))}
-              {pending && (
-                <div className="flex gap-1 px-2" aria-label="L'assistant réfléchit">
-                  {[0, 1, 2].map((i) => (
-                    <span
-                      key={i}
-                      className="size-1.5 animate-bounce rounded-full bg-muted-foreground"
-                      style={{ animationDelay: `${i * 120}ms` }}
-                    />
-                  ))}
-                </div>
+                ),
               )}
+              {waiting && <Typing label={lab ? "Je regarde ton cluster…" : "Je réfléchis…"} />}
             </div>
           )}
-        </div>
+        </ScrollArea>
 
+        {/* Saisie */}
         <form
-          className="border-t p-3"
+          className="shrink-0 border-t bg-background p-3"
           onSubmit={(e) => {
             e.preventDefault();
             submit();
           }}
         >
-          <div className="flex items-end gap-2 rounded-xl border bg-background p-2 focus-within:border-primary/60 focus-within:ring-3 focus-within:ring-ring/20">
+          <div className="flex flex-col rounded-2xl border bg-card shadow-xs transition-colors focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30">
             <textarea
               ref={inputRef}
               value={input}
@@ -154,15 +192,29 @@ export function AssistantPanel() {
                   submit();
                 }
               }}
-              rows={1}
-              placeholder="Pose ta question…"
-              className="max-h-40 min-h-8 flex-1 resize-none bg-transparent px-1.5 py-1 text-sm outline-none placeholder:text-muted-foreground"
+              rows={2}
+              placeholder={lab ? "Décris où tu bloques…" : "Pose ta question…"}
+              aria-label="Ta question"
+              className="field-sizing-content max-h-48 min-h-14 resize-none bg-transparent px-4 pt-3 text-sm outline-none placeholder:text-muted-foreground"
             />
-            <Button type="submit" size="icon-sm" disabled={!input.trim() || pending} aria-label="Envoyer">
-              <ArrowUp />
-            </Button>
+            <div className="flex items-center gap-2 px-2.5 pb-2.5">
+              <span className="hidden items-center gap-1 pl-1.5 text-xs text-muted-foreground sm:flex">
+                <Kbd>↵</Kbd> envoyer
+                <span className="mx-1">·</span>
+                <Kbd>⇧↵</Kbd> à la ligne
+              </span>
+              {pending ? (
+                <Button type="button" variant="secondary" size="icon-sm" onClick={stop} aria-label="Arrêter la réponse" className="ml-auto rounded-full">
+                  <Square className="size-3 fill-current" />
+                </Button>
+              ) : (
+                <Button type="submit" size="icon-sm" disabled={!input.trim()} aria-label="Envoyer" className="ml-auto rounded-full">
+                  <ArrowUp />
+                </Button>
+              )}
+            </div>
           </div>
-          <p className="mt-2 px-1 text-[11px] text-muted-foreground">Entrée pour envoyer · Maj+Entrée pour un saut de ligne</p>
+          <p className="mt-2 px-1 text-center text-[11px] text-muted-foreground">L&apos;assistant peut se tromper : vérifie dans ton cluster.</p>
         </form>
       </div>
     </aside>
