@@ -1,15 +1,16 @@
 "use client";
 
 import { useEffect } from "react";
-import { useAssistant, type AssistantContext } from "./assistant-provider";
+import type { AssistantPageContext } from "@/lib/assistant/context";
+import { useAssistant } from "./assistant-provider";
 
-/** Indique à l'assistant sur quelle leçon on se trouve. */
-export function AssistantContextSetter(props: AssistantContext) {
+/** Indique à l'assistant sur quelle page on se trouve (leçon ou lab). */
+export function AssistantContextSetter({ title, page }: { title: string; page: AssistantPageContext }) {
   const { setContext } = useAssistant();
-  const { lessonId, lessonTitle, trackTitle } = props;
+  const key = JSON.stringify(page);
   useEffect(() => {
-    setContext({ lessonId, lessonTitle, trackTitle });
+    setContext({ title, page: JSON.parse(key) as AssistantPageContext });
     return () => setContext(null);
-  }, [lessonId, lessonTitle, trackTitle, setContext]);
+  }, [title, key, setContext]);
   return null;
 }
