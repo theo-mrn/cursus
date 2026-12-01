@@ -1,0 +1,584 @@
+---
+title: kubectl au quotidien
+description: get, describe, explain, les formats de sortie (wide, yaml, json, name, jsonpath), --watch, les premiers filtres, l'alias k et la complétion.
+duration: 20
+---
+
+Tu sais maintenant comment kubectl trouve le cluster (leçon précédente). Reste à bien s'en servir. Une personne qui travaille avec Kubernetes tape des centaines de commandes kubectl par jour, et à l'examen CKA ou CKAD, le temps est compté. Quelques commandes bien maîtrisées, et surtout les bonnes **options d'affichage**, font une énorme différence : trouver une adresse IP en une ligne plutôt qu'en lisant trois écrans de YAML.
+
+Cette leçon fait le tour des outils de tous les jours. Ce n'est pas une liste à apprendre par cœur : lis-la une fois, fais la section « Essaie », et reviens-y comme à un aide-mémoire.
+
+## La grammaire d'une commande
+
+Presque toutes les commandes kubectl suivent le même schéma :
+
+```text
+kubectl <verbe> <type> [<nom>] [options]
+```
+
+```bash
+$ kubectl get pods                    # verbe get, type pods : lister
+$ kubectl get pod web                 # un objet précis
+$ kubectl describe pod web            # tout savoir sur un objet
+$ kubectl delete pod web              # le supprimer
+$ kubectl get pods -n kube-system     # option : dans un autre namespace
+```
+
+Quelques variantes utiles :
+
+- le type et le nom peuvent s'écrire collés, avec une barre : `kubectl get pod/web`, `kubectl describe deployment/api` ;
+- plusieurs types d'un coup, séparés par une virgule (sans espace) : `kubectl get pods,deployments` ;
+- les options peuvent se placer n'importe où après `kubectl` : `kubectl -n kube-system get pods` marche aussi.
+
+Les verbes à connaître dès maintenant : `get`, `describe`, `explain`, `create`, `apply`, `delete`, `logs`, `exec`. Les autres viendront au fil du cours. Et quand tu as un doute, l'aide est intégrée, avec des exemples :
+
+```bash
+$ kubectl get --help
+Display one or many resources.
+…
+Examples:
+  # List all pods in ps output format
+  kubectl get pods
+
+  # List all pods in ps output format with more information (such as node name)
+  kubectl get pods -o wide
+…
+```
+
+`kubectl --help` liste tous les verbes, et `kubectl options` les options communes à toutes les commandes.
+
+## Écrire moins : noms courts, alias, complétion
+
+Trois raccourcis à adopter tout de suite.
+
+**Les noms courts.** La plupart des types ont une abréviation (colonne `SHORTNAMES` de `kubectl api-resources`, vue dans la leçon 7) :
+
+| Type | Nom court |
+| --- | --- |
+| pods | `po` |
+| deployments | `deploy` |
+| services | `svc` |
+| namespaces | `ns` |
+| nodes | `no` |
+| configmaps | `cm` |
+| replicasets | `rs` |
+
+**L'alias `k`.** Dans tes labs, `k` est un alias de `kubectl` : `k get po -A` revient à `kubectl get pods -A`. C'est aussi l'usage à l'examen. Sur ta propre machine, ajoute dans ton `~/.bashrc` :
+
+```bash
+source <(kubectl completion bash)
+alias k=kubectl
+complete -o default -F __start_kubectl k
+```
+
+**La complétion.** La touche **Tab** complète les verbes, les types, les options… et même les **noms d'objets** qui existent dans le cluster. Tape `kubectl describe pod w` puis Tab : kubectl complète en `web`. Deux appuis sur Tab listent les possibilités quand il y en a plusieurs. C'est déjà activé dans tes labs ; sur ta machine, `kubectl completion bash` (ou `zsh`) produit le script à charger.
+
+## kubectl get : lister
+
+`get` affiche un tableau résumé. Chaque type a ses colonnes :
+
+```bash
+$ kubectl get pods
+NAME                   READY   STATUS    RESTARTS   AGE
+api-654f75d7cb-24nvz   1/1     Running   0          40s
+api-654f75d7cb-4kzmj   1/1     Running   0          40s
+web                    1/1     Running   0          2m17s
+```
+
+Pour un Pod : `READY` (conteneurs prêts / total), `STATUS` (l'état, détaillé au chapitre 2), `RESTARTS` (nombre de redémarrages de ses conteneurs) et `AGE`.
+
+### Choisir le namespace
+
+Sans précision, kubectl regarde le namespace par défaut de ton contexte (en général `default`). Deux options changent ça :
+
+- `-n <namespace>` (ou `--namespace`) : un namespace précis.
+- `-A` (ou `--all-namespaces`) : tous les namespaces. Une colonne `NAMESPACE` s'ajoute.
+
+```bash
+$ kubectl get pods -A
+NAMESPACE            NAME                                   READY   STATUS    RESTARTS   AGE
+default              api-654f75d7cb-24nvz                   1/1     Running   0          40s
+default              api-654f75d7cb-4kzmj                   1/1     Running   0          40s
+default              web                                    1/1     Running   0          2m17s
+kube-system          coredns-589f44dc88-nhw77               1/1     Running   0          3m14s
+kube-system          coredns-589f44dc88-ttrk4               1/1     Running   0          3m14s
+kube-system          etcd-controlplane                      1/1     Running   0          3m18s
+…
+local-path-storage   local-path-provisioner-56c4685b7c-fk6w4   1/1     Running   0          3m14s
+```
+
+### Plusieurs types, et le piège de « get all »
+
+```bash
+$ kubectl get pods,deployments
+NAME                       READY   STATUS    RESTARTS   AGE
+pod/api-654f75d7cb-24nvz   1/1     Running   0          40s
+pod/api-654f75d7cb-4kzmj   1/1     Running   0          40s
+pod/web                    1/1     Running   0          2m17s
+
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/api   2/2     2            2           40s
+```
+
+Avec plusieurs types, chaque nom est préfixé par son type (`pod/`, `deployment.apps/`).
+
+`kubectl get all` semble tout lister… mais **pas tout** : seulement les types « applicatifs » les plus courants (Pods, Services, Deployments, ReplicaSets, StatefulSets, DaemonSets, Jobs…). Les ConfigMaps, Secrets, Ingress, volumes persistants et bien d'autres n'y apparaissent pas. Pratique pour un coup d'œil, trompeur pour un inventaire.
+
+```bash
+$ kubectl get all
+NAME                       READY   STATUS    RESTARTS   AGE
+pod/api-654f75d7cb-24nvz   1/1     Running   0          40s
+pod/api-654f75d7cb-4kzmj   1/1     Running   0          40s
+pod/web                    1/1     Running   0          2m17s
+
+NAME                 TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE
+service/kubernetes   ClusterIP   10.96.0.1    <none>        443/TCP   3m21s
+
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/api   2/2     2            2           40s
+
+NAME                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/api-654f75d7cb   2         2         2       40s
+```
+
+(Le Service `kubernetes` existe dans tout cluster : c'est l'adresse interne de l'API server, pour les Pods qui veulent lui parler.)
+
+### Rien trouvé, ou introuvable ?
+
+Deux messages se ressemblent mais ne disent pas la même chose :
+
+```bash
+$ kubectl get pods -n nexistepas
+No resources found in nexistepas namespace.
+$ kubectl get pod nexistepas
+Error from server (NotFound): pods "nexistepas" not found
+```
+
+- `No resources found` : la liste est **vide**. Ce n'est pas une erreur. Note que kubectl ne vérifie même pas que le namespace existe : une faute de frappe dans `-n` donne ce message, pas une erreur.
+- `NotFound` : tu as demandé un objet **précis** par son nom, et il n'existe pas (dans ce namespace).
+
+## Les formats de sortie : -o
+
+L'option `-o` (pour `--output`) change la façon dont `get` affiche le résultat. C'est l'option la plus utile de kubectl.
+
+### -o wide : plus de colonnes
+
+```bash
+$ kubectl get pods -o wide
+NAME                   READY   STATUS    RESTARTS   AGE     IP            NODE     NOMINATED NODE   READINESS GATES
+api-654f75d7cb-24nvz   1/1     Running   0          40s     10.244.1.14   node01   <none>           <none>
+api-654f75d7cb-4kzmj   1/1     Running   0          40s     10.244.1.13   node01   <none>           <none>
+web                    1/1     Running   0          2m17s   10.244.1.8    node01   <none>           <none>
+```
+
+Pour un Pod, `-o wide` ajoute surtout son **adresse IP** et son **nœud**. Pour un nœud, son IP, son système et son runtime (leçon 3). Pour un Deployment, ses images.
+
+### -o yaml et -o json : l'objet complet
+
+`-o yaml` affiche l'objet **entier**, tel que l'API le stocke : `metadata`, `spec` et `status`, avec tous les champs ajoutés par Kubernetes. Extrait :
+
+```bash
+$ kubectl get pod web -o yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  creationTimestamp: "2026-11-24T21:12:19Z"
+  labels:
+    run: web
+  name: web
+  namespace: default
+  uid: 1798501b-b548-4b00-a7ce-9087581cf319
+spec:
+  containers:
+  - image: nginx:1.27
+    imagePullPolicy: IfNotPresent
+    name: web
+  …
+  nodeName: node01
+  …
+status:
+  …
+  phase: Running
+  podIP: 10.244.1.8
+  …
+```
+
+`-o json` donne exactement la même chose en JSON, le format des réponses de l'API. On s'en sert surtout pour le passer à un autre outil, comme `jq` :
+
+```bash
+$ kubectl get pod web -o json | jq -r .spec.nodeName
+node01
+```
+
+C'est en lisant ce YAML qu'on découvre le nom exact d'un champ, avant d'aller le chercher avec `jsonpath`.
+
+### -o name : juste les noms
+
+```bash
+$ kubectl get pods -o name
+pod/api-654f75d7cb-24nvz
+pod/api-654f75d7cb-4kzmj
+pod/web
+```
+
+Une ligne par objet, au format `type/nom`. Parfait pour enchaîner avec une autre commande ou écrire une liste dans un fichier : `kubectl get pods -o name > pods.txt`.
+
+### -o jsonpath : extraire un champ précis
+
+`jsonpath` est un petit langage pour désigner un champ dans un objet. On écrit le chemin depuis la racine, entre accolades, en commençant par un point :
+
+```bash
+$ kubectl get pod web -o jsonpath='{.status.podIP}'
+10.244.1.8
+$ kubectl get pod web -o jsonpath='{.spec.containers[0].image}'
+nginx:1.27
+```
+
+- `.status.podIP` : le champ `podIP` dans `status`.
+- `.spec.containers[0].image` : `containers` est une liste ; `[0]` prend le premier élément (on compte à partir de zéro), puis son champ `image`.
+
+Quand on liste plusieurs objets, le résultat de `get` est une liste nommée `items`. `[*]` veut dire « tous les éléments » :
+
+```bash
+$ kubectl get pods -o jsonpath='{.items[*].metadata.name}'
+api-654f75d7cb-24nvz api-654f75d7cb-4kzmj web
+```
+
+Pour une sortie ligne par ligne, on combine `range` (« pour chaque élément ») et des retours à la ligne `{"\n"}` :
+
+```bash
+$ kubectl get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.podIP}{"\n"}{end}'
+api-654f75d7cb-24nvz	10.244.1.14
+api-654f75d7cb-4kzmj	10.244.1.13
+web	10.244.1.8
+```
+
+`{"\t"}` insère une tabulation. Ne t'inquiète pas si cette dernière forme paraît chargée : les deux premières suffisent la plupart du temps, et le chapitre 4 présente une alternative plus lisible pour faire des tableaux, `-o custom-columns`.
+
+<Encadre type="astuce" title="Toujours des apostrophes">
+Entoure toujours l'expression jsonpath d'apostrophes : `-o jsonpath='{…}'`. Sans elles, le terminal interprète les accolades et les crochets avant kubectl, avec des résultats surprenants.
+</Encadre>
+
+### Quel format pour quel besoin ?
+
+| Besoin | Format |
+| --- | --- |
+| un coup d'œil | (rien) |
+| l'IP ou le nœud d'un Pod, les images d'un Deployment | `-o wide` |
+| tout voir, ou trouver le nom exact d'un champ | `-o yaml` |
+| une seule valeur, pour un script ou une réponse | `-o jsonpath='{…}'` |
+| une liste de noms à réutiliser | `-o name` |
+| traiter la sortie avec un autre outil | `-o json` (avec `jq`) |
+
+## --watch : regarder en direct
+
+L'option `--watch` (ou `-w`) affiche la liste, puis **reste ouverte** et ajoute une ligne à chaque changement. C'est le *watch* de l'API (leçon 4), dans ton terminal. Ici, on supprime un Pod d'un Deployment pendant que la surveillance tourne :
+
+```bash
+$ kubectl get pods --watch
+NAME                   READY   STATUS    RESTARTS   AGE
+web-7d876db474-gpmms   1/1     Running   0          16s
+web-7d876db474-p8dq8   1/1     Running   0          16s
+web-7d876db474-qdpbx   1/1     Running   0          16s
+web-7d876db474-gpmms   1/1     Terminating   0          19s
+web-7d876db474-grltj   0/1     Pending       0          0s
+web-7d876db474-grltj   0/1     Pending       0          0s
+web-7d876db474-gpmms   1/1     Terminating   0          19s
+web-7d876db474-grltj   0/1     ContainerCreating   0          0s
+web-7d876db474-gpmms   0/1     Completed           0          20s
+web-7d876db474-grltj   0/1     ContainerCreating   0          1s
+web-7d876db474-grltj   1/1     Running             0          1s
+web-7d876db474-gpmms   0/1     Completed           0          20s
+web-7d876db474-gpmms   0/1     Completed           0          20s
+```
+
+On lit la réconciliation de la leçon 2 en direct : l'ancien Pod `gpmms` passe en `Terminating`, un nouveau (`grltj`) apparaît en `Pending`, reçoit un nœud, passe en `ContainerCreating` puis `Running`. L'ancien affiche `Completed` au moment où son conteneur s'arrête proprement, puis disparaît. Une même ligne peut revenir plusieurs fois : chaque changement de l'objet (même invisible dans les colonnes) en imprime une. Les colonnes se décalent un peu, c'est normal : chaque ligne est imprimée au fil de l'eau. **Ctrl+C** arrête la surveillance.
+
+L'option `--output-watch-events` ajoute une colonne qui dit **quel** changement a eu lieu (`ADDED` pour un objet créé, `MODIFIED` pour un objet modifié, `DELETED` pour un objet supprimé) :
+
+```bash
+$ kubectl get pods --watch --output-watch-events
+EVENT      NAME                   READY   STATUS    RESTARTS   AGE
+ADDED      web-7d876db474-grltj   1/1     Running   0          13s
+ADDED      web-7d876db474-p8dq8   1/1     Running   0          32s
+ADDED      web-7d876db474-qdpbx   1/1     Running   0          32s
+ADDED      web-7d876db474-jqvpz   0/1     Pending   0          0s
+MODIFIED   web-7d876db474-jqvpz   0/1     Pending   0          0s
+MODIFIED   web-7d876db474-jqvpz   0/1     ContainerCreating   0          0s
+MODIFIED   web-7d876db474-jqvpz   0/1     ContainerCreating   0          0s
+MODIFIED   web-7d876db474-jqvpz   1/1     Running             0          1s
+```
+
+(Ici, on avait passé le Deployment à 4 réplicas pendant la surveillance.)
+
+`--watch` fonctionne avec tous les types : `kubectl get deployments -w`, `kubectl get nodes -w`, `kubectl get events -w`…
+
+## kubectl describe : tout savoir sur un objet
+
+`describe` présente un objet sous une forme lisible par un humain, en rassemblant des informations venues de plusieurs endroits. Pour un Pod :
+
+```bash
+$ kubectl describe pod web
+Name:             web
+Namespace:        default
+Priority:         0
+Service Account:  default
+Node:             node01/172.21.0.3
+Start Time:       Tue, 24 Nov 2026 22:12:19 +0100
+Labels:           run=web
+Annotations:      <none>
+Status:           Running
+IP:               10.244.1.8
+IPs:
+  IP:  10.244.1.8
+Containers:
+  web:
+    Container ID:   containerd://b912fccb9db765d0d78fc1eec8dbf09884ef123c61ed16ac9597a6519ede2eff
+    Image:          nginx:1.27
+    Image ID:       docker.io/library/nginx@sha256:6784fb0834aa7dbbe12e3d7471e69c290df3e6ba810dc38b34ae33d3c1c05f7d
+    Port:           <none>
+    Host Port:      <none>
+    State:          Running
+      Started:      Tue, 24 Nov 2026 22:12:20 +0100
+    Ready:          True
+    Restart Count:  0
+    Environment:    <none>
+    Mounts:
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-zkzcl (ro)
+Conditions:
+  Type                        Status
+  PodReadyToStartContainers   True
+  Initialized                 True
+  Ready                       True
+  ContainersReady             True
+  PodScheduled                True
+…
+Events:
+  Type    Reason     Age    From               Message
+  ----    ------     ----   ----               -------
+  Normal  Scheduled  2m18s  default-scheduler  Successfully assigned default/web to node01
+  Normal  Pulled     2m17s  kubelet            spec.containers{web}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal  Created    2m17s  kubelet            spec.containers{web}: Container created
+  Normal  Started    2m17s  kubelet            spec.containers{web}: Container started
+```
+
+De haut en bas : l'identité (nom, namespace, nœud, labels), l'état général (`Status`, `IP`), le détail de **chaque conteneur** (image, état, redémarrages), les conditions, et surtout, tout en bas, les **événements** liés à cet objet. Quand quelque chose ne va pas, c'est presque toujours dans `Events` qu'on trouve la raison : image introuvable, pas de nœud disponible, conteneur qui plante…
+
+`describe` marche avec tous les types : `kubectl describe node node01` montre la capacité du nœud, ses conditions et les Pods qu'il héberge (leçon 5) ; `kubectl describe deployment api` montre le nombre de réplicas et l'historique des mises à l'échelle.
+
+### describe ou get -o yaml ?
+
+| | `kubectl describe` | `kubectl get -o yaml` |
+| --- | --- | --- |
+| Pour qui | un humain qui dépanne | un humain qui écrit un manifeste, ou un script |
+| Contenu | une sélection mise en forme, plus les **événements** | l'objet **complet**, champ par champ, sans les événements |
+| Réutilisable comme fichier | non | oui (après nettoyage) |
+
+Réflexe de dépannage : d'abord `get` pour voir l'état, puis `describe` pour lire les événements.
+
+## kubectl explain : la documentation des champs
+
+On l'a vu dans la leçon sur les objets : `explain` affiche la documentation d'un type ou d'un champ, directement depuis le cluster.
+
+```bash
+$ kubectl explain deployment.spec.replicas
+GROUP:      apps
+KIND:       Deployment
+VERSION:    v1
+
+FIELD: replicas <integer>
+
+
+DESCRIPTION:
+    Number of desired pods. This is a pointer to distinguish between explicit
+    zero and not specified. Defaults to 1.
+```
+
+Le type (`<integer>`), la description, et souvent la **valeur par défaut** (`Defaults to 1`). Pour un champ qui n'accepte que quelques valeurs, `explain` les liste :
+
+```bash
+$ kubectl explain pod.spec.restartPolicy
+KIND:       Pod
+VERSION:    v1
+
+FIELD: restartPolicy <string>
+ENUM:
+    Always
+    Never
+    OnFailure
+
+DESCRIPTION:
+    Restart policy for all containers within the pod. One of Always, OnFailure,
+    Never. In some contexts, only a subset of those values may be permitted.
+    Default to Always. More info:
+    https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#restart-policy
+…
+```
+
+`ENUM` : les seules valeurs acceptées. L'option `--recursive` affiche toute l'arborescence des champs sous un chemin, sans les descriptions. Exemple sur un type court :
+
+```bash
+$ kubectl explain node.spec --recursive
+KIND:       Node
+VERSION:    v1
+
+FIELD: spec <NodeSpec>
+…
+FIELDS:
+  configSource	<NodeConfigSource>
+    configMap	<ConfigMapNodeConfigSource>
+      kubeletConfigKey	<string> -required-
+      name	<string> -required-
+      namespace	<string> -required-
+      resourceVersion	<string>
+      uid	<string>
+  externalID	<string>
+  podCIDR	<string>
+  podCIDRs	<[]string>
+  providerID	<string>
+  taints	<[]Taint>
+    effect	<string> -required-
+    enum: NoExecute, NoSchedule, PreferNoSchedule
+    key	<string> -required-
+    timeAdded	<string>
+    value	<string>
+  unschedulable	<boolean>
+```
+
+Sur un Pod, la même commande produit des centaines de lignes : combine-la avec `grep` ou `less` pour t'y retrouver. Le chapitre 3 montre comment `explain` aide à écrire un manifeste sans erreur.
+
+## Premiers filtres
+
+Quand la liste est longue, on veut n'en garder qu'une partie. Trois outils, présentés ici en bref (le chapitre 4 les approfondit).
+
+**Par label, avec `-l`.** Un **label** est une étiquette `clé=valeur` posée sur un objet. `--show-labels` les affiche, `-l` filtre :
+
+```bash
+$ kubectl get pods --show-labels
+NAME                   READY   STATUS    RESTARTS   AGE     LABELS
+api-654f75d7cb-24nvz   1/1     Running   0          41s     app=api,pod-template-hash=654f75d7cb
+api-654f75d7cb-4kzmj   1/1     Running   0          41s     app=api,pod-template-hash=654f75d7cb
+web                    1/1     Running   0          2m18s   run=web
+$ kubectl get pods -l app=api
+NAME                   READY   STATUS    RESTARTS   AGE
+api-654f75d7cb-24nvz   1/1     Running   0          41s
+api-654f75d7cb-4kzmj   1/1     Running   0          41s
+```
+
+`kubectl create deployment api` a posé le label `app=api` sur ses Pods, et `kubectl run web` le label `run=web`. Les labels sont au cœur de Kubernetes : c'est grâce à eux qu'un Deployment ou un Service retrouve « ses » Pods.
+
+**Par champ, avec `--field-selector`.** On filtre sur la valeur d'un champ de l'objet, par exemple les Pods d'un nœud ou ceux qui ne tournent pas :
+
+```bash
+$ kubectl get pods -A --field-selector spec.nodeName=node01
+$ kubectl get pods --field-selector status.phase!=Running
+```
+
+**Trier, avec `--sort-by`.** On trie sur un champ, désigné comme en jsonpath :
+
+```bash
+$ kubectl get events --sort-by=.metadata.creationTimestamp
+```
+
+C'est d'ailleurs la meilleure façon de lire les **événements** d'un namespace : du plus ancien au plus récent, les derniers en bas.
+
+Et n'oublie pas le bon vieux `grep` : `kubectl get pods -A | grep coredns` reste souvent le plus rapide pour un coup d'œil.
+
+## Deux verbes pour regarder dans un conteneur
+
+Le chapitre 2 les détaille, mais tu les croiseras dès les premiers labs :
+
+```bash
+$ kubectl logs web                 # ce que le conteneur a écrit sur sa sortie
+$ kubectl logs deployment/api      # les logs d'un des Pods du Deployment
+$ kubectl exec web -- ls /etc      # lancer une commande dans le conteneur
+```
+
+## L'aide-mémoire
+
+| Je veux… | Commande |
+| --- | --- |
+| lister les Pods du namespace courant | `kubectl get pods` |
+| …de tous les namespaces | `kubectl get pods -A` |
+| …avec leur IP et leur nœud | `kubectl get pods -o wide` |
+| voir un objet en entier | `kubectl get pod web -o yaml` |
+| extraire une valeur | `kubectl get pod web -o jsonpath='{.status.podIP}'` |
+| lister des noms | `kubectl get pods -o name` |
+| suivre les changements | `kubectl get pods -w` |
+| comprendre un problème | `kubectl describe pod web` (lire `Events`) |
+| connaître un champ | `kubectl explain pod.spec.containers` |
+| filtrer par label | `kubectl get pods -l app=api` |
+| lire les événements dans l'ordre | `kubectl get events --sort-by=.metadata.creationTimestamp` |
+| retrouver le nom d'un type | `kubectl api-resources` |
+
+## Essaie : la boîte à outils
+
+Ouvre le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) et prépare un peu de matière :
+
+```bash
+$ k create deployment api --image=nginx:1.27 --replicas=3
+$ k run web --image=nginx:1.27
+```
+
+<Etapes>
+<Etape title="Les formats">
+Affiche les Pods en `-o wide`, puis le Pod `web` en `-o yaml`. Dans le YAML, repère `spec.nodeName` et `status.podIP`, puis extrais chacun avec `-o jsonpath`. Les valeurs doivent correspondre aux colonnes `NODE` et `IP` de `-o wide`.
+</Etape>
+<Etape title="Une liste dans un fichier">
+
+```bash
+$ k get pods -l app=api -o name > api.txt
+$ cat api.txt
+```
+
+Tu dois voir trois lignes `pod/api-…`.
+</Etape>
+<Etape title="La surveillance">
+Lance `k get pods -w`. Dans l'onglet **ssh controlplane**, mets le Deployment à l'échelle : `kubectl scale deployment api --replicas=5`. Reviens sur le **Poste de travail** et observe les deux nouveaux Pods apparaître, puis `Ctrl+C`.
+</Etape>
+<Etape title="La documentation">
+Trouve avec `explain` le type du champ `spec.containers.ports` d'un Pod (indice : c'est une liste), puis la valeur par défaut de `spec.terminationGracePeriodSeconds`.
+</Etape>
+<Etape title="La complétion">
+Tape `k describe pod we` puis Tab, puis `k get po -n kube` et Tab. Observe ce qui est complété.
+</Etape>
+</Etapes>
+
+Fais le ménage : `k delete deployment api` et `k delete pod web`.
+
+## Erreurs fréquentes
+
+<Encadre type="attention" title="You must specify the type of resource to get">
+
+```text
+You must specify the type of resource to get. Use "kubectl api-resources" for a complete list of supported resources.
+
+error: Required resource not specified.
+```
+
+Tu as oublié le type : `kubectl get` tout seul, ou `kubectl get web` (kubectl prend `web` pour un type). Il faut `kubectl get pod web`.
+</Encadre>
+
+<Encadre type="attention" title="the server doesn't have a resource type">
+`error: the server doesn't have a resource type "deploymnet"` : faute de frappe dans le type. La complétion (Tab) évite ce genre d'erreur.
+</Encadre>
+
+<Encadre type="attention" title="Un jsonpath qui ne renvoie rien">
+Si le chemin ne correspond à aucun champ (une majuscule en trop, comme `{.status.podIp}` au lieu de `{.status.podIP}`), kubectl n'affiche **rien**, sans message d'erreur. Les noms de champs sont sensibles à la casse : vérifie le chemin exact dans `-o yaml`.
+</Encadre>
+
+<Encadre type="attention" title="« Mon Pod a disparu »">
+`kubectl get pods` ne montre que le namespace courant. Si tu as changé de namespace par défaut (leçon 8) ou créé l'objet avec `-n`, il est ailleurs. `kubectl get pods -A` les montre tous, et `kubectl config view --minify -o jsonpath='{..namespace}'` te dit où tu regardes (si rien ne s'affiche, c'est `default`).
+</Encadre>
+
+## À retenir
+
+- Une commande, c'est `kubectl <verbe> <type> [<nom>] [options]`. `-n` pour un namespace, `-A` pour tous.
+- Noms courts (`po`, `deploy`, `svc`…), alias `k` et touche Tab : à utiliser tout le temps.
+- `-o wide` pour plus de colonnes, `-o yaml` / `-o json` pour l'objet complet, `-o name` pour des listes, `-o jsonpath='{…}'` pour une valeur précise.
+- `--watch` (`-w`) suit les changements en direct.
+- `describe` pour dépanner : les **événements** sont en bas. `get -o yaml` pour l'objet complet.
+- `explain` documente chaque champ, avec son type, ses valeurs possibles et souvent sa valeur par défaut.
+- `-l` filtre par label, `--field-selector` par champ, `--sort-by` trie. Le chapitre 4 approfondit tout ça.
+
+Le chapitre est terminé : place au QCM, puis à deux labs sur un vrai cluster, pour explorer son architecture puis t'entraîner avec kubectl.

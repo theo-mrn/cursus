@@ -1,0 +1,445 @@
+---
+title: Les objets et l'API Kubernetes
+description: Tout est un objet rangé dans une API. Ressources et kinds, groupes et versions, objets namespacés ou non, et comment s'y retrouver.
+duration: 15
+---
+
+Depuis le début du chapitre, tu as croisé beaucoup de types de choses : des Pods, des Deployments, des ReplicaSets, des nœuds, des namespaces, des événements, des leases… Ça peut donner le vertige. Bonne nouvelle : ils sont tous construits sur le **même modèle**, et rangés dans l'API de façon très régulière.
+
+Cette leçon te donne ce modèle. Une fois que tu l'as, tu sais lire la première ligne de n'importe quel fichier Kubernetes, tu comprends les messages d'erreur du type `no matches for kind`, et tu sais retrouver seul le nom exact d'un type ou d'un champ, sans chercher sur Internet.
+
+## Tout est un objet
+
+Dans Kubernetes, tout ce que tu manipules est un **objet** : un enregistrement rangé dans etcd, que l'API server te permet de créer, lire, modifier et supprimer. Un Pod est un objet. Un Deployment est un objet. Un nœud aussi : c'est la fiche qui décrit une machine du cluster, pas la machine elle-même.
+
+Chaque objet est une **intention** enregistrée : « je veux que ceci existe ». Les contrôleurs et les kubelets lisent ces intentions et font ce qu'il faut pour les réaliser (leçon 2).
+
+Presque tous les objets ont la même structure, en quatre parties. Voici un Pod tel que l'API le renvoie, en ne gardant que quelques champs (avec `kubectl get --raw`, qui fait une requête brute à l'API, et `jq`, un outil qui extrait des champs d'un document JSON) :
+
+```bash
+$ kubectl get --raw /api/v1/namespaces/default/pods/web | jq '{kind, apiVersion, name: .metadata.name, uid: .metadata.uid, node: .spec.nodeName, phase: .status.phase}'
+{
+  "kind": "Pod",
+  "apiVersion": "v1",
+  "name": "web",
+  "uid": "1798501b-b548-4b00-a7ce-9087581cf319",
+  "node": "node01",
+  "phase": "Running"
+}
+```
+
+| Partie | Rôle | Exemples |
+| --- | --- | --- |
+| `apiVersion` et `kind` | **quel type** d'objet c'est | `v1` et `Pod` |
+| `metadata` | **qui** il est : son identité | `name`, `namespace`, `uid`, `labels`, `creationTimestamp` |
+| `spec` | ce que tu **veux** : l'état désiré | l'image, le nombre de réplicas… |
+| `status` | ce qui **est** : l'état observé, rempli par Kubernetes | la phase, l'adresse IP… |
+
+Quelques objets s'écartent un peu du modèle : un ConfigMap (chapitre 7) n'a pas de `spec` mais un champ `data`, un événement n'a ni l'un ni l'autre. Mais `apiVersion`, `kind` et `metadata` sont **toujours** là. Le chapitre 3 détaille chaque partie, champ par champ, quand tu écriras tes propres manifestes.
+
+### L'identité d'un objet
+
+Dans `metadata`, trois champs identifient un objet :
+
+- `name` : le nom que tu choisis. Il est **unique pour un type donné, dans un namespace donné** : deux Pods ne peuvent pas s'appeler `web` dans le même namespace, mais un Pod `web` et un Deployment `web` peuvent coexister.
+- `namespace` : l'espace de noms où l'objet est rangé (on y revient plus bas).
+- `uid` : un identifiant unique généré par Kubernetes, différent pour chaque objet jamais créé. Si tu supprimes le Pod `web` et en recrées un du même nom, il aura un nouvel `uid` : pour Kubernetes, c'est un autre objet.
+
+Les noms suivent des règles strictes, héritées des noms de domaine : **minuscules**, chiffres et tirets (`-`), commencer et finir par une lettre ou un chiffre. `web-api-2` est valide ; `Web`, `web_api` ou `-web` ne le sont pas. La plupart des types acceptent aussi le point (`.`) et jusqu'à 253 caractères.
+
+## Kinds et ressources
+
+Un même type d'objet a deux noms, et il faut savoir les distinguer :
+
+- le **kind** : le nom du type, au singulier, avec une majuscule à chaque mot (*CamelCase*). C'est ce que tu écris dans le champ `kind:` d'un manifeste : `Pod`, `Deployment`, `PersistentVolumeClaim`.
+- la **ressource** : le nom utilisé dans les adresses de l'API et dans kubectl, au pluriel et en minuscules : `pods`, `deployments`, `persistentvolumeclaims`.
+
+kubectl est indulgent : `kubectl get pod`, `kubectl get pods`, `kubectl get po` reviennent au même, car il accepte le singulier, le pluriel et le **nom court** (*short name*). La liste complète vient de `kubectl api-resources` (extrait) :
+
+```bash
+$ kubectl api-resources
+NAME                                SHORTNAMES   APIVERSION                        NAMESPACED   KIND
+bindings                                         v1                                true         Binding
+configmaps                          cm           v1                                true         ConfigMap
+events                              ev           v1                                true         Event
+namespaces                          ns           v1                                false        Namespace
+nodes                               no           v1                                false        Node
+persistentvolumeclaims              pvc          v1                                true         PersistentVolumeClaim
+persistentvolumes                   pv           v1                                false        PersistentVolume
+pods                                po           v1                                true         Pod
+secrets                                          v1                                true         Secret
+serviceaccounts                     sa           v1                                true         ServiceAccount
+services                            svc          v1                                true         Service
+…
+daemonsets                          ds           apps/v1                           true         DaemonSet
+deployments                         deploy       apps/v1                           true         Deployment
+replicasets                         rs           apps/v1                           true         ReplicaSet
+statefulsets                        sts          apps/v1                           true         StatefulSet
+…
+cronjobs                            cj           batch/v1                          true         CronJob
+jobs                                             batch/v1                          true         Job
+…
+leases                                           coordination.k8s.io/v1            true         Lease
+…
+ingresses                           ing          networking.k8s.io/v1              true         Ingress
+networkpolicies                     netpol       networking.k8s.io/v1              true         NetworkPolicy
+…
+clusterroles                                     rbac.authorization.k8s.io/v1      false        ClusterRole
+roles                                            rbac.authorization.k8s.io/v1      true         Role
+…
+storageclasses                      sc           storage.k8s.io/v1                 false        StorageClass
+```
+
+Cinq colonnes, cinq informations :
+
+| Colonne | Signification |
+| --- | --- |
+| `NAME` | le nom de la ressource (pluriel, minuscules), utilisable dans kubectl |
+| `SHORTNAMES` | ses abréviations, quand il y en a |
+| `APIVERSION` | son groupe et sa version (la suite de la leçon) |
+| `NAMESPACED` | `true` s'il vit dans un namespace, `false` s'il est global au cluster |
+| `KIND` | le nom du type, à écrire dans `kind:` |
+
+Un cluster 1.36 en compte une soixantaine. Tu n'en utiliseras qu'une quinzaine au quotidien ; le reste sert surtout aux composants internes.
+
+## L'API est une API REST
+
+L'API Kubernetes est une API **REST** : chaque objet a une adresse, et on agit dessus avec les verbes standard du protocole HTTP. C'est exactement ce que fait kubectl. Ajoute `-v=6` à une commande pour voir la requête qu'il envoie :
+
+```bash
+$ kubectl get pods -v=6
+I1124 22:14:36.185624   93072 round_trippers.go:632] "Response" verb="GET" url="https://controlplane:6443/api/v1/namespaces/default/pods?limit=500" status="200 OK" milliseconds=9
+NAME   READY   STATUS    RESTARTS   AGE
+web    1/1     Running   0          2m17s
+```
+
+`kubectl get pods` est devenu `GET /api/v1/namespaces/default/pods`. Chaque commande kubectl correspond ainsi à un verbe HTTP :
+
+| Commande kubectl | Verbe HTTP | Sens |
+| --- | --- | --- |
+| `get`, `describe` | `GET` | lire |
+| `get --watch` | `GET` avec `?watch=true` | lire, puis recevoir chaque changement |
+| `create` | `POST` | créer |
+| `replace` | `PUT` | remplacer entièrement |
+| `apply` | `POST` (création) / `PATCH` (mise à jour) | créer ou mettre à jour de façon déclarative |
+| `edit`, `patch`, `scale` | `PATCH` | modifier une partie |
+| `delete` | `DELETE` | supprimer |
+
+### Anatomie d'une adresse
+
+Les adresses de l'API suivent un modèle fixe. Pour un Deployment :
+
+```text
+/apis/apps/v1/namespaces/default/deployments/web
+```
+
+| Morceau | Signification |
+| --- | --- |
+| `/apis` | un type rangé dans un groupe d'API nommé |
+| `apps` | le groupe d'API |
+| `v1` | la version |
+| `namespaces/default` | le namespace |
+| `deployments` | la ressource (le type, au pluriel) |
+| `web` | le nom de l'objet |
+
+Et pour un Pod :
+
+```text
+/api/v1/namespaces/default/pods/web
+```
+
+Ici, pas de nom de groupe, et le préfixe est `/api` au lieu de `/apis`. C'est le cas particulier du **groupe core** (le groupe « cœur »), qu'on explique juste après. Pour un objet qui ne vit pas dans un namespace, comme un nœud, la partie `namespaces/<ns>/` disparaît :
+
+```text
+/api/v1/nodes/node01
+```
+
+Tu peux interroger ces adresses directement avec `kubectl get --raw`, par exemple pour lister les ressources du groupe `apps` en version `v1` :
+
+```bash
+$ kubectl get --raw /apis/apps/v1 | jq -r '.resources[].name'
+controllerrevisions
+daemonsets
+daemonsets/status
+deployments
+deployments/scale
+deployments/status
+replicasets
+replicasets/scale
+replicasets/status
+statefulsets
+statefulsets/scale
+statefulsets/status
+```
+
+Les entrées comme `deployments/scale` ou `deployments/status` sont des **sous-ressources** : des parties d'un objet qu'on peut lire ou modifier séparément. `kubectl scale` passe par `deployments/scale`, et les contrôleurs écrivent le `status` par `deployments/status`.
+
+## Les groupes d'API
+
+Kubernetes compte des dizaines de types d'objets, ajoutés au fil des années par des équipes différentes. Pour s'y retrouver, ils sont rangés en **groupes d'API** : des familles de types qui vont ensemble.
+
+| Groupe | Ce qu'il contient | Exemples |
+| --- | --- | --- |
+| *core* (groupe vide) | les types historiques, les plus fondamentaux | Pod, Service, Namespace, Node, ConfigMap, Secret |
+| `apps` | les applications qui tournent en continu | Deployment, ReplicaSet, DaemonSet, StatefulSet |
+| `batch` | les traitements qui vont jusqu'au bout | Job, CronJob |
+| `networking.k8s.io` | le réseau avancé | Ingress, NetworkPolicy |
+| `rbac.authorization.k8s.io` | les droits d'accès | Role, ClusterRole, RoleBinding |
+| `storage.k8s.io` | le stockage | StorageClass |
+| `coordination.k8s.io` | la coordination entre composants | Lease |
+
+Le groupe **core** est spécial : il n'a pas de nom. C'est pour ça que ses objets s'écrivent `apiVersion: v1`, tout court, et vivent sous `/api/v1` au lieu de `/apis/<groupe>/<version>`. Tous les autres groupes ont un nom, et s'écrivent `apiVersion: <groupe>/<version>`.
+
+`kubectl api-resources --api-group=apps` filtre la liste sur un groupe :
+
+```bash
+$ kubectl api-resources --api-group=apps
+NAME                  SHORTNAMES   APIVERSION   NAMESPACED   KIND
+controllerrevisions                apps/v1      true         ControllerRevision
+daemonsets            ds           apps/v1      true         DaemonSet
+deployments           deploy       apps/v1      true         Deployment
+replicasets           rs           apps/v1      true         ReplicaSet
+statefulsets          sts          apps/v1      true         StatefulSet
+```
+
+## Les versions
+
+Chaque groupe existe en une ou plusieurs **versions**. La version dit à quel point le type est mûr :
+
+| Version | Stade | En pratique |
+| --- | --- | --- |
+| `v1alpha1`, `v1alpha2`… | **alpha** : expérimental | désactivé par défaut, peut changer ou disparaître sans prévenir |
+| `v1beta1`, `v2beta1`… | **bêta** : en préversion | bien testé, mais les champs peuvent encore évoluer ; les nouvelles APIs bêta sont aussi désactivées par défaut |
+| `v1`, `v2`… | **stable** (*GA*, disponibilité générale) | maintenu sur la durée, à utiliser |
+
+Un type commence souvent en alpha, passe en bêta, puis devient stable. Quand une version stable existe, les anciennes versions alpha et bêta sont **dépréciées** (signalées comme vouées à disparaître), puis **supprimées** quelques versions de Kubernetes plus tard. `kubectl api-versions` liste les couples groupe/version que ton cluster sert :
+
+```bash
+$ kubectl api-versions
+admissionregistration.k8s.io/v1
+apiextensions.k8s.io/v1
+apiregistration.k8s.io/v1
+apps/v1
+authentication.k8s.io/v1
+authorization.k8s.io/v1
+autoscaling/v1
+autoscaling/v2
+batch/v1
+certificates.k8s.io/v1
+coordination.k8s.io/v1
+discovery.k8s.io/v1
+events.k8s.io/v1
+flowcontrol.apiserver.k8s.io/v1
+networking.k8s.io/v1
+node.k8s.io/v1
+policy/v1
+rbac.authorization.k8s.io/v1
+resource.k8s.io/v1
+scheduling.k8s.io/v1
+storage.k8s.io/v1
+v1
+```
+
+Un même groupe peut être servi en plusieurs versions à la fois : ici `autoscaling/v1` et `autoscaling/v2`. Ce sont deux façons de lire et d'écrire **les mêmes objets**, et l'API server convertit de l'une à l'autre.
+
+<Encadre type="attention" title="Les vieux tutoriels">
+Sur Internet, tu trouveras des manifestes qui commencent par `apiVersion: extensions/v1beta1` ou `apps/v1beta1` pour un Deployment. Ces versions ont été supprimées en 2019 (Kubernetes 1.16). Un tel fichier est refusé par un cluster actuel, avec le message `no matches for kind "Deployment" in version "apps/v1beta1"`. La correction : `apiVersion: apps/v1`, et vérifier que les champs n'ont pas changé.
+</Encadre>
+
+### Le champ apiVersion, enfin expliqué
+
+La première ligne de chaque manifeste combine donc un groupe et une version :
+
+| Kind | apiVersion | Lecture |
+| --- | --- | --- |
+| Pod | `v1` | groupe core, version v1 |
+| Deployment | `apps/v1` | groupe apps, version v1 |
+| CronJob | `batch/v1` | groupe batch, version v1 |
+| Ingress | `networking.k8s.io/v1` | groupe networking.k8s.io, version v1 |
+| HorizontalPodAutoscaler | `autoscaling/v2` | groupe autoscaling, version v2 |
+
+Pas besoin d'apprendre ce tableau par cœur : la colonne `APIVERSION` de `kubectl api-resources` te donne la bonne valeur pour chaque type.
+
+## Namespacé ou non
+
+La colonne `NAMESPACED` distingue deux familles d'objets.
+
+Les objets **namespacés** vivent dans un **namespace**, un espace de noms qui sert à ranger et cloisonner les objets du cluster (par équipe, par application, par environnement…). C'est le cas de tout ce qui concerne une application : Pods, Deployments, Services, ConfigMaps, Secrets… Leur nom n'est unique qu'à l'intérieur de leur namespace. Quand tu ne précises pas de namespace, kubectl utilise `default`.
+
+Les objets **non namespacés** (on dit aussi *cluster-scoped*, « à l'échelle du cluster ») sont globaux. Ce sont ceux qui concernent le cluster entier : les nœuds, les namespaces eux-mêmes, les volumes persistants, les classes de stockage, les droits globaux… Extrait de la liste :
+
+```bash
+$ kubectl api-resources --namespaced=false
+NAME                                SHORTNAMES   APIVERSION                        NAMESPACED   KIND
+componentstatuses                   cs           v1                                false        ComponentStatus
+namespaces                          ns           v1                                false        Namespace
+nodes                               no           v1                                false        Node
+persistentvolumes                   pv           v1                                false        PersistentVolume
+…
+clusterrolebindings                              rbac.authorization.k8s.io/v1      false        ClusterRoleBinding
+clusterroles                                     rbac.authorization.k8s.io/v1      false        ClusterRole
+…
+storageclasses                      sc           storage.k8s.io/v1                 false        StorageClass
+```
+
+Logique : un namespace ne peut pas être rangé dans un namespace, et un nœud est partagé par les Pods de tous les namespaces.
+
+<Encadre type="attention" title="Une option ignorée en silence">
+Pour un objet non namespacé, l'option `-n` est simplement **ignorée**, sans message d'erreur. `kubectl get nodes -n kube-system` affiche tous les nœuds, exactement comme `kubectl get nodes`. Ne crois donc pas qu'il existe « des nœuds de kube-system ». Le chapitre 4 revient en détail sur les namespaces.
+</Encadre>
+
+## Lire la documentation depuis le cluster : kubectl explain
+
+Le cluster connaît le schéma de chacun de ses types : la liste des champs, leur type, leur description. `kubectl explain` l'affiche :
+
+```bash
+$ kubectl explain deployment
+GROUP:      apps
+KIND:       Deployment
+VERSION:    v1
+
+DESCRIPTION:
+    Deployment enables declarative updates for Pods and ReplicaSets.
+
+FIELDS:
+  apiVersion	<string>
+    APIVersion defines the versioned schema of this representation of an object.
+    …
+  kind	<string>
+    Kind is a string value representing the REST resource this object
+    represents. …
+  metadata	<ObjectMeta>
+    Standard object's metadata. …
+  spec	<DeploymentSpec>
+    Specification of the desired behavior of the Deployment.
+
+  status	<DeploymentStatus>
+    Most recently observed status of the Deployment.
+```
+
+En haut, le groupe, le kind et la version : tout ce qu'il faut pour écrire `apiVersion: apps/v1` et `kind: Deployment`. En dessous, les champs, avec leur type entre chevrons. On descend dans l'arborescence avec des points :
+
+```bash
+$ kubectl explain pod.spec.containers.image
+KIND:       Pod
+VERSION:    v1
+
+FIELD: image <string>
+
+
+DESCRIPTION:
+    Container image name. More info:
+    https://kubernetes.io/docs/concepts/containers/images This field is optional
+    to allow higher level config management to default or override container
+    images in workload controllers like Deployments and StatefulSets.
+```
+
+La documentation est en anglais, comme toute la documentation de Kubernetes. Les types à reconnaître : `<string>` (texte), `<integer>` (nombre entier), `<boolean>` (vrai ou faux), `<[]string>` (liste de textes), `<[]Container>` (liste d'objets `Container`), et un nom comme `<ObjectMeta>` pour un sous-objet. La mention `-required-` signale un champ obligatoire. On s'en servira beaucoup au chapitre 3 pour écrire des manifestes ; la leçon « kubectl au quotidien » montre aussi l'option `--recursive`.
+
+## Un cluster extensible
+
+Dernière chose : la liste des types n'est pas figée. Un objet **CustomResourceDefinition** (CRD, visible dans `kubectl api-resources`) permet d'ajouter un nouveau type à l'API. Beaucoup d'outils s'installent ainsi : un gestionnaire de certificats ajoute un type `Certificate`, un outil de déploiement un type `Application`… Ces types apparaissent alors dans `kubectl api-resources` avec leur propre groupe, et se manipulent avec kubectl comme les autres. Tu n'en créeras pas dans ce cours, mais tu sauras les reconnaître.
+
+## Essaie : explorer l'API
+
+Ouvre le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo).
+
+<Etapes>
+<Etape title="Trouver un type et son apiVersion">
+
+```bash
+$ kubectl api-resources | grep -i cronjob
+$ kubectl api-resources --api-group=batch
+```
+
+Note l'`APIVERSION` d'un CronJob (`batch/v1`) et son nom court (`cj`).
+</Etape>
+<Etape title="Compter les types globaux">
+
+```bash
+$ kubectl api-resources --namespaced=false --no-headers | wc -l
+$ kubectl api-resources --namespaced=true --no-headers | wc -l
+```
+
+`--no-headers` retire la ligne de titres, `wc -l` compte les lignes. Il y a bien plus de types namespacés que de types globaux.
+</Etape>
+<Etape title="Appeler l'API à la main">
+
+```bash
+$ kubectl run sonde --image=nginx:1.27
+$ kubectl get --raw /api/v1/namespaces/default/pods/sonde | jq .metadata
+$ kubectl get --raw /api/v1/nodes | jq -r '.items[].metadata.name'
+```
+
+Repère l'`uid` du Pod, puis supprime-le et recrée-le avec le même nom : l'`uid` a changé.
+</Etape>
+<Etape title="Provoquer les erreurs classiques">
+Crée un fichier `vieux.yaml` avec un vieux `apiVersion` et applique-le :
+
+```yaml title="vieux.yaml"
+apiVersion: apps/v1beta1
+kind: Deployment
+metadata:
+  name: vieux
+spec: {}
+```
+
+```bash
+$ kubectl apply -f vieux.yaml
+$ kubectl get deploymnet
+```
+
+Lis les deux messages d'erreur : ils sont expliqués juste en dessous.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+<Encadre type="attention" title="the server doesn't have a resource type">
+`error: the server doesn't have a resource type "deploymnet"` : le nom de ressource est mal écrit (ici une faute de frappe), ou ce type n'existe pas dans ce cluster. Vérifie l'orthographe avec `kubectl api-resources`.
+</Encadre>
+
+<Encadre type="attention" title="no matches for kind … in version …">
+
+```text
+error: resource mapping not found for name: "vieux" namespace: "" from "vieux.yaml": no matches for kind "Deployment" in version "apps/v1beta1"
+ensure CRDs are installed first
+```
+
+Le couple `apiVersion` / `kind` n'existe pas dans ce cluster. Soit la version a été supprimée (vieux tutoriel), soit le `kind` est mal écrit (majuscules comprises : `deployment` au lieu de `Deployment`), soit c'est un type ajouté par un outil qui n'est pas installé (d'où l'allusion aux CRDs). Cherche la bonne valeur dans la colonne `APIVERSION` de `kubectl api-resources`.
+</Encadre>
+
+<Encadre type="attention" title="unknown field">
+
+```text
+Error from server (BadRequest): error when creating "typo.yaml": Pod in version "v1" cannot be handled as a Pod: strict decoding error: unknown field "spec.containers[0].prots"
+```
+
+Le type est bon, mais un **champ** n'existe pas : ici `prots` au lieu de `ports`. Le message donne le chemin exact du champ fautif. `kubectl explain pod.spec.containers` liste les champs valides.
+</Encadre>
+
+<Encadre type="attention" title="is invalid : un nom refusé">
+
+```text
+The Pod "Web" is invalid:
+* metadata.name: Invalid value: "Web": a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')
+* spec.containers[0].name: Invalid value: "Web": a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')
+```
+
+Résultat de `kubectl run Web --image=nginx:1.27` : la majuscule est interdite, dans le nom du Pod comme dans celui de son conteneur (que `kubectl run` nomme comme le Pod). C'est la validation de l'API server (leçon 4) qui refuse. Les noms : minuscules, chiffres, tirets.
+</Encadre>
+
+<Encadre type="attention" title="NotFound">
+`Error from server (NotFound): pods "web" not found` : aucun objet de ce type et de ce nom **dans le namespace visé**. Très souvent, l'objet existe bien, mais dans un autre namespace. Essaie `kubectl get pods -A`, qui liste les Pods de tous les namespaces.
+</Encadre>
+
+## À retenir
+
+- Tout est un **objet** : `apiVersion` et `kind` (le type), `metadata` (l'identité : `name`, `namespace`, `uid`…), `spec` (l'état désiré), `status` (l'état observé).
+- Un type a un **kind** (`Deployment`, pour les manifestes) et un nom de **ressource** (`deployments`, pour l'API et kubectl), souvent avec un **nom court** (`deploy`).
+- L'API est **REST** : chaque objet a une adresse (`/apis/<groupe>/<version>/namespaces/<ns>/<ressource>/<nom>`), et chaque commande kubectl est un verbe HTTP.
+- Les types sont rangés en **groupes** (`apps`, `batch`…) et **versions** (alpha, bêta, stable). Le groupe **core** n'a pas de nom, d'où `apiVersion: v1`.
+- Un objet est **namespacé** (Pod, Deployment, Service…) ou **global** (Node, Namespace, PersistentVolume…). `-n` est ignoré pour les objets globaux.
+- `kubectl api-resources` donne la liste des types, `kubectl api-versions` les versions servies, et `kubectl explain` le schéma de chaque champ, depuis le cluster.
+
+<Schema src="/schemas/kubernetes/objets-et-api.png" alt="L'adresse /apis/apps/v1/namespaces/default/deployments/web découpée en groupe, version, namespace, ressource et nom ; en dessous, /api/v1/namespaces/default/pods/web, où le groupe core n'a pas de nom." />

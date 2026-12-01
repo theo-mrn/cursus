@@ -1,0 +1,235 @@
+---
+title: Des conteneurs à l'orchestration
+description: Une machine, plusieurs machines, des pannes, des pics de trafic. Ce qui coince quand on fait tourner des conteneurs sans orchestrateur.
+duration: 15
+---
+
+Bienvenue dans le cours. Avant de taper la moindre commande Kubernetes, on va prendre le temps de comprendre **pourquoi** cet outil existe. Kubernetes a une réputation d'outil compliqué, et c'est vrai qu'il a beaucoup de pièces. Mais chacune de ces pièces répond à un problème très concret. Si tu as ces problèmes en tête, le reste du cours devient beaucoup plus logique.
+
+On part d'une seule hypothèse : tu as déjà un peu utilisé **Docker**. Tu sais ce qu'est une image, tu as déjà lancé un conteneur. Si ces mots sont flous, le rappel ci-dessous suffit pour suivre.
+
+## Rappel : image, conteneur, registre
+
+- Une **image** est un paquet figé qui contient une application et tout ce dont elle a besoin pour tourner : le programme, ses bibliothèques, ses fichiers. Par exemple `nginx:1.27` est l'image du serveur web nginx, en version 1.27. La partie après les deux-points s'appelle le **tag** : elle indique la version.
+- Un **conteneur** est une image en train de tourner. C'est un processus isolé du reste de la machine : il a son propre système de fichiers, son propre réseau, ses propres processus. On peut lancer dix conteneurs à partir de la même image.
+- Un **registre** est un serveur qui stocke des images, comme Docker Hub. Quand tu lances `nginx:1.27` pour la première fois, Docker télécharge l'image depuis le registre.
+
+Lancer un conteneur avec Docker tient en une ligne :
+
+```bash
+$ docker run -d --name web -p 8080:80 nginx:1.27
+3f1c9a6e0b2d8c47f5e1a9b0d6c3e2f4a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2
+$ docker ps
+CONTAINER ID   IMAGE        COMMAND                  CREATED         STATUS         PORTS                  NAMES
+3f1c9a6e0b2d   nginx:1.27   "/docker-entrypoint.…"   5 seconds ago   Up 4 seconds   0.0.0.0:8080->80/tcp   web
+```
+
+`-d` lance le conteneur en arrière-plan, `--name web` lui donne un nom, `-p 8080:80` relie le port 8080 de ta machine au port 80 du conteneur. Le site répond sur `http://localhost:8080`. C'est simple, rapide, et c'est pour ça que les conteneurs ont conquis le monde.
+
+## Une appli, une machine : tout va bien
+
+Imagine que tu développes une petite boutique en ligne. Au début, elle tient en trois conteneurs sur un seul serveur :
+
+| Conteneur | Rôle |
+| --- | --- |
+| `front` | le site web que voient les clients |
+| `api` | la logique : catalogue, panier, commandes |
+| `db` | la base de données |
+
+Tu les lances avec trois `docker run`, ou avec un fichier Docker Compose (un fichier qui décrit plusieurs conteneurs à lancer ensemble sur **une** machine). Tout tient sur un serveur, tu sais où est chaque conteneur, et si quelque chose ne va pas, tu te connectes en SSH et tu regardes.
+
+Tant que tout tient sur une machine et que personne ne se plaint quand le site est coupé dix minutes, tu n'as pas besoin de plus. Garde ça en tête : **Kubernetes n'est pas utile partout**. Il devient utile quand les problèmes suivants arrivent.
+
+## Problème n° 1 : le conteneur qui plante
+
+Un soir, l'`api` rencontre un bug et s'arrête. Voici ce que tu vois, ici en simulant le plantage avec `docker kill` :
+
+```bash
+$ docker kill web
+web
+$ docker ps -a --filter name=web
+CONTAINER ID   IMAGE        COMMAND                  CREATED          STATUS                       PORTS     NAMES
+3f1c9a6e0b2d   nginx:1.27   "/docker-entrypoint.…"   12 seconds ago   Exited (137) 2 seconds ago             web
+```
+
+`Exited (137)` : le conteneur est arrêté, avec le code de sortie 137 (il a été tué). Et il **reste arrêté**. Si ça arrive à 3 h du matin, le site est en panne jusqu'à ce que quelqu'un se réveille.
+
+Docker a une réponse partielle : l'option `--restart=always` relance le conteneur s'il s'arrête. C'est mieux. Mais cette option ne sait faire qu'une chose : relancer le même conteneur, **sur la même machine**. Et si c'est la machine qui tombe ?
+
+## Problème n° 2 : la machine qui tombe
+
+Ton serveur a une panne de disque, ou ton hébergeur le redémarre pour une maintenance. Tous tes conteneurs disparaissent d'un coup, et `--restart=always` ne sert plus à rien : il n'y a plus de machine pour relancer quoi que ce soit.
+
+La solution évidente est d'avoir **plusieurs machines**, et de lancer chaque conteneur en plusieurs exemplaires répartis sur elles. Si une machine tombe, les exemplaires des autres continuent de répondre. Mais aussitôt, de nouvelles questions surgissent :
+
+- Qui **remarque** que la machine est tombée ?
+- Qui **relance** ailleurs les conteneurs qu'elle hébergeait ?
+- Sur **quelle** machine les relancer, sachant que certaines sont déjà pleines ?
+
+Avec Docker seul, la réponse à ces trois questions est : toi, à la main.
+
+## Problème n° 3 : le pic de trafic
+
+C'est le Black Friday. Le trafic est multiplié par dix et une seule copie de l'`api` ne suit plus. Il faut en lancer cinq, puis dix, puis revenir à deux le lendemain pour ne pas payer des serveurs pour rien.
+
+Lancer un conteneur de plus, c'est facile. Ce qui est difficile, c'est tout le reste :
+
+- **Où** le lancer ? Il faut connaître la mémoire et le processeur libres de chaque machine. Placer au mieux des conteneurs de tailles différentes sur des machines de tailles différentes, c'est un vrai casse-tête (comme ranger des valises dans un coffre).
+- Comment **envoyer du trafic** à ce nouvel exemplaire ? Le `front` connaissait l'adresse de l'ancienne `api`, pas celle de la nouvelle. Il faut un répartiteur de charge (un *load balancer*) devant les exemplaires, et le tenir à jour.
+- Comment **retirer** des exemplaires sans couper les requêtes en cours ?
+
+## Problème n° 4 : se trouver sur le réseau
+
+Avec plusieurs machines, les conteneurs ne sont plus sur le même réseau local. Et ils bougent : un conteneur relancé ailleurs après une panne change d'adresse IP. Coder en dur `api=10.0.3.17` dans la configuration du `front` ne tient pas une journée.
+
+Il faut un moyen de dire « je veux parler à l'`api` », sans savoir où elle tourne ni combien d'exemplaires existent. C'est ce qu'on appelle la **découverte de services** : un nom stable, qui mène toujours aux exemplaires vivants du moment.
+
+## Problème n° 5 : mettre à jour sans couper
+
+Tu as corrigé un bug et construit l'image `api:2.1`. Il faut remplacer les dix exemplaires de `api:2.0`. Si tu les arrêtes tous puis relances tout, le site est coupé pendant la manœuvre. Il faut donc les remplacer **un par un**, en vérifiant à chaque fois que le nouvel exemplaire répond avant d'arrêter un ancien. Et si la version 2.1 a un problème, il faut pouvoir **revenir en arrière** vite.
+
+Ça s'appelle une **mise à jour progressive** (*rolling update*). Faite à la main sur dix exemplaires et trois machines, c'est long et risqué.
+
+## Problème n° 6 : la configuration, les secrets, les données
+
+Dernière série de questions, plus discrètes mais tout aussi réelles :
+
+- L'`api` a besoin de l'adresse de la base et d'un mot de passe. Où ranger ces valeurs pour que chaque exemplaire les reçoive, sur n'importe quelle machine, sans les mettre dans l'image ?
+- La `db` écrit ses données sur un disque. Si elle est relancée sur une autre machine, comment retrouve-t-elle ses données ?
+
+## La tentation des scripts maison
+
+Face à tout ça, la première idée est d'écrire des scripts : un script qui se connecte en SSH sur chaque machine pour lancer les conteneurs, une tâche planifiée qui vérifie toutes les minutes que tout tourne, un autre script pour la mise à jour… Beaucoup d'équipes sont passées par là. Voici pourquoi ça finit mal :
+
+| Besoin | Le script maison | Ce qui coince |
+| --- | --- | --- |
+| Relancer ce qui plante | une boucle qui vérifie toutes les minutes | il faut aussi gérer les machines mortes, les relances en boucle… |
+| Choisir une machine | une liste fixe dans le script | ne tient pas compte de la place libre, à mettre à jour à chaque nouveau serveur |
+| Mise à jour | un script qui arrête puis relance | coupure de service, pas de retour arrière |
+| Réseau | des adresses IP en dur | casse dès qu'un conteneur bouge |
+| Savoir ce qui tourne | se connecter partout et regarder | aucune vue d'ensemble fiable |
+
+Le vrai problème des scripts, c'est qu'ils décrivent des **actions** (« lance ceci, puis cela ») et pas un **résultat** (« il faut que ceci tourne »). Quand une action échoue au milieu, ou quand le monde change après coup (une machine tombe), le script ne sait pas quoi faire. On reviendra sur cette idée centrale dans la leçon suivante.
+
+## L'orchestrateur : un outil pour tout ça
+
+Un **orchestrateur de conteneurs** est un logiciel qui prend en charge tous ces problèmes à ta place, sur un ensemble de machines. Tu lui donnes tes machines et tes applications, et il s'occupe de :
+
+- **placer** les conteneurs sur les machines qui ont la place ;
+- les **surveiller** et les **relancer**, ailleurs si besoin ;
+- **augmenter ou réduire** le nombre d'exemplaires ;
+- leur donner un **nom stable** sur le réseau et répartir le trafic entre eux ;
+- les **mettre à jour** progressivement, avec retour arrière possible ;
+- leur fournir leur **configuration**, leurs **secrets** et leurs **données**.
+
+L'ensemble des machines pilotées par l'orchestrateur forme un **cluster** (une grappe de machines qui travaillent ensemble). Chaque machine du cluster s'appelle un **nœud** (*node* en anglais).
+
+<Encadre type="info" title="Une analogie : le chef de cuisine">
+Dans un grand restaurant, le chef ne cuisine pas tous les plats lui-même. Il reçoit les commandes, répartit le travail entre les postes selon qui est disponible, vérifie que chaque plat sort, et réorganise la brigade quand un cuisinier est absent ou que la salle se remplit d'un coup. Les cuisiniers, eux, exécutent. Un orchestrateur joue le rôle du chef ; les nœuds sont les cuisiniers, et les conteneurs sont les plats.
+</Encadre>
+
+## Kubernetes, en quelques dates
+
+Kubernetes n'est pas le seul orchestrateur, mais c'est celui qui s'est imposé.
+
+- **2003-2014 : Borg.** Google fait tourner ses services (Gmail, la recherche…) dans des conteneurs depuis le milieu des années 2000, avec un orchestrateur interne appelé Borg.
+- **2014 : Kubernetes.** Des ingénieurs de Google publient en open source un nouvel orchestrateur inspiré de Borg. Son nom vient du grec *kubernêtês*, « le pilote d'un navire », d'où le gouvernail de son logo. On l'abrège souvent en **K8s** : un K, huit lettres, un s.
+- **2015 : version 1.0** et création de la **CNCF** (*Cloud Native Computing Foundation*), une fondation neutre qui gère désormais le projet. Kubernetes n'appartient donc plus à Google.
+- **Aujourd'hui** : une nouvelle version mineure sort environ tous les quatre mois. Ce cours utilise **Kubernetes 1.36**. Tous les grands clouds proposent un Kubernetes « clé en main » (EKS chez AWS, GKE chez Google, AKS chez Azure…), et on peut aussi l'installer sur ses propres machines.
+
+D'autres orchestrateurs existent ou ont existé : **Docker Swarm** (intégré à Docker, plus simple mais beaucoup moins utilisé), **Nomad** (de HashiCorp), **Amazon ECS** (propre à AWS). Kubernetes l'a emporté grâce à son écosystème : presque tous les outils du monde des conteneurs savent parler à Kubernetes, et ce que tu apprends ici fonctionne chez n'importe quel hébergeur.
+
+## Les premiers mots de vocabulaire
+
+Tu vas croiser ces mots dès les prochaines leçons. Pas besoin de tout retenir maintenant, chacun aura sa leçon.
+
+| Mot | En une phrase |
+| --- | --- |
+| **cluster** | l'ensemble des machines pilotées par Kubernetes |
+| **nœud** (*node*) | une machine du cluster (physique ou virtuelle) |
+| **control plane** | les composants qui prennent les décisions : le « chef de cuisine » |
+| **Pod** | la plus petite unité que Kubernetes lance : un ou plusieurs conteneurs qui tournent ensemble (tout le chapitre 2 lui est consacré) |
+| **kubectl** | l'outil en ligne de commande pour parler au cluster |
+
+## Essaie : un premier contact
+
+Tu n'as encore rien appris de Kubernetes, et c'est voulu : on veut juste voir l'orchestrateur répondre aux problèmes ci-dessus. Ouvre le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) : c'est un vrai cluster, avec un terminal déjà configuré. Tape ces commandes une par une, sans chercher à tout comprendre.
+
+<Etapes>
+<Etape title="Voir les machines du cluster">
+
+```bash
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   2m    v1.36.4
+node01         Ready    <none>          2m    v1.36.4
+node02         Ready    <none>          2m    v1.36.4
+```
+
+Trois nœuds : `controlplane` héberge le « chef », `node01` et `node02` feront tourner les applications.
+</Etape>
+<Etape title="Demander trois exemplaires de nginx">
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=3
+deployment.apps/web created
+$ kubectl get pods -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web-6cb5b96cdf-8xkzq   1/1     Running   0          12s   10.244.1.2   node01   <none>           <none>
+web-6cb5b96cdf-l4m2v   1/1     Running   0          12s   10.244.2.2   node02   <none>           <none>
+web-6cb5b96cdf-tw9pn   1/1     Running   0          12s   10.244.1.3   node01   <none>           <none>
+```
+
+Observe la colonne `NODE` : tu n'as pas choisi de machine, Kubernetes a **placé** les exemplaires lui-même, sur les deux nœuds.
+</Etape>
+<Etape title="Simuler une panne">
+
+Supprime un des Pods (copie un nom de ta propre liste, les tiens seront différents), puis regarde à nouveau :
+
+```bash
+$ kubectl delete pod web-6cb5b96cdf-8xkzq
+pod "web-6cb5b96cdf-8xkzq" deleted from default namespace
+$ kubectl get pods
+NAME                   READY   STATUS    RESTARTS   AGE
+web-6cb5b96cdf-l4m2v   1/1     Running   0          50s
+web-6cb5b96cdf-tw9pn   1/1     Running   0          50s
+web-6cb5b96cdf-zq7rd   1/1     Running   0          3s
+```
+
+Il y a de nouveau trois Pods. Le nouveau a un âge de quelques secondes : Kubernetes a remarqué qu'il en manquait un et l'a **remplacé**, sans que tu le demandes.
+</Etape>
+<Etape title="Faire face à un pic">
+
+```bash
+$ kubectl scale deployment web --replicas=6
+deployment.apps/web scaled
+$ kubectl get pods
+```
+
+Six Pods, répartis sur les nœuds. Une commande a suffi.
+</Etape>
+</Etapes>
+
+Ce que tu dois retenir de cet essai : tu n'as jamais dit **où** lancer quoi, ni **comment** remplacer un exemplaire perdu. Tu as dit **ce que tu voulais** (« trois exemplaires de nginx », puis « six »), et Kubernetes s'est débrouillé. C'est tout le sujet de la leçon suivante.
+
+## Idées reçues fréquentes
+
+<Encadre type="attention" title="« Kubernetes remplace Docker »">
+Pas vraiment. Tu continues de **construire** tes images avec Docker (ou un outil équivalent), et ces images tournent telles quelles dans Kubernetes. Ce qui a changé, c'est que Kubernetes n'utilise plus Docker lui-même pour **lancer** les conteneurs sur les nœuds : il passe par un moteur plus léger, comme containerd. On verra ça en détail dans la leçon sur les nœuds.
+</Encadre>
+
+<Encadre type="attention" title="« Il faut Kubernetes pour toute application »">
+Non. Pour un petit site sur un serveur, Docker Compose suffit souvent largement. Kubernetes a un coût : il faut l'apprendre, le faire tourner, le surveiller. Il devient rentable quand tu as plusieurs machines, plusieurs services, des exigences de disponibilité, ou une équipe qui déploie souvent.
+</Encadre>
+
+<Encadre type="attention" title="« Kubernetes, c'est le cloud »">
+Kubernetes tourne dans le cloud, mais aussi sur des serveurs en entreprise, sur un Raspberry Pi ou sur ton ordinateur portable. Les clusters de ce cours tournent dans des conteneurs sur un seul ordinateur, et ce sont pourtant de vrais clusters.
+</Encadre>
+
+## À retenir
+
+- Docker suffit tant que tout tient sur **une machine** et qu'une coupure n'est pas grave.
+- Dès qu'il y a **plusieurs machines**, les mêmes problèmes reviennent : relancer ce qui tombe, placer les conteneurs, absorber les pics, se trouver sur le réseau, mettre à jour sans couper, fournir configuration et données.
+- Les scripts maison décrivent des **actions** et cassent dès que la réalité change.
+- Un **orchestrateur** prend tout ça en charge sur un **cluster** de **nœuds**. Kubernetes (K8s) est l'orchestrateur qui s'est imposé, géré par la CNCF.
+- Dans l'essai, tu as dit **ce que tu voulais**, pas **comment** le faire : c'est l'idée centrale de Kubernetes, qu'on détaille dans la leçon suivante.
