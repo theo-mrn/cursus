@@ -1,0 +1,302 @@
+---
+title: Sidecar, ambassador, adapter, et les sidecars natifs
+description: Les trois rôles classiques d'un conteneur d'appoint, les init containers en aperçu, et les sidecars natifs qui démarrent avant l'application et s'arrêtent après elle.
+duration: 15
+---
+
+Dans la leçon précédente, tu as construit un Pod à deux conteneurs : nginx et un sidecar qui lit ses logs. Cette leçon prend du recul : à quoi servent, en général, les conteneurs d'appoint ? On retrouve toujours les trois mêmes rôles, avec des noms que tu croiseras dans la documentation, les articles et à l'examen CKAD : **sidecar**, **ambassador** et **adapter**. Puis on verra un problème que l'ancienne façon de faire ne savait pas résoudre, et la réponse de Kubernetes : les **sidecars natifs**.
+
+## Le problème : séparer le métier de la plomberie
+
+Ton application fait son métier : servir des pages, calculer des factures. Autour, il faut de la « plomberie » : envoyer les logs quelque part, chiffrer les connexions, exposer des métriques dans le bon format, recharger la configuration…
+
+Tu pourrais tout coder dans l'application. Mais alors, chaque équipe réécrit la même plomberie, dans son langage, avec ses bugs. Et changer d'outil de logs veut dire modifier et redéployer toutes les applications.
+
+L'idée des conteneurs d'appoint : **l'application ne fait que son métier**, et un petit conteneur à côté, dans le même Pod, s'occupe de la plomberie. Il profite de ce que le Pod partage (le réseau par `localhost`, les volumes) pour travailler avec l'application sans qu'elle le sache. Et ce conteneur est le même pour toutes les applications.
+
+On distingue trois rôles, selon la direction du travail.
+
+## Le sidecar : ajouter une fonction
+
+Un **sidecar** (le side-car d'une moto) **étend** ce que fait le conteneur principal, sans le modifier. Le cas d'école, c'est ton Pod `web-log` : nginx écrit ses logs dans un volume, le sidecar les lit et les envoie ailleurs.
+
+```text
+┌──────────────── Pod ────────────────┐
+│  [ app ] ──écrit──▶ volume ──lit──▶ [ sidecar ] ──▶ outil de logs
+└─────────────────────────────────────┘
+```
+
+Autres exemples de sidecars :
+
+- **synchroniser des fichiers** : un conteneur `git-sync` récupère régulièrement un dépôt Git dans un volume que le serveur web publie ;
+- **recharger la configuration** : un conteneur surveille un fichier de configuration et signale à l'application qu'il a changé ;
+- **un proxy de service mesh** : dans Istio ou Linkerd, un proxy (Envoy…) est ajouté à chaque Pod et intercepte tout son trafic réseau, pour le chiffrer et le mesurer.
+
+## L'ambassador : représenter l'extérieur
+
+Un **ambassador** est un intermédiaire entre l'application et **le monde extérieur**. L'application parle à `localhost`, comme si le service distant était sur sa machine, et l'ambassador se charge de la complexité : trouver le bon serveur, s'authentifier, répartir les requêtes, réessayer.
+
+```text
+┌──────────────── Pod ────────────────┐
+│  [ app ] ──localhost:5432──▶ [ ambassador ] ──▶ base de données distante
+└─────────────────────────────────────┘
+```
+
+Exemple classique : un proxy de base de données. L'application se connecte à `localhost:5432` sans mot de passe ni certificat, et l'ambassador ouvre la vraie connexion chiffrée vers la base, dans le cloud. Changer de base ou de méthode d'authentification ne touche que l'ambassador.
+
+```yaml title="ambassador.yaml (extrait)"
+spec:
+  containers:
+    - name: app
+      image: mon-app:1.4
+      env:
+        - name: DB_HOST
+          value: "localhost"       # l'appli croit que la base est locale
+        - name: DB_PORT
+          value: "5432"
+    - name: proxy-db
+      image: mon-proxy-db:2.0      # écoute sur localhost:5432, parle à la vraie base
+      args: ["--cible=base.exemple.fr:5432", "--tls"]
+```
+
+## L'adapter : traduire vers l'extérieur
+
+Un **adapter** fait le chemin inverse : il **transforme** ce que produit l'application pour le rendre conforme à ce que le reste du système attend.
+
+```text
+┌──────────────── Pod ────────────────┐
+│  [ app ] ──format maison──▶ [ adapter ] ──format standard──▶ supervision
+└─────────────────────────────────────┘
+```
+
+L'exemple typique : les **métriques**. Ton outil de supervision (Prometheus, par exemple) sait lire un format précis sur une adresse HTTP. Une vieille application expose ses statistiques dans son propre format. Un adapter (un *exporter*, dans le vocabulaire de Prometheus) interroge l'application par `localhost`, traduit, et expose le résultat au bon format.
+
+## Les trois rôles en un tableau
+
+| Rôle | Direction | Il… | Exemples |
+| --- | --- | --- | --- |
+| **Sidecar** | à côté | ajoute une fonction | envoi de logs, git-sync, proxy de service mesh |
+| **Ambassador** | appli → extérieur | représente un service distant en local | proxy de base de données, de cache |
+| **Adapter** | extérieur → appli | traduit ce que l'appli produit | exporter de métriques, conversion de logs |
+
+En pratique, on dit souvent « sidecar » pour n'importe quel conteneur d'appoint. Ce n'est pas grave : ce qui compte, c'est de reconnaître la situation.
+
+## Un détour par les init containers
+
+Avant d'arriver aux sidecars natifs, il faut connaître une autre sorte de conteneur : l'**init container**. On le déclare dans une liste à part, `initContainers`, et il a un comportement bien différent :
+
+- les init containers tournent **avant** les conteneurs principaux, **un par un**, dans l'ordre de la liste ;
+- chacun doit **se terminer avec succès** avant que le suivant démarre ;
+- les conteneurs principaux ne démarrent qu'une fois **tous** les init containers terminés.
+
+On s'en sert pour préparer le terrain : attendre qu'une base de données réponde, télécharger un fichier, créer un dossier avec les bons droits.
+
+```yaml title="avec-init.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: avec-init
+spec:
+  initContainers:
+    - name: attente
+      image: busybox:1.37
+      command: ["sh", "-c", "echo préparation; sleep 15"]
+  containers:
+    - name: web
+      image: nginx:1.27
+```
+
+```bash
+$ kubectl get pod avec-init
+NAME        READY   STATUS     RESTARTS   AGE
+avec-init   0/1     Init:0/1   0          4s
+```
+
+`Init:0/1` : zéro init container terminé sur un. Le chapitre 10 détaille les init containers ; ici, on en a besoin pour comprendre la suite.
+
+## Le problème des sidecars « classiques »
+
+Un sidecar déclaré dans `containers` est un conteneur comme les autres. Kubernetes ne sait pas qu'il est « d'appoint ». Ça pose deux problèmes concrets.
+
+### 1. Aucun ordre de démarrage ni d'arrêt
+
+Les conteneurs de `containers` démarrent **en même temps**. Si ton application a besoin de son proxy pour joindre la base, elle peut démarrer avant lui et échouer. À l'arrêt, c'est pareil : le proxy peut s'arrêter avant l'application, qui perd ses connexions pendant qu'elle termine ses dernières requêtes.
+
+### 2. Un Pod qui ne se termine jamais
+
+Imagine une **tâche** qui doit tourner puis s'arrêter (un calcul, un export), avec un sidecar qui envoie ses logs. La tâche finit… mais le sidecar, lui, tourne en boucle. Le Pod ne se termine jamais :
+
+```yaml title="tache-vieux-sidecar.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tache-vieux-sidecar
+spec:
+  restartPolicy: Never
+  containers:
+    - name: tache
+      image: busybox:1.37
+      command: ["sh", "-c", "echo calcul; sleep 8; echo fini"]
+    - name: agent
+      image: busybox:1.37
+      command: ["sh", "-c", "trap 'exit 0' TERM; while true; do echo agent actif; sleep 1; done"]
+```
+
+```bash
+$ kubectl get pod tache-vieux-sidecar
+NAME                  READY   STATUS    RESTARTS   AGE
+tache-vieux-sidecar   1/2     Running   0          45s
+```
+
+La tâche est finie depuis longtemps, mais le Pod reste en phase `Running` (`READY 1/2` : un conteneur sur deux n'est plus prêt), à cause de l'agent. (Le `trap 'exit 0' TERM` de sa commande demande au shell de s'arrêter proprement quand il reçoit `SIGTERM` : sans lui, `sh` ignorerait le signal, comme tu l'as vu dans la leçon sur le cycle de vie.) Pour un Job (chapitre 11), c'est un vrai problème : il attend que le Pod se termine pour déclarer le travail fini.
+
+## Les sidecars natifs : un init container qui reste
+
+Depuis Kubernetes 1.33 (fonctionnalité stable), on peut déclarer un sidecar **dans `initContainers`, avec `restartPolicy: Always`**. Ce petit champ change tout. Un tel conteneur :
+
+- **démarre avant** les conteneurs principaux, comme un init container. Mais Kubernetes n'attend pas qu'il se termine : il attend seulement qu'il ait **démarré**, puis passe à la suite (et pour attendre qu'il soit réellement prêt à servir, on lui ajoute une `startupProbe`, chapitre 10) ;
+- **reste en vie** pendant toute la durée du Pod, et redémarre s'il plante (c'est le sens de `restartPolicy: Always`, ici défini pour ce conteneur seul) ;
+- **s'arrête après** les conteneurs principaux, quand le Pod s'arrête ;
+- **ne bloque pas la fin** du Pod : quand tous les conteneurs principaux ont terminé, les sidecars sont arrêtés.
+
+Voici le Pod `web-log` de la leçon précédente, réécrit avec un sidecar natif :
+
+```yaml title="sidecar-natif.yaml" {9-12}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sidecar-natif
+spec:
+  volumes:
+    - name: logs
+      emptyDir: {}
+  initContainers:
+    - name: logs
+      image: busybox:1.37
+      restartPolicy: Always          # ← c'est ce qui en fait un sidecar natif
+      command: ["sh", "-c", "touch /logs/access.log; tail -F /logs/access.log"]
+      volumeMounts:
+        - name: logs
+          mountPath: /logs
+  containers:
+    - name: web
+      image: nginx:1.27
+      volumeMounts:
+        - name: logs
+          mountPath: /var/log/nginx
+```
+
+```bash
+$ kubectl get pod sidecar-natif
+NAME            READY   STATUS    RESTARTS   AGE
+sidecar-natif   2/2     Running   0          24s
+```
+
+`READY 2/2` : le sidecar compte parmi les conteneurs du Pod. `kubectl describe` le range dans la section `Init Containers`, avec un état `Running` (un init container classique, lui, serait `Terminated` une fois son travail fait) :
+
+```bash
+$ kubectl describe pod sidecar-natif
+...
+Init Containers:
+  logs:
+    Image:         busybox:1.37
+    Command:
+      sh
+      -c
+      touch /logs/access.log; tail -F /logs/access.log
+    State:          Running
+      Started:      Tue, 24 Nov 2026 22:25:01 +0100
+    Ready:          True
+    Restart Count:  0
+    Mounts:
+      /logs from logs (rw)
+Containers:
+  web:
+    Image:          nginx:1.27
+    State:          Running
+      Started:      Tue, 24 Nov 2026 22:25:02 +0100
+    Ready:          True
+    Restart Count:  0
+    Mounts:
+      /var/log/nginx from logs (rw)
+...
+```
+
+Et la tâche avec son agent, réécrite de la même façon :
+
+```yaml title="tache-sidecar.yaml" {7-11}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tache-sidecar
+spec:
+  restartPolicy: Never
+  initContainers:
+    - name: agent
+      image: busybox:1.37
+      restartPolicy: Always
+      command: ["sh", "-c", "trap 'exit 0' TERM; while true; do echo agent actif; sleep 1; done"]
+  containers:
+    - name: tache
+      image: busybox:1.37
+      command: ["sh", "-c", "echo calcul; sleep 8; echo fini"]
+```
+
+```bash
+$ kubectl get pod tache-sidecar tache-vieux-sidecar
+NAME                  READY   STATUS      RESTARTS   AGE
+tache-sidecar         0/2     Completed   0          35s
+tache-vieux-sidecar   1/2     Running     0          2m10s
+```
+
+Cette fois, le Pod se termine (`Completed`) dès que la tâche a fini : Kubernetes a arrêté l'agent tout seul. L'ancien Pod, lui, tourne toujours.
+
+<Encadre type="info" title="Lequel choisir ?">
+Pour un nouveau Pod, préfère le **sidecar natif** dès que l'ordre compte (un proxy dont l'application a besoin pour démarrer) ou que le Pod doit pouvoir se terminer (une tâche, un Job). Le sidecar « classique » dans `containers` reste très courant dans les manifestes existants, et fonctionne bien pour un serveur qui tourne en continu. Il faut savoir lire les deux.
+</Encadre>
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+<Etapes>
+<Etape title="Observe un init container">
+Applique `avec-init.yaml`, puis suis le Pod :
+```bash
+$ kubectl get pod avec-init -w
+```
+Tu dois voir `Init:0/1`, puis `PodInitializing`, puis `Running` au bout d'une quinzaine de secondes.
+</Etape>
+<Etape title="Compare les deux tâches">
+Applique `tache-vieux-sidecar.yaml` et `tache-sidecar.yaml`, attends une vingtaine de secondes, puis :
+```bash
+$ kubectl get pod tache-sidecar tache-vieux-sidecar
+```
+Le premier doit être `Completed`, le second toujours `Running`.
+</Etape>
+<Etape title="Regarde l'ordre dans les événements">
+```bash
+$ kubectl describe pod tache-sidecar | tail -12
+```
+Les événements montrent l'agent démarré **avant** la tâche, puis arrêté (`Stopping container agent`) après elle.
+</Etape>
+<Etape title="Fais le ménage">
+```bash
+$ kubectl delete pod avec-init tache-sidecar tache-vieux-sidecar
+```
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Mettre `restartPolicy: Always` sur un conteneur de `containers`** : même si Kubernetes 1.35+ accepte désormais ce champ sur un conteneur classique, cela n'en fait **pas** un sidecar natif (il ne démarre pas avant les conteneurs principaux et continue de bloquer la terminaison du Pod). Pour un sidecar natif, le conteneur doit impérativement être déclaré dans `initContainers`.
+- **Oublier `restartPolicy: Always` dans `initContainers`** : le conteneur devient un init container classique. S'il tourne en boucle (`tail -F`…), il ne se termine jamais et **bloque** le démarrage du Pod : `Init:0/1` pour toujours.
+- **Chercher le sidecar natif dans `containers`** : avec `kubectl logs -c` ou `kubectl exec -c`, on le vise par son nom comme les autres, mais dans `kubectl describe` et dans le YAML, il est rangé sous `initContainers`.
+- **Tout appeler sidecar, et tout mettre dans un Pod** : un conteneur d'appoint est petit, lié à un seul conteneur principal, et n'a pas de sens seul. Une base de données ou une deuxième application ne sont pas des sidecars : elles vont dans leur propre Pod.
+
+## À retenir
+
+- Un conteneur d'appoint s'occupe de la plomberie pour que l'application ne fasse que son métier. Il s'appuie sur ce que le Pod partage : `localhost` et les volumes.
+- **Sidecar** : ajoute une fonction (logs, synchronisation, proxy). **Ambassador** : représente un service extérieur en local. **Adapter** : traduit ce que l'application produit (métriques).
+- Les **init containers** tournent avant les conteneurs principaux, un par un, et doivent se terminer.
+- Un **sidecar natif** est un init container avec `restartPolicy: Always` : il démarre **avant** l'application, reste en vie, s'arrête **après** elle et ne bloque pas la fin du Pod.

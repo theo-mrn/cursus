@@ -1,0 +1,324 @@
+---
+title: "Redémarrages : restartPolicy, codes de sortie, CrashLoopBackOff"
+description: Qui relance un conteneur qui s'arrête, selon quelle règle, ce que disent les codes de sortie, et comment lire un Pod qui plante en boucle.
+duration: 15
+---
+
+Un programme finit toujours par s'arrêter : parce qu'il a fini son travail, parce qu'il a rencontré une erreur, ou parce qu'on l'a tué. Sur un serveur classique, un gestionnaire de services (systemd, par exemple) décide s'il faut le relancer. Dans un Pod, c'est le **kubelet** du nœud qui s'en charge, en suivant une règle que tu choisis : la `restartPolicy`. Cette leçon explique cette règle, les codes de sortie qui disent **comment** un conteneur s'est arrêté, et le fameux `CrashLoopBackOff`.
+
+## Le problème : un conteneur qui s'arrête, c'est normal ou pas ?
+
+Prends trois Pods :
+
+- un **serveur web** : il doit tourner en permanence. S'il s'arrête, c'est une panne, il faut le relancer ;
+- un **calcul** qui produit un rapport : il doit aller au bout. S'il échoue, on veut qu'il réessaie ; s'il réussit, on ne veut surtout pas le relancer ;
+- un **test ponctuel** : on veut le lancer une fois, et regarder le résultat, réussi ou non.
+
+Trois besoins, trois comportements. Kubernetes ne peut pas deviner lequel tu veux : tu le dis dans la spec du Pod.
+
+## restartPolicy : la règle du Pod
+
+Le champ `spec.restartPolicy` dit au kubelet quoi faire quand un conteneur s'arrête :
+
+| Valeur | Arrêt avec succès (code 0) | Arrêt en erreur (code ≠ 0) | Usage typique |
+| --- | --- | --- | --- |
+| `Always` (par défaut) | relancer | relancer | un serveur, une application qui tourne en continu |
+| `OnFailure` | ne pas relancer | relancer | un traitement qui doit aller au bout |
+| `Never` | ne pas relancer | ne pas relancer | une tâche ponctuelle, un test |
+
+En règle générale, ce champ se définit au niveau du **Pod** (dans `spec`, pas dans un conteneur) et vaut pour tous ses conteneurs (tu verras en leçon 11 le cas particulier des sidecars natifs qui portent leur propre `restartPolicy: Always`) :
+
+```yaml {6}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rapport
+spec:
+  restartPolicy: OnFailure
+  containers:
+    - name: rapport
+      image: busybox:1.37
+      command: ["sh", "-c", "echo calcul du rapport; exit 0"]
+```
+
+Avec `kubectl run`, c'est l'option `--restart` : `--restart=Never` ou `--restart=OnFailure`.
+
+<Encadre type="info" title="Les contrôleurs choisissent pour toi">
+En pratique, tu écriras rarement ce champ toi-même. Un **Deployment** (chapitre 5) impose `Always` : ses Pods doivent tourner en continu. Un **Job** (chapitre 11) impose `OnFailure` ou `Never` : ses Pods doivent finir. Mais c'est bien ce champ qui, au bout du compte, guide le kubelet.
+</Encadre>
+
+Comme presque tout le reste, la politique est figée à la création du Pod :
+
+```bash
+$ kubectl patch pod plante -p '{"spec":{"restartPolicy":"Never"}}'
+The Pod "plante" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,…
+```
+
+## Ce qui redémarre : le conteneur, pas le Pod
+
+Quand le kubelet relance un conteneur, il **ne recrée pas le Pod**. Le Pod garde son nom, son IP, son nœud et ses volumes. Seul le conteneur est recréé à partir de son image :
+
+- son **système de fichiers repart de zéro** : ce que le programme avait écrit hors d'un volume est perdu ;
+- un volume `emptyDir` (leçon [Plusieurs conteneurs](/parcours/kubernetes/pods/pods-multi-conteneurs)), lui, **survit** aux redémarrages ;
+- la colonne `RESTARTS` de `kubectl get pods` augmente de 1, et le temps écoulé depuis le dernier redémarrage s'affiche entre parenthèses.
+
+```bash
+$ kubectl get pod plante
+NAME     READY   STATUS   RESTARTS     AGE
+plante   0/1     Error    1 (8s ago)   11s
+```
+
+## Les codes de sortie : comment le conteneur s'est arrêté
+
+Quand un programme s'arrête, il renvoie un nombre entre 0 et 255 : son **code de sortie** (*exit code*). Par convention, `0` veut dire « tout s'est bien passé », et tout autre nombre une erreur. `kubectl describe` l'affiche dans l'état du conteneur, avec une **raison** (`Reason`) :
+
+| Code | Raison affichée | Ce qui s'est passé |
+| --- | --- | --- |
+| `0` | `Completed` | Le programme a fini normalement. |
+| `1`, `2`… | `Error` | Le programme s'est arrêté sur une erreur (le sens exact dépend du programme). |
+| `126` | `Error` | La commande existe mais ne peut pas être exécutée (droits). |
+| `127` | `Error` | Le shell n'a pas trouvé la commande. |
+| `128` | `StartError` | Le container runtime n'a même pas pu lancer le programme (absent de l'image). |
+| `137` | `OOMKilled` ou `Error` | Tué par le signal `SIGKILL` (128 + 9) : mémoire dépassée, ou arrêt forcé. |
+| `143` | `Error` | Arrêté par le signal `SIGTERM` (128 + 15), en général lors d'une suppression. |
+
+Retiens la règle des codes au-dessus de 128 : **128 + numéro du signal** qui a tué le processus. `SIGKILL` porte le numéro 9 (d'où 137), `SIGTERM` le 15 (d'où 143).
+
+Voici quatre Pods qui s'arrêtent chacun d'une façon différente, tous avec la politique par défaut `Always` :
+
+```yaml title="restart.yaml (extraits)"
+# plante : une erreur de l'application
+command: ["sh", "-c", "echo démarrage; sleep 2; echo 'erreur : base de données injoignable' >&2; exit 1"]
+# zero : un programme qui a fini son travail
+command: ["sh", "-c", "echo travail terminé"]
+# inconnue : une commande qui n'existe pas
+command: ["sh", "-c", "lancer-serveur --port 80"]
+# memoire : charge 40 Mo en mémoire, avec une limite de 16 Mi
+command: ["sh", "-c", "echo chargement; x=$(head -c 40000000 /dev/zero | tr '\\0' a); echo chargé; sleep 3600"]
+resources:
+  limits:
+    memory: 16Mi
+```
+
+Trois minutes plus tard :
+
+```bash
+$ kubectl get pods
+NAME       READY   STATUS      RESTARTS       AGE
+inconnue   0/1     Error       5 (101s ago)   3m22s
+memoire    0/1     OOMKilled   5 (107s ago)   3m22s
+plante     0/1     Error       5 (104s ago)   3m22s
+zero       0/1     Completed   5 (107s ago)   3m22s
+```
+
+Quatre Pods qui redémarrent en boucle, mais pour quatre raisons différentes. `kubectl describe` les distingue.
+
+### Code 1 : l'application signale une erreur
+
+```text
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Tue, 24 Nov 2026 22:23:49 +0100
+      Finished:     Tue, 24 Nov 2026 22:23:51 +0100
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Tue, 24 Nov 2026 22:22:18 +0100
+      Finished:     Tue, 24 Nov 2026 22:22:20 +0100
+    Ready:          False
+    Restart Count:  5
+```
+
+`State` est l'exécution la plus récente, `Last State` celle d'avant. Le code `1` ne dit rien de plus que « erreur » : c'est l'application qui sait pourquoi, et elle l'a écrit dans ses logs :
+
+```bash
+$ kubectl logs plante
+démarrage
+erreur : base de données injoignable
+```
+
+### Code 0 : le programme a fini… et Kubernetes le relance
+
+```text
+    State:          Terminated
+      Reason:       Completed
+      Exit Code:    0
+    Last State:     Terminated
+      Reason:       Completed
+      Exit Code:    0
+    Restart Count:  5
+```
+
+Aucune erreur, et pourtant le Pod redémarre en boucle. Avec `Always`, un programme qui **se termine**, même avec succès, est relancé. C'est le piège de la leçon [Commande et arguments](/parcours/kubernetes/pods/commande-et-arguments) : un conteneur doit faire tourner un programme qui ne s'arrête pas, ou alors le Pod doit avoir `OnFailure` ou `Never`.
+
+### Code 127 : commande introuvable
+
+```text
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    127
+```
+
+```bash
+$ kubectl logs inconnue
+sh: lancer-serveur: not found
+```
+
+Le shell a démarré (`sh` existe), mais n'a pas trouvé `lancer-serveur`. À ne pas confondre avec `StartError` et le code `128`, quand c'est le programme principal lui-même (`bash` dans busybox, par exemple) qui est absent.
+
+### Code 137 et OOMKilled : la mémoire
+
+```text
+    State:          Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Ready:          False
+    Restart Count:  5
+```
+
+Le conteneur `memoire` a une **limite de mémoire** (`resources.limits.memory: 16Mi`) et essaie d'en utiliser davantage. Le noyau Linux du nœud le tue alors immédiatement (*OOM* : *Out Of Memory*, « plus de mémoire »), avec `SIGKILL`, d'où le code 137. Le programme n'a pas le temps d'écrire quoi que ce soit : ses logs s'arrêtent net, au milieu de son travail. La solution est soit de **donner plus de mémoire** au conteneur, soit de corriger le programme s'il consomme anormalement. Le même programme avec une limite de 128 Mi :
+
+```bash
+$ kubectl logs memoire-ok
+chargement
+chargé
+```
+
+Les limites de CPU et de mémoire sont le sujet du chapitre 9. Retiens pour l'instant que `OOMKilled` ne se lit pas dans les logs : uniquement dans `describe`.
+
+## Le back-off : pourquoi Kubernetes attend de plus en plus
+
+Si le kubelet relançait instantanément un conteneur qui plante, il le relancerait des milliers de fois par minute, pour rien. Il applique donc un **délai d'attente croissant**, le *back-off* (« reculer ») :
+
+- le premier redémarrage est **immédiat** ;
+- au plantage suivant, le kubelet attend **10 secondes** avant de relancer ;
+- puis le délai **double** à chaque nouveau plantage : 20 s, 40 s, 80 s, 160 s ;
+- il plafonne à **5 minutes** ;
+- si le conteneur tourne ensuite **10 minutes** sans planter, le délai repart à zéro.
+
+<Schema src="/schemas/kubernetes/redemarrages-et-crashloop.png" alt="Frise : après un premier redémarrage immédiat, le kubelet attend 10 s, puis 20 s, 40 s, 80 s, 160 s et enfin 300 s au maximum avant de relancer le conteneur. Pendant l'attente, le statut est CrashLoopBackOff. Après 10 minutes sans plantage, le délai repart à zéro." />
+
+C'est ce qu'on voit sur le Pod `plante`, observé pendant trois minutes : les relances s'espacent.
+
+```bash
+$ kubectl get pod plante        # à 10 s
+plante   0/1     Error    1 (8s ago)    11s
+$ kubectl get pod plante        # à 1 min
+plante   0/1     Error    3 (39s ago)   61s
+$ kubectl get pod plante        # à 2 min
+plante   0/1     Error    4 (71s ago)   2m1s
+$ kubectl get pod plante        # à 3 min 20
+plante   0/1     Error    5 (104s ago)  3m22s
+```
+
+Et les événements le disent avec le message `Back-off restarting failed container` :
+
+```text
+Events:
+  Type     Reason     Age                  From               Message
+  ----     ------     ----                 ----               -------
+  Normal   Scheduled  3m22s                default-scheduler  Successfully assigned default/plante to node01
+  Normal   Pulled     15s (x6 over 3m21s)  kubelet            spec.containers{app}: Container image "busybox:1.37" already present on machine and can be accessed by the pod
+  Normal   Created    15s (x6 over 3m21s)  kubelet            spec.containers{app}: Container created
+  Normal   Started    15s (x6 over 3m21s)  kubelet            spec.containers{app}: Container started
+  Warning  BackOff    12s (x5 over 3m16s)  kubelet            spec.containers{app}: Back-off restarting failed container app in pod plante_default(de4e6ece-f4b5-4c31-a3d0-deff0500ea6e)
+```
+
+`(x6 over 3m21s)` : six démarrages en un peu plus de trois minutes.
+
+### CrashLoopBackOff
+
+Pendant ces attentes, le conteneur est en état `Waiting` avec la raison **`CrashLoopBackOff`** : « il plante en boucle (*crash loop*), et Kubernetes temporise (*back-off*) ». C'est ce que la colonne `STATUS` affiche le plus souvent pour un Pod qui plante en boucle. Selon le moment où tu regardes, elle peut aussi montrer la raison du **dernier arrêt** (`Error`, `Completed`, `OOMKilled`), comme dans les sorties ci-dessus, ou `RunContainerError` quand le programme ne peut même pas être lancé. Ne te fie pas au mot exact : **un compteur `RESTARTS` qui monte**, c'est un conteneur qui plante en boucle.
+
+<Encadre type="attention" title="CrashLoopBackOff n'est pas une cause">
+`CrashLoopBackOff` dit seulement que le conteneur s'arrête en boucle. Il ne dit jamais **pourquoi**. La cause est dans le code de sortie (`describe`) et dans les logs. Un `CrashLoopBackOff` avec le code 0, c'est un programme qui se termine ; avec 137 et `OOMKilled`, un manque de mémoire ; avec 1, une erreur de l'application.
+</Encadre>
+
+## Lire les logs d'un conteneur qui plante
+
+Le kubelet garde les logs de **l'exécution la plus récente** et de **celle d'avant**, pas plus.
+
+- Tant que le conteneur attend sa relance, `kubectl logs` montre l'exécution qui vient de planter : c'est celle qu'il te faut.
+- Une fois le conteneur relancé, `kubectl logs` montre la **nouvelle** exécution (qui n'a peut-être encore rien écrit), et **`kubectl logs --previous`** montre celle qui a planté.
+
+Exemple avec un Pod qui plante au premier démarrage puis tourne normalement au second :
+
+```bash
+$ kubectl logs une-fois
+démarrage OK, prêt à servir
+$ kubectl logs une-fois --previous
+erreur : impossible de se connecter, arrêt
+```
+
+Si `--previous` répond `unable to retrieve container logs`, c'est que l'exécution précédente a déjà été nettoyée : lis les logs sans l'option.
+
+## OnFailure et Never en action
+
+Avec `OnFailure`, un conteneur qui échoue est relancé (avec le même back-off), mais pas un conteneur qui réussit :
+
+```bash
+$ kubectl get pods onfailure onfailure-ok
+NAME           READY   STATUS      RESTARTS       AGE
+onfailure      0/1     Error       5 (106s ago)   3m22s
+onfailure-ok   0/1     Completed   0              3m22s
+```
+
+`onfailure-ok` a fini avec le code 0 : terminé pour de bon (phase `Succeeded`). `onfailure` sort avec le code 1 : il est relancé, encore et encore.
+
+Avec `Never`, rien n'est jamais relancé : le Pod finit en `Completed` (phase `Succeeded`) ou en `Error` (phase `Failed`), et reste là, avec ses logs, jusqu'à ce que tu le supprimes. Revois les Pods `tache` et `echec` de la leçon [Le cycle de vie d'un Pod](/parcours/kubernetes/pods/cycle-de-vie-pod).
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+<Etapes>
+<Etape title="Fais planter un conteneur">
+```bash
+$ kubectl run plante --image=busybox:1.37 --command -- sh -c "echo démarrage; sleep 2; echo 'erreur fatale' >&2; exit 1"
+$ kubectl get pod plante -w
+```
+Laisse tourner deux ou trois minutes : observe le compteur `RESTARTS` et les écarts qui grandissent entre deux relances. `Ctrl+C`.
+</Etape>
+<Etape title="Lis le diagnostic complet">
+```bash
+$ kubectl describe pod plante | grep -A12 State
+$ kubectl logs plante
+$ kubectl get events --field-selector involvedObject.name=plante
+```
+Retrouve le code de sortie `1`, les logs `erreur fatale`, et l'événement `BackOff`.
+</Etape>
+<Etape title="Compare les trois politiques">
+```bash
+$ kubectl run a --image=busybox:1.37 --restart=Always -- sh -c "exit 0"
+$ kubectl run b --image=busybox:1.37 --restart=OnFailure -- sh -c "exit 0"
+$ kubectl run c --image=busybox:1.37 --restart=Never -- sh -c "exit 1"
+$ kubectl get pods a b c -w
+```
+`a` redémarre en boucle, `b` reste `Completed`, `c` reste `Error` sans redémarrer.
+</Etape>
+<Etape title="Fais le ménage">
+```bash
+$ kubectl delete pod plante a b c
+```
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **« Mon Pod est en CrashLoopBackOff, c'est Kubernetes qui bug »** : non, c'est le programme qui s'arrête. Lis le code de sortie et les logs.
+- **Code 0 et redémarrages en boucle** : le programme se termine alors que `restartPolicy` vaut `Always`. Il faut un processus qui tourne en continu (un serveur, une boucle), ou une autre politique.
+- **Logs vides** : le programme a planté avant d'écrire quoi que ce soit (`OOMKilled`, `StartError`), ou il écrit dans un fichier au lieu de la sortie standard. Regarde `describe`.
+- **`OOMKilled` et tu cherches dans les logs** : le noyau tue le processus sans prévenir, rien n'est écrit. L'information est dans `Reason` et `Exit Code`.
+- **Supprimer le Pod pour « le redémarrer »** : avec un Pod nu, tu le perds. Et s'il est recréé par un contrôleur, il plantera de la même façon. Corrige la cause.
+
+## À retenir
+
+- La **`restartPolicy`** du Pod dit au kubelet quand relancer un conteneur : `Always` (par défaut, toujours), `OnFailure` (seulement en erreur), `Never` (jamais). Elle est figée à la création.
+- Un redémarrage recrée **le conteneur**, pas le Pod : même nom, même IP, même `emptyDir`, mais système de fichiers du conteneur remis à neuf. `RESTARTS` les compte.
+- Le **code de sortie** dit comment le conteneur s'est arrêté : `0` fini, `1`+ erreur de l'appli, `127` commande introuvable, `128` + `StartError` programme absent, `137` + `OOMKilled` mémoire dépassée, `143` `SIGTERM`.
+- Entre deux plantages, le kubelet attend 10 s, puis 20, 40… jusqu'à **5 minutes** : c'est le **`CrashLoopBackOff`**. Il ne dit jamais la cause.
+- Logs : `kubectl logs` pour la dernière exécution, `--previous` pour celle d'avant une fois le conteneur relancé.

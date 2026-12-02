@@ -1,0 +1,396 @@
+---
+title: Le cycle de vie d'un Pod
+description: Les phases d'un Pod, la colonne STATUS, l'état de chaque conteneur, les conditions, la suppression en douceur, et la méthode pour comprendre ce qui arrive à un Pod.
+video: /videos/kubernetes/cycle-de-vie-pod.mp4
+duration: 18
+---
+
+Un Pod n'est pas juste « allumé » ou « éteint ». Entre sa création et sa disparition, il passe par plusieurs étapes, et Kubernetes te dit précisément où il en est, à trois niveaux de détail : la **phase** du Pod, l'**état** de chacun de ses conteneurs, et des **conditions**. Savoir lire ces informations, c'est déjà savoir dépanner la moitié des problèmes.
+
+## Le problème : « mon Pod ne marche pas »
+
+Quand un Pod ne fait pas ce que tu attends, la tentation est de le supprimer et de recommencer, en espérant que ça passe. C'est une perte de temps : Kubernetes a déjà noté **où** le Pod s'est arrêté dans son parcours. Il n'a peut-être trouvé aucun nœud. Il n'a peut-être pas pu télécharger l'image. Le conteneur a peut-être démarré puis planté. Trois problèmes complètement différents, trois endroits différents où chercher.
+
+Cette leçon t'apprend à lire ce que Kubernetes dit d'un Pod, du plus grossier au plus fin.
+
+## Le parcours d'un Pod
+
+Reprenons ce que tu as vu au chapitre 1 avec le parcours d'une requête, du point de vue du Pod :
+
+<Etapes>
+<Etape title="Accepté">
+L'API server valide le manifeste et enregistre le Pod dans etcd. Le Pod existe, mais n'est sur aucun nœud.
+</Etape>
+<Etape title="Placé">
+Le scheduler choisit un nœud et l'écrit dans `spec.nodeName`. S'il n'en trouve aucun, le Pod attend.
+</Etape>
+<Etape title="Préparé">
+Le kubelet du nœud crée le sandbox du Pod (son réseau), prépare les volumes, télécharge les images.
+</Etape>
+<Etape title="Démarré">
+Les conteneurs sont lancés. Ils tournent, s'arrêtent, redémarrent selon les règles du Pod.
+</Etape>
+<Etape title="Terminé ou supprimé">
+Soit tous les conteneurs ont fini leur travail, soit quelqu'un supprime le Pod : ses conteneurs sont arrêtés, puis il disparaît.
+</Etape>
+</Etapes>
+
+## Niveau 1 : la phase du Pod
+
+Chaque Pod a une **phase** (`status.phase`), un résumé de haut niveau de sa situation. Il n'y en a que cinq :
+
+| Phase | Ce que ça veut dire |
+| --- | --- |
+| `Pending` | Le Pod est accepté, mais ses conteneurs ne tournent pas encore : il attend un nœud, ou le téléchargement de son image. |
+| `Running` | Le Pod est sur un nœud, et au moins un conteneur tourne (ou est en train de démarrer ou de redémarrer). |
+| `Succeeded` | Tous les conteneurs se sont terminés avec succès (code de sortie `0`), et ne seront pas relancés. |
+| `Failed` | Tous les conteneurs se sont terminés, et au moins un a échoué (code différent de `0`). |
+| `Unknown` | Le nœud ne donne plus de nouvelles : impossible de savoir. |
+
+La phase se lit avec `-o custom-columns` (des colonnes choisies, ici le nom et la phase) :
+
+```bash
+$ kubectl get pods -o custom-columns=NOM:.metadata.name,PHASE:.status.phase
+NOM        PHASE
+echec      Failed
+gourmand   Pending
+lent       Running
+tache      Succeeded
+web        Running
+```
+
+<Encadre type="attention" title="Running ne veut pas dire « tout va bien »">
+Un Pod dont le conteneur plante et redémarre en boucle est souvent en phase `Running` : le Pod est bien sur un nœud, et son conteneur « redémarre ». La phase est trop grossière pour diagnostiquer. Il faut descendre d'un niveau.
+</Encadre>
+
+## Niveau 2 : la colonne STATUS
+
+`kubectl get pods` n'affiche pas la phase brute : la colonne `STATUS` donne une raison plus précise, calculée à partir de l'état des conteneurs. Voici cinq Pods lancés en même temps sur un cluster, chacun avec un destin différent :
+
+```bash
+$ kubectl get pods
+NAME       READY   STATUS         RESTARTS      AGE
+fini       0/1     Completed      0             45s
+gourmand   0/1     Pending        0             45s
+inconnu    0/1     ErrImagePull   0             45s
+ok         1/1     Running        0             45s
+plante     0/1     Error          2 (33s ago)   45s
+```
+
+- **ok** : tout va bien. `READY 1/1` : un conteneur sur un est prêt.
+- **fini** : son conteneur a fait son travail et s'est arrêté proprement. Il ne sera pas relancé.
+- **gourmand** : aucun nœud ne peut l'accueillir (il demande trop de CPU). Il reste `Pending`.
+- **inconnu** : l'image demandée (`nginx:9.99`) n'existe pas. Après quelques essais, le statut passe à `ImagePullBackOff` (leçon [Images et registres](/parcours/kubernetes/pods/images-et-registres)).
+- **plante** : son conteneur s'arrête avec une erreur, Kubernetes le relance, il replante… La colonne `RESTARTS` compte les relances, et donne entre parenthèses le temps écoulé depuis le dernier redémarrage.
+
+Les statuts que tu croiseras le plus :
+
+| STATUS | Phase | Ce qui se passe | Où regarder |
+| --- | --- | --- | --- |
+| `Pending` | Pending | Aucun nœud ne convient (ou pas encore choisi) | `describe` (événements) |
+| `ContainerCreating` | Pending | Image en cours de téléchargement, volumes en préparation | patienter, sinon `describe` |
+| `ErrImagePull` / `ImagePullBackOff` | Pending | Image introuvable, tag faux, registre privé | `describe` (événements) |
+| `Running` | Running | Le conteneur tourne | colonne `READY` pour savoir s'il est prêt |
+| `Error` / `CrashLoopBackOff` | Running | Le conteneur démarre puis s'arrête, en boucle | `logs` |
+| `RunContainerError`, `StartError` | Running ou Failed | Le programme n'a même pas pu être lancé | `describe` (`Last State`, `Message`) |
+| `Completed` | Succeeded | Terminé avec succès | rien à faire |
+| `Error` | Failed | Terminé en échec, sans relance | `logs` |
+| `Terminating` | (inchangée) | Suppression en cours | patienter |
+
+Le détail des redémarrages (`Error`, `CrashLoopBackOff`, les codes de sortie) fait l'objet de la leçon suivante, [Redémarrages](/parcours/kubernetes/pods/redemarrages-et-crashloop).
+
+## Niveau 3 : l'état de chaque conteneur
+
+Un Pod peut avoir plusieurs conteneurs, et chacun a son propre **état** (`state`). Il y en a trois :
+
+| État | Ce que ça veut dire | Détails donnés |
+| --- | --- | --- |
+| `Waiting` | Pas encore lancé, ou en attente d'une relance | `Reason` : `ContainerCreating`, `ErrImagePull`, `CrashLoopBackOff`… |
+| `Running` | Le processus tourne | `Started` : depuis quand |
+| `Terminated` | Le processus s'est arrêté | `Reason`, `Exit Code`, `Started`, `Finished` |
+
+C'est la section `Containers` de `kubectl describe pod`. Pour un Pod qui tourne :
+
+```text
+    State:          Running
+      Started:      Tue, 24 Nov 2026 22:24:05 +0100
+    Ready:          True
+    Restart Count:  0
+```
+
+Pour un Pod qui attend son image :
+
+```text
+    State:          Waiting
+      Reason:       ContainerCreating
+    Ready:          False
+    Restart Count:  0
+```
+
+Et pour un conteneur qui s'est terminé en erreur (ici le Pod `echec`, dont la commande finit par `exit 3`, avec `restartPolicy: Never`) :
+
+```text
+    Command:
+      sh
+      -c
+      echo oups; exit 3
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    3
+      Started:      Tue, 24 Nov 2026 22:20:26 +0100
+      Finished:     Tue, 24 Nov 2026 22:20:26 +0100
+    Ready:          False
+    Restart Count:  0
+```
+
+Le **code de sortie** (`Exit Code`) est le nombre que le programme renvoie en s'arrêtant : `0` pour un succès, autre chose pour une erreur. Ici `3`, la valeur passée à `exit`. Quand un conteneur a déjà redémarré, `describe` montre aussi `Last State` : l'état de l'instance précédente.
+
+La même information existe en JSON, pratique dans un script :
+
+```bash
+$ kubectl get pod echec -o jsonpath='{.status.containerStatuses[0].state}'
+{"terminated":{"containerID":"containerd://600eef588070…","exitCode":3,"finishedAt":"2026-11-24T21:20:26Z","reason":"Error","startedAt":"2026-11-24T21:20:26Z"}}
+```
+
+## Les conditions : les cases à cocher du Pod
+
+Enfin, un Pod a des **conditions** : des cases `True`/`False` qui disent quelles étapes sont franchies. Elles sont dans la section `Conditions` de `describe` :
+
+```text
+Conditions:
+  Type                        Status
+  PodReadyToStartContainers   True
+  Initialized                 True
+  Ready                       True
+  ContainersReady             True
+  PodScheduled                True
+```
+
+| Condition | `True` quand… |
+| --- | --- |
+| `PodScheduled` | un nœud a été choisi |
+| `PodReadyToStartContainers` | le sandbox est créé et le réseau configuré |
+| `Initialized` | les init containers classiques (s'il y en a) ont tous fini, et les éventuels sidecars natifs ont démarré (leçon [Sidecar, ambassador, adapter](/parcours/kubernetes/pods/patterns-multi-conteneurs) et chapitre 10) |
+| `ContainersReady` | tous les conteneurs sont prêts |
+| `Ready` | le Pod est prêt à recevoir du trafic |
+
+Elles se lisent dans l'ordre, et la première à `False` indique où le Pod bloque. Pour le Pod `gourmand`, qui demande 100 CPU :
+
+```bash
+$ kubectl get pod gourmand -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+PodScheduled=False Unschedulable
+```
+
+Une seule condition, à `False`, avec la raison `Unschedulable` : il n'a même pas de nœud.
+
+<Encadre type="info" title="Prêt, ce n'est pas seulement « démarré »">
+`Ready` est la condition la plus importante : c'est elle que regardent les Services (chapitre 6) pour décider d'envoyer du trafic au Pod. Pour l'instant, un conteneur est considéré prêt dès qu'il tourne. Au chapitre 10, tu verras les **probes** : des tests que Kubernetes fait régulièrement (« réponds-tu sur `/health` ? ») pour décider qu'un conteneur est vraiment prêt. La colonne `READY` de `kubectl get pods` reflète ce « prêt ».
+</Encadre>
+
+## La fin d'un Pod
+
+### Fin naturelle : Succeeded ou Failed
+
+Un Pod finit tout seul quand ses conteneurs s'arrêtent **et** que sa politique de redémarrage (`restartPolicy`) dit de ne pas les relancer. Avec `restartPolicy: Never` :
+
+```bash
+$ kubectl describe pod tache
+Status:           Succeeded
+...
+    State:          Terminated
+      Reason:       Completed
+      Exit Code:    0
+      Started:      Tue, 24 Nov 2026 22:20:26 +0100
+      Finished:     Tue, 24 Nov 2026 22:20:29 +0100
+```
+
+Le Pod `tache` a tourné 3 secondes, s'est arrêté avec le code `0` : phase `Succeeded`, statut `Completed`. Un Pod terminé **reste visible** (avec ses logs) jusqu'à ce que tu le supprimes. La leçon suivante détaille les trois valeurs de `restartPolicy`.
+
+### Suppression : l'arrêt en douceur
+
+Quand tu supprimes un Pod qui tourne, Kubernetes ne coupe pas tout d'un coup :
+
+<Etapes>
+<Etape title="Le Pod est marqué pour suppression">
+L'API server ajoute à l'objet une date de suppression (`metadata.deletionTimestamp`) et un délai de grâce (30 secondes par défaut). Le Pod s'affiche `Terminating`.
+</Etape>
+<Etape title="Le kubelet envoie SIGTERM">
+Le kubelet envoie le signal `SIGTERM` au processus principal de chaque conteneur : « arrête-toi proprement ». Une application bien écrite termine ses requêtes en cours, ferme ses fichiers, et s'arrête.
+</Etape>
+<Etape title="SIGKILL si besoin">
+Si le processus tourne encore à la fin du délai de grâce (`terminationGracePeriodSeconds`, 30 s par défaut), le kubelet envoie `SIGKILL`, qui ne peut pas être ignoré : le processus est tué net.
+</Etape>
+<Etape title="L'objet disparaît">
+Une fois les conteneurs arrêtés, le Pod est effacé d'etcd.
+</Etape>
+</Etapes>
+
+```bash
+$ kubectl delete pod lent --wait=false
+pod "lent" deleted from default namespace
+$ kubectl get pod lent
+NAME   READY   STATUS        RESTARTS   AGE
+lent   1/1     Terminating   0          16s
+$ kubectl get pod lent -o jsonpath='{.metadata.deletionTimestamp} {.metadata.deletionGracePeriodSeconds}'
+2026-11-24T21:21:11Z 30
+```
+
+Le Pod `lent` fait tourner `sh -c "sleep 3600"`. Or `sh`, quand il est le processus principal d'un conteneur, ignore `SIGTERM` : il reste donc `Terminating` pendant les 30 secondes complètes, jusqu'au `SIGKILL`. nginx, lui, s'arrête en une seconde. C'est pour ça qu'un `kubectl delete` est parfois instantané, et parfois long.
+
+<Encadre type="astuce" title="Forcer une suppression">
+`kubectl delete pod lent --grace-period=0 --force` supprime l'objet sans attendre. À réserver aux Pods coincés (nœud injoignable…) : le processus peut continuer à tourner quelques instants sur le nœud. Le chapitre 10 revient sur l'arrêt propre (hook `preStop`).
+</Encadre>
+
+## La méthode pour comprendre un Pod
+
+Quand un Pod ne fait pas ce que tu attends, procède toujours dans le même ordre. La leçon [Observer un Pod](/parcours/kubernetes/pods/observer-un-pod) détaille chaque outil.
+
+<Etapes>
+<Etape title="Regarder l'état : kubectl get pods">
+`STATUS`, `READY` et `RESTARTS` donnent la piste. Un `RESTARTS` qui grimpe, c'est un conteneur qui plante.
+</Etape>
+<Etape title="Lire les événements : kubectl describe pod">
+La section **Events**, tout en bas, raconte ce que Kubernetes a essayé de faire. Pour le Pod **plante** :
+
+```text
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  Normal   Scheduled  46s                default-scheduler  Successfully assigned default/plante to node01
+  Normal   Pulled     35s                kubelet            Successfully pulled image "busybox:1.37" in 653ms
+  Normal   Started    23s (x3 over 35s)  kubelet            Container started
+  Warning  BackOff    23s (x3 over 33s)  kubelet            Back-off restarting failed container plante
+```
+
+`(x3 over 35s)` : l'événement s'est produit trois fois en 35 secondes. Et pour le Pod **gourmand**, coincé en `Pending` :
+
+```text
+Warning  FailedScheduling  34s  default-scheduler  0/2 nodes are available: 1 Insufficient cpu,
+                                                   1 node(s) had untolerated taint(s).
+```
+
+Aucun des deux nœuds ne convient : l'un n'a pas assez de CPU, l'autre (le control plane) refuse les Pods ordinaires. On verra pourquoi au chapitre sur le placement des Pods.
+</Etape>
+<Etape title="Lire l'état des conteneurs : toujours kubectl describe">
+La section **Containers** donne l'état, le code de sortie et parfois un message (`Last State`, `Reason`, `Exit Code`, `Message`). Pour un programme introuvable, le message dit lequel.
+</Etape>
+<Etape title="Lire les logs : kubectl logs">
+Les événements disent **ce que** Kubernetes a fait ; les logs disent **pourquoi** l'application s'est arrêtée :
+
+```bash
+$ kubectl logs plante
+démarrage...
+erreur fatale
+```
+
+Ajoute `--previous` pour l'instance précédente, si le conteneur a déjà redémarré et tourne de nouveau, et `-f` pour suivre les logs en direct.
+</Etape>
+<Etape title="Aller voir dedans : kubectl exec">
+Pour un conteneur qui tourne, tu peux lancer une commande à l'intérieur, ou ouvrir un shell :
+
+```bash
+$ kubectl exec ok -- nginx -v
+nginx version: nginx/1.27.5
+$ kubectl exec -it ok -- sh
+```
+</Etape>
+</Etapes>
+
+<Encadre type="astuce">
+Un Pod `Completed`, `Error` ou `CrashLoopBackOff` garde ses logs : tu peux toujours les lire. Pour `ErrImagePull` ou `Pending`, aucun conteneur n'a démarré, donc pas de logs : tout est dans les événements de `describe`.
+</Encadre>
+
+<Schema src="/schemas/kubernetes/cycle-de-vie-pod.png" alt="Pour Pending et ErrImagePull, regarde les événements avec kubectl describe, car aucun conteneur n’a démarré ; pour CrashLoopBackOff, lis kubectl logs, et --previous une fois le conteneur relancé ; pour Completed, rien à faire." />
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**, crée ces quatre Pods en une fois. Copie ce manifeste dans `cycle.yaml` (les `---` séparent plusieurs objets dans un même fichier) :
+
+```yaml title="cycle.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gourmand
+spec:
+  containers:
+    - name: c
+      image: nginx:1.27
+      resources:
+        requests:
+          cpu: "100"        # 100 processeurs : aucun nœud ne les a
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tache
+spec:
+  restartPolicy: Never
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: ["sh", "-c", "echo calcul; sleep 3; echo fini"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: echec
+spec:
+  restartPolicy: Never
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: ["sh", "-c", "echo oups; exit 3"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lent
+spec:
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+```
+
+<Etapes>
+<Etape title="Observe les destins">
+```bash
+$ kubectl apply -f cycle.yaml
+$ kubectl get pods -w
+```
+Au bout de 15 secondes : `gourmand` en `Pending`, `tache` en `Completed`, `echec` en `Error`, `lent` en `Running`.
+</Etape>
+<Etape title="Compare phase et STATUS">
+```bash
+$ kubectl get pods -o custom-columns=NOM:.metadata.name,PHASE:.status.phase
+```
+Retrouve la correspondance du tableau : `Completed` ↔ `Succeeded`, `Error` ↔ `Failed`.
+</Etape>
+<Etape title="Lis les conditions et l'état des conteneurs">
+```bash
+$ kubectl describe pod gourmand | grep -A3 Conditions
+$ kubectl describe pod echec | grep -A4 State
+```
+</Etape>
+<Etape title="Chronomètre une suppression">
+```bash
+$ time kubectl delete pod lent
+```
+Environ 30 secondes, à cause de `sh` qui ignore `SIGTERM`. Fais le ménage : `kubectl delete -f cycle.yaml`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Lire seulement la phase** : `Running` n'exclut ni les plantages ni un conteneur non prêt. Regarde `READY` et `RESTARTS`.
+- **Chercher des logs pour un Pod `Pending`** : aucun conteneur n'a démarré. `kubectl logs` répond par une erreur du type `container "c" in pod "gourmand" is waiting to start`. Tout est dans `describe`.
+- **Croire qu'un Pod `Terminating` est bloqué** : il attend souvent la fin de son délai de grâce (30 s). Ne force la suppression que s'il reste coincé bien plus longtemps.
+- **Oublier que les événements expirent** : par défaut, le cluster ne garde les événements qu'une heure. Pour un vieux Pod, la section `Events` peut être vide (`<none>`), même s'il a eu des problèmes.
+
+## À retenir
+
+- Trois niveaux d'information : la **phase** du Pod (`Pending`, `Running`, `Succeeded`, `Failed`, `Unknown`), l'**état** de chaque conteneur (`Waiting`, `Running`, `Terminated` avec raison et code de sortie), et les **conditions** (`PodScheduled`… `Ready`).
+- La colonne **STATUS** de `kubectl get pods` résume tout ça en une raison précise : c'est le premier indice.
+- La première condition à `False` dit où le Pod bloque ; `Ready` décide s'il reçoit du trafic.
+- Une suppression envoie `SIGTERM`, attend jusqu'à 30 s, puis `SIGKILL`. Le Pod est `Terminating` entre les deux.
+- La méthode : `get` → `describe` (événements, état des conteneurs) → `logs` → `exec`.

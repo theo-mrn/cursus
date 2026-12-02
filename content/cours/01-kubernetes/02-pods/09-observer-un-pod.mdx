@@ -1,0 +1,351 @@
+---
+title: "Observer un Pod : logs, exec, describe, events, port-forward"
+description: Les outils pour regarder un Pod de l'extérieur et de l'intérieur, avec leurs options utiles et leurs limites.
+duration: 18
+---
+
+Tu as déjà croisé `kubectl logs`, `kubectl exec` et `kubectl describe` dans les leçons précédentes, toujours en passant. Cette leçon les prend un par un, avec les options qui servent vraiment au quotidien, et en ajoute deux : les **événements** du cluster et **`port-forward`**, qui te permet d'ouvrir une application du cluster dans ton navigateur.
+
+## Le problème : un Pod est une boîte fermée
+
+Un Pod tourne sur un nœud que tu ne vois pas, dans un réseau que tu ne peux pas joindre depuis ton poste, avec un système de fichiers isolé. Si tu viens du monde des serveurs, tu as l'habitude de te connecter en SSH, de lire `/var/log`, de lancer `curl localhost`. Rien de tout ça ne marche directement avec un Pod.
+
+kubectl te donne cinq fenêtres sur cette boîte, chacune pour une question précise :
+
+| Question | Outil |
+| --- | --- |
+| Que dit Kubernetes de ce Pod ? | `kubectl describe pod` |
+| Que s'est-il passé dans le cluster, et quand ? | `kubectl events`, `kubectl get events` |
+| Qu'écrit le programme ? | `kubectl logs` |
+| À quoi ressemble l'intérieur du conteneur ? | `kubectl exec` |
+| Que répond l'application ? | `kubectl port-forward` |
+
+Pour les exemples, on utilise deux Pods : `web` (nginx) et `bavard`, qui écrit une ligne toutes les deux secondes.
+
+```yaml title="obs.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  containers:
+    - name: nginx
+      image: nginx:1.27
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bavard
+  labels:
+    app: bavard
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"ligne $i\"; sleep 2; done"]
+```
+
+## kubectl describe : la fiche du Pod
+
+Tu l'as vu en détail dans [Ton premier Pod](/parcours/kubernetes/pods/premier-pod) et [Le cycle de vie](/parcours/kubernetes/pods/cycle-de-vie-pod). Rappel de ce qu'il faut y chercher, dans l'ordre :
+
+1. `Status` et `Node` en haut : la phase, et où tourne le Pod ;
+2. `Containers` : pour chaque conteneur, `State`, `Last State`, `Reason`, `Exit Code`, `Restart Count` ;
+3. `Conditions` : la première à `False` ;
+4. `Events`, tout en bas : ce que Kubernetes a fait, et ce qui a échoué.
+
+```bash
+$ kubectl describe pod web
+...
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  29s   default-scheduler  Successfully assigned default/web to node01
+  Normal  Pulled     28s   kubelet            spec.containers{nginx}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal  Created    28s   kubelet            spec.containers{nginx}: Container created
+  Normal  Started    28s   kubelet            spec.containers{nginx}: Container started
+```
+
+Chaque événement dit **qui** a agi (`From` : le scheduler, le kubelet), **quoi** (`Reason`) et **sur quoi** (`spec.containers{nginx}` : le conteneur `nginx`). `Type` vaut `Normal` ou `Warning` : les `Warning` sont ceux à lire en premier.
+
+## Les événements : le journal du cluster
+
+Les événements que montre `describe` sont des objets Kubernetes à part entière (`kind: Event`), qu'on peut lister pour tout un namespace. C'est utile quand tu ne sais pas encore quel Pod pose problème, ou pour retrouver la chronologie d'un incident.
+
+```bash
+$ kubectl get events --sort-by=.metadata.creationTimestamp
+```
+
+Sans `--sort-by`, l'ordre n'est pas chronologique : ajoute toujours ce tri (ou utilise `kubectl events` ci-dessous, qui trie automatiquement). Pour ne garder que les problèmes :
+
+```bash
+$ kubectl get events --field-selector type=Warning
+LAST SEEN   TYPE      REASON              OBJECT           MESSAGE
+4m51s       Warning   Failed              pod/absent       Failed to pull image "nginx:9.99": rpc error: code = NotFound desc = failed to pull and unpack image "docker.io/library/nginx:9.99": failed to resolve reference "docker.io/library/nginx:9.99": docker.io/library/nginx:9.99: not found
+4m51s       Warning   Failed              pod/absent       Error: ErrImagePull
+4m16s       Warning   Failed              pod/bash         Error: failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "bash": executable file not found in $PATH
+3m52s       Warning   FailedScheduling    pod/gourmand     0/2 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint(s). no new claims to deallocate, preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.
+41s         Warning   BackOff             pod/plante       Back-off restarting failed container app in pod plante_default(de4e6ece-f4b5-4c31-a3d0-deff0500ea6e)
+```
+
+D'un coup d'œil : une image introuvable, une commande absente, un Pod impossible à placer, un conteneur qui plante. Le `--field-selector` filtre sur des champs de l'objet (ici `type`) ; le chapitre 4 en dira plus.
+
+Il existe aussi une commande dédiée, `kubectl events`, plus lisible et triée par défaut. `--for` limite à un objet :
+
+```bash
+$ kubectl events --for pod/web
+LAST SEEN   TYPE     REASON      OBJECT    MESSAGE
+29s         Normal   Scheduled   Pod/web   Successfully assigned default/web to node01
+28s         Normal   Pulled      Pod/web   Container image "nginx:1.27" already present on machine and can be accessed by the pod
+28s         Normal   Created     Pod/web   Container created
+28s         Normal   Started     Pod/web   Container started
+```
+
+<Encadre type="attention" title="Les événements ne durent qu'une heure">
+Par défaut, l'API server efface les événements au bout d'une heure. Un Pod qui a eu un problème hier peut afficher `Events: <none>`. Pour garder un historique, il faut un outil de collecte (chapitre 14). Et ajoute `-w` pour suivre les événements en direct : `kubectl get events -w`.
+</Encadre>
+
+## kubectl logs : ce que le programme écrit
+
+Un conteneur bien conçu écrit ses messages sur sa **sortie standard** (*stdout*) et sa **sortie d'erreur** (*stderr*), pas dans des fichiers. Le container runtime les capture et les range sur le nœud ; `kubectl logs` va les chercher pour toi.
+
+### Les options du quotidien
+
+```bash
+$ kubectl logs bavard --tail=3
+ligne 5
+ligne 6
+ligne 7
+```
+
+| Option | Effet |
+| --- | --- |
+| `--tail=N` | seulement les N dernières lignes (indispensable pour un Pod qui tourne depuis des jours) |
+| `--since=5m` | seulement les 5 dernières minutes (`10s`, `2h`…) |
+| `-f` | suivre en direct (*follow*), jusqu'à `Ctrl+C` |
+| `--timestamps` | préfixer chaque ligne par l'heure exacte de son écriture |
+| `-c <conteneur>` | choisir le conteneur, dans un Pod qui en a plusieurs |
+| `--all-containers` | les logs de tous les conteneurs du Pod |
+| `-p`, `--previous` | l'instance précédente du conteneur, avant son dernier redémarrage |
+| `-l <label>` | les logs de tous les Pods qui ont ce label |
+| `--prefix` | préfixer chaque ligne par son Pod et son conteneur |
+
+```bash
+$ kubectl logs bavard --tail=2 --timestamps
+2026-11-24T21:24:15.280927338Z ligne 6
+2026-11-24T21:24:17.284060839Z ligne 7
+$ kubectl logs bavard -f --tail=1
+ligne 7
+ligne 8
+ligne 9
+ligne 10
+^C
+```
+
+Avec un sélecteur de labels, tu lis plusieurs Pods d'un coup (très utile quand un Deployment en lance dix identiques) :
+
+```bash
+$ kubectl logs -l app=bavard --tail=2 --prefix
+[pod/bavard/app] ligne 9
+[pod/bavard/app] ligne 10
+```
+
+### Logs et redémarrages
+
+`kubectl logs` lit le conteneur **actuel**. S'il a planté et attend sa prochaine relance, c'est l'exécution qui vient de planter : ses dernières lignes disent pourquoi. Une fois le conteneur relancé, `kubectl logs` montre la nouvelle exécution, et il faut `--previous` pour revoir celle d'avant. Le kubelet ne garde que **l'exécution précédente** : au-delà, les logs sont perdus. La leçon [Redémarrages](/parcours/kubernetes/pods/redemarrages-et-crashloop) montre les deux cas.
+
+```bash
+$ kubectl logs web --previous
+Error from server (BadRequest): previous terminated container "nginx" in pod "web" not found
+```
+
+Ce conteneur n'a jamais redémarré : il n'y a pas d'exécution précédente.
+
+<Encadre type="info" title="Où sont les logs, physiquement ?">
+Sur le nœud, dans `/var/log/pods/<namespace>_<pod>_<uid>/<conteneur>/`. Ils sont supprimés avec le Pod. Pour garder les logs au-delà de la vie d'un Pod, on installe un collecteur (Fluent Bit, Vector…) qui les envoie dans un outil central : c'est typiquement le rôle d'un sidecar ou d'un DaemonSet (chapitre 11).
+</Encadre>
+
+## kubectl exec : entrer dans le conteneur
+
+`kubectl exec` lance une commande **dans un conteneur qui tourne**, comme si tu étais à l'intérieur :
+
+```bash
+$ kubectl exec web -- ls /usr/share/nginx/html
+50x.html
+index.html
+$ kubectl exec web -- cat /etc/os-release
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+...
+```
+
+Le `--` est obligatoire : il sépare les options de kubectl de la commande à lancer. Sans lui, kubectl refuse :
+
+```bash
+$ kubectl exec web ls
+error: exec [POD] [COMMAND] is not supported anymore. Use exec [POD] -- [COMMAND] instead
+See 'kubectl exec -h' for help and examples
+```
+
+Pour une session interactive, ajoute `-it` et lance un shell :
+
+```bash
+$ kubectl exec -it web -- sh
+# curl -s -o /dev/null -w '%{http_code}\n' http://localhost
+200
+# exit
+```
+
+- `-i` (*interactive*) garde l'entrée ouverte, pour que tu puisses taper ;
+- `-t` (*tty*) simule un terminal, pour avoir une invite et l'édition de ligne ;
+- `-c <conteneur>` choisit le conteneur, s'il y en a plusieurs.
+
+### Les limites d'exec
+
+`exec` ne peut utiliser **que les outils présents dans l'image**. Les images sont volontairement minimales, et il manque souvent ce dont tu as l'habitude :
+
+```bash
+$ kubectl exec web -- ip addr
+error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "2b155bd7…": OCI runtime exec failed: exec failed: unable to start container process: exec: "ip": executable file not found in $PATH
+$ kubectl exec web -- sh -c 'ps aux'
+sh: 1: ps: not found
+```
+
+Ni `ip`, ni `ps` dans l'image nginx. Selon les images, il manquera `curl`, `ping`, `vi`, voire le shell lui-même.
+
+Et `exec` a besoin d'un conteneur **qui tourne**. Dans un conteneur qui vient de planter :
+
+```bash
+$ kubectl exec plante -- ls
+error: unable to upgrade connection: container not found ("app")
+```
+
+Pour ces cas (pas de shell, conteneur planté), il existe `kubectl debug`, qui ajoute au Pod un conteneur temporaire rempli d'outils. Tu le verras au chapitre 14.
+
+<Encadre type="attention" title="Ne répare pas un Pod avec exec">
+Modifier un fichier dans un conteneur avec `exec` peut dépanner sur le moment, mais la modification disparaît au prochain redémarrage du conteneur (et n'existe pas dans les autres Pods). Sers-toi d'`exec` pour **observer**, puis corrige l'image ou le manifeste.
+</Encadre>
+
+### Copier des fichiers : kubectl cp
+
+Pour récupérer un fichier du conteneur (une configuration, un rapport…) :
+
+```bash
+$ kubectl cp web:/etc/nginx/nginx.conf ./nginx.conf
+tar: Removing leading `/' from member names
+$ head -3 nginx.conf
+
+user  nginx;
+worker_processes  auto;
+```
+
+`kubectl cp` s'appuie sur la commande `tar` **dans le conteneur** : le message de `tar` est normal, et `cp` échoue sur une image qui n'a pas `tar`.
+
+## kubectl port-forward : joindre l'application depuis ton poste
+
+L'IP d'un Pod (`10.244.1.29`, par exemple) n'existe qu'à l'intérieur du cluster : ton navigateur ne peut pas la joindre. `kubectl port-forward` ouvre un tunnel entre un port de **ton poste** et un port **du Pod**, en passant par l'API server :
+
+```bash
+$ kubectl port-forward pod/web 8080:80
+Forwarding from 127.0.0.1:8080 -> 80
+Forwarding from [::1]:8080 -> 80
+```
+
+La syntaxe est `<port local>:<port du Pod>`. Tant que la commande tourne, `http://localhost:8080` sur ton poste arrive sur le port 80 du Pod :
+
+```bash
+$ curl -s http://localhost:8080 | head -4
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+```
+
+Et la commande note chaque connexion :
+
+```text
+Handling connection for 8080
+```
+
+`Ctrl+C` ferme le tunnel. Pour le laisser tourner en arrière-plan, ajoute `&` à la fin de la commande, et arrête-le ensuite avec `kill %1`.
+
+Si tu vises un port où rien n'écoute (ici le 8080 du Pod, alors que nginx écoute sur 80), le tunnel s'ouvre, mais la première connexion échoue :
+
+```text
+Forwarding from 127.0.0.1:8081 -> 8080
+Handling connection for 8081
+E1124 22:24:32.486914    3787 portforward.go:522] "Unhandled Error" err="an error occurred forwarding 8081 -> 8080: error forwarding port 8080 to pod 6c3aa269…, uid : failed to execute portforward in network namespace …: failed to connect to localhost:8080 inside namespace …, IPv4: dial tcp4 127.0.0.1:8080: connect: connection refused …"
+error: lost connection to pod
+```
+
+`connection refused` : personne n'écoute sur ce port **dans le Pod**. Vérifie le port réel de l'application (pas le `containerPort`, qui n'est qu'une indication).
+
+<Encadre type="info" title="Un outil de test, pas d'exposition">
+`port-forward` sert à tester et à déboguer, depuis ton poste. Il s'arrête avec la commande, ne répartit pas le trafic et ne survit pas au Pod. Pour exposer une application pour de vrai, on utilise un **Service** (chapitre 6). `port-forward` sait d'ailleurs viser un Service : `kubectl port-forward svc/mon-service 8080:80`.
+</Encadre>
+
+<Encadre type="astuce" title="Dans les labs">
+Dans un lab, le terminal tourne sur un poste à côté du cluster, pas sur ton ordinateur : `curl http://localhost:8080` marche depuis ce terminal (lance `port-forward` en arrière-plan avec `&`), mais pas depuis ton navigateur.
+</Encadre>
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud**, applique `obs.yaml` (en haut de la leçon), puis :
+
+<Etapes>
+<Etape title="Joue avec les logs">
+```bash
+$ kubectl logs bavard --tail=5
+$ kubectl logs bavard --since=10s --timestamps
+$ kubectl logs bavard -f
+```
+Vérifie que les horodatages sont espacés de 2 secondes. `Ctrl+C` pour arrêter le suivi.
+</Etape>
+<Etape title="Entre dans nginx">
+```bash
+$ kubectl exec -it web -- sh
+# cat /etc/nginx/conf.d/default.conf | grep listen
+# echo '<h1>Bonjour</h1>' > /usr/share/nginx/html/index.html
+# exit
+```
+</Etape>
+<Etape title="Ouvre le tunnel">
+```bash
+$ kubectl port-forward pod/web 8080:80 &
+$ curl -s http://localhost:8080
+<h1>Bonjour</h1>
+$ kill %1
+```
+Ta modification est visible… jusqu'au prochain redémarrage du conteneur.
+</Etape>
+<Etape title="Lis le journal du namespace">
+```bash
+$ kubectl get events --sort-by=.lastTimestamp
+$ kubectl events --for pod/bavard
+```
+Fais le ménage : `kubectl delete -f obs.yaml`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `container "x" in pod "y" is waiting to start: image can't be pulled` | Pas de logs : le conteneur n'a jamais démarré. Regarde `describe`. |
+| `previous terminated container "x" in pod "y" not found` | `--previous` sur un conteneur qui n'a pas redémarré. Retire l'option. |
+| `Defaulted container "web" out of: web, sidecar` | Pas une erreur : le Pod a plusieurs conteneurs et kubectl a pris le premier. Précise `-c`. |
+| `exec: "ip": executable file not found in $PATH` | L'outil n'existe pas dans l'image. |
+| `unable to upgrade connection: container not found` | `exec` sur un conteneur qui ne tourne pas. |
+| `exec [POD] [COMMAND] is not supported anymore` | Il manque `--` avant la commande. |
+| `connect: connection refused` (port-forward) | Rien n'écoute sur ce port dans le Pod. |
+| `unable to listen on any of the requested ports` (port-forward) | Le port local est déjà pris sur ton poste : choisis-en un autre. |
+
+## À retenir
+
+- **`describe`** pour l'avis de Kubernetes (états, conditions, événements) ; **`events`** pour la chronologie du namespace, triée avec `--sort-by=.lastTimestamp` et filtrée sur `type=Warning`.
+- **`logs`** lit stdout/stderr du conteneur : `--tail`, `--since`, `-f`, `-c`, `-l`, `--previous` (l'exécution d'avant, la seule conservée).
+- **`exec … -- <commande>`** lance une commande dans un conteneur qui tourne, avec les seuls outils de l'image ; `-it … -- sh` pour un shell.
+- **`port-forward pod/<pod> <local>:<pod>`** ouvre un tunnel de ton poste vers le Pod, pour tester. Pas pour exposer.
+- Observer avec `exec`, corriger dans l'image ou le manifeste.

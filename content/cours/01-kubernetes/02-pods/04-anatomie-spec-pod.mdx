@@ -1,0 +1,470 @@
+---
+title: La spec d'un Pod, champ par champ
+description: Les champs que tu écriras dans presque tous tes Pods (containers, image, ports, env, labels), ce que Kubernetes ajoute tout seul, et comment trouver les autres.
+duration: 18
+---
+
+Dans la leçon [Ton premier Pod](/parcours/kubernetes/pods/premier-pod), tu as écrit un manifeste de dix lignes. Il marchait, mais tu l'as surtout recopié. Cette leçon le reprend ligne par ligne : à quoi sert chaque champ, lesquels sont obligatoires, ce que Kubernetes ajoute de lui-même, et où trouver les champs que tu ne connais pas encore.
+
+## Le problème : un Pod a des centaines de champs
+
+Un Pod peut décrire énormément de choses : ses conteneurs, leurs ports, leurs variables, leurs volumes, leurs limites de mémoire, des règles de placement, de sécurité, de redémarrage… La spec complète compte des centaines de champs. Personne ne les connaît tous par cœur, et personne n'en a besoin.
+
+La bonne approche :
+
+1. connaître **une poignée de champs** qui reviennent dans tous les Pods ;
+2. comprendre **ce que Kubernetes ajoute par défaut** quand tu ne dis rien ;
+3. savoir **trouver un champ** quand tu en as besoin, avec `kubectl explain`.
+
+C'est le plan de cette leçon.
+
+## Le Pod qui nous sert d'exemple
+
+Voici un Pod un peu plus complet que le précédent : une API (on utilise nginx pour l'exemple) avec un port nommé et deux variables d'environnement.
+
+```yaml title="api.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  labels:
+    app: boutique
+    tier: backend
+spec:
+  containers:
+    - name: api
+      image: nginx:1.27
+      ports:
+        - name: http
+          containerPort: 80
+          protocol: TCP
+      env:
+        - name: APP_MODE
+          value: "production"
+        - name: APP_PORT
+          value: "80"
+```
+
+Prenons-le de haut en bas.
+
+## apiVersion et kind : quel type d'objet ?
+
+```yaml
+apiVersion: v1
+kind: Pod
+```
+
+Ces deux lignes disent à l'API server **quel schéma** utiliser pour lire la suite. Le Pod fait partie du groupe de base de l'API (le groupe « core »), en version `v1`, d'où `apiVersion: v1` tout court. Pour d'autres objets, tu verras des valeurs comme `apps/v1` (Deployment) : le groupe, puis la version. La leçon sur les objets et l'API, au chapitre 1, explique ces groupes.
+
+La casse compte : `kind: pod` est refusé, c'est `Pod`.
+
+## metadata : l'identité du Pod
+
+```yaml
+metadata:
+  name: api
+  labels:
+    app: boutique
+    tier: backend
+```
+
+- **`name`** (obligatoire) : le nom du Pod, unique dans son namespace. Minuscules, chiffres et tirets, 63 caractères au plus pour rester sûr.
+- **`namespace`** (facultatif) : le namespace où créer le Pod. Sans ce champ, c'est celui de ton contexte kubectl, en général `default`. Le chapitre 4 y revient.
+- **`labels`** (facultatif, mais toujours mis en pratique) : des étiquettes `clé: valeur` libres. Elles ne changent rien au fonctionnement du Pod, mais elles permettent de **le retrouver** : un Service ou un Deployment désigne ses Pods par leurs labels, pas par leur nom.
+
+```bash
+$ kubectl get pods --show-labels
+NAME   READY   STATUS    RESTARTS   AGE   LABELS
+api    1/1     Running   0          1s    app=boutique,tier=backend
+$ kubectl get pods -l tier=backend
+NAME   READY   STATUS    RESTARTS   AGE
+api    1/1     Running   0          1s
+```
+
+`--show-labels` affiche tous les labels, `-l` (pour *label selector*) filtre. Le chapitre 4 est entièrement consacré aux labels et aux sélecteurs ; retiens pour l'instant qu'un Pod sans labels sera difficile à rattacher à quoi que ce soit.
+
+<Encadre type="info" title="Les valeurs de labels sont des chaînes">
+`version: 2` ne passe pas dans un label : la valeur doit être une chaîne. Écris `version: "2"`. Même règle pour `true`/`false`.
+</Encadre>
+
+## spec.containers : la liste des conteneurs
+
+```yaml
+spec:
+  containers:
+    - name: api
+      image: nginx:1.27
+```
+
+`containers` est une **liste**, même s'il n'y a qu'un conteneur : chaque élément commence par un tiret. Deux champs sont obligatoires pour chaque conteneur :
+
+- **`name`** : le nom du conteneur, unique dans le Pod. Tu t'en sers avec `kubectl logs -c` et `kubectl exec -c` quand le Pod en a plusieurs, et dans `kubectl set image pod/api api=…` ;
+- **`image`** : l'image à lancer. La leçon suivante, [Images et registres](/parcours/kubernetes/pods/images-et-registres), y est consacrée.
+
+Tout le reste est facultatif.
+
+## ports : ce que le conteneur écoute
+
+```yaml
+      ports:
+        - name: http
+          containerPort: 80
+          protocol: TCP
+```
+
+- **`containerPort`** : le port sur lequel le programme du conteneur écoute ;
+- **`name`** (facultatif) : un nom pour ce port, en minuscules, 15 caractères au plus. Un Service pourra viser le port `http` plutôt que le numéro `80` (chapitre 6) ;
+- **`protocol`** : `TCP` (par défaut), `UDP` ou `SCTP`.
+
+Et voici le point que presque tout le monde rate au début :
+
+<Encadre type="attention" title="containerPort est une information, pas un réglage">
+Déclarer `containerPort: 80` **n'ouvre rien** et **ne change pas** le port d'écoute du programme. C'est le programme (nginx, ici) qui décide où il écoute, selon sa propre configuration. Le champ sert de documentation, et permet de nommer le port. Si tu déclares `containerPort: 8080` alors que nginx écoute sur 80, le Pod démarre sans erreur… et rien ne répond sur 8080.
+</Encadre>
+
+La documentation de l'API le dit elle-même :
+
+```bash
+$ kubectl explain pod.spec.containers.ports
+KIND:       Pod
+VERSION:    v1
+
+FIELD: ports <[]ContainerPort>
+
+
+DESCRIPTION:
+    List of ports to expose from the container. Not specifying a port here DOES
+    NOT prevent that port from being exposed. Any port which is listening on the
+    default "0.0.0.0" address inside a container will be accessible from the
+    network. Modifying this array with strategic merge patch may corrupt the
+    data. For more information See
+    https://github.com/kubernetes/kubernetes/issues/108255. Cannot be updated.
+    ContainerPort represents a network port in a single container.
+    
+FIELDS:
+  containerPort	<integer> -required-
+    Number of port to expose on the pod's IP address. This must be a valid port
+    number, 0 < x < 65536.
+
+  hostIP	<string>
+    What host IP to bind the external port to.
+
+  hostPort	<integer>
+    Number of port to expose on the host. If specified, this must be a valid
+    port number, 0 < x < 65536. If HostNetwork is specified, this must match
+    ContainerPort. Most containers do not need this.
+
+  name	<string>
+    If specified, this must be an IANA_SVC_NAME and unique within the pod. Each
+    named port in a pod must have a unique name. Name for the port that can be
+    referred to by services.
+
+  protocol	<string>
+  enum: SCTP, TCP, UDP
+    Protocol for port. Must be UDP, TCP, or SCTP. Defaults to "TCP".
+    
+    Possible enum values:
+     - `"SCTP"` is the SCTP protocol.
+     - `"TCP"` is the TCP protocol.
+     - `"UDP"` is the UDP protocol.
+```
+
+*« Not specifying a port here DOES NOT prevent that port from being exposed »* : ne pas déclarer un port n'empêche pas de le joindre. Déclare quand même tes ports, c'est une bonne pratique : ça documente le Pod, et les Services peuvent s'appuyer sur leurs noms.
+
+## env : les variables d'environnement
+
+```yaml
+      env:
+        - name: APP_MODE
+          value: "production"
+        - name: APP_PORT
+          value: "80"
+```
+
+`env` est une liste de variables d'environnement données au processus du conteneur. Chaque élément a un `name` et une `value`. C'est le moyen le plus simple de **configurer une application sans changer son image** : la même image peut tourner en `production` ou en `test` selon la variable.
+
+On le vérifie depuis l'intérieur (`sort` range les lignes par ordre alphabétique) :
+
+```bash
+$ kubectl exec api -- env | sort
+APP_MODE=production
+APP_PORT=80
+DYNPKG_RELEASE=1~bookworm
+HOME=/root
+HOSTNAME=api
+KUBERNETES_PORT=tcp://10.96.0.1:443
+KUBERNETES_PORT_443_TCP=tcp://10.96.0.1:443
+KUBERNETES_PORT_443_TCP_ADDR=10.96.0.1
+KUBERNETES_PORT_443_TCP_PORT=443
+KUBERNETES_PORT_443_TCP_PROTO=tcp
+KUBERNETES_SERVICE_HOST=10.96.0.1
+KUBERNETES_SERVICE_PORT=443
+KUBERNETES_SERVICE_PORT_HTTPS=443
+NGINX_VERSION=1.27.5
+NJS_RELEASE=1~bookworm
+NJS_VERSION=0.8.10
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PKG_RELEASE=1~bookworm
+```
+
+Nos deux variables sont là, avec d'autres :
+
+- `HOSTNAME` vaut le nom du Pod ;
+- `KUBERNETES_SERVICE_HOST` et ses cousines sont ajoutées par Kubernetes dans chaque conteneur, pour qu'une application puisse joindre l'API server (on en reparlera avec les Services) ;
+- `PATH`, `NGINX_VERSION`… viennent de l'**image** elle-même. `env` s'y ajoute, et remplace une variable de l'image si elle porte le même nom.
+
+<Encadre type="attention" title="Une valeur est toujours une chaîne">
+`value: 80` (sans guillemets) est un nombre pour YAML, et Kubernetes refuse :
+
+```text
+Error from server (BadRequest): error when creating "api.yaml": Pod in version "v1" cannot be handled as a Pod: json: cannot unmarshal number into Go struct field EnvVar.spec.containers.env.value of type string
+```
+
+Mets **toujours** des guillemets autour des valeurs qui ressemblent à un nombre ou à un booléen : `"80"`, `"true"`, `"1.0"`.
+</Encadre>
+
+`env` sait faire bien plus : lire une valeur dans une ConfigMap ou un Secret, ou dans les informations du Pod lui-même (son nom, son IP…). C'est le sujet du chapitre 7, sur la configuration.
+
+## Ce que Kubernetes ajoute tout seul
+
+Ton manifeste fait 20 lignes. Regarde maintenant ce que le cluster a enregistré :
+
+```bash
+$ kubectl get pod api -o yaml
+```
+
+```yaml
+spec:
+  containers:
+  - env:
+    - name: APP_MODE
+      value: production
+    - name: APP_PORT
+      value: "80"
+    image: nginx:1.27
+    imagePullPolicy: IfNotPresent
+    name: api
+    ports:
+    - containerPort: 80
+      name: http
+      protocol: TCP
+    resources: {}
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+      name: kube-api-access-h9kjs
+      readOnly: true
+  dnsPolicy: ClusterFirst
+  enableServiceLinks: true
+  nodeName: node01
+  preemptionPolicy: PreemptLowerPriority
+  priority: 0
+  restartPolicy: Always
+  schedulerName: default-scheduler
+  securityContext: {}
+  serviceAccount: default
+  serviceAccountName: default
+  terminationGracePeriodSeconds: 30
+  tolerations:
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 300
+  - effect: NoExecute
+    key: node.kubernetes.io/unreachable
+    operator: Exists
+    tolerationSeconds: 300
+  volumes:
+  - name: kube-api-access-h9kjs
+    projected:
+      defaultMode: 420
+      sources:
+      - serviceAccountToken:
+          expirationSeconds: 3607
+          path: token
+      - configMap:
+          items:
+          - key: ca.crt
+            path: ca.crt
+          name: kube-root-ca.crt
+      - downwardAPI:
+          items:
+          - fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.namespace
+            path: namespace
+```
+
+Une bonne vingtaine de champs que tu n'as pas écrits sont apparus. Ce sont des **valeurs par défaut** : quand tu ne précises rien, Kubernetes choisit pour toi. Les plus utiles à connaître :
+
+| Champ ajouté | Valeur | Ce que ça veut dire |
+| --- | --- | --- |
+| `imagePullPolicy` | `IfNotPresent` | Télécharger l'image seulement si le nœud ne l'a pas déjà (leçon suivante). |
+| `restartPolicy` | `Always` | Relancer le conteneur chaque fois qu'il s'arrête (leçon sur les redémarrages). |
+| `terminationGracePeriodSeconds` | `30` | Le temps laissé au processus pour s'arrêter proprement avant d'être tué. |
+| `nodeName` | `node01` | Écrit par le **scheduler** : le nœud choisi. Définitif. |
+| `serviceAccountName` | `default` | L'identité du Pod auprès de l'API (chapitre 13). |
+| `dnsPolicy` | `ClusterFirst` | Utiliser le DNS du cluster pour résoudre les noms (chapitre 6). |
+| `volumeMounts` | `/var/run/secrets/kubernetes.io/serviceaccount` | Un volume monté d'office, avec le jeton de ce compte de service. |
+| `tolerations` | `not-ready`, `unreachable` | Combien de temps le Pod reste sur un nœud qui ne répond plus (chapitre 9). |
+| `terminationMessagePath` | `/dev/termination-log` | Où le conteneur peut écrire un dernier message avant de mourir. |
+
+Pas besoin de tout retenir. Ce qu'il faut comprendre : **ton manifeste ne décrit que ce qui t'importe**, et l'objet stocké est complet. Quand tu te demandes « quelle est la valeur de tel champ si je ne le mets pas ? », `kubectl get … -o yaml` te donne la réponse exacte.
+
+## Trouver les autres champs : kubectl explain
+
+Tu veux limiter la mémoire d'un conteneur, mais tu ne sais plus où ça se met ? Pas besoin de chercher sur internet : la documentation de chaque champ est **dans le cluster**.
+
+```bash
+$ kubectl explain pod.spec.containers
+KIND:       Pod
+VERSION:    v1
+
+FIELD: containers <[]Container>
+
+
+DESCRIPTION:
+    List of containers belonging to the pod. Containers cannot currently be
+    added or removed. There must be at least one container in a Pod. Cannot be
+    updated.
+    A single application container that you want to run within a pod.
+    
+FIELDS:
+  args	<[]string>
+    Arguments to the entrypoint. The container image's CMD is used if this is
+    not provided. Variable references $(VAR_NAME) are expanded using the
+    container's environment. If a variable cannot be resolved, the reference in
+    the input string will be unchanged. Double $$ are reduced to a single $,
+    which allows for escaping the $(VAR_NAME) syntax: i.e. "$$(VAR_NAME)" will
+    produce the string literal "$(VAR_NAME)". Escaped references will never be
+    expanded, regardless of whether the variable exists or not. Cannot be
+    updated. More info:
+    https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/#running-a-command-in-a-shell
+
+  command	<[]string>
+    Entrypoint array. Not executed within a shell. The container image's
+    ENTRYPOINT is used if this is not provided. Variable references $(VAR_NAME)
+    are expanded using the container's environment. If a variable cannot be
+    resolved, the reference in the input string will be unchanged. Double $$ are
+    reduced to a single $, which allows for escaping the $(VAR_NAME) syntax:
+    i.e. "$$(VAR_NAME)" will produce the string literal "$(VAR_NAME)". Escaped
+    references will never be expanded, regardless of whether the variable exists
+    or not. Cannot be updated. More info:
+    https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/#running-a-command-in-a-shell
+
+  env	<[]EnvVar>
+    List of environment variables to set in the container. Cannot be updated.
+
+  envFrom	<[]EnvFromSource>
+    List of sources to populate environment variables in the container. The keys
+…
+```
+
+Le chemin `pod.spec.containers` suit l'arborescence du YAML. Chaque champ est donné avec son type (`<string>`, `<integer>`, `<[]Object>` pour une liste d'objets, `<Object>` pour un objet) et `-required-` s'il est obligatoire. Descends d'un niveau pour en savoir plus : `kubectl explain pod.spec.containers.resources`. Et `--recursive` affiche toute l'arborescence d'un coup, sans les descriptions.
+
+Le chapitre 3 revient en détail sur les façons de trouver un champ (`explain`, la documentation officielle, `--dry-run`).
+
+## La forme d'ensemble, à garder en tête
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:            # QUI : nom, namespace, labels, annotations
+  name: …
+  labels: { … }
+spec:                # QUOI : ce que tu veux
+  containers:        # la liste des conteneurs (au moins un)
+    - name: …        #   obligatoire
+      image: …       #   obligatoire
+      command: […]   #   la commande (leçon « Commande et arguments »)
+      args: […]
+      ports: […]     #   documentation des ports écoutés
+      env: […]       #   variables d'environnement
+      resources: {}  #   CPU et mémoire (chapitre 9)
+      volumeMounts: [] # volumes montés (leçon multi-conteneurs, chapitre 8)
+  volumes: []        # volumes du Pod
+  restartPolicy: Always
+status: { … }        # écrit par Kubernetes, jamais par toi
+```
+
+Remarque la dernière ligne : `status` est rempli par Kubernetes (le kubelet, le scheduler…). Tu ne l'écris jamais. Si tu récupères un objet avec `-o yaml` pour t'en servir comme modèle, supprime `status` et les champs de `metadata` ajoutés par le cluster (`uid`, `resourceVersion`, `creationTimestamp`…).
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+<Etapes>
+<Etape title="Crée le Pod d'exemple">
+Copie le manifeste `api.yaml` du début de la leçon dans un fichier, puis :
+```bash
+$ kubectl apply -f api.yaml
+$ kubectl get pods -L app,tier
+```
+`-L` ajoute une colonne par label demandé.
+</Etape>
+<Etape title="Vérifie les variables d'environnement">
+```bash
+$ kubectl exec api -- printenv APP_MODE
+production
+```
+</Etape>
+<Etape title="Observe les valeurs par défaut">
+```bash
+$ kubectl get pod api -o yaml | grep -E 'imagePullPolicy|restartPolicy|nodeName|terminationGrace'
+```
+Retrouve chaque valeur dans le tableau ci-dessus.
+</Etape>
+<Etape title="Prouve que containerPort ne change rien">
+Recrée le Pod avec `containerPort: 8080` (`kubectl replace --force -f api.yaml`), puis :
+```bash
+$ kubectl exec api -- curl -s -o /dev/null -w '%{http_code}\n' http://localhost:80
+200
+```
+nginx répond toujours sur 80 : le champ n'a rien changé.
+</Etape>
+<Etape title="Explore">
+```bash
+$ kubectl explain pod.spec.containers.env
+$ kubectl explain pod.spec --recursive | less
+```
+Fais le ménage avec `kubectl delete pod api`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+**Un champ obligatoire manque :**
+
+```text
+The Pod "sansnom" is invalid: spec.containers[0].name: Required value
+```
+
+Le conteneur n'a pas de `name`. Le chemin `spec.containers[0].name` dit où regarder : `[0]` est le premier élément de la liste.
+
+**Deux conteneurs portent le même nom :**
+
+```text
+The Pod "dupname" is invalid: spec.containers[1].name: Duplicate value: "web"
+```
+
+**Une indentation décalée :**
+
+```text
+error: error parsing badindent.yaml: error converting YAML to JSON: yaml: line 9: mapping values are not allowed in this context
+```
+
+Une espace de trop devant `ports:`, et le fichier n'est plus du YAML valide. Le numéro de ligne (`line 9`) t'indique où regarder. Le chapitre 3 détaille les pièges du YAML.
+
+**Un nombre sans guillemets dans `env` :** voir l'encadré plus haut, `cannot unmarshal number into Go struct field EnvVar… of type string`.
+
+**Un champ mal orthographié ou mal placé :** `strict decoding error: unknown field "spec.containers[0].imagee"`. Vérifie l'orthographe avec `kubectl explain`.
+
+## À retenir
+
+- Un Pod se décrit avec `apiVersion: v1`, `kind: Pod`, `metadata` (nom, labels) et `spec` (au moins un conteneur avec `name` et `image`).
+- Les **labels** ne changent pas le Pod, mais servent à le retrouver. Leurs valeurs sont des chaînes.
+- **`containerPort` documente** un port, il n'ouvre ni ne change rien.
+- **`env`** passe des variables au conteneur ; une valeur est toujours une chaîne, entre guillemets si besoin.
+- Kubernetes **complète** ta spec avec des valeurs par défaut : `kubectl get pod <nom> -o yaml` montre l'objet réel.
+- **`kubectl explain pod.spec.…`** donne la documentation de n'importe quel champ, sans quitter le terminal.

@@ -1,0 +1,348 @@
+---
+title: Commande et arguments
+description: Ce qu'un conteneur lance au démarrage, comment command et args remplacent ENTRYPOINT et CMD de l'image, et les pièges du shell.
+duration: 15
+---
+
+Quand le kubelet démarre un conteneur, il lance **un programme**. Lequel ? Jusqu'ici, tu ne t'es pas posé la question : avec `nginx:1.27`, c'est nginx qui démarre, comme par magie. Mais dès que tu utilises une image « boîte à outils » comme `busybox`, ou que tu veux lancer ton image avec une autre option, il faut savoir le dire. C'est le rôle des champs `command` et `args`.
+
+## Le problème : busybox s'arrête tout de suite
+
+Essaie de lancer un Pod avec l'image `busybox`, une image minuscule qui contient un shell et les commandes Unix de base :
+
+```bash
+$ kubectl run seul --image=busybox:1.37
+pod/seul created
+$ kubectl get pod seul
+NAME   READY   STATUS      RESTARTS      AGE
+seul   0/1     Completed   2 (19s ago)   21s
+```
+
+`Completed`, et déjà deux redémarrages. Que s'est-il passé ? Regarde l'état du conteneur :
+
+```bash
+$ kubectl describe pod seul
+...
+    State:          Terminated
+      Reason:       Completed
+      Exit Code:    0
+      Started:      Tue, 24 Nov 2026 22:20:19 +0100
+      Finished:     Tue, 24 Nov 2026 22:20:19 +0100
+    Last State:     Terminated
+      Reason:       Completed
+      Exit Code:    0
+      Started:      Tue, 24 Nov 2026 22:20:06 +0100
+      Finished:     Tue, 24 Nov 2026 22:20:06 +0100
+    Ready:          False
+    Restart Count:  2
+```
+
+Démarré et terminé **dans la même seconde**, avec le code `0` (succès). Le conteneur a lancé le programme prévu par l'image… qui n'avait rien à faire et s'est arrêté aussitôt. Et comme la politique de redémarrage par défaut d'un Pod est de toujours relancer (leçon [Redémarrages](/parcours/kubernetes/pods/redemarrages-et-crashloop)), Kubernetes le relance, encore et encore.
+
+Pour que ce Pod serve à quelque chose, il faut lui dire **quoi lancer**. Et pour ça, il faut d'abord comprendre ce que l'image prévoit.
+
+## Ce que l'image prévoit : ENTRYPOINT et CMD
+
+Une image de conteneur contient, en plus de ses fichiers, la commande à lancer par défaut. Elle est donnée en deux morceaux, écrits dans le `Dockerfile` (le fichier de construction de l'image) :
+
+- **`ENTRYPOINT`** : le programme à lancer ;
+- **`CMD`** : les arguments par défaut de ce programme. Si l'image n'a pas d'`ENTRYPOINT`, `CMD` contient le programme et ses arguments.
+
+Au démarrage, le container runtime colle les deux : `ENTRYPOINT` suivi de `CMD`. On peut les lire avec `docker image inspect`, sur une machine qui a Docker :
+
+```bash
+$ docker image inspect nginx:1.27 --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}'
+["/docker-entrypoint.sh"] ["nginx","-g","daemon off;"]
+$ docker image inspect busybox:1.37 --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}'
+null ["sh"]
+```
+
+- **nginx** : `ENTRYPOINT` est un script de préparation (`/docker-entrypoint.sh`), et `CMD` lui passe `nginx -g "daemon off;"`. Le conteneur lance donc `/docker-entrypoint.sh nginx -g "daemon off;"` : le script prépare la configuration, puis démarre nginx au premier plan. C'est ce que tu as vu dans les logs de nginx (`/docker-entrypoint.sh: Configuration complete; ready for start up`).
+- **busybox** : pas d'`ENTRYPOINT`, et `CMD` vaut `sh`. Le conteneur lance un shell… sans terminal ni script à lire, le shell n'a rien à faire et se termine. D'où `Completed`.
+
+Sans Docker sous la main, la page de l'image sur Docker Hub montre son `Dockerfile`, et la documentation de l'image explique en général ce qu'elle lance.
+
+## command et args : remplacer ce que l'image prévoit
+
+Dans la spec d'un conteneur, deux champs reprennent ces deux morceaux :
+
+| Champ Kubernetes | Remplace | Rôle |
+| --- | --- | --- |
+| `command` | `ENTRYPOINT` | le programme à lancer |
+| `args` | `CMD` | ses arguments |
+
+Les noms prêtent à confusion (Docker dit `CMD` pour ce que Kubernetes appelle `args`), alors retiens la règle par la position : **`command` est le premier mot, `args` sont les suivants**.
+
+Selon ce que tu renseignes, il y a quatre cas :
+
+| Tu écris… | Ce qui est lancé | Exemple avec nginx:1.27 |
+| --- | --- | --- |
+| ni `command` ni `args` | `ENTRYPOINT` + `CMD` de l'image | `/docker-entrypoint.sh nginx -g "daemon off;"` |
+| seulement `args` | `ENTRYPOINT` de l'image + tes `args` | `args: ["nginx", "-T"]` → `/docker-entrypoint.sh nginx -T` |
+| seulement `command` | ta `command`, **sans** le `CMD` de l'image | `command: ["sleep", "3600"]` → `sleep 3600` |
+| `command` et `args` | ta `command` + tes `args` | `command: ["sh", "-c"]`, `args: ["echo bonjour"]` → `sh -c "echo bonjour"` |
+
+Le troisième cas surprend souvent : dès que tu donnes une `command`, le `CMD` de l'image est **ignoré**, même si tu ne mets pas d'`args`.
+
+<Schema src="/schemas/kubernetes/commande-et-arguments.png" alt="Tableau à quatre cases : sans command ni args, l'image lance son ENTRYPOINT et son CMD ; avec args seulement, l'ENTRYPOINT de l'image reçoit tes args ; avec command seule, ENTRYPOINT et CMD sont ignorés ; avec command et args, l'image ne décide plus rien. command remplace ENTRYPOINT, args remplace CMD." />
+
+### Le cas args seul : garder le script de l'image
+
+Le deuxième cas est pratique quand l'image a un `ENTRYPOINT` utile, comme le script de préparation de nginx. Par exemple, `nginx -T` affiche la configuration complète de nginx, puis s'arrête :
+
+```yaml title="nginx-args.yaml" {8}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nginx-args
+spec:
+  containers:
+    - name: nginx
+      image: nginx:1.27
+      args: ["nginx", "-T"]
+```
+
+```bash
+$ kubectl logs nginx-args | head -5
+/docker-entrypoint.sh: /docker-entrypoint.d/ is not empty, will attempt to perform configuration
+/docker-entrypoint.sh: Looking for shell scripts in /docker-entrypoint.d/
+/docker-entrypoint.sh: Launching /docker-entrypoint.d/10-listen-on-ipv6-by-default.sh
+10-listen-on-ipv6-by-default.sh: info: Getting the checksum of /etc/nginx/conf.d/default.conf
+10-listen-on-ipv6-by-default.sh: info: Enabled listen on IPv6 in /etc/nginx/conf.d/default.conf
+```
+
+Le script de l'image a bien tourné (ses messages sont là), puis il a lancé `nginx -T` au lieu de `nginx -g "daemon off;"`.
+
+## Les deux syntaxes YAML
+
+`command` et `args` sont des **listes de chaînes** : chaque élément est un mot passé au programme. Deux écritures équivalentes :
+
+```yaml
+command: ["sleep", "3600"]
+```
+
+```yaml
+command:
+  - sleep
+  - "3600"
+```
+
+Mets les nombres entre guillemets (`"3600"`) : ce sont des chaînes, comme pour les valeurs de `env` (leçon [La spec d'un Pod](/parcours/kubernetes/pods/anatomie-spec-pod)).
+
+## Avec kubectl run : -- et --command
+
+`kubectl run` sait remplir ces champs. Tout ce qui suit `--` est passé au conteneur :
+
+```bash
+$ kubectl run dormeur --image=busybox:1.37 --dry-run=client -o yaml -- sleep 3600
+```
+
+```yaml
+spec:
+  containers:
+  - args:
+    - sleep
+    - "3600"
+    image: busybox:1.37
+    name: dormeur
+```
+
+Par défaut, ce qui suit `--` va dans **`args`**. Avec busybox, ça marche quand même : l'image n'a pas d'`ENTRYPOINT`, donc `args` devient toute la ligne de commande. Pour remplir `command` à la place, ajoute `--command` :
+
+```bash
+$ kubectl run dormeur --image=busybox:1.37 --dry-run=client -o yaml --command -- sleep 3600
+```
+
+```yaml
+spec:
+  containers:
+  - command:
+    - sleep
+    - "3600"
+    image: busybox:1.37
+    name: dormeur
+```
+
+Avec une image qui a un `ENTRYPOINT` (comme nginx), la différence compte : sans `--command`, tes mots seraient passés **en arguments** au script de l'image.
+
+<Encadre type="astuce" title="Le réflexe de l'examen">
+`kubectl run <nom> --image=busybox:1.37 --dry-run=client -o yaml --command -- sh -c "…" > pod.yaml` : tu obtiens un manifeste avec la bonne commande, à compléter.
+</Encadre>
+
+## Le piège du shell
+
+La `command` n'est **pas** lue par un shell : le kubelet lance directement le programme avec ses arguments. Conséquence : tout ce que fait un shell (les variables `$VAR`, les tubes `|`, les redirections `>`, l'enchaînement `;` ou `&&`, les boucles) **ne marche pas** tant que tu ne lances pas un shell toi-même.
+
+### Une phrase entière dans un seul élément
+
+```yaml
+command: ["echo un deux"]
+```
+
+Le kubelet cherche un programme qui s'appelle littéralement `echo un deux`, espaces compris. Il n'existe pas :
+
+```bash
+$ kubectl describe pod une-chaine
+...
+    Command:
+      echo un deux
+    State:          Terminated
+      Reason:       StartError
+      Message:      failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "echo un deux": executable file not found in $PATH
+      Exit Code:    128
+```
+
+La bonne écriture : un mot par élément, `command: ["echo", "un", "deux"]`.
+
+### Les variables : $(VAR) ou un shell
+
+Prenons un conteneur avec une variable `PRENOM`, et deux façons de l'afficher :
+
+```yaml title="echo-var.yaml (sans shell)"
+      env:
+        - name: PRENOM
+          value: "Lina"
+      command: ["echo"]
+      args: ["Bonjour $(PRENOM), HOME vaut $HOME"]
+```
+
+```yaml title="echo-shell.yaml (avec un shell)"
+      env:
+        - name: PRENOM
+          value: "Lina"
+      command: ["sh", "-c"]
+      args: ["echo Bonjour $PRENOM, HOME vaut $HOME"]
+```
+
+```bash
+$ kubectl logs echo-var
+Bonjour Lina, HOME vaut $HOME
+$ kubectl logs echo-shell
+Bonjour Lina, HOME vaut /root
+```
+
+- Dans le premier, **Kubernetes** remplace `$(PRENOM)` (avec des parenthèses) par la valeur de la variable déclarée dans `env`. Mais `$HOME` reste tel quel : sans shell, personne ne l'interprète.
+- Dans le second, on lance `sh -c "…"` : le **shell** lit la chaîne et remplace `$PRENOM` et `$HOME` comme dans un terminal.
+
+### La forme sh -c, à connaître par cœur
+
+Dès que ta commande a besoin d'un shell (variables, `;`, `&&`, `|`, `>`, boucles), utilise :
+
+```yaml
+command: ["sh", "-c"]
+args: ["la commande complète, comme dans un terminal"]
+```
+
+`sh -c` veut dire « shell, exécute cette chaîne ». La chaîne entière est **un seul** élément de `args`. Pour un script de plusieurs lignes, le bloc YAML `|` garde les retours à la ligne :
+
+```yaml title="boucle.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: boucle
+spec:
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: ["sh", "-c"]
+      args:
+        - |
+          echo "démarrage"
+          while true; do
+            date
+            sleep 5
+          done
+```
+
+```bash
+$ kubectl logs boucle
+démarrage
+Tue Nov 24 21:20:05 UTC 2026
+Tue Nov 24 21:20:10 UTC 2026
+Tue Nov 24 21:20:15 UTC 2026
+Tue Nov 24 21:20:20 UTC 2026
+```
+
+Ce Pod tourne indéfiniment, parce que sa boucle ne s'arrête jamais. C'est la règle : **un conteneur vit aussi longtemps que son programme principal**. Une commande qui se termine, c'est un conteneur qui s'arrête.
+
+<Encadre type="info" title="Utilise le shell de l'image">
+`sh` existe dans busybox, alpine, debian, ubuntu… mais `bash`, lui, n'est pas partout : busybox et alpine n'en ont pas. Et certaines images minimalistes (dites *distroless*) n'ont **aucun** shell. Avant d'écrire `["bash", "-c"]`, vérifie que l'image le contient.
+</Encadre>
+
+## Et c'est figé
+
+Comme presque tout le reste d'un Pod, `command` et `args` ne se modifient pas après la création (la documentation de `kubectl explain pod.spec.containers.command` le dit : *Cannot be updated*). Pour changer la commande, corrige le manifeste et recrée le Pod :
+
+```bash
+$ kubectl replace --force -f boucle.yaml
+```
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+<Etapes>
+<Etape title="Constate le problème">
+```bash
+$ kubectl run seul --image=busybox:1.37
+$ kubectl get pod seul -w
+```
+Observe `Completed`, puis le compteur `RESTARTS` qui monte. `Ctrl+C`, puis `kubectl delete pod seul`.
+</Etape>
+<Etape title="Donne-lui une commande">
+```bash
+$ kubectl run dormeur --image=busybox:1.37 --command -- sleep 3600
+$ kubectl get pod dormeur
+```
+Cette fois, `Running` : `sleep 3600` occupe le conteneur pendant une heure.
+</Etape>
+<Etape title="Compare $(VAR) et $VAR">
+Crée les Pods `echo-var` et `echo-shell` de la leçon (ajoute `restartPolicy: Never` dans leur `spec`, pour qu'ils ne redémarrent pas une fois l'`echo` fini), puis compare leurs logs.
+</Etape>
+<Etape title="Provoque l'erreur bash">
+```bash
+$ kubectl run b --image=busybox:1.37 --command -- bash -c "echo bonjour"
+$ kubectl describe pod b
+```
+Lis `Last State` : `exec: "bash": executable file not found in $PATH`. Fais le ménage : `kubectl delete pod dormeur b echo-var echo-shell`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+**Le programme n'existe pas dans l'image** (`bash` dans busybox, faute de frappe…) :
+
+```bash
+$ kubectl get pod bash
+NAME   READY   STATUS              RESTARTS     AGE
+bash   0/1     RunContainerError   2 (8s ago)   21s
+$ kubectl describe pod bash
+...
+    Command:
+      bash
+      -c
+      echo bonjour
+    State:          Waiting
+      Reason:       RunContainerError
+    Last State:     Terminated
+      Reason:       StartError
+      Message:      failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "bash": executable file not found in $PATH
+      Exit Code:    128
+```
+
+`StartError` et le code `128` : le runtime n'a même pas réussi à lancer le programme. Le message dit lequel : `exec: "bash": executable file not found`. Avec la politique par défaut, Kubernetes réessaie, et le statut alterne entre `RunContainerError` et `CrashLoopBackOff`.
+
+**La commande se termine** (pas de boucle, pas de serveur au premier plan) : `Completed` puis `CrashLoopBackOff`, avec un code de sortie `0`. Le conteneur fait son travail et s'arrête, Kubernetes le relance. Soit le programme doit tourner en continu, soit le Pod doit avoir `restartPolicy: Never` ou `OnFailure` (leçon suivante sur le cycle de vie, puis sur les redémarrages).
+
+**Un shell manquant** : `args: ["echo $HOME > /tmp/x"]` sans `sh -c` affiche littéralement `$HOME > /tmp/x`, ou échoue. Dès qu'il y a un symbole de shell, il faut `sh -c`.
+
+**Une `command` qui écrase le script de l'image** : avec `command: ["nginx", "-T"]` au lieu de `args`, le script `/docker-entrypoint.sh` de nginx ne tourne plus. Ici sans conséquence, mais pour certaines images (bases de données…), ce script prépare des choses indispensables. Préfère `args` quand l'image a un `ENTRYPOINT`.
+
+## À retenir
+
+- Un conteneur lance `ENTRYPOINT` + `CMD` de son image, et vit tant que ce programme tourne.
+- **`command` remplace `ENTRYPOINT`, `args` remplace `CMD`**. Donner une `command` fait aussi ignorer le `CMD` de l'image.
+- Ce sont des **listes** : un mot par élément, les nombres entre guillemets.
+- Pas de shell par défaut : pour les variables `$VAR`, les `;`, `|`, `>` et les boucles, utilise **`command: ["sh", "-c"]`** et toute la commande dans `args`. `$(VAR)` est remplacé par Kubernetes, sans shell.
+- `kubectl run … -- <mots>` remplit `args` ; avec `--command`, il remplit `command`.
+- `exec: "…": executable file not found in $PATH` (`StartError`, code 128) : le programme n'existe pas dans l'image.
