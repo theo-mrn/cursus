@@ -1,0 +1,402 @@
+---
+title: Field selectors et tris
+description: Filtrer sur les champs d'un objet (phase, nœud, nom…) avec --field-selector, trier avec --sort-by et choisir ses colonnes avec custom-columns.
+duration: 12
+---
+
+Les labels répondent aux questions que **tu** as prévues en les posant : « quels Pods sont à l'équipe paiement ? », « lesquels sont en production ? ». Mais beaucoup de questions du quotidien portent sur des informations que personne n'a mises dans un label : « quels Pods ne tournent pas ? », « qu'est-ce qui tourne sur `node01` ? », « quel Pod redémarre le plus ? ». Ces informations sont dans les **champs** de l'objet (sa `spec`, son `status`). Cette leçon montre comment filtrer, trier et afficher à partir de ces champs.
+
+## Le problème : filtrer sur autre chose qu'un label
+
+Imagine ces Pods :
+
+```bash
+$ kubectl get pods -o wide
+NAME                            READY   STATUS             RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+api-6cdcdd79bd-jlmvs            1/1     Running            0          19s   10.244.1.8    node01   <none>           <none>
+api-6cdcdd79bd-plwcb            1/1     Running            0          19s   10.244.1.9    node01   <none>           <none>
+boutique-api-749d65bc7f-467zc   1/1     Running            0          16s   10.244.1.11   node01   <none>           <none>
+boutique-api-749d65bc7f-xlbvx   1/1     Running            0          16s   10.244.1.10   node01   <none>           <none>
+casse                           0/1     ImagePullBackOff   0          15s   10.244.1.12   node01   <none>           <none>
+fini                            0/1     Completed          0          15s   10.244.1.13   node01   <none>           <none>
+intrus                          1/1     Running            0          28s   10.244.1.6    node01   <none>           <none>
+web-7d876db474-bwphz            1/1     Running            0          44s   10.244.1.3    node01   <none>           <none>
+web-7d876db474-cfhfg            1/1     Running            0          20s   10.244.1.7    node01   <none>           <none>
+web-7d876db474-l2nvr            1/1     Running            0          44s   10.244.1.2    node01   <none>           <none>
+```
+
+Tu veux la liste des Pods qui ne sont pas en `Running`. Avec un sélecteur de labels, impossible : la phase d'un Pod n'est pas un label, c'est le champ `status.phase`. On pourrait filtrer la sortie avec `grep -v Running`, mais c'est fragile (un Pod qui s'appelle `running-job` disparaîtrait de la liste), et ça ne marche pas pour les commandes qui agissent (`delete`, `label`…).
+
+Kubernetes propose trois outils complémentaires :
+
+- `--field-selector` **filtre** sur certains champs, côté API server ;
+- `--sort-by` **trie** la liste selon n'importe quel champ ;
+- `-o custom-columns` **choisit les colonnes** affichées.
+
+## Les field selectors
+
+Un **field selector** (« sélecteur de champ ») filtre les objets selon la valeur d'un de leurs champs. La syntaxe ressemble à celle des sélecteurs d'égalité de la leçon 1 :
+
+```bash
+$ kubectl get pods --field-selector status.phase=Running
+NAME                            READY   STATUS    RESTARTS   AGE
+api-6cdcdd79bd-jlmvs            1/1     Running   0          19s
+api-6cdcdd79bd-plwcb            1/1     Running   0          19s
+boutique-api-749d65bc7f-467zc   1/1     Running   0          16s
+boutique-api-749d65bc7f-xlbvx   1/1     Running   0          16s
+intrus                          1/1     Running   0          28s
+web-7d876db474-bwphz            1/1     Running   0          44s
+web-7d876db474-cfhfg            1/1     Running   0          20s
+web-7d876db474-l2nvr            1/1     Running   0          44s
+```
+
+Les règles :
+
+- Le champ s'écrit avec son chemin dans l'objet, sans point au début : `status.phase`, `spec.nodeName`, `metadata.name`.
+- Les opérateurs sont `=`, `==` (synonymes) et `!=`. La virgule veut dire ET.
+- **Pas** de `in`, de `notin` ni de test de présence : seulement l'égalité.
+
+```bash
+$ kubectl get pods --field-selector status.phase!=Running
+NAME    READY   STATUS             RESTARTS   AGE
+casse   0/1     ImagePullBackOff   0          15s
+fini    0/1     Completed          0          15s
+$ kubectl get pods --field-selector status.phase=Succeeded
+NAME   READY   STATUS      RESTARTS   AGE
+fini   0/1     Completed   0          15s
+```
+
+Note la différence entre la colonne `STATUS` et la phase. `STATUS` est un résumé fabriqué par kubectl pour les humains (`ImagePullBackOff`, `Completed`…), alors que le field selector lit le vrai champ `status.phase`, qui ne prend que cinq valeurs : `Pending`, `Running`, `Succeeded`, `Failed` et `Unknown` (chapitre 2). `casse`, dont l'image ne se télécharge pas, est en phase `Pending` ; `fini`, terminé sans erreur, est en `Succeeded`.
+
+### Quels champs ?
+
+C'est la grande limite : **seuls quelques champs sont acceptés**, et la liste dépend du type d'objet. Ce n'est pas tout le YAML de l'objet.
+
+| Type | Champs utilisables |
+| --- | --- |
+| Tous les objets | `metadata.name`, `metadata.namespace` |
+| Pod | `status.phase`, `spec.nodeName`, `spec.restartPolicy`, `spec.schedulerName`, `spec.serviceAccountName`, `spec.hostNetwork`, `status.podIP`, `status.nominatedNodeName` |
+| Event | `involvedObject.kind`, `involvedObject.name`, `involvedObject.namespace`, `reason`, `type`, `source`… |
+| Namespace | `status.phase` |
+| Node | `spec.unschedulable` |
+| Secret | `type` |
+
+Avec un champ non prévu, l'API server répond par une erreur explicite :
+
+```bash
+$ kubectl get pods --field-selector spec.containers.image=nginx:1.27
+Error from server (BadRequest): Unable to find "/v1, Resource=pods" that match label selector "", field selector "spec.containers.image=nginx:1.27": field label not supported: spec.containers.image
+$ kubectl get pods --field-selector metadata.labels.app=web
+Error from server (BadRequest): Unable to find "/v1, Resource=pods" that match label selector "", field selector "metadata.labels.app=web": field label not supported: metadata.labels.app
+```
+
+Et un label n'est pas un champ : pour filtrer sur un label, c'est `-l`, pas `--field-selector`.
+
+### Les usages qui reviennent tout le temps
+
+**Ce qui tourne sur un nœud** (avant une maintenance, par exemple, chapitre 15) :
+
+```bash
+$ kubectl get pods -A --field-selector spec.nodeName=node01
+NAMESPACE     NAME                            READY   STATUS             RESTARTS   AGE
+default       api-6cdcdd79bd-jlmvs            1/1     Running            0          20s
+default       api-6cdcdd79bd-plwcb            1/1     Running            0          20s
+default       boutique-api-749d65bc7f-467zc   1/1     Running            0          17s
+default       boutique-api-749d65bc7f-xlbvx   1/1     Running            0          17s
+default       casse                           0/1     ImagePullBackOff   0          16s
+default       fini                            0/1     Completed          0          16s
+default       intrus                          1/1     Running            0          29s
+default       web-7d876db474-bwphz            1/1     Running            0          45s
+default       web-7d876db474-cfhfg            1/1     Running            0          21s
+default       web-7d876db474-l2nvr            1/1     Running            0          45s
+kube-system   kindnet-zdvvt                   1/1     Running            0          56s
+kube-system   kube-proxy-qskz5                1/1     Running            0          56s
+```
+
+**Trouver un objet dont on connaît le nom, mais pas le namespace** :
+
+```bash
+$ kubectl get deploy -A --field-selector metadata.name=web
+NAMESPACE   NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+default     web    3/3     3            3           52s
+equipe-b    web    1/1     1            1           3s
+```
+
+**Les événements d'un seul objet, ou seulement les avertissements.** Les événements (*events*) sont les messages que Kubernetes écrit quand il se passe quelque chose : Pod planifié, image tirée, erreur… Tu les as vus au chapitre 2, en bas de `kubectl describe`.
+
+```bash
+$ kubectl get events --field-selector involvedObject.name=casse
+LAST SEEN   TYPE      REASON      OBJECT      MESSAGE
+16s         Normal    Scheduled   pod/casse   Successfully assigned default/casse to node01
+2s          Normal    Pulling     pod/casse   Pulling image "nginx:1.277"
+1s          Warning   Failed      pod/casse   Failed to pull image "nginx:1.277": rpc error: code = NotFound desc = failed to pull and unpack image "docker.io/library/nginx:1.277": failed to resolve reference "docker.io/library/nginx:1.277": docker.io/library/nginx:1.277: not found
+1s          Warning   Failed      pod/casse   Error: ErrImagePull
+15s         Normal    BackOff     pod/casse   Back-off pulling image "nginx:1.277"
+15s         Warning   Failed      pod/casse   Error: ImagePullBackOff
+```
+
+Et pour ne voir que les avertissements de tout le namespace : `kubectl get events --field-selector type=Warning`.
+
+### Combiner avec les labels et agir
+
+Field selector et label selector se combinent : un objet doit alors satisfaire **les deux**.
+
+```bash
+$ kubectl get pods -l app=web --field-selector status.phase=Running
+NAME                   READY   STATUS    RESTARTS   AGE
+intrus                 1/1     Running   0          29s
+web-7d876db474-bwphz   1/1     Running   0          45s
+web-7d876db474-cfhfg   1/1     Running   0          21s
+web-7d876db474-l2nvr   1/1     Running   0          45s
+$ kubectl get pods -A --field-selector spec.nodeName=node01,metadata.namespace!=kube-system
+NAMESPACE   NAME                            READY   STATUS             RESTARTS   AGE
+default     api-6cdcdd79bd-jlmvs            1/1     Running            0          20s
+default     api-6cdcdd79bd-plwcb            1/1     Running            0          20s
+default     boutique-api-749d65bc7f-467zc   1/1     Running            0          17s
+default     boutique-api-749d65bc7f-xlbvx   1/1     Running            0          17s
+default     casse                           0/1     ImagePullBackOff   0          16s
+default     fini                            0/1     Completed          0          16s
+default     intrus                          1/1     Running            0          29s
+default     web-7d876db474-bwphz            1/1     Running            0          45s
+default     web-7d876db474-cfhfg            1/1     Running            0          21s
+default     web-7d876db474-l2nvr            1/1     Running            0          45s
+```
+
+Et comme `-l`, `--field-selector` marche avec les commandes qui agissent. Par exemple, pour supprimer tous les Pods terminés avec succès (phase `Succeeded`), qui encombrent la liste :
+
+```bash
+$ kubectl get pods --field-selector status.phase=Succeeded
+NAME   READY   STATUS      RESTARTS   AGE
+fini   0/1     Completed   0          15s
+$ kubectl delete pods --field-selector=status.phase==Succeeded
+pod "fini" deleted from default namespace
+```
+
+<Encadre type="danger" title="Toujours un get avant">
+Même règle qu'avec `-l` : lance d'abord la commande avec `get`. `kubectl delete pods -A --field-selector status.phase!=Running` supprimerait aussi des Pods en train de démarrer (`Pending`) dans **tous** les namespaces, `kube-system` compris.
+</Encadre>
+
+## Trier avec --sort-by
+
+Par défaut, `kubectl get` trie par nom. `--sort-by` trie selon n'importe quel champ, donné sous forme de **chemin JSON** : le même que celui de `jsonpath` (chapitre 1), qui commence par un point.
+
+```bash
+$ kubectl get pods --sort-by=.metadata.creationTimestamp
+NAME                            READY   STATUS             RESTARTS   AGE
+web-7d876db474-bwphz            1/1     Running            0          45s
+web-7d876db474-l2nvr            1/1     Running            0          45s
+intrus                          1/1     Running            0          29s
+web-7d876db474-cfhfg            1/1     Running            0          21s
+api-6cdcdd79bd-jlmvs            1/1     Running            0          20s
+api-6cdcdd79bd-plwcb            1/1     Running            0          20s
+boutique-api-749d65bc7f-467zc   1/1     Running            0          17s
+boutique-api-749d65bc7f-xlbvx   1/1     Running            0          17s
+casse                           0/1     ImagePullBackOff   0          16s
+fini                            0/1     Completed          0          16s
+```
+
+Le tri est toujours **croissant** : du plus ancien au plus récent pour une date, du plus petit au plus grand pour un nombre. Pour avoir les plus récents en bas, c'est donc parfait. Pour inverser, il n'y a pas d'option : passe la sortie dans `tac` (ou `tail -r` sur macOS).
+
+Quelques tris utiles :
+
+| Pour… | `--sort-by=` |
+| --- | --- |
+| les plus récents en dernier | `.metadata.creationTimestamp` |
+| regrouper par nœud | `.spec.nodeName` |
+| les Pods qui redémarrent le plus en dernier | `'.status.containerStatuses[0].restartCount'` |
+| les événements dans l'ordre | `.metadata.creationTimestamp` (sur `kubectl get events`) |
+
+`containerStatuses[0]` désigne le premier conteneur du Pod (la numérotation commence à 0). Les crochets ont un sens pour le shell : mets le chemin entre guillemets simples.
+
+```bash
+$ kubectl get pods --sort-by='.status.containerStatuses[0].restartCount'
+NAME                            READY   STATUS             RESTARTS   AGE
+api-6cdcdd79bd-jlmvs            1/1     Running            0          20s
+api-6cdcdd79bd-plwcb            1/1     Running            0          20s
+boutique-api-749d65bc7f-467zc   1/1     Running            0          17s
+boutique-api-749d65bc7f-xlbvx   1/1     Running            0          17s
+casse                           0/1     ImagePullBackOff   0          16s
+fini                            0/1     Completed          0          16s
+intrus                          1/1     Running            0          29s
+web-7d876db474-bwphz            1/1     Running            0          45s
+web-7d876db474-cfhfg            1/1     Running            0          21s
+web-7d876db474-l2nvr            1/1     Running            0          45s
+```
+
+Ici, aucun Pod n'a encore redémarré : à égalité, l'ordre reste celui des noms. Sur un cluster qui vit depuis quelques jours, les Pods qui redémarrent en boucle se retrouvent tout en bas.
+
+## Choisir ses colonnes : custom-columns
+
+`-o wide` ajoute quelques colonnes, mais toujours les mêmes. `-o custom-columns` te laisse composer ton propre tableau : une liste de `TITRE:chemin`, séparés par des virgules.
+
+```bash
+$ kubectl get pods -o custom-columns='NOM:.metadata.name,NOEUD:.spec.nodeName,IMAGE:.spec.containers[0].image'
+NOM                             NOEUD    IMAGE
+api-6cdcdd79bd-jlmvs            node01   nginx:1.27
+api-6cdcdd79bd-plwcb            node01   nginx:1.27
+boutique-api-749d65bc7f-467zc   node01   nginx:1.27
+boutique-api-749d65bc7f-xlbvx   node01   nginx:1.27
+casse                           node01   nginx:1.277
+fini                            node01   busybox:1.36
+intrus                          node01   nginx:1.27
+web-7d876db474-bwphz            node01   nginx:1.27
+web-7d876db474-cfhfg            node01   nginx:1.27
+web-7d876db474-l2nvr            node01   nginx:1.27
+```
+
+Chaque colonne prend un chemin JSON, avec les mêmes règles que `--sort-by` :
+
+- `[0]` prend le premier élément d'une liste, `[*]` les prend tous (séparés par des virgules) ;
+- un champ absent s'affiche `<none>` ;
+- les points d'une clé (labels et annotations préfixés) se protègent avec `\.`.
+
+```bash
+$ kubectl get pods -o custom-columns='NOM:.metadata.name,IMAGES:.spec.containers[*].image,APP:.metadata.labels.app'
+NOM                             IMAGES         APP
+api-6cdcdd79bd-jlmvs            nginx:1.27     api
+api-6cdcdd79bd-plwcb            nginx:1.27     api
+boutique-api-749d65bc7f-467zc   nginx:1.27     <none>
+boutique-api-749d65bc7f-xlbvx   nginx:1.27     <none>
+casse                           nginx:1.277    <none>
+fini                            busybox:1.36   <none>
+intrus                          nginx:1.27     web
+web-7d876db474-bwphz            nginx:1.27     web
+web-7d876db474-cfhfg            nginx:1.27     web
+web-7d876db474-l2nvr            nginx:1.27     web
+$ kubectl get pods -l app.kubernetes.io/name=api -o custom-columns='NOM:.metadata.name,VERSION:.metadata.labels.app\.kubernetes\.io/version'
+NOM                             VERSION
+boutique-api-749d65bc7f-467zc   2.4.1
+boutique-api-749d65bc7f-xlbvx   2.4.1
+```
+
+Tout se combine : filtrer avec `-l` et `--field-selector`, trier avec `--sort-by`, et afficher avec `custom-columns`. Par exemple, tous les Pods du cluster, avec leur namespace et leur nœud, triés par nœud (`head -8` ne garde que les 8 premières lignes) :
+
+```bash
+$ kubectl get pods -A -o custom-columns=NS:.metadata.namespace,NOM:.metadata.name,NOEUD:.spec.nodeName --sort-by=.spec.nodeName | head -8
+NS                   NOM                                       NOEUD
+kube-system          kube-apiserver-controlplane               controlplane
+kube-system          kube-controller-manager-controlplane      controlplane
+local-path-storage   local-path-provisioner-56c4685b7c-zj7sx   controlplane
+kube-system          kube-scheduler-controlplane               controlplane
+kube-system          kube-proxy-chd9j                          controlplane
+kube-system          etcd-controlplane                         controlplane
+kube-system          kindnet-4hc9j                             controlplane
+```
+
+Si tu réutilises souvent le même tableau, range-le dans un fichier, avec une ligne de titres et une ligne de chemins (le point du début est facultatif), et donne-le à `-o custom-columns-file` :
+
+```bash
+$ cat colonnes.txt
+NOM            NOEUD           PHASE
+metadata.name  spec.nodeName   status.phase
+$ kubectl get pods -o custom-columns-file=colonnes.txt
+NOM                             NOEUD    PHASE
+api-6cdcdd79bd-jlmvs            node01   Running
+api-6cdcdd79bd-plwcb            node01   Running
+boutique-api-749d65bc7f-467zc   node01   Running
+boutique-api-749d65bc7f-xlbvx   node01   Running
+casse                           node01   Pending
+fini                            node01   Succeeded
+intrus                          node01   Running
+web-7d876db474-bwphz            node01   Running
+web-7d876db474-cfhfg            node01   Running
+web-7d876db474-l2nvr            node01   Running
+```
+
+Ajoute `--no-headers` pour enlever la ligne de titres, pratique dans un script.
+
+### Et pour les scripts : -o name
+
+Quand tu veux juste les noms, pour les passer à une autre commande, `-o name` donne une ligne par objet, sous la forme `type/nom` :
+
+```bash
+$ kubectl get pods -o name
+pod/api-6cdcdd79bd-jlmvs
+pod/api-6cdcdd79bd-plwcb
+pod/boutique-api-749d65bc7f-467zc
+pod/boutique-api-749d65bc7f-xlbvx
+pod/casse
+pod/fini
+pod/intrus
+pod/web-7d876db474-bwphz
+pod/web-7d876db474-cfhfg
+pod/web-7d876db474-l2nvr
+$ kubectl get pods --field-selector=status.phase=Running -o name | wc -l
+       8
+```
+
+## Récapitulatif
+
+| Outil | Sur quoi | Opérateurs | Exemple |
+| --- | --- | --- | --- |
+| `-l` | les labels | `=`, `!=`, `in`, `notin`, présence | `-l 'env in (prod,staging)'` |
+| `--field-selector` | quelques champs prévus | `=`, `!=` | `--field-selector status.phase!=Running` |
+| `--sort-by` | n'importe quel champ | tri croissant | `--sort-by=.metadata.creationTimestamp` |
+| `-o custom-columns` | n'importe quel champ | affichage | `-o custom-columns=NOM:.metadata.name` |
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Préparer des Pods variés">
+Crée un Deployment de 4 Pods (`kubectl create deployment web --image=nginx:1.27 --replicas=4`), un Pod à l'image cassée (`kubectl run casse --image=nginx:1.277`) et un Pod qui se termine tout de suite (`kubectl run fini --image=busybox:1.36 --restart=Never -- echo ok`).
+</Etape>
+<Etape title="Filtrer par phase et par nœud">
+Liste les Pods qui ne sont pas en `Running` : tu dois voir `casse` (`Pending`) et `fini` (`Succeeded`). Puis liste ce qui tourne sur `node01`, dans tous les namespaces : tu y retrouves aussi des Pods de `kube-system` (`kube-proxy`, `kindnet`).
+</Etape>
+<Etape title="Composer un tableau">
+Affiche un tableau `NOM`, `NOEUD`, `IMAGE`, `PHASE`, trié par nœud. Repère comment les 4 Pods `web` se répartissent entre les deux workers.
+</Etape>
+<Etape title="Les avertissements">
+Lance `kubectl get events --field-selector type=Warning`. Tu dois voir les échecs de téléchargement de l'image `nginx:1.277`.
+</Etape>
+<Etape title="Ranger">
+Supprime le Pod terminé avec un field selector (`status.phase==Succeeded`), puis `casse` et le Deployment.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+**Un champ non prévu dans un field selector** : `field label not supported: …`. Seuls quelques champs sont acceptés (tableau plus haut). Pour les autres, filtre la sortie de `custom-columns` ou de `jsonpath`.
+
+**`in` dans un field selector** : refusé, seuls `=`, `==` et `!=` existent :
+
+```bash
+$ kubectl get pods --field-selector 'status.phase in (Running,Pending)'
+Error from server (BadRequest): Unable to find "/v1, Resource=pods" that match label selector "", field selector "status.phase in (Running,Pending)": invalid selector: 'status.phase in (Running,Pending)'; can't understand 'Pending)'
+```
+
+**Une faute dans le chemin de `--sort-by`** :
+
+```bash
+$ kubectl get pods --sort-by=.spec.nodeNam
+No resources found in default namespace.
+```
+
+Le message est trompeur : les Pods existent bien, mais kubectl n'a pas trouvé le champ `nodeNam` et n'affiche rien. Si une commande avec `--sort-by` renvoie soudain une liste vide, relis le chemin.
+
+**Une colonne qui affiche `<none>` partout** : le chemin est faux (faute de frappe, point oublié), ou le champ n'existe pas pour ces objets. kubectl ne signale pas d'erreur dans ce cas. Ici, seul le point entre `kubernetes` et `io` est protégé : kubectl cherche un label `app`, puis une clé `kubernetes.io/name` à l'intérieur. Même les Pods `boutique-api`, qui portent ce label, affichent `<none>`. Il fallait écrire `app\.kubernetes\.io/name`.
+
+```bash
+$ kubectl get pods -o custom-columns='NOM:.metadata.name,APPLI:.metadata.labels.app.kubernetes\.io/name'
+NOM                             APPLI
+api-6cdcdd79bd-jlmvs            <none>
+api-6cdcdd79bd-plwcb            <none>
+boutique-api-749d65bc7f-467zc   <none>
+boutique-api-749d65bc7f-xlbvx   <none>
+casse                           <none>
+fini                            <none>
+intrus                          <none>
+web-7d876db474-bwphz            <none>
+web-7d876db474-cfhfg            <none>
+web-7d876db474-l2nvr            <none>
+```
+
+## À retenir
+
+- `--field-selector` filtre sur des **champs** de l'objet, pas sur des labels : `status.phase`, `spec.nodeName`, `metadata.name`, `metadata.namespace`…
+- Seuls **quelques champs** sont acceptés, avec `=`, `==` et `!=` uniquement. Une virgule pour ET.
+- Il se combine avec `-l`, avec `-A`, et marche avec `delete` (toujours un `get` avant).
+- `--sort-by` trie par n'importe quel champ, en ordre croissant, avec un chemin JSON qui commence par un point.
+- `-o custom-columns=TITRE:chemin,…` compose un tableau ; `--no-headers` et `-o name` servent dans les scripts.

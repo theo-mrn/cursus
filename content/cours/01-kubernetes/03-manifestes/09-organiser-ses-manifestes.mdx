@@ -1,0 +1,241 @@
+---
+title: Organiser ses manifestes
+description: "Ranger les manifestes d'une appli dans un dossier, tout appliquer d'un coup avec apply -f dossier/ -R, gérer l'ordre, et les conventions qui évitent les mauvaises surprises."
+duration: 12
+---
+
+Jusqu'ici, tu as manipulé un fichier à la fois. Une vraie application, même modeste, en compte vite une dizaine : un Namespace, plusieurs Deployments, leurs Services, de la configuration, des droits d'accès… Pour une plateforme entière, on parle de centaines de fichiers.
+
+Il faut donc décider **comment les ranger**, et savoir les appliquer, les relire et les supprimer **en bloc**, sans en oublier un et dans le bon ordre. Cette leçon, la dernière du chapitre, réunit tout ce que tu as appris en une méthode de travail.
+
+## Le problème : vingt fichiers, vingt commandes ?
+
+Imagine une boutique en ligne avec un front (la partie web), une API et leur configuration. Appliquer chaque fichier à la main, c'est long, et surtout risqué : il suffit d'en oublier un pour que l'appli soit incomplète, et d'en appliquer un dans le mauvais ordre pour qu'il soit refusé. Et pour tout supprimer, il faudrait se souvenir de chaque objet.
+
+Il faut une organisation où **un dossier = une application**, et où une seule commande suffit pour chaque opération.
+
+## Un dossier par application
+
+Voici une organisation courante, pour notre boutique :
+
+```bash
+$ find boutique -type f
+boutique/LISEZMOI.md
+boutique/config.yaml
+boutique/namespace.yaml
+boutique/api/pod.yaml
+boutique/front/pod.yaml
+```
+
+- Un dossier `boutique/` contient **tout** ce qui décrit l'application, et rien d'autre.
+- Ce qui est commun (le Namespace, la configuration partagée) est à la racine du dossier.
+- Chaque composant (front, API) a son **sous-dossier**.
+- Un fichier `LISEZMOI.md` explique l'appli aux humains. kubectl l'ignorera, on va le voir.
+
+Il n'existe pas de règle officielle unique : l'essentiel est que l'organisation soit **la même partout** dans ton équipe, et qu'on trouve un objet sans chercher.
+
+### Un objet par fichier, ou plusieurs ?
+
+Tu as vu dans la leçon « YAML avancé » qu'un fichier peut contenir plusieurs objets séparés par `---`. Les deux approches se défendent :
+
+| | Un objet par fichier | Plusieurs objets par fichier |
+| --- | --- | --- |
+| Lecture | On trouve un objet par son nom de fichier | On voit tout un composant d'un coup |
+| Modifications dans Git | Chaque changement touche un petit fichier | Les changements se mélangent dans un gros fichier |
+| Usage typique | Les applis de taille moyenne ou grande | Un composant et ses objets liés (un Deployment et son Service), ou un exemple à partager |
+
+Une convention répandue : **un fichier par composant**, qui regroupe les objets qui vivent et meurent ensemble, et des noms de fichiers explicites (`front-deployment.yaml`, `front-service.yaml`, ou `front/deployment.yaml`).
+
+## Appliquer un dossier entier
+
+`kubectl apply -f` accepte un **dossier**. Il applique alors tous les fichiers `.yaml`, `.yml` et `.json` qu'il contient, et ignore les autres :
+
+```bash
+$ kubectl apply -f boutique/
+namespace/boutique created
+Error from server (NotFound): error when creating "boutique/config.yaml": namespaces "boutique" not found
+```
+
+Trois choses à remarquer :
+
+- Seuls les fichiers **directement** dans `boutique/` ont été lus : `config.yaml` et `namespace.yaml`. Les sous-dossiers `front/` et `api/` ont été ignorés.
+- Le fichier `LISEZMOI.md` a été ignoré sans erreur.
+- La ConfigMap a été **refusée** : son namespace n'existait pas encore au moment où kubectl l'a envoyée. On règle ce problème d'ordre juste après. (kubectl affiche les erreurs à la fin, après les réussites : l'ordre d'affichage n'est pas l'ordre de traitement.)
+
+Pour descendre dans les sous-dossiers, ajoute **`-R`** (pour « récursif ») :
+
+```bash
+$ kubectl apply -f boutique/ -R
+pod/api created
+configmap/boutique-config created
+pod/front created
+namespace/boutique unchanged
+$ kubectl apply -f boutique/ -R
+pod/api unchanged
+configmap/boutique-config unchanged
+pod/front unchanged
+namespace/boutique unchanged
+```
+
+Cette fois tout passe, puisque le Namespace existe depuis la commande précédente. Les objets déjà conformes répondent `unchanged`, les nouveaux `created`. Relancer la même commande est sans risque : c'est tout l'intérêt de l'approche déclarative.
+
+### Tout le reste marche aussi sur un dossier
+
+Toutes les commandes qui acceptent `-f` acceptent un dossier et `-R` :
+
+```bash
+$ kubectl get -f boutique/ -R
+NAME      READY   STATUS              RESTARTS   AGE
+pod/api   0/1     ContainerCreating   0          0s
+
+NAME                        DATA   AGE
+configmap/boutique-config   1      0s
+
+NAME        READY   STATUS              RESTARTS   AGE
+pod/front   0/1     ContainerCreating   0          0s
+
+NAME                 STATUS   AGE
+namespace/boutique   Active   0s
+$ kubectl delete -f boutique/ -R
+pod "api" deleted from boutique namespace
+configmap "boutique-config" deleted from boutique namespace
+pod "front" deleted from boutique namespace
+namespace "boutique" deleted
+```
+
+| Commande | Effet |
+| --- | --- |
+| `kubectl apply -f boutique/ -R` | crée ou met à jour toute l'appli |
+| `kubectl diff -f boutique/ -R` | montre ce qui changerait dans toute l'appli |
+| `kubectl get -f boutique/ -R` | affiche l'état de tous ses objets |
+| `kubectl delete -f boutique/ -R` | supprime toute l'appli |
+
+Tu peux aussi donner plusieurs `-f` à la même commande : `kubectl apply -f boutique/front/pod.yaml -f boutique/api/pod.yaml`.
+
+## L'ordre d'application
+
+Regarde l'ordre dans lequel `apply -R` a traité les fichiers : `api/pod.yaml`, `config.yaml`, `front/pod.yaml`, `namespace.yaml`. C'est l'**ordre alphabétique** des chemins, et les objets d'un même fichier sont traités de haut en bas. kubectl ne réordonne **pas** les objets selon leur type. Or certains objets dépendent d'autres : un objet rangé dans le namespace `boutique` ne peut être créé que si ce Namespace existe déjà.
+
+Sur un cluster neuf, `namespace.yaml` passe en dernier, et tout ce qui le précède est refusé. C'est ce qui est arrivé à la ConfigMap au premier essai. Trois solutions :
+
+1. **Préfixer les noms de fichiers** pour fixer l'ordre : `00-namespace.yaml` passe avant tout le reste. C'est la solution la plus simple et la plus courante.
+2. **Relancer** l'`apply` : au second passage, le Namespace existe. Ça marche, mais c'est fragile.
+3. **Créer le Namespace à part**, avant l'appli, s'il est partagé par plusieurs applis.
+
+Avec la première solution, après avoir tout supprimé :
+
+```bash
+$ mv boutique/namespace.yaml boutique/00-namespace.yaml
+$ kubectl apply -f boutique/ -R
+namespace/boutique created
+pod/api created
+configmap/boutique-config created
+pod/front created
+```
+
+Le Namespace est créé en premier, et tout passe du premier coup.
+
+## Supprimer un fichier ne supprime pas l'objet
+
+C'est le piège le plus important de cette leçon. Si tu **supprimes un fichier** du dossier, puis relances `kubectl apply -f boutique/ -R`, l'objet qu'il décrivait **reste dans le cluster**. `apply` ne travaille que sur les objets qu'il voit dans les fichiers : il ne sait pas qu'un objet a disparu du dossier.
+
+La bonne méthode pour retirer un objet :
+
+<Etapes>
+<Etape title="Supprimer l'objet du cluster">
+`kubectl delete -f boutique/api/pod.yaml` (tant que le fichier existe encore).
+</Etape>
+<Etape title="Supprimer le fichier">
+`rm boutique/api/pod.yaml`, puis enregistrer le changement dans Git.
+</Etape>
+</Etapes>
+
+<Encadre type="info" title="Et --prune ?">
+`kubectl apply` a une option `--prune` qui supprime les objets disparus des fichiers. Elle est délicate à utiliser (elle peut supprimer plus que prévu) et son fonctionnement est en cours de refonte. Dans ce cours, on supprime explicitement avec `delete -f`. Les outils comme Argo CD ou Flux, qui synchronisent un cluster avec Git, gèrent ces suppressions pour toi.
+</Encadre>
+
+## Des labels communs
+
+Pour retrouver tous les objets d'une application dans le cluster, sans passer par les fichiers, on leur donne des **labels communs**. Kubernetes recommande des labels standard, préfixés par `app.kubernetes.io/` :
+
+```yaml
+metadata:
+  labels:
+    app.kubernetes.io/name: front          # le nom du composant
+    app.kubernetes.io/part-of: boutique    # l'application dont il fait partie
+```
+
+On peut alors interroger le cluster avec un **sélecteur** (`-l`) :
+
+```bash
+$ kubectl get pods -n boutique -l app.kubernetes.io/part-of=boutique
+NAME    READY   STATUS              RESTARTS   AGE
+api     0/1     ContainerCreating   0          0s
+front   0/1     ContainerCreating   0          0s
+```
+
+Le chapitre suivant est consacré aux labels et aux sélecteurs, avec ces conventions en détail.
+
+## Ranger les manifestes dans Git
+
+Un dossier de manifestes prend tout son sens dans un dépôt **Git** (l'outil de gestion de versions que tout le monde utilise) :
+
+- **l'historique** : chaque changement est daté, signé et commenté. « Qui a passé l'image en 1.28, et pourquoi ? » a une réponse ;
+- **la relecture** : un collègue relit le changement (et son `kubectl diff`) avant qu'il parte en production ;
+- **le retour en arrière** : revenir à la version précédente d'un fichier dans Git, puis `kubectl apply`, remet l'appli dans l'état d'avant ;
+- **la reconstruction** : après une panne, `kubectl apply -f boutique/ -R` sur un nouveau cluster recrée tout.
+
+<Encadre type="danger" title="Pas de secrets dans Git">
+Ne range jamais un mot de passe ou une clé en clair dans un manifeste versionné. Le chapitre 7 montre comment gérer les secrets.
+</Encadre>
+
+<Encadre type="attention" title="apply depuis une URL">
+`kubectl apply -f` accepte aussi une adresse web : `kubectl apply -f https://exemple.com/outil.yaml`. C'est courant pour installer des outils. Mais tu appliques alors des fichiers que tu n'as pas lus, avec tes droits : télécharge-les et relis-les d'abord, au moins avec `kubectl diff -f`.
+</Encadre>
+
+## Et après ?
+
+Quand une même appli doit tourner dans plusieurs environnements (développement, production) avec de petites différences, recopier les dossiers devient pénible. Deux outils répondent à ce besoin, et sont au programme du chapitre 16 :
+
+- **Kustomize**, intégré à kubectl (`kubectl apply -k dossier/`), qui part d'une base commune et applique des variantes ;
+- **Helm**, qui fabrique les manifestes à partir de modèles et de paramètres.
+
+Les deux produisent, au final, des manifestes comme ceux de ce chapitre.
+
+## Erreurs fréquentes
+
+| Situation | Explication |
+| --- | --- |
+| Les fichiers des sous-dossiers ne sont pas appliqués | Il manque `-R` |
+| `namespaces "boutique" not found` sur une partie des objets | Le Namespace est appliqué après eux : préfixe son fichier (`00-namespace.yaml`) |
+| Un objet supprimé du dossier tourne toujours | `apply` ne supprime rien : `kubectl delete -f` avant de retirer le fichier |
+| `error: error reading [vide/]: recognized file extensions are [.json .yaml .yml]` | Le dossier ne contient aucun fichier `.yaml`, `.yml` ou `.json` (ou ils sont dans des sous-dossiers, sans `-R`) |
+| Un fichier `.txt` ou `.yaml.bak` n'est pas appliqué | Seules les extensions `.yaml`, `.yml` et `.json` sont lues |
+
+## Essaie
+
+Dans un [playground Kubernetes](/playgrounds/kubernetes-solo), recrée l'arborescence `boutique/` de cette leçon (le Namespace, la ConfigMap, et deux Pods `front` et `api` dans leurs sous-dossiers, image `nginx:1.27`, namespace `boutique`).
+
+<Etapes>
+<Etape title="Sans -R">
+`kubectl apply -f boutique/` : quels objets sont créés ? Lesquels manquent ?
+</Etape>
+<Etape title="Avec -R">
+`kubectl apply -f boutique/ -R`, puis `kubectl get -f boutique/ -R`.
+</Etape>
+<Etape title="L'ordre">
+Supprime tout (`kubectl delete -f boutique/ -R`), attends que le namespace ait disparu (`kubectl get ns`), puis réapplique avec `-R` : observe l'erreur. Renomme `namespace.yaml` en `00-namespace.yaml`, supprime et réapplique : tout passe du premier coup.
+</Etape>
+<Etape title="Le piège du fichier supprimé">
+Supprime le fichier `boutique/api/pod.yaml` (garde-en une copie ailleurs), réapplique le dossier, puis `kubectl get pods -n boutique` : le Pod `api` est toujours là. Supprime-le proprement avec `kubectl delete -f` sur ta copie.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- **Un dossier par application**, des sous-dossiers par composant, des noms de fichiers explicites, et la même organisation dans toute l'équipe.
+- `kubectl apply -f dossier/` applique les fichiers `.yaml`, `.yml` et `.json` du dossier ; **`-R`** descend dans les sous-dossiers. `get`, `diff` et `delete` acceptent les mêmes options.
+- kubectl suit l'**ordre alphabétique** des fichiers, sans trier par type : préfixe le Namespace (`00-namespace.yaml`).
+- **Supprimer un fichier ne supprime pas l'objet** : `kubectl delete -f` d'abord, puis retire le fichier.
+- Des labels communs (`app.kubernetes.io/part-of`) permettent de retrouver toute une appli avec `-l`.
+- Les manifestes vivent dans **Git** : historique, relecture, retour en arrière, reconstruction. Jamais de secret en clair.

@@ -1,0 +1,110 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Un Pod à deux conteneurs dont le second plante (fichier de log absent).
+setup: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: app
+  spec:
+    containers:
+      - name: web
+        image: nginx:1.27
+      - name: logger
+        image: busybox:1.37
+        command: ["sh", "-c", "tail -f /var/log/app/app.log"]
+  YAML
+  # On attend le premier plantage de logger : le lab commence avec un Pod en READY 1/2.
+  for i in $(seq 1 90); do
+    restarts=$(kubectl get pod app -o jsonpath='{.status.containerStatuses[?(@.name=="logger")].restartCount}')
+    [ "${restarts:-0}" -ge 1 ] && exit 0
+    sleep 2
+  done
+  echo "le conteneur logger n'a pas démarré" >&2
+  exit 1
+
+tasks:
+  - type: choice
+    title: Le Pod « app » affiche READY 1/2. Lequel de ses conteneurs ne tourne pas ?
+    hint: kubectl describe pod app, section Containers (State et Restart Count de chaque conteneur).
+    options: [web, logger]
+    answer: logger
+    solution: |
+      kubectl get pod app
+      kubectl describe pod app    # logger : State Terminated, Restart Count qui augmente
+
+  - type: choice
+    title: D'après ses logs, pourquoi ce conteneur s'arrête-t-il ?
+    hint: kubectl logs app -c logger
+    options:
+      - Le fichier qu'il essaie de lire n'existe pas
+      - Son image est introuvable
+      - Il manque de mémoire
+      - Le conteneur web l'arrête
+    answer: Le fichier qu'il essaie de lire n'existe pas
+    solution: |
+      kubectl logs app -c logger
+      # tail: can't open '/var/log/app/app.log': No such file or directory
+
+  - title: Complète ~/web-log.yaml (le sidecar doit monter le volume « logs » sur /logs), puis crée le Pod. Ses deux conteneurs doivent être prêts.
+    hint: Sous le conteneur sidecar, ajoute un bloc volumeMounts avec name logs et mountPath /logs, comme pour le conteneur web. Puis kubectl apply -f ~/web-log.yaml.
+    solution: |
+      # dans ~/web-log.yaml, sous le conteneur sidecar :
+      #       volumeMounts:
+      #         - name: logs
+      #           mountPath: /logs
+      kubectl apply -f ~/web-log.yaml
+      kubectl get pod web-log     # READY 2/2
+    solve: |
+      cat > ~/web-log.yaml <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: web-log
+      spec:
+        volumes:
+          - name: logs
+            emptyDir: {}
+        containers:
+          - name: web
+            image: nginx:1.27
+            volumeMounts:
+              - name: logs
+                mountPath: /var/log/nginx
+          - name: sidecar
+            image: busybox:1.37
+            command: ["sh", "-c", "touch /logs/access.log; tail -F /logs/access.log"]
+            volumeMounts:
+              - name: logs
+                mountPath: /logs
+      YAML
+      kubectl apply -f ~/web-log.yaml
+      kubectl wait --for=condition=Ready pod/web-log --timeout=120s
+    check: |
+      test "$(kubectl get pod web-log -o jsonpath='{.spec.containers[?(@.name=="sidecar")].volumeMounts[?(@.name=="logs")].mountPath}')" = "/logs"
+      test "$(kubectl get pod web-log -o jsonpath='{range .status.containerStatuses[*]}{.ready}{" "}{end}')" = "true true "
+
+  - title: Depuis le conteneur sidecar, envoie une requête HTTP au nginx du même Pod, pour qu'elle apparaisse dans les logs du sidecar.
+    hint: "Les conteneurs d'un Pod partagent le réseau : kubectl exec web-log -c sidecar -- wget -qO- http://localhost"
+    solution: |
+      kubectl exec web-log -c sidecar -- wget -qO- http://localhost
+      kubectl logs web-log -c sidecar     # la ligne "GET / HTTP/1.1" 200 apparaît
+    check: |
+      grep -q '"GET /' <<<"$(kubectl logs web-log -c sidecar)"
+
+  - type: choice
+    title: Par quelle adresse le sidecar a-t-il joint nginx ?
+    hint: Les deux conteneurs ont la même adresse IP.
+    options:
+      - localhost, car les conteneurs d'un Pod partagent le même réseau
+      - L'adresse IP du nœud
+      - Le nom du Pod, grâce au DNS du cluster
+      - Un Service, obligatoire entre deux conteneurs
+    answer: localhost, car les conteneurs d'un Pod partagent le même réseau
+    solution: |
+      # Dans la question précédente : wget http://localhost
+      # Les conteneurs d'un Pod partagent une seule adresse IP et se joignent par localhost.

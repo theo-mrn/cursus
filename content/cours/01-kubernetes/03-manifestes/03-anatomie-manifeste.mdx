@@ -1,0 +1,361 @@
+---
+title: Anatomie d'un manifeste
+description: Les cinq champs de premier niveau de tout objet Kubernetes (apiVersion, kind, metadata, spec, status), ce que tu écris et ce que Kubernetes ajoute.
+duration: 15
+---
+
+Tu sais maintenant écrire du YAML correct. Mais un fichier YAML correct n'est pas forcément un manifeste que Kubernetes accepte : il faut aussi qu'il ait **la bonne forme**. Bonne nouvelle, cette forme est toujours la même. Qu'il s'agisse d'un Pod, d'un Service, d'un Deployment ou d'une ressource que tu ne connais pas encore, tout manifeste commence par les mêmes champs.
+
+Comprendre ces champs, c'est pouvoir lire **n'importe quel** manifeste, même celui d'un objet que tu n'as jamais vu.
+
+## Le problème : un format commun pour des centaines de types
+
+Un cluster Kubernetes connaît des dizaines de types d'objets, et on peut en ajouter d'autres. Pour que l'API server s'y retrouve, chaque manifeste doit répondre à quatre questions :
+
+1. **Dans quelle version de l'API** est-ce que je parle ? (`apiVersion`)
+2. **Quel type** d'objet est-ce que je décris ? (`kind`)
+3. **Comment s'appelle** cet objet, où le ranger, comment l'étiqueter ? (`metadata`)
+4. **Qu'est-ce que je veux** obtenir ? (`spec`)
+
+Et l'objet, une fois enregistré dans le cluster, gagne un cinquième champ que tu n'écris jamais : **ce que Kubernetes observe réellement** (`status`).
+
+```yaml title="web.yaml"
+apiVersion: v1          # 1. quelle version de l'API
+kind: Pod               # 2. quel type de ressource
+metadata:               # 3. son identité : nom, étiquettes…
+  name: web
+  labels:
+    app: web
+spec:                   # 4. ce que tu veux obtenir
+  containers:
+    - name: web
+      image: nginx:1.27
+```
+
+Une analogie : un formulaire administratif. `apiVersion` et `kind` sont le **numéro du formulaire** (« Cerfa n° 12345, version 3 ») : ils disent quelles cases existent. `metadata` est le cadre « identité » en haut, commun à tous les formulaires. `spec` est le reste du formulaire, propre à chaque type de demande. Et `status`, c'est le tampon que l'administration ajoute ensuite : « reçu », « en cours », « accepté ».
+
+## kind : le type d'objet
+
+`kind` est le **type** de ressource : `Pod`, `Service`, `Deployment`, `ConfigMap`, `Namespace`… Il s'écrit avec une majuscule au début et au milieu des mots (`ConfigMap`, pas `configmap`), et toujours **au singulier**.
+
+À ne pas confondre avec le nom que tu tapes dans kubectl : `kubectl get pods`, `kubectl get po` ou `kubectl get pod` désignent le même type, mais dans un manifeste, c'est `kind: Pod` et rien d'autre.
+
+## apiVersion : le groupe et la version
+
+Les types de Kubernetes sont rangés dans des **groupes d'API** (tu les as vus au premier chapitre). Chaque groupe évolue à son rythme, avec ses propres versions. `apiVersion` dit dans quel groupe et quelle version se trouve ton `kind`, sous la forme `groupe/version` :
+
+| apiVersion | Groupe | Exemples de kind |
+| --- | --- | --- |
+| `v1` | le groupe principal (« core »), qui n'a pas de nom | Pod, Service, Namespace, ConfigMap, Secret |
+| `apps/v1` | `apps` | Deployment, ReplicaSet, StatefulSet, DaemonSet |
+| `batch/v1` | `batch` | Job, CronJob |
+| `networking.k8s.io/v1` | `networking.k8s.io` | Ingress, NetworkPolicy |
+
+Le groupe principal est le plus ancien : il s'écrit simplement `v1`, sans nom de groupe devant.
+
+La version suit une logique simple : `v1alpha1` est expérimental (peut disparaître), `v1beta1` est en test, `v1` est stable. Dans ce cours, on n'utilise que des versions stables.
+
+Pas besoin d'apprendre la liste par cœur. `kubectl api-resources` affiche, pour chaque type, son nom court, sa `APIVERSION`, s'il est rangé dans un namespace, et son `KIND` :
+
+```bash
+$ kubectl api-resources
+NAME                                SHORTNAMES   APIVERSION                        NAMESPACED   KIND
+configmaps                          cm           v1                                true         ConfigMap
+namespaces                          ns           v1                                false        Namespace
+nodes                               no           v1                                false        Node
+pods                                po           v1                                true         Pod
+services                            svc          v1                                true         Service
+deployments                         deploy       apps/v1                           true         Deployment
+replicasets                         rs           apps/v1                           true         ReplicaSet
+cronjobs                            cj           batch/v1                          true         CronJob
+jobs                                             batch/v1                          true         Job
+ingresses                           ing          networking.k8s.io/v1              true         Ingress
+…
+```
+
+(La vraie liste compte une soixantaine de lignes ; on n'en garde ici que quelques-unes.) `kubectl api-versions` liste, de son côté, tous les couples `groupe/version` que ton cluster connaît.
+
+<Encadre type="astuce">
+`kubectl explain <type>` affiche aussi le groupe et la version en tête de sa réponse : `kubectl explain deployment` commence par `GROUP: apps` et `VERSION: v1`. On l'utilise beaucoup dans la leçon suivante.
+</Encadre>
+
+Un couple `apiVersion` / `kind` incohérent est refusé. Ici, le fichier déclarait `apiVersion: apps/v1` pour un Pod :
+
+```bash
+$ kubectl apply -f mauvaise-version.yaml
+error: resource mapping not found for name: "mauvaise-version" namespace: "" from "mauvaise-version.yaml": no matches for kind "Pod" in version "apps/v1"
+ensure CRDs are installed first
+```
+
+« no matches for kind "Pod" in version "apps/v1" » : il n'existe pas de Pod dans le groupe `apps`. La ligne « ensure CRDs are installed first » est une suggestion générique (les CRD sont des types ajoutés au cluster, hors programme pour l'instant) : ignore-la, l'erreur vient de ton fichier. Tu obtiens le même message avec un `kind` mal orthographié, comme `kind: Pods` :
+
+```bash
+$ kubectl apply -f kind-faux.yaml
+error: resource mapping not found for name: "kind-faux" namespace: "" from "kind-faux.yaml": no matches for kind "Pods" in version "v1"
+ensure CRDs are installed first
+```
+
+Et si `apiVersion` manque complètement, kubectl le dit sans détour :
+
+```bash
+$ kubectl apply -f sans-version.yaml
+error: error validating "sans-version.yaml": error validating data: apiVersion not set; if you choose to ignore these errors, turn validation off with --validate=false
+```
+
+Ne suis pas la suggestion de la fin (`--validate=false`) : elle ne réparerait rien, il faut ajouter le champ.
+
+## metadata : l'identité de l'objet
+
+`metadata` est **commun à tous les types**. On y trouve l'identité de l'objet :
+
+| Champ | Rôle |
+| --- | --- |
+| `name` | Son nom, **obligatoire**, unique pour ce type dans un namespace |
+| `namespace` | Le namespace où le ranger (sinon celui du contexte, souvent `default`) |
+| `labels` | Des étiquettes `clé: valeur` pour regrouper et sélectionner (chapitre suivant) |
+| `annotations` | Des informations libres, destinées surtout aux outils (chapitre suivant aussi) |
+
+### name : obligatoire et en minuscules
+
+Sans nom, impossible de créer l'objet :
+
+```bash
+$ kubectl apply -f sans-nom.yaml
+error: error when retrieving current configuration of:
+Resource: "/v1, Resource=pods", GroupVersionKind: "/v1, Kind=Pod"
+Name: "", Namespace: "default"
+from server for: "sans-nom.yaml": resource name may not be empty
+$ kubectl create -f sans-nom.yaml
+The Pod "" is invalid: metadata.name: Required value: name or generateName is required
+```
+
+Le message d'`apply` est plus long, mais la fin dit l'essentiel : `resource name may not be empty`, le nom ne peut pas être vide.
+
+Le nom suit aussi des règles strictes : **minuscules, chiffres, tirets et points**, il commence et finit par une lettre ou un chiffre, 253 caractères au maximum (et certains objets comme les Namespaces ou Services interdisent les points et limitent à 63 caractères). Pas de majuscule, pas de tiret bas :
+
+```bash
+$ kubectl apply -f nom-invalide.yaml          # name: Web_1
+The Pod "Web_1" is invalid: metadata.name: Invalid value: "Web_1": a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')
+```
+
+« RFC 1123 subdomain » est le nom technique de cette règle, empruntée aux noms de domaine d'Internet. Le message te donne même une expression régulière et un exemple valide (`example.com`).
+
+### namespace : où ranger l'objet
+
+Si le manifeste ne précise pas de `namespace`, l'objet va dans le namespace par défaut de ton contexte kubectl (souvent `default`), ou dans celui passé avec `-n`. S'il le précise, c'est lui qui gagne… et kubectl refuse une contradiction entre le fichier et la ligne de commande :
+
+```bash
+$ kubectl apply -f rangee.yaml -n default     # le fichier dit namespace: kube-public
+error: the namespace from the provided object "kube-public" does not match the namespace "default". You must pass '--namespace=kube-public' to perform this operation.
+```
+
+Et bien sûr, le namespace doit exister :
+
+```bash
+$ kubectl apply -f perdue.yaml                # namespace: boutique
+Error from server (NotFound): error when creating "perdue.yaml": namespaces "boutique" not found
+```
+
+Le chapitre suivant est entièrement consacré aux labels, aux annotations et aux namespaces.
+
+## spec : l'état désiré
+
+`spec` (pour « specification ») décrit **ce que tu veux**. C'est la partie la plus longue, et la seule qui change complètement d'un type à l'autre : la liste des conteneurs pour un Pod, les ports pour un Service, le nombre de copies pour un Deployment. Quelques types n'ont pas de `spec` : une ConfigMap range ses valeurs dans `data`, par exemple.
+
+Kubernetes vérifie **chaque champ** de la `spec`. D'abord, que le champ existe. Une faute de frappe est refusée, avec le chemin exact du champ fautif (tu sais le lire depuis la leçon sur le YAML) :
+
+```bash
+$ kubectl apply -f champ.yaml
+Error from server (BadRequest): error when creating "champ.yaml": Pod in version "v1" cannot be handled as a Pod: strict decoding error: unknown field "spec.containers[0].imagee"
+```
+
+Ici, `imagee` au lieu de `image`, dans le premier conteneur (`containers[0]`). « strict decoding error » veut dire que Kubernetes lit ton fichier en mode strict : tout champ inconnu est une erreur, plutôt qu'être ignoré en silence.
+
+Ensuite, que les valeurs sont **valides** : un champ obligatoire présent, un nombre dans la bonne plage…
+
+```bash
+$ kubectl apply -f sans-image.yaml            # un conteneur sans image
+The Pod "sans-image" is invalid: spec.containers[0].image: Required value
+$ kubectl apply -f port.yaml                  # containerPort: 80000
+The Pod "port" is invalid: spec.containers[0].ports[0].containerPort: Invalid value: 80000: must be between 1 and 65535, inclusive
+```
+
+Comment savoir quels champs existent, lesquels sont obligatoires et ce qu'ils attendent ? C'est tout le sujet de la leçon suivante, « Trouver les bons champs ».
+
+## status : ce que Kubernetes observe
+
+Tu n'écris **jamais** `status`. C'est Kubernetes qui le remplit, avec ce qu'il constate réellement : la phase du Pod, son adresse IP, l'état de chaque conteneur. Si tu en mets un dans ton fichier, il est tout simplement ignoré :
+
+```yaml title="statut.yaml" {9-10}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: statut
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+status:
+  phase: Failed
+```
+
+```bash
+$ kubectl apply -f statut.yaml
+pod/statut created
+$ kubectl get pod statut
+NAME     READY   STATUS    RESTARTS   AGE
+statut   1/1     Running   0          8s
+```
+
+Le fichier disait `phase: Failed`, le Pod est `Running` : Kubernetes n'écoute pas ce que tu dis de l'état réel, il le constate lui-même.
+
+## Ce que devient ton manifeste dans le cluster
+
+Crée le Pod `web`, puis demande à Kubernetes l'objet complet qu'il a enregistré :
+
+```bash
+$ kubectl apply -f web.yaml
+pod/web created
+$ kubectl get pod web -o yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"v1","kind":"Pod","metadata":{"annotations":{},"labels":{"app":"web"},"name":"web","namespace":"default"},"spec":{"containers":[{"image":"nginx:1.27","name":"web"}]}}
+  creationTimestamp: "2026-11-24T21:39:30Z"
+  generation: 1
+  labels:
+    app: web
+  name: web
+  namespace: default
+  resourceVersion: "664"
+  uid: 884aff0d-317c-4622-9bd4-8362f4e94716
+spec:
+  containers:
+  - image: nginx:1.27
+    imagePullPolicy: IfNotPresent
+    name: web
+    resources: {}
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+      name: kube-api-access-7rvfn
+      readOnly: true
+  dnsPolicy: ClusterFirst
+  enableServiceLinks: true
+  nodeName: node01
+  preemptionPolicy: PreemptLowerPriority
+  priority: 0
+  restartPolicy: Always
+  schedulerName: default-scheduler
+  securityContext: {}
+  serviceAccount: default
+  serviceAccountName: default
+  terminationGracePeriodSeconds: 30
+  tolerations:
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 300
+  - effect: NoExecute
+    key: node.kubernetes.io/unreachable
+    operator: Exists
+    tolerationSeconds: 300
+  volumes:
+  - name: kube-api-access-7rvfn
+    projected:
+      …
+status:
+  conditions:
+  - lastProbeTime: null
+    lastTransitionTime: "2026-11-24T21:39:39Z"
+    status: "True"
+    type: Ready
+  …
+  containerStatuses:
+  - containerID: containerd://bd67da34555457579d0dc4739805c0584dccf643884077aae26b980306c5aef3
+    image: docker.io/library/nginx:1.27
+    name: web
+    ready: true
+    restartCount: 0
+    started: true
+    state:
+      running:
+        startedAt: "2026-11-24T21:39:39Z"
+    …
+  hostIP: 172.21.0.2
+  phase: Running
+  podIP: 10.244.1.5
+  qosClass: BestEffort
+  startTime: "2026-11-24T21:39:30Z"
+```
+
+(Sortie raccourcie aux `…` : la vraie fait 127 lignes.)
+
+Ton manifeste de 10 lignes est devenu un objet de plus de 120 lignes. Kubernetes a ajouté trois sortes de choses.
+
+**Des informations de suivi, dans `metadata`** :
+
+| Champ | Ce que c'est |
+| --- | --- |
+| `uid` | Un identifiant unique, attribué à la création. Deux objets successifs nommés `web` n'ont pas le même. |
+| `creationTimestamp` | La date de création |
+| `resourceVersion` | Un numéro qui change à **chaque** modification de l'objet, utilisé en interne pour éviter que deux modifications simultanées s'écrasent |
+| `generation` | Un compteur qui augmente quand la `spec` change |
+| `annotations` | Ici, `kubectl.kubernetes.io/last-applied-configuration` : une copie de ton fichier, posée par `kubectl apply` (on verra à quoi elle sert dans la leçon « Comment marche apply ») |
+
+**Des valeurs par défaut, dans `spec`** : tout ce que tu n'as pas précisé a reçu une valeur. `restartPolicy: Always`, `imagePullPolicy: IfNotPresent`, `dnsPolicy`, `schedulerName`, `terminationGracePeriodSeconds`… Et le scheduler a ajouté `nodeName`, le nœud choisi.
+
+**Tout le `status`** : la phase, les conditions, les adresses IP, l'état de chaque conteneur.
+
+<Encadre type="info" title="Tout Kubernetes tient là-dedans">
+`spec` est ce que tu veux, `status` est ce qui est. Les contrôleurs de Kubernetes passent leur temps à rapprocher le second du premier. C'est la boucle de réconciliation vue au premier chapitre, présente dans chaque objet.
+</Encadre>
+
+<Encadre type="astuce" title="Récupérer un manifeste depuis le cluster">
+`kubectl get pod web -o yaml > web.yaml` est un moyen de récupérer le manifeste d'un objet existant, à condition de faire le ménage : retire tout le `status`, et dans `metadata`, garde seulement `name`, `namespace`, `labels` et les `annotations` utiles (pas `uid`, `resourceVersion`, `creationTimestamp`, `generation`, ni l'annotation `last-applied-configuration`). Dans la `spec`, retire aussi `nodeName` et les `volumes`/`volumeMounts` nommés `kube-api-access-…`, ajoutés automatiquement : les garder n'apporte rien, et `nodeName` forcerait le nouveau Pod sur ce nœud précis. Les autres valeurs par défaut peuvent rester, mais elles alourdissent le fichier.
+</Encadre>
+
+## Erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `apiVersion not set` / `kind not set` | Un des deux champs manque (ou est mal orthographié, ou mal indenté) |
+| `no matches for kind "X" in version "Y"` | Le `kind` n'existe pas dans ce groupe : mauvaise `apiVersion`, ou `kind` mal écrit |
+| `resource name may not be empty` / `name or generateName is required` | `metadata.name` manque |
+| `a lowercase RFC 1123 subdomain must consist of…` | Nom invalide : majuscules, tiret bas, espace… |
+| `strict decoding error: unknown field "…"` | Un champ qui n'existe pas (faute de frappe, ou mauvais niveau d'indentation) |
+| `Required value` | Un champ obligatoire manque |
+| `the namespace from the provided object "A" does not match the namespace "B"` | Le fichier et l'option `-n` se contredisent |
+
+## Essaie
+
+Dans un [playground Kubernetes](/playgrounds/kubernetes-solo), crée `web.yaml` avec le Pod de cette leçon et applique-le. Puis :
+
+<Etapes>
+<Etape title="Compare ce que tu as écrit et ce qui est enregistré">
+`kubectl get pod web -o yaml`. Repère les valeurs par défaut de la `spec` que tu n'avais pas écrites, et le `nodeName`.
+</Etape>
+<Etape title="Observe resourceVersion">
+`kubectl get pod web -o jsonpath='{.metadata.resourceVersion}{"\n"}'`, puis ajoute un label avec `kubectl label pod web essai=1` et relance la première commande : le numéro a changé.
+</Etape>
+<Etape title="Casse l'en-tête">
+Change `apiVersion: v1` en `apiVersion: apps/v1` dans une copie du fichier (avec un autre nom de Pod), et applique-la. Puis remets `v1` et écris le nom en majuscules (`name: Web`). Lis les deux messages.
+</Etape>
+<Etape title="Trouve la bonne apiVersion">
+Sans regarder le tableau plus haut : avec `kubectl api-resources`, trouve l'`apiVersion` d'un CronJob et d'une NetworkPolicy.
+</Etape>
+</Etapes>
+
+<Schema src="/schemas/kubernetes/anatomie-manifeste.png" alt="Le manifeste web.yaml (apiVersion, kind, metadata, spec) devient, avec kubectl apply, l’objet pod/web : metadata, spec (ce que tu veux) et status (ce qui est, rempli par Kubernetes)." />
+
+## À retenir
+
+- Tout manifeste commence par **`apiVersion`**, **`kind`**, **`metadata`** et (presque toujours) **`spec`**. Le cluster ajoute **`status`**.
+- `kind` est le type, au singulier, avec majuscules (`ConfigMap`). `apiVersion` est `groupe/version` : `v1` pour le groupe principal, `apps/v1`, `batch/v1`… `kubectl api-resources` donne la bonne.
+- `metadata.name` est obligatoire, en minuscules, chiffres, tirets et points. `namespace`, `labels` et `annotations` complètent l'identité.
+- `spec` est **ce que tu veux** ; chaque champ est vérifié (existence, type, valeurs).
+- `status` est **ce qui est**, rempli par Kubernetes ; ce que tu y écris est ignoré.
+- `kubectl get <type> <nom> -o yaml` montre l'objet complet : informations de suivi, valeurs par défaut, `status`.

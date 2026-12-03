@@ -1,0 +1,304 @@
+---
+title: Pourquoi Kubernetes ?
+description: Déclaratif contre impératif, la boucle de réconciliation, et ce que Kubernetes fait (ou ne fait pas) pour toi.
+duration: 15
+---
+
+Dans la leçon précédente, on a listé ce qui coince quand on fait tourner des conteneurs sur plusieurs machines sans aide : relancer ce qui tombe, placer les conteneurs, absorber les pics, mettre à jour sans couper… On a aussi vu que les scripts maison échouent parce qu'ils décrivent des **actions** plutôt qu'un **résultat**.
+
+Cette leçon explique l'idée qui fait de Kubernetes autre chose qu'un gros script : **l'approche déclarative** et **la boucle de réconciliation**. Si tu ne retiens qu'une chose de tout le chapitre, que ce soit celle-ci. Presque tout ce que tu verras dans le cours en découle.
+
+## Deux façons de donner des ordres
+
+Prenons un taxi. Tu as deux façons de lui expliquer où aller.
+
+- **La façon impérative** : « Tout droit, puis à gauche au feu, puis la deuxième à droite, arrêtez-vous au numéro 12. » Tu donnes une **suite d'actions**. Si une rue est barrée, le chauffeur est perdu : tes instructions ne prévoyaient pas ce cas.
+- **La façon déclarative** : « 12 rue des Lilas, s'il vous plaît. » Tu décris **le résultat voulu**. Le chauffeur choisit le chemin, et si une rue est barrée, il en prend une autre. Tu n'as pas à t'en occuper.
+
+En informatique, c'est pareil.
+
+**Impératif** : tu écris les étapes à exécuter. Avec Docker, lancer trois exemplaires d'un serveur web ressemble à ça :
+
+```bash
+$ docker run -d --name web-1 nginx:1.27
+$ docker run -d --name web-2 nginx:1.27
+$ docker run -d --name web-3 nginx:1.27
+```
+
+Ces commandes font ce qu'on leur demande **une fois**. Si `web-2` plante une heure plus tard, personne ne le relance. Si tu relances le script, il échoue, parce que `web-1` existe déjà. Pour passer à cinq exemplaires, il faut écrire d'autres commandes, qui dépendent de ce qui tourne déjà. Le script ne connaît pas l'état du monde : il exécute.
+
+**Déclaratif** : tu décris l'état que tu veux obtenir, et un système se charge d'y arriver. Avec Kubernetes, tu écris :
+
+```yaml title="deployment.yaml" {6}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3 # « je veux toujours 3 exemplaires »
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+```
+
+Ce fichier ne dit pas « lance trois conteneurs ». Il dit « **il doit exister** trois exemplaires de nginx 1.27 ». C'est une description, pas une procédure.
+
+<Encadre type="info" title="Pas de panique devant le YAML">
+Ce fichier s'appelle un **manifeste**. Il est écrit en YAML, un format texte fait de clés et de valeurs indentées. Tout le chapitre 3 est consacré à le lire et l'écrire. Pour l'instant, retiens juste trois lignes : `kind: Deployment` (le type d'objet : un Deployment gère des exemplaires identiques d'une application), `name: web` (son nom) et `replicas: 3` (le nombre d'exemplaires voulus).
+</Encadre>
+
+## Envoyer la description au cluster
+
+On envoie ce fichier à Kubernetes avec **kubectl**, l'outil en ligne de commande qui parle au cluster (on le détaille dans deux leçons dédiées, à la fin du chapitre) :
+
+```bash
+$ kubectl apply -f deployment.yaml
+deployment.apps/web created
+```
+
+`apply` veut dire « fais en sorte que le cluster corresponde à ce fichier ». Quelques secondes plus tard :
+
+```bash
+$ kubectl get deployment web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    3/3     3            3           13s
+$ kubectl get pods
+NAME                   READY   STATUS    RESTARTS   AGE
+web-7d876db474-bvjvt   1/1     Running   0          13s
+web-7d876db474-j2vcw   1/1     Running   0          13s
+web-7d876db474-z8mnf   1/1     Running   0          13s
+```
+
+`READY 3/3` : trois exemplaires voulus, trois prêts. Chaque exemplaire est un **Pod** : la plus petite unité que Kubernetes lance, qui contient ici un conteneur nginx. Le nom de chaque Pod est fabriqué automatiquement à partir du nom du Deployment (`web-`), suivi de suffixes aléatoires.
+
+Jusque-là, rien d'extraordinaire : trois `docker run` auraient donné le même résultat. La différence apparaît **après**.
+
+## Ce qui se passe après : la réconciliation
+
+Supprimons un Pod, comme si son conteneur avait planté ou que sa machine avait disparu :
+
+```bash
+$ kubectl delete pod web-7d876db474-bvjvt
+pod "web-7d876db474-bvjvt" deleted from default namespace
+$ kubectl get pods
+NAME                   READY   STATUS    RESTARTS   AGE
+web-7d876db474-hmjjv   1/1     Running   0          2s
+web-7d876db474-j2vcw   1/1     Running   0          16s
+web-7d876db474-z8mnf   1/1     Running   0          16s
+```
+
+Regarde bien : `bvjvt` a disparu, et un nouveau Pod `hmjjv`, âgé de **2 secondes**, l'a remplacé. Personne ne l'a demandé. Kubernetes a constaté qu'il n'y avait plus que deux Pods alors que la description en demandait trois, et il a corrigé l'écart.
+
+Ce mécanisme s'appelle la **boucle de réconciliation** (on dit aussi **boucle de contrôle**). C'est le cœur de Kubernetes. Elle tourne sans arrêt, en trois temps :
+
+<Etapes>
+<Etape title="1. Observer">
+Regarder l'**état réel** : combien de Pods `web` existent vraiment en ce moment ?
+</Etape>
+<Etape title="2. Comparer">
+Le comparer à l'**état désiré**, celui que tu as écrit dans le manifeste : `replicas: 3`.
+</Etape>
+<Etape title="3. Agir">
+S'il y a un écart, faire le plus petit geste qui le réduit : créer un Pod s'il en manque, en supprimer un s'il y en a trop. S'il n'y a pas d'écart, ne rien faire. Puis recommencer.
+</Etape>
+</Etapes>
+
+<Encadre type="info" title="L'analogie du thermostat">
+Un thermostat fonctionne exactement comme ça. Tu règles 20 °C (l'état désiré). Le thermostat mesure la température (l'état réel), compare, et allume le chauffage s'il fait trop froid. Si quelqu'un ouvre la fenêtre, il ne panique pas : il constate l'écart et chauffe davantage. Tu ne lui as jamais dit « chauffe pendant 12 minutes ». Tu lui as donné un objectif, et il le poursuit en permanence.
+</Encadre>
+
+Les programmes qui font tourner ces boucles s'appellent des **contrôleurs**. Il y en a un par type d'objet ou presque : un pour les Deployments, un pour les nœuds, un pour les tâches planifiées… On les rencontrera dans la leçon sur le control plane, puis tout au long du cours.
+
+### Pourquoi cette idée est si puissante
+
+La boucle de réconciliation ne se soucie pas de **pourquoi** il y a un écart. Un Pod supprimé par erreur, un conteneur qui plante, une machine qui brûle, un nouveau nœud ajouté, une mise à jour de la description : pour elle, tout cela revient au même. Il y a un écart entre ce qui est et ce qui devrait être, donc elle agit.
+
+C'est exactement ce qui manquait aux scripts. Un script prévoit des cas. Une boucle de réconciliation n'a pas besoin de prévoir : elle regarde, et elle corrige.
+
+## Changer d'avis : on modifie la description
+
+Le trafic augmente, tu veux cinq exemplaires. En déclaratif, tu ne lances pas « deux Pods de plus » : tu **modifies la description**. Dans `deployment.yaml`, remplace `replicas: 3` par `replicas: 5`, puis réapplique :
+
+```bash
+$ kubectl apply -f deployment.yaml
+deployment.apps/web configured
+$ kubectl get deployment web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    5/5     5            5           27s
+```
+
+`configured` : Kubernetes a vu que la description avait changé et a mis à jour l'objet. Le contrôleur a ensuite constaté qu'il manquait deux Pods, et les a créés.
+
+Et si tu appliques une deuxième fois le même fichier, sans rien changer ?
+
+```bash
+$ kubectl apply -f deployment.yaml
+deployment.apps/web unchanged
+```
+
+`unchanged` : rien à faire, le cluster correspond déjà à la description. Appliquer le même fichier dix fois donne le même résultat qu'une fois. On dit que l'opération est **idempotente**. C'est très précieux : tu peux réappliquer tous tes fichiers sans te demander ce qui tourne déjà.
+
+Le contrôleur garde une trace de ce qu'il a fait. On peut la voir avec `kubectl describe`, qui affiche les détails d'un objet et, en bas, ses **événements** (*events*) :
+
+```bash
+$ kubectl describe deployment web
+Name:                   web
+Namespace:              default
+…
+Replicas:               5 desired | 5 updated | 5 total | 5 available | 0 unavailable
+…
+Events:
+  Type    Reason             Age   From                   Message
+  ----    ------             ----  ----                   -------
+  Normal  ScalingReplicaSet  27s   deployment-controller  Scaled up replica set web-7d876db474 from 0 to 3
+  Normal  ScalingReplicaSet  5s    deployment-controller  Scaled up replica set web-7d876db474 from 3 to 5
+```
+
+La colonne `From` dit qui a agi : `deployment-controller`, le contrôleur des Deployments. La ligne `Replicas` résume la comparaison : 5 voulus (`desired`), 5 existants, 5 disponibles.
+
+## L'état désiré et l'état réel sont rangés côte à côte
+
+Chaque objet Kubernetes porte les deux états. Affichons le Deployment complet, tel que le cluster le stocke (extrait) :
+
+```bash
+$ kubectl get deployment web -o yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+  …
+spec:
+  replicas: 5
+  …
+status:
+  availableReplicas: 5
+  readyReplicas: 5
+  replicas: 5
+  …
+```
+
+- `spec` (pour *specification*) : l'**état désiré**. C'est ce que tu as écrit.
+- `status` : l'**état réel**, tel que Kubernetes l'observe. Tu ne l'écris jamais, ce sont les contrôleurs qui le remplissent.
+
+Toute la mécanique de Kubernetes consiste à rapprocher `status` de `spec`. Tu retrouveras ces deux mots dans tous les objets du cours.
+
+## create ou apply ?
+
+Tu croiseras deux façons de créer des objets :
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27
+error: failed to create deployment: deployments.apps "web" already exists
+```
+
+`kubectl create` est **impératif** : « crée cet objet ». S'il existe déjà, c'est une erreur. Il est pratique pour aller vite, pour tester, ou pour générer un premier fichier. `kubectl apply -f` est **déclaratif** : « fais correspondre le cluster à ce fichier », qu'il faille créer, modifier ou ne rien faire.
+
+En pratique, on utilise les deux. Les commandes impératives servent à explorer et à dépanner, les fichiers et `apply` servent à décrire durablement ce qui doit tourner. Le chapitre 3 compare en détail `create`, `apply`, `replace` et les autres.
+
+<Encadre type="astuce" title="Ton infrastructure devient du code">
+Avec l'approche déclarative, tes fichiers YAML **sont** la description de ta production. Tu peux les ranger dans Git, voir qui a changé quoi et quand, les relire en revue de code, et recréer un cluster entier à l'identique en réappliquant les fichiers. C'est ce qu'on appelle l'*infrastructure as code*.
+</Encadre>
+
+## Ce que Kubernetes fait pour toi
+
+Reprenons les problèmes de la leçon précédente. Pour chacun, Kubernetes fournit un objet à décrire, et des contrôleurs qui le font respecter :
+
+| Problème | Ce que fait Kubernetes | Où on le verra |
+| --- | --- | --- |
+| Un conteneur plante | Le relance automatiquement, sur place | chapitre 2 (Pods) |
+| Une machine tombe | Recrée ses Pods sur les autres nœuds | chapitre 5 (Deployments) |
+| Où lancer quoi ? | Choisit un nœud qui a la place, selon tes contraintes | chapitre 9 (placer les Pods) |
+| Pic de trafic | Change le nombre d'exemplaires, à la main ou automatiquement | chapitre 5, chapitre 14 |
+| Se trouver sur le réseau | Donne un nom et une adresse stables à un groupe de Pods, et répartit le trafic | chapitre 6 (Services) |
+| Mise à jour sans coupure | Remplace les Pods progressivement, avec retour arrière possible | chapitre 5 |
+| Configuration et secrets | Les stocke dans le cluster et les injecte dans les conteneurs | chapitre 7 |
+| Données persistantes | Rattache des volumes de stockage aux Pods, où qu'ils tournent | chapitre 8 |
+
+## Ce que Kubernetes ne fait pas
+
+Kubernetes est puissant, mais ce n'est pas une baguette magique. Il vaut mieux savoir tout de suite ce qu'il **ne** fait **pas** :
+
+- **Il ne construit pas tes images.** Il lance des images qui existent déjà dans un registre. Les construire reste le travail de Docker (ou d'un outil équivalent) et de ta chaîne d'intégration continue.
+- **Il ne déploie pas ton code tout seul.** Il n'y a pas de bouton « mettre en ligne depuis Git ». Il faut un outil de CI/CD (intégration et déploiement continus) qui construit l'image et applique les manifestes.
+- **Il ne corrige pas une application cassée.** Si ton programme plante au démarrage, Kubernetes le relancera… et il replantera, encore et encore. Kubernetes répare l'**infrastructure**, pas les bugs.
+- **Il ne fournit pas de base de données, de file de messages, de surveillance complète.** On peut faire tourner tout ça **dans** Kubernetes, mais il faut les installer et les configurer.
+- **Il ne choisit pas pour toi** combien de mémoire donner à ton appli, comment la découper ou comment la sécuriser. Il applique ce que tu décris : une mauvaise description donne un mauvais résultat, appliqué avec beaucoup d'application.
+
+On dit parfois que Kubernetes est « une plateforme pour construire des plateformes » : il donne des briques solides, mais c'est à toi de les assembler.
+
+## Essaie : la réconciliation en direct
+
+Ouvre le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo). On va écrire le manifeste, l'appliquer, puis provoquer des écarts.
+
+<Etapes>
+<Etape title="Écrire et appliquer le manifeste">
+Ouvre l'éditeur (onglet VS Code), crée le fichier `deployment.yaml` dans `/root` et colle le manifeste du début de la leçon. Puis, dans le terminal :
+
+```bash
+$ kubectl apply -f deployment.yaml
+deployment.apps/web created
+$ kubectl get pods
+```
+
+Attends que les trois Pods soient `Running` (relance `kubectl get pods` au bout de quelques secondes).
+</Etape>
+<Etape title="Regarder la boucle travailler">
+Lance une surveillance en continu : `--watch` (ou `-w`) affiche une nouvelle ligne à chaque changement.
+
+```bash
+$ kubectl get pods --watch
+```
+
+Laisse tourner, et passe sur l'onglet **ssh controlplane**, au-dessus du terminal : c'est un deuxième shell, ouvert directement sur le nœud, où kubectl fonctionne aussi. Supprime un Pod en copiant un nom de ta liste : `kubectl delete pod web-…`. Reviens sur l'onglet **Poste de travail** : la surveillance a continué. Observe le Pod supprimé passer en `Terminating` pendant qu'un nouveau apparaît en `Pending`, puis `ContainerCreating`, puis `Running`. Arrête la surveillance avec `Ctrl+C`.
+</Etape>
+<Etape title="Changer l'état désiré">
+Dans `deployment.yaml`, passe `replicas` à `5` et réapplique. Puis à `2` et réapplique. Observe à chaque fois la colonne `READY` de `kubectl get deployment web`.
+</Etape>
+<Etape title="Vérifier l'idempotence">
+Réapplique le fichier sans le modifier : tu dois lire `deployment.apps/web unchanged`.
+</Etape>
+<Etape title="Faire le ménage">
+
+```bash
+$ kubectl delete -f deployment.yaml
+deployment.apps "web" deleted from default namespace
+```
+
+Supprimer le Deployment supprime aussi ses Pods : sans état désiré, plus rien à maintenir.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+<Encadre type="attention" title="« J'ai supprimé un Pod et il est revenu »">
+C'est normal : il appartient à un Deployment qui en veut trois. Pour en avoir moins, il faut changer l'état désiré (`replicas`) ou supprimer le Deployment lui-même, pas ses Pods. Supprimer un Pod géré revient à ouvrir la fenêtre devant le thermostat.
+</Encadre>
+
+<Encadre type="attention" title="already exists">
+`error: failed to create deployment: deployments.apps "web" already exists` : tu as utilisé `kubectl create` sur un objet qui existe déjà. Soit tu voulais le modifier (utilise `kubectl apply -f` avec un fichier), soit le nom est déjà pris et il faut en choisir un autre.
+</Encadre>
+
+<Encadre type="attention" title="Une modification à la main qui disparaît">
+Si tu modifies un objet directement dans le cluster (par une commande) alors qu'il est décrit dans un fichier, la prochaine personne qui fera `kubectl apply -f` remettra la valeur du fichier. La règle d'or : **le fichier fait foi**. Modifie le fichier, puis applique-le.
+</Encadre>
+
+## À retenir
+
+- **Impératif** : tu donnes des actions (« lance trois conteneurs »). **Déclaratif** : tu décris un résultat (« il doit y avoir trois exemplaires »).
+- Kubernetes est déclaratif. Tu décris l'**état désiré** dans un **manifeste** (le `spec`), et Kubernetes observe l'**état réel** (le `status`).
+- La **boucle de réconciliation** observe, compare, agit, puis recommence, sans fin. Les programmes qui la font tourner sont des **contrôleurs**.
+- Pour changer quelque chose, on **modifie la description** et on la réapplique avec `kubectl apply -f`. C'est idempotent : `configured` s'il y a eu un changement, `unchanged` sinon.
+- Kubernetes répare l'infrastructure (placement, pannes, nombre d'exemplaires, réseau, mises à jour), pas les bugs de ton appli. Il ne construit pas tes images et ne remplace pas une chaîne CI/CD.
+
+Dans la prochaine leçon, on ouvre le capot : de quelles pièces est fait un cluster, et laquelle fait quoi ?
+
+<Schema src="/schemas/kubernetes/pourquoi-kubernetes.png" alt="Le fichier deployment.yaml demande replicas: 3 ; dans le cluster, le Pod web-b plante et Kubernetes relance web-d pour revenir à trois Pods : tu décris l’état voulu, Kubernetes le maintient." />

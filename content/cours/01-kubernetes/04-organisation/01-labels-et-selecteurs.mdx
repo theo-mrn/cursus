@@ -1,0 +1,393 @@
+---
+title: Labels et sélecteurs
+description: Étiqueter tes ressources, puis les retrouver et agir sur un groupe entier en une commande, avec des sélecteurs d'égalité et d'ensemble.
+duration: 18
+video: /videos/kubernetes/labels-et-selecteurs.mp4
+---
+
+Avec trois Pods, on s'y retrouve par leur nom. Avec trois cents, répartis entre plusieurs applications, plusieurs équipes et plusieurs environnements, c'est impossible. Kubernetes règle ce problème avec un mécanisme tout simple : les **labels**, des étiquettes que tu colles sur tes ressources, et les **sélecteurs**, qui retrouvent les ressources par leurs étiquettes.
+
+Cette leçon t'apprend à poser des labels, à les lire et à écrire tous les sélecteurs possibles avec kubectl. La leçon suivante montrera pourquoi c'est bien plus qu'un outil de tri : c'est la colle qui relie les objets Kubernetes entre eux.
+
+## Le problème : retrouver ses ressources
+
+Imagine un cluster qui fait tourner une boutique en ligne. Elle a une partie visible (le *front*), une API et un cache. Chacune existe en production et en test. Une autre équipe y fait tourner son propre service, et quelqu'un a laissé un Pod de débogage. Voilà ce que donne `kubectl get pods` :
+
+```bash
+$ kubectl get pods
+NAME                          READY   STATUS    RESTARTS   AGE
+api-7d9f8b6c4d-2kqlm          1/1     Running   0          3d
+api-7d9f8b6c4d-x8wpn          1/1     Running   0          3d
+api-test-5c8d7b9f6-hq2vz      1/1     Running   0          2h
+cache-0                       1/1     Running   0          3d
+debug                         1/1     Running   0          20m
+front-6b9c8d7f5c-4mzxk        1/1     Running   0          3d
+front-test-7f4d6c8b9-p9lzt    1/1     Running   0          2h
+paie-api-8c7d5f6b4-q2w4r      1/1     Running   0          1d
+…
+```
+
+Comment lister **toute la production** de la boutique ? Ou **tous les Pods de test**, pour les supprimer ? On pourrait chercher dans les noms avec `grep`, mais c'est fragile : rien n'oblige quelqu'un à mettre `test` dans le nom d'un Pod de test, et `grep api` attrape aussi `paie-api`, qui n'a rien à voir. Le nom d'une ressource sert à l'**identifier**, pas à la **décrire**.
+
+Il faut donc un moyen de décrire une ressource avec plusieurs informations indépendantes (l'application, le rôle, l'environnement, l'équipe), puis de retrouver les ressources par ces informations. C'est exactement ce que font les labels.
+
+<Encadre type="info" title="Une analogie : les cartons de déménagement">
+Quand tu déménages, tu écris sur chaque carton des étiquettes : « pièce : cuisine », « fragile : oui », « ouvrir : en premier ». Le jour J, tu ne cherches pas un carton par son numéro, tu demandes « tous les cartons de la cuisine » ou « tous les cartons fragiles ». Un carton peut avoir plusieurs étiquettes, et plusieurs cartons partagent la même. Les labels Kubernetes fonctionnent pareil.
+</Encadre>
+
+## Un label, c'est une paire clé-valeur
+
+Un label (« étiquette ») est une paire **clé-valeur** rangée dans la partie `metadata` d'un objet, sous `labels`. Tu en mets autant que tu veux, et tu choisis les clés librement :
+
+```yaml title="api.yaml" {5-8}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  labels:
+    app: boutique      # quelle application
+    tier: back         # quel rôle dans l'application
+    env: prod          # quel environnement
+spec:
+  containers:
+    - name: api
+      image: nginx:1.27
+```
+
+Ici, le Pod `api` porte trois labels : `app=boutique`, `tier=back` et `env=prod`. On les écrit souvent ainsi, `clé=valeur`, parce que c'est la forme qu'utilise kubectl.
+
+Les labels ne sont pas réservés aux Pods. **Tous les objets Kubernetes** ont un champ `metadata.labels` : Deployments, Services, nœuds, namespaces, ConfigMaps… Tout ce que tu vas voir ici marche donc avec n'importe quel type d'objet.
+
+### Les règles d'écriture
+
+Kubernetes vérifie la forme de chaque label. Les règles à connaître :
+
+| | Règle | Exemples |
+| --- | --- | --- |
+| Clé | 63 caractères au plus : lettres, chiffres, `-`, `_`, `.` ; commence et finit par une lettre ou un chiffre | `app`, `tier`, `release_v2` |
+| Préfixe (facultatif) | un nom de domaine en minuscules (253 caractères au plus) suivi de `/`, devant la clé, pour éviter les collisions entre outils | `app.kubernetes.io/name` |
+| Valeur | mêmes caractères, 63 au plus, peut être vide | `prod`, `1.27`, `""` |
+
+Pas d'espace, pas d'accent, pas de caractère spécial. Les préfixes `kubernetes.io/`, `k8s.io/` et leurs sous-domaines sont réservés à Kubernetes lui-même. La leçon « Conventions de labels », un peu plus loin dans ce chapitre, présente les labels recommandés (`app.kubernetes.io/name`…) et des règles simples pour choisir tes clés. Pour l'instant, des clés courtes comme `app`, `tier` et `env` suffisent.
+
+<Encadre type="attention" title="Une valeur est toujours un texte">
+En YAML, `true`, `false` ou `1.27` sans guillemets ne sont pas des textes mais un booléen et un nombre (chapitre 3). Kubernetes refuse alors l'objet. Mets des guillemets dès qu'une valeur pourrait ressembler à autre chose qu'un mot : `actif: "true"`, `version: "1.27"`.
+</Encadre>
+
+## Poser, modifier, retirer un label
+
+### Dans le manifeste
+
+La façon normale de poser des labels, c'est de les écrire dans le manifeste, comme dans `api.yaml` ci-dessus. Le fichier reste ainsi la référence (chapitre 3) : si tu recrées l'objet, ses labels reviennent avec lui.
+
+### Avec kubectl run
+
+Pour essayer vite, `kubectl run` accepte l'option `--labels`, avec des paires séparées par des virgules et **sans espace** :
+
+```bash
+$ kubectl run api --image=nginx:1.27 --labels="app=boutique,tier=back,env=prod"
+pod/api created
+$ kubectl run api-test --image=nginx:1.27 --labels="app=boutique,tier=back,env=test"
+pod/api-test created
+$ kubectl run front --image=nginx:1.27 --labels="app=boutique,tier=front,env=prod"
+pod/front created
+$ kubectl run front-test --image=nginx:1.27 --labels="app=boutique,tier=front,env=test"
+pod/front-test created
+$ kubectl run debug --image=nginx:1.27
+pod/debug created
+```
+
+Sans `--labels`, `kubectl run` pose tout seul le label `run=<nom>`. Le Pod `debug` porte donc `run=debug`.
+
+### Voir les labels
+
+Par défaut, `kubectl get` n'affiche pas les labels. Ajoute `--show-labels` pour une colonne `LABELS` :
+
+```bash
+$ kubectl get pods --show-labels
+NAME         READY   STATUS    RESTARTS   AGE   LABELS
+api          1/1     Running   0          13s   app=boutique,env=prod,tier=back
+api-test     1/1     Running   0          13s   app=boutique,env=test,tier=back
+debug        1/1     Running   0          12s   run=debug
+front        1/1     Running   0          13s   app=boutique,env=prod,tier=front
+front-test   1/1     Running   0          12s   app=boutique,env=test,tier=front
+```
+
+Kubernetes range les labels par ordre alphabétique de clé : l'ordre dans lequel tu les as écrits ne compte pas.
+
+Avec beaucoup de labels, la colonne devient vite illisible. `-L` (L **majuscule**) affiche seulement les clés que tu demandes, chacune dans sa propre colonne :
+
+```bash
+$ kubectl get pods -L env,tier
+NAME         READY   STATUS    RESTARTS   AGE   ENV    TIER
+api          1/1     Running   0          13s   prod   back
+api-test     1/1     Running   0          13s   test   back
+debug        1/1     Running   0          12s
+front        1/1     Running   0          13s   prod   front
+front-test   1/1     Running   0          12s   test   front
+```
+
+Une case vide veut dire que le Pod n'a pas cette clé. Et pour un seul objet, `kubectl describe` affiche ses labels en haut, et `-o yaml` les montre sous `metadata.labels`.
+
+### Sur un objet existant : kubectl label
+
+`kubectl label` ajoute, modifie ou retire un label sur un objet qui existe déjà :
+
+```bash
+$ kubectl label pod debug env=dev                 # ajouter
+pod/debug labeled
+$ kubectl label pod debug env=test
+error: 'env' already has a value (dev), and --overwrite is false
+$ kubectl label pod debug env=test --overwrite    # modifier une valeur existante
+pod/debug labeled
+$ kubectl label pod debug env-                    # retirer : le nom de la clé suivi d'un tiret
+pod/debug unlabeled
+```
+
+Trois choses à retenir :
+
+- **Ajouter** : `clé=valeur`.
+- **Modifier** : il faut `--overwrite`. Sans cette option, kubectl refuse de remplacer une valeur, pour éviter d'écraser un label par erreur.
+- **Retirer** : `clé-`, avec un tiret collé à la clé. Attention, `env=` ne retire pas le label : il lui donne une valeur vide.
+
+On peut poser plusieurs labels d'un coup (`kubectl label pod debug env=dev team=ops`) et étiqueter tous les objets d'un type avec `--all` (`kubectl label pods --all saison=hiver`).
+
+<Encadre type="info" title="Les labels se modifient à chaud">
+Un Pod est presque figé après sa création : on ne change pas son image ou ses ports sans le recréer. Ses labels, eux, peuvent changer à tout moment, sans redémarrage. C'est voulu, et c'est très utile : la leçon suivante montre que changer un label suffit à sortir un Pod d'un groupe.
+</Encadre>
+
+<Encadre type="attention" title="kubectl label ne touche pas ton fichier">
+`kubectl label` modifie l'objet dans le cluster, pas ton manifeste. Si tu fais ensuite `kubectl apply -f api.yaml`, les labels du fichier reviennent. Pour un changement durable, modifie le fichier (chapitre 3). `kubectl label` reste parfait pour un essai, un tri rapide ou un examen.
+</Encadre>
+
+## Les sélecteurs : retrouver par étiquette
+
+Un **sélecteur** (*label selector*) est un filtre sur les labels. Avec kubectl, il se passe avec `-l` (ou sa forme longue `--selector`). Il en existe deux familles : les sélecteurs d'**égalité** et les sélecteurs d'**ensemble**.
+
+### Égalité : =, == et !=
+
+La forme la plus simple compare une clé à une valeur :
+
+```bash
+$ kubectl get pods -l tier=front
+NAME         READY   STATUS    RESTARTS   AGE
+front        1/1     Running   0          13s
+front-test   1/1     Running   0          12s
+```
+
+`==` est un synonyme de `=`. `!=` veut dire « différent de ».
+
+Pour combiner plusieurs conditions, sépare-les par une **virgule**. La virgule veut dire **ET** : toutes les conditions doivent être vraies en même temps.
+
+```bash
+$ kubectl get pods -l app=boutique,env=prod
+NAME    READY   STATUS    RESTARTS   AGE
+api     1/1     Running   0          13s
+front   1/1     Running   0          13s
+```
+
+`api-test` a bien `app=boutique`, mais pas `env=prod` : il est écarté. Plus tu ajoutes de conditions, plus la sélection se resserre.
+
+### Ensembles : in, notin, présence et absence
+
+Les sélecteurs d'ensemble testent une clé contre **une liste** de valeurs, ou testent simplement si la clé existe :
+
+| Sélecteur | Sens |
+| --- | --- |
+| `env in (test,dev)` | `env` vaut `test` **ou** `dev` |
+| `tier notin (front)` | `tier` ne vaut pas `front` (ou n'existe pas, voir plus bas) |
+| `tier` | la clé `tier` existe, quelle que soit sa valeur |
+| `!tier` | la clé `tier` n'existe pas |
+
+Ces sélecteurs contiennent des parenthèses, des espaces ou un `!`, qui ont un sens spécial pour le shell. **Mets-les toujours entre guillemets simples** :
+
+```bash
+$ kubectl get pods -l 'env in (test,dev)'
+NAME         READY   STATUS    RESTARTS   AGE
+api-test     1/1     Running   0          13s
+front-test   1/1     Running   0          12s
+$ kubectl get pods -l 'tier notin (front)'
+NAME       READY   STATUS    RESTARTS   AGE
+api        1/1     Running   0          13s
+api-test   1/1     Running   0          13s
+debug      1/1     Running   0          12s
+$ kubectl get pods -l tier
+NAME         READY   STATUS    RESTARTS   AGE
+api          1/1     Running   0          13s
+api-test     1/1     Running   0          13s
+front        1/1     Running   0          13s
+front-test   1/1     Running   0          12s
+$ kubectl get pods -l '!tier'
+NAME    READY   STATUS    RESTARTS   AGE
+debug   1/1     Running   0          12s
+```
+
+Les deux familles se mélangent librement, toujours avec la virgule pour ET :
+
+```bash
+$ kubectl get pods -l 'app=boutique,env in (prod,staging),tier!=cache'
+```
+
+<Encadre type="attention" title="!= et notin incluent les Pods sans la clé">
+Regarde le résultat de `tier notin (front)` ci-dessus : `debug` y figure, alors qu'il n'a **pas de label `tier` du tout**. C'est la règle : `!=` et `notin` renvoient les objets dont la valeur est différente… **et ceux qui n'ont pas la clé**.
+
+```bash
+$ kubectl get pods -l 'env!=prod'
+NAME         READY   STATUS    RESTARTS   AGE
+api-test     1/1     Running   0          14s
+debug        1/1     Running   0          13s
+front-test   1/1     Running   0          13s
+$ kubectl get pods -l 'env,env!=prod'
+NAME         READY   STATUS    RESTARTS   AGE
+api-test     1/1     Running   0          14s
+front-test   1/1     Running   0          13s
+```
+
+Pour ne garder que les objets qui ont bien la clé, ajoute la condition de présence : `env,env!=prod`.
+</Encadre>
+
+### Pas de OU entre deux clés
+
+Le seul « ou » possible, c'est `in`, sur **une même clé**. Il n'existe pas de sélecteur « `tier=front` OU `env=test` » : la virgule veut toujours dire ET. Dans ce cas, lance deux commandes, ou trouve un label commun aux deux groupes.
+
+### Quand rien ne correspond
+
+Un sélecteur qui ne trouve rien n'est pas une erreur, juste une liste vide. Pense-y quand une commande « ne marche pas » : vérifie l'orthographe de la clé et de la valeur.
+
+```bash
+$ kubectl get pods -l env=staging
+No resources found in default namespace.
+```
+
+### Récapitulatif des opérateurs
+
+| Opérateur | Exemple | Famille |
+| --- | --- | --- |
+| `=` ou `==` | `env=prod` | égalité |
+| `!=` | `env!=prod` | égalité |
+| `in` | `'env in (prod,staging)'` | ensemble |
+| `notin` | `'env notin (test)'` | ensemble |
+| présence | `env` | ensemble |
+| absence | `'!env'` | ensemble |
+| ET | la virgule : `app=boutique,env=prod` | les deux |
+
+## Agir sur tout un groupe
+
+Le sélecteur ne sert pas qu'à `get`. Il marche avec presque toutes les commandes qui visent des objets : `label`, `annotate`, `delete`, `describe`, `logs`… C'est là qu'il fait vraiment gagner du temps.
+
+```bash
+$ kubectl label pods -l app=boutique team=web      # étiqueter tout un groupe
+pod/api labeled
+pod/api-test labeled
+pod/front labeled
+pod/front-test labeled
+$ kubectl describe pods -l tier=front              # décrire tous les Pods du front
+$ kubectl logs -l tier=front --prefix              # les logs de tous les Pods du front
+$ kubectl delete pods -l env=test                  # supprimer tout l'environnement de test
+pod "api-test" deleted from default namespace
+pod "front-test" deleted from default namespace
+```
+
+`--prefix` ajoute devant chaque ligne de log le nom du Pod qui l'a écrite (les logs sont vus au chapitre 2). Et `-l` se combine avec `-A` (tous les namespaces) pour chercher dans tout le cluster : `kubectl get pods -A -l team=web`. Les namespaces arrivent plus loin dans ce chapitre.
+
+<Encadre type="danger" title="Regarde avant de supprimer">
+Avant un `delete -l …`, lance exactement la même commande avec `get` : tu vois ce qui va disparaître. Un sélecteur trop large, c'est une suppression trop large, et `kubectl delete` ne demande pas de confirmation.
+</Encadre>
+
+## Essaie
+
+Ouvre le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo) et reproduis la boutique de cette leçon.
+
+<Etapes>
+<Etape title="Créer les cinq Pods">
+Lance les cinq `kubectl run` de la section « Avec kubectl run ». Vérifie avec `kubectl get pods --show-labels` que chaque Pod a bien ses labels, et que `debug` porte `run=debug`.
+</Etape>
+<Etape title="Prédire, puis vérifier">
+Pour chacun de ces sélecteurs, écris d'abord sur papier la liste des Pods que tu attends, puis lance la commande :
+
+- `-l env=prod`
+- `-l 'tier in (front,cache)'`
+- `-l 'env notin (prod)'`
+- `-l 'app,!env'`
+
+Le troisième doit te renvoyer `debug` en plus des Pods de test. Le quatrième ne renvoie rien : tous les Pods qui ont `app` ont aussi `env`.
+</Etape>
+<Etape title="Sortir un Pod d'un groupe">
+Change l'environnement de `front-test` : `kubectl label pod front-test env=prod --overwrite`. Relance `kubectl get pods -l env=prod` : il apparaît maintenant dans la production, sans avoir redémarré (sa colonne `AGE` et `RESTARTS` n'ont pas bougé).
+</Etape>
+<Etape title="Faire le ménage">
+Lance `kubectl get pods -l app=boutique`, vérifie la liste, puis `kubectl delete pods -l app=boutique`. Seul `debug` doit rester.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+**Oublier les guillemets.** Sans guillemets, c'est le shell qui lit les parenthèses avant kubectl, et la commande ne part même pas :
+
+```bash
+$ kubectl get pods -l env in (prod,test)
+bash: syntax error near unexpected token `('
+```
+
+**Écrire un sélecteur d'ensemble sans parenthèses.** `in` et `notin` exigent une liste entre parenthèses, même avec une seule valeur :
+
+```bash
+$ kubectl get pods -l 'env in prod'
+Error from server (BadRequest): Unable to find "/v1, Resource=pods" that match label selector "env in prod", field selector "": unable to parse requirement: found 'prod' expected: '('
+```
+
+**Mettre un espace dans le sélecteur.** Les conditions se séparent par une virgule, sans espace. Avec un espace, kubectl prend la suite pour un nom de Pod, et refuse le mélange :
+
+```bash
+$ kubectl get pods -l env=prod env=test
+error: name cannot be provided when a selector is specified
+```
+
+**Modifier sans `--overwrite`.** Message vu plus haut : `error: 'env' already has a value (dev), and --overwrite is false`. Ajoute `--overwrite` si tu veux vraiment remplacer la valeur.
+
+**Une valeur interdite.** Un espace, un accent ou un caractère spécial dans une clé ou une valeur est refusé, avec un message qui rappelle la règle :
+
+```bash
+$ kubectl run x1 --image=nginx:1.27 --labels="env=prod ok"
+The Pod "x1" is invalid: metadata.labels: Invalid value: "prod ok": a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')
+```
+
+**Un booléen ou un nombre dans le YAML.** Avec `actif: true` dans `metadata.labels`, kubectl refuse le fichier avant même de l'envoyer, car un label doit être un texte (`string`) :
+
+```bash
+$ kubectl apply -f badlabel.yaml
+error: unable to decode "badlabel.yaml": json: cannot unmarshal bool into Go struct field ObjectMeta.metadata.labels of type string
+```
+
+Mets des guillemets : `actif: "true"`.
+
+**Confondre `-l` et `-L`.** `-l` (minuscule) **filtre** la liste ; `-L` (majuscule) **affiche** une colonne sans rien filtrer. `kubectl get pods -L env=prod` ne filtre rien.
+
+## Et dans les manifestes ?
+
+Avec kubectl, un sélecteur est une chaîne de texte. Dans un manifeste, il s'écrit en YAML, avec les deux mêmes familles :
+
+```yaml
+selector:
+  matchLabels:            # égalité : toutes les paires doivent correspondre
+    app: boutique
+    tier: front
+  matchExpressions:       # ensembles : In, NotIn, Exists, DoesNotExist
+    - key: env
+      operator: In
+      values: [prod, staging]
+```
+
+Ce bloc se lit comme le sélecteur `app=boutique,tier=front,env in (prod,staging)`. Tu le retrouveras dans les Deployments, et la leçon suivante explique pourquoi il est si important : c'est grâce à lui qu'un objet trouve les Pods dont il s'occupe.
+
+<Schema src="/schemas/kubernetes/labels-et-selecteurs.png" alt="Le sélecteur app=boutique,env=prod choisit, parmi cinq Pods étiquetés, les deux Pods qui portent ces deux labels (api et front) ; les trois autres sont ignorés." />
+
+## À retenir
+
+- Un **label** est une paire clé-valeur dans `metadata.labels`. Tous les objets peuvent en porter, autant que tu veux. La valeur est toujours un texte.
+- Le nom **identifie** un objet, les labels le **décrivent** : application, rôle, environnement, équipe…
+- `kubectl label` ajoute (`clé=valeur`), modifie (`--overwrite`) et retire (`clé-`) un label, à chaud, sans redémarrage.
+- `--show-labels` affiche tous les labels, `-L clé1,clé2` en fait des colonnes.
+- Un **sélecteur** filtre par labels avec `-l` : égalité (`=`, `!=`) et ensembles (`in`, `notin`, `clé`, `!clé`). La virgule veut dire ET.
+- `!=` et `notin` incluent les objets qui n'ont pas la clé. Mets entre guillemets tout sélecteur avec parenthèses, espaces ou `!`.
+- Un sélecteur marche avec `get`, `label`, `describe`, `logs`, `delete`… Toujours un `get` avant un `delete -l`.

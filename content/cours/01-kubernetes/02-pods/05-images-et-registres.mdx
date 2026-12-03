@@ -1,0 +1,302 @@
+---
+title: Images et registres
+description: D'où viennent les images, ce que veut dire un tag, pourquoi éviter latest, comment le nœud décide de télécharger (imagePullPolicy), et comment lire ErrImagePull.
+duration: 15
+---
+
+Chaque conteneur d'un Pod démarre à partir d'une **image**. Jusqu'ici, tu as écrit `image: nginx:1.27` sans trop te poser de questions, et ça a marché. Mais la première fois qu'un Pod restera bloqué en `ErrImagePull`, il faudra comprendre ce que contient vraiment cette ligne : où le nœud va chercher l'image, quelle version il prend, et quand il la télécharge.
+
+## Le problème : « ça marchait hier »
+
+Imagine ce scénario, très courant :
+
+- lundi, tu crées un Pod avec `image: monapi`. Tout va bien ;
+- mardi, un collègue publie une nouvelle version de l'image sous le même nom ;
+- mercredi, un nœud tombe en panne, le Pod est recréé ailleurs… et il démarre avec **la nouvelle version**, qui contient un bug. Sur l'autre nœud, l'ancienne version tourne toujours.
+
+Deux Pods créés à partir du même manifeste font tourner deux programmes différents, et personne ne l'a décidé. Pour éviter ça, il faut comprendre trois choses : le **nom complet** d'une image, le **tag** et la règle de téléchargement, `imagePullPolicy`.
+
+## Une image, c'est quoi ?
+
+Une **image** est un paquet en lecture seule qui contient tout ce qu'il faut pour lancer un programme : les fichiers du système (bibliothèques, outils), le programme lui-même, et quelques réglages (la commande à lancer par défaut, les variables d'environnement, l'utilisateur). Quand le container runtime démarre un conteneur, il part de l'image et ajoute une fine couche modifiable par-dessus.
+
+Les images sont stockées dans des **registres** : des serveurs qui les distribuent. Le plus connu est **Docker Hub** (`docker.io`), mais il en existe beaucoup d'autres : `ghcr.io` (GitHub), `quay.io`, `registry.k8s.io` (les images de Kubernetes lui-même), ou le registre privé de ton entreprise.
+
+## Le nom complet d'une image
+
+`nginx:1.27` est un nom **abrégé**. Le nom complet a quatre parties :
+
+```text
+docker.io / library / nginx : 1.27
+└───┬───┘   └──┬──┘   └─┬─┘   └┬─┘
+ registre   chemin    nom     tag
+```
+
+| Partie | Exemple | Si on l'omet |
+| --- | --- | --- |
+| **Registre** | `docker.io`, `ghcr.io`, `registry.k8s.io` | `docker.io` (Docker Hub) |
+| **Chemin** (organisation, utilisateur) | `library`, `bitnami`, `mon-equipe` | `library`, le dossier des images officielles de Docker Hub |
+| **Nom** | `nginx`, `busybox`, `redis` | obligatoire |
+| **Tag** | `1.27`, `1.27-alpine`, `latest` | `latest` |
+
+Donc `nginx:1.27` veut dire `docker.io/library/nginx:1.27`, et `ghcr.io/mon-equipe/api:2.3.1` désigne l'image `api`, version `2.3.1`, de l'organisation `mon-equipe` sur le registre de GitHub. Le nœud reconstitue le nom complet avant de télécharger ; tu le vois dans `kubectl describe` ou `kubectl get` (ici sur un Pod lancé avec `nginx:1.27`) :
+
+```bash
+$ kubectl get pod web -o jsonpath='{.status.containerStatuses[0].image}{"\n"}{.status.containerStatuses[0].imageID}{"\n"}'
+docker.io/library/nginx:1.27
+docker.io/library/nginx@sha256:6784fb0834aa7dbbe12e3d7471e69c290df3e6ba810dc38b34ae33d3c1c05f7d
+```
+
+## Le tag : une étiquette, pas une version figée
+
+Le **tag** désigne une version de l'image : `1.27`, `1.27.5`, `1.27-alpine` (la variante construite sur Alpine Linux, plus petite)… Mais attention : un tag est une **étiquette mobile**. Le propriétaire de l'image peut la déplacer sur une nouvelle construction quand il veut.
+
+- `nginx:1.27.5` ne bougera en principe plus (la version est précise) ;
+- `nginx:1.27` suit la dernière version 1.27.x : il avance à chaque correctif ;
+- `nginx:latest` (ou `nginx` tout court) suit **la dernière version publiée**, quelle qu'elle soit. Aujourd'hui une 1.29, demain peut-être une 2.0.
+
+### Le digest : la seule référence vraiment fixe
+
+Chaque construction d'image a une empreinte unique, son **digest**, de la forme `sha256:…`. Tu l'as vu juste au-dessus, dans `imageID`. On peut désigner une image par son digest plutôt que par son tag :
+
+```yaml
+image: nginx@sha256:…   # le digest complet
+```
+
+Cette référence ne peut **jamais** désigner autre chose. C'est ce qu'utilisent les équipes qui veulent une reproductibilité totale. Pour ce cours, un tag précis suffit.
+
+<Encadre type="attention" title="Évite latest">
+Avec `latest`, tu ne sais pas quelle version tourne, deux Pods identiques peuvent faire tourner deux versions différentes, et revenir en arrière est impossible (« la version d'avant », c'était laquelle ?). Utilise **toujours un tag précis** dans tes manifestes : `nginx:1.27`, `postgres:17.2`, `monapi:2.3.1`.
+</Encadre>
+
+## imagePullPolicy : quand le nœud télécharge-t-il l'image ?
+
+Chaque nœud garde un **cache** des images déjà téléchargées. Le champ `imagePullPolicy` d'un conteneur dit au kubelet quand aller voir le registre :
+
+| Valeur | Comportement |
+| --- | --- |
+| `IfNotPresent` | Télécharger seulement si l'image n'est pas déjà sur le nœud. Rapide, économe. |
+| `Always` | Demander au registre à chaque démarrage de conteneur. Si l'image n'a pas changé (même digest), rien n'est retéléchargé ; sinon, la nouvelle version est récupérée. |
+| `Never` | Ne jamais télécharger : l'image doit déjà être sur le nœud, sinon le conteneur ne démarre pas. |
+
+Si tu ne mets rien, Kubernetes choisit selon la référence :
+
+- tag `latest`, ou ni tag ni digest → **`Always`** (sinon, le nœud garderait éternellement son vieux `latest`) ;
+- tout autre tag ou un digest (`@sha256:…`) → **`IfNotPresent`**.
+
+On le vérifie en créant deux Pods, l'un sans tag et l'autre avec :
+
+```bash
+$ kubectl run latest --image=nginx
+$ kubectl run tag --image=nginx:1.27
+$ kubectl get pod latest tag -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image,POLICY:.spec.containers[0].imagePullPolicy
+NAME     IMAGE        POLICY
+latest   nginx        Always
+tag      nginx:1.27   IfNotPresent
+```
+
+Les événements montrent la différence. Pour un Pod dont l'image est déjà dans le cache du nœud, avec `IfNotPresent` :
+
+```text
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  44s   default-scheduler  Successfully assigned default/tag to node01
+  Normal  Pulled     43s   kubelet            spec.containers{tag}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal  Created    43s   kubelet            spec.containers{tag}: Container created
+  Normal  Started    43s   kubelet            spec.containers{tag}: Container started
+```
+
+Et la première fois, quand le nœud doit vraiment télécharger :
+
+```text
+  Normal  Pulling    12s   kubelet            spec.containers{web}: Pulling image "nginx:1.27"
+  Normal  Pulled     1s    kubelet            spec.containers{web}: Successfully pulled image "nginx:1.27" in 10.75s (10.75s including waiting). Image size: 68857691 bytes.
+```
+
+Le message donne le temps de téléchargement et la taille de l'image : sur un cluster neuf, c'est souvent l'étape la plus longue du démarrage d'un Pod, d'où le statut `ContainerCreating` qui dure parfois plusieurs secondes.
+
+## Quand le téléchargement échoue : ErrImagePull et ImagePullBackOff
+
+Si le nœud n'arrive pas à télécharger l'image, le conteneur ne peut pas démarrer. Voici trois Pods mal configurés, lancés en même temps :
+
+```bash
+$ kubectl run absent --image=nginx:9.99                    # ce tag n'existe pas
+$ kubectl run faute --image=ngnix:1.27                     # faute de frappe dans le nom
+$ kubectl run prive --image=ghcr.io/exemple-prive/api:1.0  # registre qui demande une authentification
+```
+
+Juste après, les trois Pods attendent leur image (le kubelet télécharge les images une par une) :
+
+```bash
+$ kubectl get pods
+NAME     READY   STATUS              RESTARTS   AGE
+absent   0/1     ContainerCreating   0          8s
+faute    0/1     ContainerCreating   0          8s
+prive    0/1     ContainerCreating   0          8s
+```
+
+Et un peu plus tard :
+
+```bash
+$ kubectl get pods
+NAME     READY   STATUS             RESTARTS   AGE
+absent   0/1     ImagePullBackOff   0          38s
+faute    0/1     ErrImagePull       0          38s
+prive    0/1     ImagePullBackOff   0          38s
+```
+
+Deux statuts alternent :
+
+- **`ErrImagePull`** : le dernier téléchargement vient d'échouer ;
+- **`ImagePullBackOff`** : Kubernetes attend avant de réessayer, avec un délai qui double à chaque échec (jusqu'à 5 minutes). *Back-off* veut dire « reculer, temporiser ».
+
+Le statut seul ne dit pas **pourquoi**. La raison est dans les événements de `kubectl describe` :
+
+```bash
+$ kubectl describe pod absent
+...
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  Normal   Scheduled  43s                default-scheduler  Successfully assigned default/absent to node01
+  Normal   Pulling    20s (x2 over 43s)  kubelet            spec.containers{absent}: Pulling image "nginx:9.99"
+  Warning  Failed     20s (x2 over 32s)  kubelet            spec.containers{absent}: Failed to pull image "nginx:9.99": rpc error: code = NotFound desc = failed to pull and unpack image "docker.io/library/nginx:9.99": failed to resolve reference "docker.io/library/nginx:9.99": docker.io/library/nginx:9.99: not found
+  Warning  Failed     20s (x2 over 32s)  kubelet            spec.containers{absent}: Error: ErrImagePull
+  Normal   BackOff    4s (x2 over 31s)   kubelet            spec.containers{absent}: Back-off pulling image "nginx:9.99"
+  Warning  Failed     4s (x2 over 31s)   kubelet            spec.containers{absent}: Error: ImagePullBackOff
+```
+
+Le message varie selon la cause. Apprends à reconnaître les trois cas :
+
+| Dans le message | Ce que ça veut dire | Que faire |
+| --- | --- | --- |
+| `not found` (`manifest unknown`) | Le dépôt existe, mais **pas ce tag**. | Vérifie le tag sur la page de l'image (Docker Hub…). |
+| `pull access denied, repository does not exist or may require authorization` | Le **dépôt** est introuvable : faute de frappe dans le nom, ou dépôt privé. | Vérifie l'orthographe ; si le nom est bon, c'est un dépôt privé. |
+| `401 Unauthorized`, `403 Forbidden`, `denied` | Le registre **refuse l'accès** sans identifiants. | Donne des identifiants au Pod (voir plus bas). |
+
+Pour la faute de frappe `ngnix` (Docker Hub ne dit pas si le dépôt n'existe pas ou s'il est privé, d'où ce message ambigu) :
+
+```text
+Warning  Failed  spec.containers{faute}: Failed to pull image "ngnix:1.27": failed to pull and unpack image "docker.io/library/ngnix:1.27": failed to resolve reference "docker.io/library/ngnix:1.27": pull access denied, repository does not exist or may require authorization: server message: insufficient_scope: authorization failed
+```
+
+Et pour le registre privé, qui refuse de donner un jeton d'accès à un inconnu (`403 Forbidden`) :
+
+```text
+Warning  Failed  spec.containers{prive}: Failed to pull image "ghcr.io/exemple-prive/api:1.0": failed to pull and unpack image "ghcr.io/exemple-prive/api:1.0": failed to resolve reference "ghcr.io/exemple-prive/api:1.0": failed to authorize: failed to fetch anonymous token: unexpected status from GET request to https://ghcr.io/token?scope=repository%3Aexemple-prive%2Fapi%3Apull&service=ghcr.io: 403 Forbidden
+```
+
+<Encadre type="astuce" title="Pas de logs pour ces Pods">
+Le conteneur n'a jamais démarré, donc il n'a rien écrit :
+
+```bash
+$ kubectl logs absent
+Error from server (BadRequest): container "absent" in pod "absent" is waiting to start: image can't be pulled
+```
+
+Pour une erreur d'image, tout est dans `kubectl describe`.
+</Encadre>
+
+### Et ErrImageNeverPull ?
+
+Avec `imagePullPolicy: Never`, si l'image n'est pas sur le nœud :
+
+```text
+Warning  ErrImageNeverPull  7s (x2 over 8s)  kubelet  spec.containers{jamais}: Container image "nginx:1.26" is not present with pull policy of Never
+Warning  Failed             7s (x2 over 8s)  kubelet  spec.containers{jamais}: Error: ErrImageNeverPull
+```
+
+On ne le rencontre presque jamais en vrai, sauf avec des images construites directement sur le nœud.
+
+### Réparer
+
+L'image est l'un des rares champs modifiables d'un Pod (revois [Ton premier Pod](/parcours/kubernetes/pods/premier-pod)). Pour une faute de frappe ou un mauvais tag, inutile de recréer le Pod :
+
+```bash
+$ kubectl set image pod/absent absent=nginx:1.27
+pod/absent image updated
+```
+
+`absent=` est le **nom du conteneur** (avec `kubectl run`, il porte le nom du Pod). Le kubelet retente aussitôt, avec la bonne image.
+
+## Les registres privés : imagePullSecrets
+
+Les images de ton entreprise ne sont pas publiques. Pour les télécharger, le kubelet a besoin d'identifiants. On les range dans un **Secret** (un objet qui stocke des données sensibles, vu au chapitre 7) de type `docker-registry` :
+
+```bash
+$ kubectl create secret docker-registry regcred \
+    --docker-server=registry.exemple.fr \
+    --docker-username=moi \
+    --docker-password='mot-de-passe'
+secret/regcred created
+```
+
+Puis le Pod y fait référence avec `imagePullSecrets` :
+
+```yaml title="pod-prive.yaml" {9-10}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+spec:
+  containers:
+    - name: api
+      image: registry.exemple.fr/equipe/api:2.3.1
+  imagePullSecrets:
+    - name: regcred
+```
+
+Attention à l'indentation : `imagePullSecrets` est au niveau de `spec`, pas dans le conteneur. Et le Secret doit être **dans le même namespace** que le Pod. Le chapitre 7 revient sur les types de Secrets, dont celui-ci.
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+<Etapes>
+<Etape title="Compare les politiques par défaut">
+```bash
+$ kubectl run a --image=nginx
+$ kubectl run b --image=nginx:1.27
+$ kubectl get pod a b -o custom-columns=NAME:.metadata.name,POLICY:.spec.containers[0].imagePullPolicy
+```
+Tu dois voir `Always` pour `a` et `IfNotPresent` pour `b`.
+</Etape>
+<Etape title="Regarde le cache jouer">
+```bash
+$ kubectl run c --image=nginx:1.27
+$ kubectl describe pod c | tail -5
+```
+L'événement `Pulled` doit dire `already present on machine` : `b` avait déjà fait venir l'image.
+</Etape>
+<Etape title="Provoque une erreur et lis-la">
+```bash
+$ kubectl run d --image=nginx:1.277
+$ kubectl get pods -w
+```
+Observe l'alternance `ErrImagePull` / `ImagePullBackOff`, puis lis la cause avec `kubectl describe pod d`.
+</Etape>
+<Etape title="Répare sans recréer">
+```bash
+$ kubectl set image pod/d d=nginx:1.27
+$ kubectl get pod d
+```
+Fais le ménage : `kubectl delete pod a b c d`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **`ImagePullBackOff` et tu ne lis que le statut** : le statut dit seulement « téléchargement raté ». Lis toujours les événements, la cause exacte (tag, nom, droits) y est.
+- **Le tag `1.27.0` n'existe pas** : toutes les images ne publient pas tous les numéros. Vérifie la liste des tags disponibles sur la page du registre.
+- **La bonne image, mais une vieille version** : tu as republié `monapi:dev` sous le même tag, et le nœud garde l'ancienne en cache (`IfNotPresent`). Change de tag à chaque version, c'est la vraie solution.
+- **`imagePullSecrets` placé dans le conteneur** : le champ est inconnu à cet endroit (`unknown field "spec.containers[0].imagePullSecrets"`). Il va dans `spec`.
+- **Le Secret est dans un autre namespace** : le Pod ne le voit pas, et l'erreur ressemble à un refus d'accès.
+
+## À retenir
+
+- `nginx:1.27` est le raccourci de `docker.io/library/nginx:1.27` : registre, chemin, nom, tag. Sans tag, c'est `latest`.
+- Un tag est une étiquette **mobile** ; seul le **digest** (`sha256:…`) est fixe. Utilise toujours un tag précis, jamais `latest`.
+- `imagePullPolicy` : `IfNotPresent` par défaut pour un tag précis ou un digest, `Always` pour `latest` (ou sans tag ni digest).
+- `ErrImagePull` puis `ImagePullBackOff` : le téléchargement échoue et Kubernetes temporise. La cause (`not found`, `repository does not exist`, `unauthorized`) est dans les **Events** de `kubectl describe`.
+- L'image se corrige sans recréer le Pod : `kubectl set image pod/<pod> <conteneur>=<image>`.
+- Registre privé : un Secret `docker-registry`, référencé dans `spec.imagePullSecrets`.

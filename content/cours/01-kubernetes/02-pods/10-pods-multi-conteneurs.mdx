@@ -1,0 +1,256 @@
+---
+title: Plusieurs conteneurs dans un Pod
+description: Quand et pourquoi mettre plusieurs conteneurs dans le même Pod, ce qu'ils partagent (réseau, volumes) et ce qu'ils ne partagent pas, et comment viser l'un d'eux.
+duration: 15
+---
+
+Dans 95 % des cas, un Pod contient un seul conteneur. Mais tu as vu dès la première leçon du chapitre ([Qu'est-ce qu'un Pod ?](/parcours/kubernetes/pods/qu-est-ce-qu-un-pod)) que le Pod existe justement pour en regrouper plusieurs, quand ils doivent **vivre ensemble** : être lancés sur le même nœud, partager des fichiers, se parler sans passer par le réseau du cluster. Cette leçon passe à la pratique.
+
+## Le problème : deux programmes qui doivent coopérer
+
+Prenons un cas concret. nginx écrit un fichier de log à chaque requête reçue. Ton équipe veut envoyer ces logs vers un outil central. Le programme qui lit et envoie les logs existe déjà, en image toute prête. Comment le faire travailler avec nginx ?
+
+- **Le mettre dans l'image de nginx** ? Il faudrait construire et maintenir une image maison, avec deux programmes à surveiller dedans.
+- **Le lancer dans un autre Pod** ? Il tournerait peut-être sur un autre nœud, sans accès aux fichiers de nginx.
+
+La bonne réponse : un **deuxième conteneur dans le même Pod**, qui lit les fichiers de nginx grâce à un volume partagé. Chaque conteneur garde son image, son rôle, et peut planter et redémarrer seul.
+
+## Ce que partagent les conteneurs d'un Pod
+
+| Ressource | Conséquence |
+| --- | --- |
+| **Le réseau** | Une seule adresse IP pour tout le Pod. Les conteneurs se joignent par `localhost`, et deux conteneurs ne peuvent pas écouter sur le même port. |
+| **Le nom d'hôte** | Chaque conteneur voit le nom du Pod comme nom de machine. |
+| **Les volumes** | Un volume déclaré dans le Pod peut être monté dans plusieurs conteneurs, à des chemins différents. |
+| **Le destin** | Ils sont placés sur le même nœud, démarrés et supprimés ensemble. |
+
+Chaque conteneur garde en revanche **son image, son système de fichiers et ses processus**. Un fichier écrit hors d'un volume partagé reste invisible pour les autres.
+
+## Les volumes : un dossier partagé
+
+Un **volume** est un dossier que Kubernetes prépare pour le Pod, et que les conteneurs **montent** (rendent visible) à l'endroit de leur choix. Il se déclare en deux temps :
+
+1. dans `spec.volumes`, **une fois** pour tout le Pod : un nom et un type ;
+2. dans chaque conteneur qui en a besoin, avec `volumeMounts` : le nom du volume et le chemin (`mountPath`) où il apparaît dans **ce** conteneur.
+
+Le type le plus simple est **`emptyDir`** : un dossier vide créé avec le Pod, sur le disque du nœud, et supprimé avec lui. Il survit aux redémarrages des conteneurs, mais pas à la suppression du Pod. Les autres types de volumes (configuration, stockage persistant) viendront aux chapitres 7 et 8.
+
+## Un exemple : nginx et un sidecar qui lit ses logs
+
+Le cas d'école : un conteneur principal (nginx) et un **sidecar**, un conteneur d'appoint qui lit les fichiers de logs écrits par nginx (pour les envoyer vers un outil de centralisation, par exemple). Ici, pour rester simple, le sidecar se contente de les afficher avec `tail -F` :
+
+```yaml title="web-log.yaml" {6-8,12-14,18-20}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-log
+spec:
+  volumes:
+    - name: logs
+      emptyDir: {}
+  containers:
+    - name: web
+      image: nginx:1.27
+      volumeMounts:
+        - name: logs
+          mountPath: /var/log/nginx   # nginx écrit ici ses logs
+    - name: sidecar
+      image: busybox:1.37
+      command: ["sh", "-c", "touch /logs/access.log; tail -F /logs/access.log"]
+      volumeMounts:
+        - name: logs
+          mountPath: /logs            # le même volume, vu à un autre chemin
+```
+
+- Le volume `logs` est déclaré une seule fois (lignes 6 à 8).
+- nginx le voit sur `/var/log/nginx`, l'endroit où il écrit `access.log` et `error.log`.
+- Le sidecar le voit sur `/logs`. Sa commande (leçon [Commande et arguments](/parcours/kubernetes/pods/commande-et-arguments)) crée le fichier s'il n'existe pas encore, puis l'affiche en continu (`tail -F` suit le fichier, même s'il est recréé).
+
+```bash
+$ kubectl apply -f web-log.yaml
+pod/web-log created
+$ kubectl get pod web-log
+NAME      READY   STATUS    RESTARTS   AGE
+web-log   2/2     Running   0          26s
+```
+
+`READY 2/2` : les deux conteneurs sont prêts.
+
+### Le même dossier, deux chemins
+
+Depuis le sidecar, on voit les fichiers écrits par nginx :
+
+```bash
+$ kubectl exec web-log -c sidecar -- ls /logs
+access.log
+error.log
+```
+
+Mais seulement ceux du volume. Le reste du système de fichiers de nginx lui est invisible :
+
+```bash
+$ kubectl exec web-log -c sidecar -- ls /etc/nginx
+ls: /etc/nginx: No such file or directory
+command terminated with exit code 1
+```
+
+`/etc/nginx` existe dans l'image de nginx, pas dans celle de busybox.
+
+## Cibler un conteneur avec -c
+
+Dès qu'un Pod a plusieurs conteneurs, `logs` et `exec` doivent savoir lequel viser. Sans précision, kubectl prend le premier et te le signale :
+
+```bash
+$ kubectl logs web-log
+Defaulted container "web" out of: web, sidecar
+/docker-entrypoint.sh: /docker-entrypoint.d/ is not empty, will attempt to perform configuration
+...
+```
+
+Pour connaître les noms des conteneurs :
+
+```bash
+$ kubectl get pod web-log -o jsonpath='{.spec.containers[*].name}'
+web sidecar
+```
+
+Avec `-c`, tu choisis. Envoyons une requête à nginx **depuis le sidecar**, par `localhost` puisqu'ils partagent le réseau, puis lisons ce que le sidecar a vu passer :
+
+```bash
+$ kubectl exec web-log -c sidecar -- wget -qO- http://localhost
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+...
+$ kubectl logs web-log -c sidecar
+127.0.0.1 - - [21/Nov/2026:22:17:22 +0000] "GET / HTTP/1.1" 200 615 "-" "Wget" "-"
+```
+
+La requête est arrivée à nginx par `localhost` (d'où l'adresse `127.0.0.1`), nginx l'a écrite dans le volume partagé, et le sidecar l'a lue.
+
+<Encadre type="astuce" title="Patience d'une seconde">
+`tail -F` regarde le fichier une fois par seconde. Si tu lis les logs du sidecar juste après le `wget`, la ligne n'y est peut-être pas encore : relance la commande.
+</Encadre>
+
+Pour tout voir d'un coup, avec le nom du conteneur devant chaque ligne :
+
+```bash
+$ kubectl logs web-log --all-containers --prefix
+[pod/web-log/web] /docker-entrypoint.sh: /docker-entrypoint.d/ is not empty, will attempt to perform configuration
+...
+[pod/web-log/sidecar] 127.0.0.1 - - [21/Nov/2026:22:17:22 +0000] "GET / HTTP/1.1" 200 615 "-" "Wget" "-"
+```
+
+Et le nom d'hôte est bien partagé :
+
+```bash
+$ kubectl exec web-log -c web -- hostname
+web-log
+$ kubectl exec web-log -c sidecar -- hostname
+web-log
+```
+
+## Quand un seul conteneur va mal
+
+Chaque conteneur a son propre état et redémarre seul. Si l'un d'eux plante, le Pod entier est marqué comme non prêt :
+
+```bash
+$ kubectl get pod app
+NAME   READY   STATUS             RESTARTS      AGE
+app    1/2     CrashLoopBackOff   1 (15s ago)   15s
+$ kubectl logs app -c logger
+tail: can't open '/var/log/app/app.log': No such file or directory
+tail: no files
+```
+
+`READY 1/2` : un conteneur sur deux tourne. `kubectl describe pod app` détaille l'état de chacun (section `Containers`, un bloc par conteneur), et `logs -c` donne la raison. Ici, le conteneur `logger` cherche un fichier qui n'existe pas : il manque un volume partagé.
+
+### Le piège du port partagé
+
+Puisque les conteneurs partagent le réseau, ils partagent aussi **les ports**. Deux conteneurs qui veulent écouter sur le même port, c'est comme deux programmes sur la même machine : le second échoue. Exemple : un nginx (port 80) et une petite page d'administration servie par `httpd`, le serveur web de busybox, lancé lui aussi sur le port 80 :
+
+```yaml title="conflit.yaml" {13-15}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: conflit
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+    - name: admin
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 2; mkdir -p /www; echo admin > /www/index.html; httpd -f -p 80 -h /www"]
+      ports:
+        - containerPort: 8080
+```
+
+```bash
+$ kubectl get pod conflit
+NAME      READY   STATUS   RESTARTS      AGE
+conflit   1/2     Error    2 (21s ago)   26s
+$ kubectl logs conflit -c admin
+httpd: bind: Address already in use
+```
+
+`Address already in use` : le port 80 est déjà pris, par nginx, dans le même Pod. Remarque que `containerPort: 8080` n'y change rien : c'est une simple indication (leçon [La spec d'un Pod](/parcours/kubernetes/pods/anatomie-spec-pod)). La correction est dans la commande : `httpd -f -p 8080`.
+
+## Quand mettre plusieurs conteneurs dans un Pod ?
+
+Pose-toi trois questions. S'il y a un « non », fais deux Pods.
+
+1. Ces conteneurs doivent-ils **tourner sur la même machine** (fichiers partagés, `localhost`) ?
+2. Le second a-t-il un sens **seulement avec** le premier ?
+3. Peuvent-ils être **mis à l'échelle ensemble** (si je veux 5 copies de l'un, je veux 5 copies de l'autre) ?
+
+<Encadre type="attention" title="Ce n'est pas un fourre-tout">
+Ne mets pas ton application et sa base de données dans le même Pod : elles ne se mettent pas à l'échelle au même rythme, et redémarrer l'une redémarrerait l'autre. Un Pod regroupe des conteneurs **indissociables**, pas une application entière.
+</Encadre>
+
+La leçon suivante, [Sidecar, ambassador, adapter](/parcours/kubernetes/pods/patterns-multi-conteneurs), présente les rôles classiques de ces conteneurs d'appoint, et une façon plus moderne de déclarer un sidecar, qui démarre avant l'application et s'arrête après elle.
+
+<Schema src="/schemas/kubernetes/pods-multi-conteneurs.png" alt="Le Pod web-log contient deux conteneurs, web (nginx) et sidecar (busybox), qui partagent une seule IP et se joignent par localhost ; web écrit ses logs dans le volume emptyDir logs, que le sidecar lit à un autre chemin." />
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+<Etapes>
+<Etape title="Crée le Pod web-log">
+Copie `web-log.yaml` dans un fichier, applique-le, et attends `READY 2/2`.
+</Etape>
+<Etape title="Fais passer une requête">
+```bash
+$ kubectl exec web-log -c sidecar -- wget -qO- http://localhost > /dev/null
+$ kubectl logs web-log -c sidecar
+```
+Tu dois voir une ligne `"GET / HTTP/1.1" 200`.
+</Etape>
+<Etape title="Vérifie l'isolation des fichiers">
+```bash
+$ kubectl exec web-log -c web -- sh -c 'echo secret > /tmp/note; ls /tmp'
+$ kubectl exec web-log -c sidecar -- ls /tmp
+```
+Le fichier `/tmp/note` n'existe que dans `web` : `/tmp` ne fait pas partie du volume.
+</Etape>
+<Etape title="Provoque le conflit de ports">
+Applique `conflit.yaml`, observe `READY 1/2`, lis `kubectl logs conflit -c admin`. Corrige la commande en `-p 8080`, puis recrée le Pod avec `kubectl replace --force -f conflit.yaml`. Vérifie avec `kubectl exec conflit -c admin -- wget -qO- http://localhost:8080`. Fais le ménage : `kubectl delete pod web-log conflit`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Oublier `-c`** : `Defaulted container "web" out of: web, sidecar`, et tu lis les logs du mauvais conteneur.
+- **Déclarer le volume, mais oublier de le monter** dans un des conteneurs : ce conteneur ne voit rien, et il cherche un fichier qui n'existe pas (`No such file or directory`).
+- **Un `name` de volume différent** entre `volumes` et `volumeMounts` : `spec.containers[1].volumeMounts[0].name: Not found: "log"`. Les noms doivent correspondre exactement.
+- **Deux conteneurs sur le même port** : `Address already in use` (ou `bind() to 0.0.0.0:80 failed (98: Address already in use)` pour nginx).
+- **`READY 1/2` et tu ne regardes que le premier conteneur** : `describe` montre un bloc par conteneur, lis-les tous.
+
+## À retenir
+
+- Plusieurs conteneurs vont dans le même Pod seulement s'ils sont **indissociables** : même machine, même rythme, aucun sens séparément.
+- Ils partagent **le réseau** (`localhost`, les ports, le nom d'hôte) et **les volumes** qu'ils montent. Chacun garde son image et son système de fichiers.
+- Un volume se déclare une fois dans `spec.volumes`, puis se monte dans chaque conteneur avec `volumeMounts` (`name`, `mountPath`). `emptyDir` vit et meurt avec le Pod.
+- `-c <conteneur>` pour `logs` et `exec` ; `--all-containers --prefix` pour tout lire.
+- `READY 1/2` : un conteneur ne va pas. `describe` et `logs -c` disent lequel et pourquoi.

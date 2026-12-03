@@ -1,0 +1,343 @@
+---
+title: "kubectl : parler au cluster"
+description: Comment kubectl sait à quel cluster parler et sous quelle identité. Le fichier kubeconfig, ses clusters, ses utilisateurs et ses contextes.
+duration: 15
+---
+
+Depuis le début du chapitre, tu tapes des commandes `kubectl` et elles atteignent le bon cluster, comme par magie. Dans tes labs, tout est déjà configuré. Mais le jour où tu installes kubectl sur ton ordinateur, ou que ton équipe te donne accès à trois clusters (développement, préproduction, production), il faut comprendre **comment kubectl sait où aller et qui tu es**.
+
+C'est aussi une question de sécurité très concrète. L'erreur la plus redoutée d'un administrateur Kubernetes, c'est de taper une commande destructrice en pensant être sur le cluster de test… alors qu'il est sur la production. Cette leçon t'apprend à toujours savoir où tu es.
+
+## kubectl, un simple client
+
+On l'a vu dans les leçons précédentes : `kubectl` (prononcé « cube-contrôle » ou « cube-CTL ») ne fait rien dans le cluster lui-même. C'est un **client** : chaque commande devient une requête HTTPS envoyée à l'API server, qui répond en JSON, et kubectl met la réponse en forme.
+
+```text
+toi ──▶ kubectl ──HTTPS──▶ kube-apiserver ──▶ etcd
+```
+
+Pour envoyer cette requête, kubectl a besoin de trois informations :
+
+1. **Où** : l'adresse de l'API server, par exemple `https://controlplane:6443`.
+2. **Comment faire confiance au serveur** : un certificat d'autorité, pour vérifier qu'il parle bien au vrai API server et pas à un imposteur.
+3. **Qui je suis** : une identité à présenter (un certificat, un jeton…).
+
+Il les lit dans un fichier appelé **kubeconfig**.
+
+## Les versions de kubectl et du cluster
+
+kubectl est un programme à part, qu'on installe sur la machine d'où l'on travaille. Sa version n'est donc pas forcément celle du cluster :
+
+```bash
+$ kubectl version
+Client Version: v1.36.5
+Kustomize Version: v5.8.1
+Server Version: v1.36.4
+```
+
+- `Client Version` : la version de kubectl.
+- `Server Version` : la version de l'API server, donc du cluster.
+- `Kustomize Version` : un outil intégré à kubectl, qu'on verra au chapitre 16.
+
+La règle de compatibilité : kubectl fonctionne avec un cluster qui a **une version mineure d'écart**, dans un sens ou dans l'autre. Un kubectl 1.36 pilote un cluster 1.35, 1.36 ou 1.37. Au-delà, certaines commandes peuvent mal se comporter. Dans tes labs, kubectl est en 1.36.5 et les clusters en 1.36.4 : la même version mineure, tout va bien.
+
+## Le kubeconfig : la carte d'accès
+
+Par défaut, kubectl lit le fichier `~/.kube/config` (le dossier `.kube` dans ton dossier personnel ; dans les labs, c'est `/root/.kube/config`). On peut lui indiquer un autre fichier de deux façons :
+
+- la variable d'environnement `KUBECONFIG` : `export KUBECONFIG=/chemin/vers/fichier` ;
+- l'option `--kubeconfig` sur une commande : `kubectl --kubeconfig=/chemin/vers/fichier get pods`.
+
+<Encadre type="info" title="D'où vient le kubeconfig de tes labs ?">
+Quand kubeadm installe un cluster, il génère un kubeconfig d'administrateur sur le nœud du control plane : `/etc/kubernetes/admin.conf` (tu l'as vu dans la leçon sur le control plane). Au démarrage de ton lab, ce fichier est simplement recopié dans `/root/.kube/config` sur ton poste de travail. C'est pour ça que kubectl marche tout de suite.
+</Encadre>
+
+`kubectl config view` affiche son contenu. L'option `--minify` ne garde que ce qui sert au contexte courant :
+
+```bash
+$ kubectl config view --minify
+apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: DATA+OMITTED
+    server: https://controlplane:6443
+  name: cursus
+contexts:
+- context:
+    cluster: cursus
+    user: kubernetes-admin
+  name: kubernetes-admin@cursus
+current-context: kubernetes-admin@cursus
+kind: Config
+users:
+- name: kubernetes-admin
+  user:
+    client-certificate-data: DATA+OMITTED
+    client-key-data: DATA+OMITTED
+```
+
+Ça ressemble à un manifeste Kubernetes (`apiVersion`, `kind: Config`), mais ce n'est **pas** un objet du cluster : c'est un fichier local, lu uniquement par kubectl. Il contient trois listes et un pointeur.
+
+### Les clusters : où aller
+
+Chaque entrée de `clusters` décrit un API server :
+
+- `server` : son adresse. Ici `https://controlplane:6443` (le nœud `controlplane`, port 6443).
+- `certificate-authority-data` : le certificat de l'**autorité de certification** du cluster, encodé en base64. Une autorité de certification est l'organisme (ici, le cluster lui-même) qui signe les certificats. kubectl s'en sert pour vérifier que le serveur auquel il parle présente bien un certificat signé par elle : c'est ce qui le protège d'un faux serveur.
+- `name` : un nom libre, qui ne sert qu'à l'intérieur du fichier. Ici `cursus`.
+
+### Les utilisateurs : qui je suis
+
+Chaque entrée de `users` décrit une identité. Ici, `kubernetes-admin` se présente avec un **certificat client** (`client-certificate-data`) et sa **clé privée** (`client-key-data`). Le certificat dit « je suis kubernetes-admin », et la clé privée prouve que c'est bien toi qui le détiens. L'API server vérifie le certificat avec la même autorité de certification (l'option `--client-ca-file` vue dans la leçon sur le control plane).
+
+Tu peux demander à l'API server qui il pense que tu es :
+
+```bash
+$ kubectl auth whoami
+ATTRIBUTE                                           VALUE
+Username                                            kubernetes-admin
+Groups                                              [kubeadm:cluster-admins system:authenticated]
+Extra: authentication.kubernetes.io/credential-id   [X509SHA256=df3083412959aec9b9580a2a682743f57a71d5312936164dd86ae2a4cdaf93b3]
+```
+
+Tu es `kubernetes-admin`, membre du groupe `kubeadm:cluster-admins`, qui a tous les droits. La ligne `Extra` donne l'empreinte du certificat qui a servi à t'identifier.
+
+Il existe d'autres façons de s'identifier : un **jeton** (`token`, une longue chaîne de caractères), ou un **programme externe** (`exec`) que kubectl appelle pour obtenir un jeton temporaire. C'est ce que font les clusters des grands clouds : `aws`, `gcloud` ou `az` fournissent le jeton à la volée. Le principe ne change pas.
+
+### Les contextes : un raccourci cluster + utilisateur
+
+Chaque entrée de `contexts` associe :
+
+- un **cluster** (une entrée de `clusters`),
+- un **utilisateur** (une entrée de `users`),
+- et facultativement un **namespace par défaut**.
+
+Ici, le contexte `kubernetes-admin@cursus` dit : « parle au cluster `cursus` en tant que `kubernetes-admin` ». kubeadm nomme ses contextes `<utilisateur>@<cluster>`, mais le nom est libre.
+
+### current-context : le contexte utilisé
+
+`current-context` désigne le contexte que kubectl utilise **quand tu ne précises rien**. C'est lui qui détermine, à chaque commande, quel cluster tu vises et sous quelle identité.
+
+| Élément | Question à laquelle il répond | Dans tes labs |
+| --- | --- | --- |
+| `clusters` | où est l'API server, et comment le reconnaître ? | `cursus`, à `https://controlplane:6443` |
+| `users` | avec quelle identité je me présente ? | `kubernetes-admin` (certificat) |
+| `contexts` | quel cluster avec quel utilisateur (et quel namespace) ? | `kubernetes-admin@cursus` |
+| `current-context` | quel contexte j'utilise maintenant ? | `kubernetes-admin@cursus` |
+
+<Encadre type="danger" title="Un kubeconfig, c'est une clé">
+`DATA+OMITTED` remplace les certificats et clés à l'affichage. `kubectl config view --raw` les affiche en entier, et quiconque possède ce fichier possède ton identité. Un kubeconfig d'administrateur donne **tous les droits** sur le cluster : il se protège comme un mot de passe. Jamais dans un dépôt Git, jamais dans un message, jamais dans une capture d'écran.
+</Encadre>
+
+## Lister et changer de contexte
+
+En entreprise, un même kubeconfig contient souvent plusieurs contextes : un par cluster, parfois plusieurs par cluster (avec des namespaces ou des identités différents). Voici un kubeconfig de lab où deux contextes ont été ajoutés, tous deux vers le même cluster, mais avec des namespaces par défaut différents :
+
+```bash
+$ kubectl config get-contexts
+CURRENT   NAME                      CLUSTER   AUTHINFO           NAMESPACE
+          dev                       cursus    kubernetes-admin   test
+*         kubernetes-admin@cursus   cursus    kubernetes-admin
+          prod                      cursus    kubernetes-admin   shop
+```
+
+- L'étoile dans `CURRENT` marque le contexte courant.
+- `AUTHINFO` est l'utilisateur (le nom vient de l'ancien nom de la section).
+- `NAMESPACE` est le namespace par défaut du contexte. Vide, c'est `default`.
+
+Pour savoir où tu es sans lire tout le tableau :
+
+```bash
+$ kubectl config current-context
+kubernetes-admin@cursus
+```
+
+Pour changer de contexte, `use-context`. Ça modifie le champ `current-context` dans le fichier, donc ça vaut pour **toutes les commandes suivantes**, jusqu'au prochain changement :
+
+```bash
+$ kubectl config use-context dev
+Switched to context "dev".
+$ kubectl get pods
+No resources found in test namespace.
+```
+
+Comme le contexte `dev` a `test` pour namespace par défaut, `kubectl get pods` regarde maintenant dans `test`, sans `-n`. Le message le dit d'ailleurs : `in test namespace`.
+
+Pour viser un autre contexte le temps d'**une seule commande**, sans changer de contexte courant, utilise l'option `--context` :
+
+```bash
+$ kubectl --context=prod get pods
+```
+
+<Encadre type="astuce" title="Prends le réflexe">
+Avant toute commande qui modifie ou supprime quelque chose, tape `kubectl config current-context`. Beaucoup d'administrateurs affichent même le contexte courant en permanence dans l'invite de leur terminal. Et pour les opérations sensibles, préfère `--context=…` explicite : la commande dit elle-même où elle s'applique.
+</Encadre>
+
+## Créer et modifier des contextes
+
+`kubectl config set-context` crée un contexte, ou modifie un contexte existant. Pour créer un contexte `dev` qui vise le cluster `cursus`, avec l'utilisateur `kubernetes-admin` et le namespace `test` :
+
+```bash
+$ kubectl config set-context dev --cluster=cursus --user=kubernetes-admin --namespace=test
+Context "dev" created.
+```
+
+Le cas le plus courant est de changer seulement le **namespace par défaut du contexte courant**. Plutôt que d'ajouter `-n mon-app` à chaque commande :
+
+```bash
+$ kubectl config set-context --current --namespace=kube-system
+Context "kubernetes-admin@cursus" modified.
+$ kubectl config get-contexts
+CURRENT   NAME                      CLUSTER   AUTHINFO           NAMESPACE
+*         kubernetes-admin@cursus   cursus    kubernetes-admin   kube-system
+$ kubectl get pods        # liste maintenant les Pods de kube-system
+```
+
+`--current` veut dire « le contexte courant ». Pour vérifier le namespace actif en une ligne :
+
+```bash
+$ kubectl config view --minify -o jsonpath='{..namespace}'
+kube-system
+```
+
+(L'option `-o jsonpath` extrait un champ précis ; on la présente dans la leçon suivante. Si rien ne s'affiche, aucun namespace n'est forcé dans le contexte et c'est `default` qui s'applique.)
+
+<Encadre type="attention" title="Revenir au namespace default">
+Ce réglage reste actif jusqu'à ce que tu le changes. Un piège classique : tu passes sur `kube-system` pour une vérification, tu oublies, et dix minutes plus tard tu crées tes objets au mauvais endroit. Pense à revenir : `kubectl config set-context --current --namespace=default`.
+</Encadre>
+
+Les autres sous-commandes de `kubectl config` :
+
+| Commande | Effet |
+| --- | --- |
+| `kubectl config view` | afficher le kubeconfig (sans les secrets) |
+| `kubectl config get-contexts` | lister les contextes |
+| `kubectl config current-context` | afficher le contexte courant |
+| `kubectl config use-context <nom>` | changer de contexte courant |
+| `kubectl config set-context <nom> --cluster=… --user=… --namespace=…` | créer ou modifier un contexte |
+| `kubectl config set-context --current --namespace=<ns>` | changer le namespace du contexte courant |
+| `kubectl config rename-context <ancien> <nouveau>` | renommer un contexte |
+| `kubectl config delete-context <nom>` | supprimer un contexte (pas le cluster !) |
+| `kubectl config get-clusters`, `get-users` | lister les clusters, les utilisateurs |
+| `kubectl config set-cluster`, `set-credentials` | ajouter un cluster, un utilisateur |
+
+Toutes ces commandes modifient **le fichier kubeconfig**, et seulement lui. Supprimer un contexte ne touche à rien dans le cluster.
+
+## Plusieurs fichiers kubeconfig
+
+On reçoit souvent un kubeconfig par cluster. Plutôt que de les fusionner à la main, on peut en donner plusieurs à kubectl, séparés par `:` dans la variable `KUBECONFIG` :
+
+```bash
+$ export KUBECONFIG=~/.kube/config:~/.kube/client-a.yaml
+$ kubectl config get-contexts     # les contextes des deux fichiers
+```
+
+kubectl les fusionne en mémoire. Pour obtenir un seul fichier fusionné, avec les certificats en clair : `kubectl config view --flatten > fusion.yaml`.
+
+<Encadre type="astuce" title="À l'examen CKA / CKAD">
+Chaque question indique le contexte à utiliser : commence toujours par la commande `kubectl config use-context …` donnée dans l'énoncé. Répondre sur le mauvais cluster, c'est zéro point, même si la réponse est juste.
+</Encadre>
+
+## Essaie : jongler avec les contextes
+
+Ouvre le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo). Commence par une sauvegarde, au cas où :
+
+```bash
+$ cp ~/.kube/config ~/.kube/config.bak
+```
+
+<Etapes>
+<Etape title="Lire ton kubeconfig">
+
+```bash
+$ kubectl config view --minify
+$ kubectl config get-contexts
+$ kubectl auth whoami
+```
+
+Repère l'adresse du serveur, le nom du cluster, celui de l'utilisateur et du contexte.
+</Etape>
+<Etape title="Créer un contexte de travail">
+
+```bash
+$ kubectl create namespace atelier
+$ kubectl config set-context atelier --cluster=cursus --user=kubernetes-admin --namespace=atelier
+$ kubectl config get-contexts
+```
+
+Le nouveau contexte apparaît, avec `atelier` dans la colonne `NAMESPACE`.
+</Etape>
+<Etape title="L'utiliser">
+
+```bash
+$ kubectl config use-context atelier
+$ kubectl run outil --image=nginx:1.27
+$ kubectl get pods
+$ kubectl --context=kubernetes-admin@cursus get pods
+```
+
+Le Pod `outil` a été créé dans `atelier`, sans `-n`. La dernière commande, qui vise l'autre contexte, ne le voit pas : elle regarde `default`.
+</Etape>
+<Etape title="Revenir et nettoyer">
+
+```bash
+$ kubectl config use-context kubernetes-admin@cursus
+$ kubectl config delete-context atelier
+$ kubectl delete namespace atelier
+```
+
+Supprimer le contexte n'a rien supprimé dans le cluster : il a fallu supprimer le namespace à part.
+</Etape>
+</Etapes>
+
+Si tu as tout cassé, restaure la sauvegarde : `cp ~/.kube/config.bak ~/.kube/config`.
+
+## Erreurs fréquentes
+
+<Encadre type="attention" title="localhost:8080 was refused">
+
+```text
+The connection to the server localhost:8080 was refused - did you specify the right host or port?
+```
+
+kubectl n'a trouvé **aucun kubeconfig** : pas de `~/.kube/config`, ou une variable `KUBECONFIG` qui pointe vers un fichier inexistant. Sans configuration, il essaie par défaut `localhost:8080`, où rien n'écoute. Vérifie `echo $KUBECONFIG` et l'existence du fichier.
+</Encadre>
+
+<Encadre type="attention" title="no context exists with the name">
+
+```text
+error: no context exists with the name: "prod"
+```
+
+Le contexte demandé à `use-context` n'existe pas dans le kubeconfig (faute de frappe, ou mauvais fichier). Avec l'option `--context`, le message est `Error in configuration: context was not found for specified context: prod`. `kubectl config get-contexts` donne les noms exacts.
+</Encadre>
+
+<Encadre type="attention" title="Unable to connect to the server">
+
+```text
+Unable to connect to the server: dial tcp: lookup nexistepas.example: no such host
+```
+
+L'adresse du champ `server` est fausse ou injoignable : nom introuvable (`no such host`), machine qui ne répond pas (`i/o timeout`), ou rien n'écoute sur ce port (`connection refused`). Vérifie le `server` du cluster visé et le réseau.
+</Encadre>
+
+<Encadre type="attention" title="x509: certificate signed by unknown authority">
+kubectl a joint un serveur, mais son certificat n'est pas signé par l'autorité indiquée dans le kubeconfig. Soit le `certificate-authority-data` ne correspond pas à ce cluster (un kubeconfig mélangé entre deux clusters, ou un cluster réinstallé), soit tu ne parles pas au serveur que tu crois. Ne contourne pas l'erreur avec `--insecure-skip-tls-verify` : récupère le bon kubeconfig.
+</Encadre>
+
+<Encadre type="attention" title="Unauthorized et Forbidden">
+`error: You must be logged in to the server (Unauthorized)` : le serveur ne reconnaît pas ton identité (certificat expiré, jeton invalide). `Error from server (Forbidden): pods is forbidden: User "…" cannot list resource "pods"…` : il te reconnaît, mais tu n'as pas le droit de faire ça. La première erreur est un problème d'**authentification**, la seconde d'**autorisation** (chapitre 13).
+</Encadre>
+
+## À retenir
+
+- kubectl est un **client HTTPS** de l'API server. Il est compatible avec un cluster à une version mineure près.
+- Il lit le **kubeconfig** : `~/.kube/config` par défaut, ou la variable `KUBECONFIG`, ou l'option `--kubeconfig`.
+- Un kubeconfig contient des **clusters** (adresse et autorité de certification), des **utilisateurs** (identités), des **contextes** (cluster + utilisateur + namespace par défaut) et un **current-context**.
+- `kubectl config get-contexts` pour voir, `use-context` pour changer durablement, `--context` pour une seule commande, `set-context --current --namespace=…` pour changer de namespace par défaut.
+- Toutes ces commandes ne modifient **que le fichier**, jamais le cluster.
+- Un kubeconfig d'administrateur est une clé de tout le cluster : on le protège comme un mot de passe.
+
+Dans la leçon suivante, on passe aux commandes du quotidien : lister, inspecter, filtrer et mettre en forme ce que renvoie le cluster.
+
+<Schema src="/schemas/kubernetes/kubectl-et-contextes.png" alt="kubectl get pods lit le kubeconfig, qui contient deux contextes (dev et prod, chacun associant un cluster, un utilisateur et un namespace) ; le current-context prod envoie la requête en HTTPS au cluster prod, le cluster dev reste inutilisé." />

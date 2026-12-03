@@ -1,0 +1,317 @@
+---
+title: Valider avant d'appliquer
+description: "Vérifier un manifeste sans rien casser : --dry-run=client et --dry-run=server, les niveaux de validation, kubectl diff pour voir ce qui va changer, et comment lire les erreurs de validation."
+duration: 12
+---
+
+`kubectl apply -f` agit **tout de suite** sur le cluster. Sur ton playground, une erreur n'a pas de conséquence. En production, appliquer un fichier faux peut couper un service, et appliquer un fichier juste… mais pas celui que tu croyais peut faire bien pire.
+
+Les professionnels ne lancent donc jamais un `apply` à l'aveugle. Ils se posent deux questions avant :
+
+1. **Mon fichier est-il valide ?** Le cluster va-t-il l'accepter ?
+2. **Qu'est-ce qui va changer ?** Exactement, ligne par ligne.
+
+kubectl a un outil pour chaque question : `--dry-run` pour la première, `kubectl diff` pour la seconde. Tu les as déjà croisés ; cette leçon va au fond.
+
+## Les trois étages de la validation
+
+Entre ton fichier et l'objet enregistré dans le cluster, un manifeste passe trois contrôles successifs :
+
+| Étage | Qui vérifie | Ce qui est vérifié | Exemple d'erreur |
+| --- | --- | --- | --- |
+| 1. Lecture | kubectl, sur ta machine | Le YAML est bien formé ; `apiVersion` et `kind` sont présents | `mapping values are not allowed` |
+| 2. Schéma | l'API server | Chaque champ existe et a le bon type | `unknown field "spec.containers[0].imagee"` |
+| 3. Validation et admission | l'API server | Les valeurs sont permises (noms, plages, champs obligatoires, champs figés), le namespace existe, les règles du cluster sont respectées | `Required value`, `Invalid value`, `Forbidden` |
+
+Les **contrôleurs d'admission** de l'étage 3 sont des modules de l'API server qui vérifient, et parfois complètent, chaque demande avant qu'elle soit enregistrée : existence du namespace, quotas, règles de sécurité… Tu en rencontreras plusieurs dans la suite du cours.
+
+Une demande refusée à un étage ne va jamais plus loin, et rien n'est enregistré.
+
+## --dry-run=client : vérifier sans le cluster
+
+Avec `--dry-run=client`, kubectl prépare la demande **sans l'envoyer** pour de vrai :
+
+```bash
+$ kubectl apply -f web.yaml --dry-run=client
+pod/web unchanged (dry run)
+```
+
+Le `(dry run)` à la fin confirme que rien n'a été créé. Tu as déjà utilisé cette option avec `-o yaml` pour générer un manifeste (leçon « Trouver les bons champs »).
+
+Mais attention : comme la modification n'est pas envoyée à l'API server (pour `apply`, kubectl lit simplement l'existant en `GET` pour comparer, sans envoyer d'écriture ; `run` ou `create --dry-run=client` marchent même complètement hors-ligne), ce test **ne voit que l'étage 1**. Un champ inconnu, un nom interdit ou un namespace absent passent sans problème :
+
+```bash
+$ kubectl apply -f champ.yaml --dry-run=client          # imagee au lieu de image
+pod/champ-inconnu created (dry run)
+$ kubectl apply -f nom-invalide.yaml --dry-run=client   # name: Web_1
+pod/Web_1 created (dry run)
+$ kubectl apply -f perdue.yaml --dry-run=client         # namespace: boutique, qui n'existe pas
+pod/perdue created (dry run)
+```
+
+Trois fichiers faux, trois « created ». `--dry-run=client` te dit seulement que ton YAML est lisible.
+
+## --dry-run=server : la vraie validation, sans rien enregistrer
+
+Avec `--dry-run=server`, la demande va **jusqu'à l'API server**, qui fait **tous** les contrôles, admission comprise, puis s'arrête juste avant d'enregistrer :
+
+```bash
+$ kubectl apply -f web.yaml --dry-run=server
+pod/web unchanged (server dry run)
+```
+
+C'est le test le plus fiable : si `--dry-run=server` passe, le vrai `apply` passera aussi (sauf si quelqu'un modifie le cluster entre-temps). Il repère les champs figés, les noms invalides, les namespaces absents, les champs inconnus…
+
+```bash
+$ kubectl apply -f champ.yaml --dry-run=server
+Error from server (BadRequest): error when creating "champ.yaml": Pod in version "v1" cannot be handled as a Pod: strict decoding error: unknown field "spec.containers[0].imagee"
+$ kubectl apply -f nom-invalide.yaml --dry-run=server
+The Pod "Web_1" is invalid: metadata.name: Invalid value: "Web_1": a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (…)
+$ kubectl apply -f perdue.yaml --dry-run=server
+Error from server (NotFound): error when creating "perdue.yaml": namespaces "boutique" not found
+$ kubectl apply -f web-port.yaml --dry-run=server       # ajout d'un port à un Pod existant
+The Pod "web" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`, …
+```
+
+Les mêmes fichiers, quatre erreurs repérées, et toujours rien de modifié dans le cluster.
+
+<Encadre type="info" title="client ou server ?">
+**`client`** pour **générer** un manifeste (`-o yaml`) : rapide, marche même sans cluster. **`server`** pour **valider** un fichier avant de l'appliquer : complet, mais il faut un accès au cluster et les droits de faire la vraie opération.
+</Encadre>
+
+<Schema src="/schemas/kubernetes/valider-avant-d-appliquer.png" alt="Les quatre étapes d’une demande : lecture par kubectl, schéma, validation et admission par l’API server, puis enregistrement. --dry-run=client ne couvre que la lecture ; --dry-run=server et kubectl diff vont jusqu’à la validation sans rien enregistrer ; seul kubectl apply va jusqu’à l’enregistrement." />
+
+## --validate : que faire d'un champ inconnu ?
+
+Par défaut, un champ inconnu est une **erreur** : c'est le mode strict, `--validate=strict`. Tu peux l'assouplir :
+
+```bash
+$ kubectl apply -f champ.yaml --validate=warn --dry-run=server
+Warning: unknown field "spec.containers[0].imagee"
+The Pod "champ-inconnu" is invalid: spec.containers[0].image: Required value
+$ kubectl apply -f champ.yaml --validate=false --dry-run=server
+The Pod "champ-inconnu" is invalid: spec.containers[0].image: Required value
+```
+
+Avec `warn`, le champ inconnu ne donne plus qu'un avertissement et il est **ignoré** : le Pod se retrouve sans image, d'où la seconde erreur. Avec `false`, il est ignoré sans même un avertissement, et l'erreur affichée ne parle plus du tout de la vraie cause (la faute de frappe).
+
+| Option | Champ inconnu |
+| --- | --- |
+| `--validate=strict` (par défaut) | erreur, rien n'est créé |
+| `--validate=warn` | avertissement, le champ est ignoré, l'objet est créé |
+| `--validate=false` | ignoré en silence |
+
+Garde le mode par défaut. Un champ ignoré en silence est un bug qui attend son heure : ici, on a de la chance, l'image manquante fait échouer la demande. Avec un champ facultatif mal orthographié, l'objet serait créé, avec un réglage que tu crois actif et qui ne l'est pas.
+
+## kubectl diff : voir ce qui va changer
+
+Un fichier valide n'est pas forcément le bon fichier. `kubectl diff -f` répond à la seconde question : **que changerait un `apply` de ce fichier, maintenant ?** Il demande à l'API server de simuler l'`apply` (un dry-run côté serveur), puis compare le résultat à l'objet réel.
+
+Changeons l'image et ajoutons un label dans une copie de `web.yaml` :
+
+```yaml title="web-diff.yaml" {8,12}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+    env: prod
+    tier: front
+spec:
+  containers:
+    - name: web
+      image: nginx:1.28
+```
+
+```bash
+$ kubectl diff -f web-diff.yaml
+diff -u -N /tmp/LIVE-751935805/v1.Pod.default.web /tmp/MERGED-2677073544/v1.Pod.default.web
+--- /tmp/LIVE-751935805/v1.Pod.default.web	2026-11-24 22:40:20
++++ /tmp/MERGED-2677073544/v1.Pod.default.web	2026-11-24 22:40:20
+@@ -5,17 +5,18 @@
+     kubectl.kubernetes.io/last-applied-configuration: |
+       {"apiVersion":"v1","kind":"Pod","metadata":{"annotations":{},"labels":{"app":"web","env":"prod"},"name":"web","namespace":"default"},"spec":{"containers":[{"image":"nginx:1.27","name":"web"}]}}
+   creationTimestamp: "2026-11-24T21:40:07Z"
+-  generation: 3
++  generation: 4
+   labels:
+     app: web
+     env: prod
++    tier: front
+   name: web
+   namespace: default
+   resourceVersion: "868"
+   uid: b20c7dd1-1bfd-4c7a-92f9-624678902c34
+ spec:
+   containers:
+-  - image: nginx:1.27
++  - image: nginx:1.28
+     imagePullPolicy: IfNotPresent
+     name: web
+     resources: {}
+```
+
+Comment lire cette sortie :
+
+- Les trois premières lignes nomment les deux versions comparées, rangées dans des fichiers temporaires : `LIVE` (l'objet réel, maintenant) et `MERGED` (l'objet tel qu'il serait après un `apply`).
+- Les lignes `@@ … @@` indiquent à quel endroit de l'objet on se trouve.
+- Une ligne qui commence par **`-`** est dans le cluster et **disparaîtrait**.
+- Une ligne qui commence par **`+`** **apparaîtrait** après l'apply.
+- Les autres lignes sont du contexte, inchangé.
+
+Tu vois aussi un changement que tu n'as pas écrit : `generation` augmente, parce que la `spec` change. C'est normal. En revanche, `kubectl diff` ne montre pas la mise à jour de l'annotation `last-applied-configuration` : elle apparaît ici telle qu'elle est aujourd'hui.
+
+### Les cas particuliers
+
+Pour un objet **qui n'existe pas encore**, tout l'objet apparaît en `+`. Si le fichier n'apporte **aucun changement**, rien ne s'affiche. Et si l'apply serait refusé, `diff` affiche l'erreur à la place :
+
+```bash
+$ kubectl diff -f web.yaml               # déjà appliqué, rien ne change
+$ kubectl diff -f solo.yaml              # le Pod solo n'existe pas
+diff -u -N /tmp/LIVE-1901322810/v1.Pod.default.solo /tmp/MERGED-4034380938/v1.Pod.default.solo
+--- /tmp/LIVE-1901322810/v1.Pod.default.solo	2026-11-24 22:40:21
++++ /tmp/MERGED-4034380938/v1.Pod.default.solo	2026-11-24 22:40:21
+@@ -0,0 +1,63 @@
++apiVersion: v1
++kind: Pod
++metadata:
++  creationTimestamp: "2026-11-24T21:40:21Z"
++  generation: 1
++  labels:
++    app: solo
++  name: solo
++  namespace: default
++  uid: a7aa34ec-b9ea-4265-ae38-c41d43e53558
++spec:
++  containers:
++  - image: nginx:1.27
++    imagePullPolicy: IfNotPresent
++    name: solo
+…
++status:
++  phase: Pending
++  qosClass: BestEffort
+$ kubectl diff -f web-port.yaml          # un champ figé
+The Pod "web" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`, …
+$ kubectl diff -f champ.yaml             # imagee
+Warning: unknown field "spec.containers[0].imagee"
+The Pod "champ-inconnu" is invalid: spec.containers[0].image: Required value
+```
+
+Remarque, pour l'objet nouveau, les valeurs par défaut déjà remplies (`imagePullPolicy`, `restartPolicy`…) : le diff montre l'objet tel que l'API server l'enregistrerait. Et pour `champ.yaml`, `diff` ne signale le champ inconnu que par un **avertissement**, suivi de l'erreur qui en découle (l'image manquante) : sois attentif aux lignes `Warning`.
+
+### Le code de retour
+
+Comme toute commande, `kubectl diff` renvoie un **code de retour** (un nombre que le terminal récupère dans `$?`, et que les scripts utilisent pour savoir si une commande a réussi) :
+
+| Code | Signification |
+| --- | --- |
+| `0` | aucune différence |
+| `1` | il y a des différences |
+| `2` ou plus | une erreur (fichier invalide, refus de l'API server, droits…) |
+
+Pratique pour vérifier qu'un cluster est conforme à ses fichiers : `kubectl diff -f web.yaml && echo conforme`.
+
+<Encadre type="astuce" title="Changer l'affichage">
+`kubectl diff` utilise la commande `diff -u -N` de ta machine. La variable `KUBECTL_EXTERNAL_DIFF` permet d'en choisir une autre, par exemple `KUBECTL_EXTERNAL_DIFF="diff -u --color=always" kubectl diff -f web.yaml` pour colorer les lignes.
+</Encadre>
+
+## Lire une erreur de validation
+
+Les erreurs de l'étage 3 ont toujours la même forme : l'objet concerné, puis une liste de problèmes, chacun sous la forme `chemin.du.champ: Type d'erreur: détail`.
+
+```yaml title="politique.yaml" {6,9,11}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: politique
+spec:
+  restartPolicy: Sometimes
+  containers:
+    - name: web
+      image: nginx:1.27
+    - name: web
+      image: busybox:1.37
+```
+
+```bash
+$ kubectl apply -f politique.yaml --dry-run=server
+The Pod "politique" is invalid: 
+* spec.containers[1].name: Duplicate value: "web"
+* spec.restartPolicy: Unsupported value: "Sometimes": supported values: "Always", "OnFailure", "Never"
+```
+
+Ici, deux erreurs d'un coup, une par ligne : le deuxième conteneur (`containers[1]`) reprend un nom déjà utilisé, et `restartPolicy` reçoit un mot inconnu (le message donne la liste des valeurs permises). L'API server signale **toutes** les erreurs qu'il trouve, pas seulement la première : corrige-les toutes avant de relancer. Et `--dry-run=client`, lui, avait répondu `pod/politique created (dry run)`. Les types d'erreurs les plus courants :
+
+| Type | Ce qu'il veut dire | Exemple |
+| --- | --- | --- |
+| `Required value` | Un champ obligatoire manque | un conteneur sans `image` |
+| `Invalid value` | La valeur ne respecte pas le format ou la plage | un nom en majuscules, un port à 80000 |
+| `Unsupported value` | La valeur n'est pas dans la liste permise (donnée dans le message) | `restartPolicy: Sometimes` |
+| `Duplicate value` | Deux éléments ont le même identifiant | deux conteneurs nommés `web` |
+| `Forbidden` | La modification est interdite | changer un champ figé d'un Pod |
+
+`kubectl explain` (leçon « Trouver les bons champs ») complète ces messages : il donne le type attendu et, souvent, les valeurs possibles.
+
+## La routine avant chaque apply
+
+<Etapes>
+<Etape title="Valider">
+`kubectl apply -f web.yaml --dry-run=server` : le cluster accepte-t-il le fichier ?
+</Etape>
+<Etape title="Relire le diff">
+`kubectl diff -f web.yaml` : les changements sont-ils exactement ceux que tu attends, ni plus ni moins ?
+</Etape>
+<Etape title="Appliquer">
+`kubectl apply -f web.yaml`
+</Etape>
+<Etape title="Vérifier">
+`kubectl diff -f web.yaml` ne montre plus rien, et `kubectl get` montre l'objet dans l'état voulu.
+</Etape>
+</Etapes>
+
+En pratique, `kubectl diff` passe lui aussi par une simulation côté serveur, et repère presque tout (attention seulement aux champs inconnus, qui n'y donnent qu'un `Warning`) : beaucoup d'équipes se contentent de `diff`, puis `apply`.
+
+<Encadre type="info" title="Valider encore plus tôt">
+L'éditeur VS Code de tes labs connaît les schémas Kubernetes : il souligne en rouge un champ inconnu ou mal indenté avant même que tu enregistres. Dans les équipes, des outils comme `kubeconform` valident aussi les manifestes automatiquement à chaque modification dans Git, sans cluster.
+</Encadre>
+
+## Erreurs fréquentes
+
+| Situation | Explication |
+| --- | --- |
+| `--dry-run=client` passe, puis le vrai `apply` échoue | Le test client ne voit pas la validation du serveur : utilise `--dry-run=server` ou `kubectl diff` |
+| `kubectl diff` n'affiche rien alors que tu attendais un changement | Le fichier est déjà appliqué… ou tu as modifié un autre fichier que celui que tu diffes |
+| `kubectl diff` affiche un objet entier en `+` | L'objet n'existe pas (encore), ou pas dans ce namespace |
+| Un champ ajouté à la main n'apparaît pas dans le diff | Normal : `apply` n'y toucherait pas (leçon « Comment marche apply ») |
+| `error: unknown flag: --dry-run` sur `kubectl diff` | `diff` ne modifie jamais rien : il n'a pas besoin de `--dry-run` |
+
+## Essaie
+
+Dans un [playground Kubernetes](/playgrounds/kubernetes-solo), avec le Pod `web` appliqué depuis `web.yaml` :
+
+<Etapes>
+<Etape title="client contre server">
+Crée `nom-invalide.yaml` avec un Pod nommé `Web_1`. Lance `kubectl apply -f nom-invalide.yaml --dry-run=client`, puis `--dry-run=server`. Seul le second repère l'erreur.
+</Etape>
+<Etape title="Un diff">
+Copie `web.yaml` en `web2.yaml`, changes-y l'image en `nginx:1.28`, puis `kubectl diff -f web2.yaml`. Repère la ligne en `-` et celle en `+`.
+</Etape>
+<Etape title="Le code de retour">
+`kubectl diff -f web.yaml; echo $?` puis `kubectl diff -f web2.yaml; echo $?`. Tu dois lire `0` puis `1`.
+</Etape>
+<Etape title="Deux erreurs d'un coup">
+Écris un Pod avec `restartPolicy: Sometimes` et deux conteneurs nommés pareil. Lance `kubectl diff -f` dessus et lis chaque ligne de l'erreur.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Un manifeste passe trois étages : **lecture** par kubectl, **schéma**, puis **validation et admission** par l'API server.
+- **`--dry-run=client`** n'envoie aucune écriture au cluster (`run`/`create` fonctionnent même hors-ligne ; `apply` lit seulement l'existant pour comparer) : idéal pour générer un fichier, insuffisant pour valider.
+- **`--dry-run=server`** fait tous les contrôles du serveur sans rien enregistrer : la vraie validation.
+- `--validate=strict` (par défaut) refuse les champs inconnus. Garde-le.
+- **`kubectl diff -f`** montre ce que changerait un `apply` : `-` disparaîtrait, `+` apparaîtrait. Code de retour `0` si rien ne change, `1` sinon.
+- Une erreur de validation se lit `chemin.du.champ: Type: détail` (`Required value`, `Invalid value`, `Unsupported value`, `Duplicate value`, `Forbidden`).
+- La routine : `diff` (ou `--dry-run=server`), relire, `apply`, puis `diff` vide.

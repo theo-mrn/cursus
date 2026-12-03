@@ -1,0 +1,372 @@
+---
+title: Le control plane en détail
+description: kube-apiserver, etcd, kube-scheduler, kube-controller-manager et cloud-controller-manager, un par un, avec leurs fichiers et ce qui se passe quand l'un d'eux s'arrête.
+duration: 18
+---
+
+La leçon précédente a donné la carte : le control plane décide, les nœuds exécutent, et tout passe par l'API server. On va maintenant ouvrir le control plane et regarder chacun de ses composants de près : ce qu'il fait exactement, où il est configuré, et surtout **ce qui se passe quand il s'arrête**.
+
+Pourquoi entrer autant dans le détail dès le premier chapitre ? Parce que c'est ce qui te permettra de **dépanner**. Un Pod reste bloqué en `Pending` ? Un Deployment ne crée aucun Pod ? Plus aucune commande kubectl ne répond ? Chacun de ces symptômes pointe vers un composant précis. Quand tu sais qui fait quoi, tu sais où chercher.
+
+## Où sont les composants ?
+
+Sur un cluster kubeadm, tout ce qui concerne le control plane est rangé sur le nœud `controlplane`, dans le dossier `/etc/kubernetes`. Dans un lab, l'onglet **ssh controlplane** ouvre un shell sur ce nœud.
+
+```bash
+$ ls /etc/kubernetes
+admin.conf  controller-manager.conf  kubelet.conf  manifests  pki  scheduler.conf  super-admin.conf
+$ ls -l /etc/kubernetes/manifests
+total 16
+-rw------- 1 root root 2604 Nov 24 21:11 etcd.yaml
+-rw------- 1 root root 3968 Nov 24 21:11 kube-apiserver.yaml
+-rw------- 1 root root 3264 Nov 24 21:11 kube-controller-manager.yaml
+-rw------- 1 root root 1726 Nov 24 21:11 kube-scheduler.yaml
+```
+
+- `manifests/` contient un fichier YAML par composant du control plane. Ce sont les manifestes des **Pods statiques** : le kubelet du nœud surveille ce dossier et lance un Pod pour chaque fichier. Si tu modifies un fichier, le kubelet recrée le Pod avec la nouvelle configuration. Si tu le retires du dossier, le Pod s'arrête.
+- `pki/` contient les **certificats** du cluster : des fichiers qui servent de pièces d'identité numériques aux composants, pour qu'ils puissent se reconnaître et chiffrer leurs échanges (chapitre 15).
+- Les fichiers `.conf` sont des **kubeconfig** : chacun indique à un composant (l'administrateur, le scheduler, le controller manager, le kubelet) où joindre l'API server et avec quelle identité. On étudie ce format dans la leçon sur kubectl.
+
+Chaque composant se règle par des **options de ligne de commande**, écrites dans son manifeste sous la forme `- --nom=valeur`. On va en lire quelques-unes.
+
+## kube-apiserver : la porte d'entrée
+
+L'API server est le seul composant avec lequel tout le monde parle. Il expose l'**API Kubernetes** en HTTPS, sur le port 6443. Chaque objet du cluster (un Pod, un Deployment, un nœud…) y a une adresse, comme une page web a une URL. kubectl, le scheduler, les contrôleurs et les kubelets sont tous des **clients** de cette API.
+
+### Ce qu'il fait d'une requête
+
+Quand une requête arrive, par exemple « crée ce Pod », l'API server la fait passer par une série de contrôles, toujours dans le même ordre :
+
+<Etapes>
+<Etape title="1. Authentification : qui es-tu ?">
+L'API server vérifie l'identité de l'auteur, par exemple grâce au certificat présenté par kubectl. Une identité inconnue est refusée avec `Unauthorized` (code HTTP 401).
+</Etape>
+<Etape title="2. Autorisation : as-tu le droit ?">
+Il vérifie que cette identité a le droit de faire cette action sur cet objet : créer des Pods dans ce namespace, par exemple. Sinon : `Forbidden` (code 403). Le mécanisme habituel s'appelle **RBAC** (chapitre 13).
+</Etape>
+<Etape title="3. Admission mutante et valeurs par défaut">
+Des contrôleurs d'admission **complètent** la demande (ils ajoutent des valeurs par défaut ou des champs automatiques, comme un compte de service).
+</Etape>
+<Etape title="4. Validation : la demande est-elle correcte ?">
+L'objet doit respecter le schéma de son type : champs connus, valeurs autorisées, nom valide… Sinon : `BadRequest` ou `Invalid`.
+</Etape>
+<Etape title="5. Admission validante : les règles sont-elles respectées ?">
+D'autres contrôleurs d'admission vérifient la demande complète selon les règles du cluster (un quota dépassé, une politique de sécurité…) et peuvent encore la **refuser**.
+</Etape>
+<Etape title="6. Enregistrement dans etcd">
+Seulement alors, l'objet est écrit dans etcd, et l'API server répond `201 Created`. Il prévient ensuite tous les clients qui surveillent ce type d'objet.
+</Etape>
+</Etapes>
+
+Tu retrouves ces réglages dans son manifeste :
+
+```bash
+$ grep -E -- '--(etcd-servers|authorization-mode|enable-admission-plugins|service-cluster-ip-range|secure-port|client-ca-file)' /etc/kubernetes/manifests/kube-apiserver.yaml
+    - --authorization-mode=Node,RBAC
+    - --client-ca-file=/etc/kubernetes/pki/ca.crt
+    - --enable-admission-plugins=NodeRestriction
+    - --etcd-servers=https://127.0.0.1:2379
+    - --secure-port=6443
+    - --service-cluster-ip-range=10.96.0.0/16
+```
+
+| Option | Ce qu'elle dit |
+| --- | --- |
+| `--secure-port=6443` | le port HTTPS de l'API |
+| `--client-ca-file` | l'autorité de certification qui sert à vérifier les certificats des clients (authentification) |
+| `--authorization-mode=Node,RBAC` | les mécanismes d'autorisation utilisés |
+| `--enable-admission-plugins=NodeRestriction` | un contrôleur d'admission activé en plus de ceux par défaut |
+| `--etcd-servers=https://127.0.0.1:2379` | où joindre etcd (ici sur la même machine, port 2379) |
+| `--service-cluster-ip-range=10.96.0.0/16` | la plage d'adresses réservée aux Services (chapitre 6) |
+
+### Il ne garde rien en mémoire
+
+L'API server ne stocke rien lui-même : tout est dans etcd. On dit qu'il est **sans état** (*stateless*). Conséquence pratique : on peut en faire tourner plusieurs copies derrière un répartiteur de charge, et en redémarrer une sans rien perdre.
+
+### Les watch : comment les autres sont prévenus
+
+Les autres composants ne demandent pas toutes les secondes « y a-t-il du nouveau ? ». Ils ouvrent un **watch** : une connexion qui reste ouverte, sur laquelle l'API server envoie chaque changement au moment où il se produit (« le Pod `web` vient d'être créé », « le Pod `web` a été modifié »…). C'est ce qui rend Kubernetes si réactif : un Pod supprimé est remplacé en une ou deux secondes. Tu peux faire pareil depuis ton terminal avec `kubectl get pods --watch`.
+
+## etcd : la mémoire du cluster
+
+etcd est une base de données **clé-valeur** distribuée. Imagine un énorme dictionnaire : chaque objet du cluster y est rangé sous une clé, qui ressemble à un chemin de fichier. On peut l'interroger avec son outil en ligne de commande, `etcdctl`, qui est présent dans le Pod etcd. Il faut lui donner les certificats pour qu'etcd accepte de répondre :
+
+```bash
+$ kubectl -n kube-system exec etcd-controlplane -- etcdctl \
+    --endpoints=https://127.0.0.1:2379 \
+    --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+    --cert=/etc/kubernetes/pki/etcd/server.crt \
+    --key=/etc/kubernetes/pki/etcd/server.key \
+    get /registry/namespaces --prefix --keys-only
+/registry/namespaces/default
+/registry/namespaces/kube-node-lease
+/registry/namespaces/kube-public
+/registry/namespaces/kube-system
+/registry/namespaces/local-path-storage
+```
+
+`kubectl exec` lance une commande dans un conteneur qui tourne (on le détaille au chapitre 2). `get … --prefix --keys-only` liste les clés qui commencent par `/registry/namespaces`, sans leur contenu. La structure des clés est simple : `/registry/<type>/<namespace>/<nom>` (ou `/registry/<type>/<nom>` pour les objets globaux comme les namespaces ci-dessus). Le Pod `web` du namespace `default` est rangé sous :
+
+```text
+/registry/pods/default/web
+```
+
+La valeur associée est l'objet complet, stocké dans un format binaire compact (*protobuf*) : on ne le lit pas à la main, c'est le travail de l'API server.
+
+<Encadre type="danger" title="Ne jamais écrire dans etcd à la main">
+Lire etcd pour comprendre, c'est instructif. Y écrire directement, c'est contourner toutes les vérifications de l'API server (droits, validation, valeurs par défaut) et risquer de corrompre le cluster. On passe **toujours** par l'API. La seule opération courante sur etcd est la **sauvegarde** (et la restauration), qu'on pratique au chapitre 15.
+</Encadre>
+
+### Plusieurs copies qui votent
+
+En production, etcd tourne en plusieurs copies (des **membres**) sur plusieurs machines. Pour rester cohérents, les membres utilisent un algorithme de consensus appelé **Raft** : un membre est élu **leader**, toutes les écritures passent par lui, et une écriture n'est validée que si **une majorité** de membres l'a enregistrée. Cette majorité s'appelle le **quorum**.
+
+| Membres etcd | Majorité nécessaire | Pannes supportées |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 5 | 3 | 2 |
+
+Avec 4 membres, la majorité est 3 : on ne supporte toujours qu'une panne, comme avec 3. C'est pour ça qu'on choisit un nombre **impair**. Ton cluster de lab n'a qu'un membre :
+
+```bash
+$ kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key member list -w table
++------------------+---------+--------------+-------------------------+-------------------------+------------+
+|        ID        | STATUS  |     NAME     |       PEER ADDRS        |      CLIENT ADDRS       | IS LEARNER |
++------------------+---------+--------------+-------------------------+-------------------------+------------+
+| c2ed0eb8fc7bc4fc | started | controlplane | https://172.21.0.2:2380 | https://172.21.0.2:2379 |      false |
++------------------+---------+--------------+-------------------------+-------------------------+------------+
+```
+
+Deux ports à retenir : **2379** pour les clients (l'API server), **2380** pour les échanges entre membres etcd (les *peers*). Les données sont écrites sur le disque du nœud, dans `/var/lib/etcd` (option `--data-dir` du manifeste `etcd.yaml`).
+
+## kube-scheduler : choisir un nœud
+
+Le scheduler a un seul travail : trouver un nœud pour chaque Pod qui n'en a pas. Il surveille les Pods dont le champ `spec.nodeName` est vide, et pour chacun, il procède en deux temps.
+
+1. **Filtrer** : éliminer les nœuds qui ne peuvent pas accueillir le Pod. Pas assez de mémoire ou de processeur libres ? Un taint que le Pod ne tolère pas (comme celui du control plane) ? Un nœud `NotReady` ? Éliminé.
+2. **Noter** (*scoring*) : classer les nœuds restants. Par exemple, un nœud peu chargé, ou qui a déjà l'image du conteneur en cache, gagne des points. Le meilleur l'emporte.
+
+Il inscrit ensuite son choix dans le Pod, en remplissant `spec.nodeName` via l'API server. On appelle ça le **binding** (l'attachement du Pod à un nœud). Son travail s'arrête là.
+
+Le scheduler laisse une trace dans les événements du Pod, avec `default-scheduler` comme auteur :
+
+```bash
+$ kubectl get events --field-selector involvedObject.name=web
+LAST SEEN   TYPE     REASON      OBJECT    MESSAGE
+29s         Normal   Scheduled   pod/web   Successfully assigned default/web to node01
+29s         Normal   Pulled      pod/web   Container image "nginx:1.27" already present on machine and can be accessed by the pod
+29s         Normal   Created     pod/web   Container created
+29s         Normal   Started     pod/web   Container started
+```
+
+`Scheduled … assigned default/web to node01` : c'est le scheduler. Les trois lignes suivantes viennent du kubelet de `node01`.
+
+### Expérience : arrêter le scheduler
+
+Pour bien comprendre le rôle d'un composant, rien ne vaut de l'arrêter. Sur le nœud `controlplane`, on sort le manifeste du scheduler de son dossier. Le kubelet voit le fichier disparaître et arrête le Pod :
+
+```bash
+$ mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/
+```
+
+Depuis le poste de travail, quelques secondes plus tard :
+
+```bash
+$ kubectl get pods -n kube-system -l component=kube-scheduler
+No resources found in kube-system namespace.
+$ kubectl run orphelin --image=nginx:1.27
+pod/orphelin created
+$ kubectl get pod orphelin -o wide
+NAME       READY   STATUS    RESTARTS   AGE   IP       NODE     NOMINATED NODE   READINESS GATES
+orphelin   0/1     Pending   0          10s   <none>   <none>   <none>           <none>
+```
+
+L'API server a accepté le Pod (`pod/orphelin created`) et l'a enregistré. Mais il reste en `Pending` (« en attente »), avec `NODE <none>` : personne ne lui a choisi de nœud. `kubectl describe` le confirme :
+
+```bash
+$ kubectl describe pod orphelin
+Name:             orphelin
+Namespace:        default
+…
+Node:             <none>
+…
+Status:           Pending
+…
+Events:                      <none>
+```
+
+`Events: <none>` : aucun événement, pas même un message d'échec. C'est la signature d'un scheduler absent. Un scheduler présent qui ne trouve aucun nœud convenable laisserait au contraire un événement `FailedScheduling` qui explique pourquoi (chapitre 9).
+
+On remet le fichier en place :
+
+```bash
+$ mv /root/kube-scheduler.yaml /etc/kubernetes/manifests/
+```
+
+Le kubelet relance le scheduler, qui relit la liste des Pods sans nœud et rattrape son retard :
+
+```bash
+$ kubectl get pod orphelin -o wide
+NAME       READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+orphelin   1/1     Running   0          40s   10.244.1.9   node01   <none>           <none>
+```
+
+Rien n'a été perdu : le Pod attendait tranquillement dans etcd. C'est la force de l'architecture « tout passe par l'API » : un composant qui revient reprend simplement là où l'état en est.
+
+## kube-controller-manager : les boucles de réconciliation
+
+Le controller manager est un seul programme qui fait tourner des dizaines de contrôleurs. Chacun surveille un type d'objet et applique la boucle « observer, comparer, agir » de la leçon 2. Quelques exemples :
+
+| Contrôleur | Ce qu'il surveille | Ce qu'il fait |
+| --- | --- | --- |
+| Deployment | les Deployments | crée et met à jour les ReplicaSets qui en découlent |
+| ReplicaSet | les ReplicaSets | crée ou supprime des Pods pour atteindre le nombre voulu |
+| Node | les nœuds | repère un nœud qui ne donne plus de nouvelles, le marque `NotReady`, puis fait évacuer ses Pods |
+| Job, CronJob | les tâches | lance des Pods qui vont jusqu'au bout, à la demande ou selon un horaire |
+| Namespace | les namespaces | supprime tout leur contenu quand on supprime un namespace |
+| ServiceAccount | les namespaces | crée le compte de service `default` dans chaque nouveau namespace |
+| EndpointSlice | les Services et les Pods | tient à jour la liste des Pods derrière chaque Service |
+| Garbage collector | les liens de propriété | supprime les objets orphelins (les Pods d'un ReplicaSet supprimé, par exemple) |
+
+Son manifeste montre qu'ils sont presque tous activés :
+
+```bash
+$ grep -- '--controllers' /etc/kubernetes/manifests/kube-controller-manager.yaml
+    - --controllers=*,bootstrapsigner,tokencleaner
+```
+
+`*` veut dire « tous les contrôleurs activés par défaut », plus deux contrôleurs liés à kubeadm.
+
+Remarque que le Deployment ne crée pas ses Pods directement : il passe par un objet intermédiaire, le **ReplicaSet**, dont le contrôleur crée les Pods. Le chapitre 5 détaille cette cascade. Retiens ici qu'un seul `kubectl apply` peut déclencher plusieurs contrôleurs, l'un après l'autre, chacun réagissant au travail du précédent.
+
+### Expérience : arrêter le controller manager
+
+Même manipulation qu'avec le scheduler, sur le nœud `controlplane` :
+
+```bash
+$ mv /etc/kubernetes/manifests/kube-controller-manager.yaml /root/
+```
+
+Puis on demande un Deployment de deux Pods :
+
+```bash
+$ kubectl create deployment sans-controleur --image=nginx:1.27 --replicas=2
+deployment.apps/sans-controleur created
+$ kubectl get deployment sans-controleur
+NAME              READY   UP-TO-DATE   AVAILABLE   AGE
+sans-controleur   0/2     0            0           8s
+$ kubectl get rs,pods -l app=sans-controleur
+No resources found in default namespace.
+```
+
+Le Deployment existe (l'API server l'a enregistré), mais **rien d'autre** : ni ReplicaSet, ni Pods. L'état désiré est écrit, mais aucun contrôleur ne le lit pour agir. Le thermostat est débranché.
+
+On remet le fichier en place, et quelques secondes plus tard :
+
+```bash
+$ mv /root/kube-controller-manager.yaml /etc/kubernetes/manifests/
+$ kubectl get rs,pods -l app=sans-controleur
+NAME                                         DESIRED   CURRENT   READY   AGE
+replicaset.apps/sans-controleur-859d4c896f   2         2         2       22s
+
+NAME                                   READY   STATUS    RESTARTS   AGE
+pod/sans-controleur-859d4c896f-hd7v2   1/1     Running   0          22s
+pod/sans-controleur-859d4c896f-kxlp6   1/1     Running   0          22s
+```
+
+Le contrôleur des Deployments a créé le ReplicaSet, celui des ReplicaSets a créé les deux Pods, le scheduler les a placés, le kubelet les a lancés. Chacun a fait sa part, en réagissant au travail du précédent.
+
+### Un seul chef à la fois
+
+Quand il y a plusieurs nœuds de control plane, il y a plusieurs schedulers et plusieurs controller managers. S'ils agissaient tous en même temps, ils se marcheraient dessus (deux contrôleurs qui créent chacun le Pod manquant, et on en a un de trop). Ils organisent donc une **élection** : un seul est **leader** et travaille, les autres attendent, prêts à prendre le relais. Le leader signale qu'il est vivant en renouvelant régulièrement un objet **Lease** (un « bail ») :
+
+```bash
+$ kubectl get lease -n kube-system
+NAME                                   HOLDER                                                                      AGE
+apiserver-ac7ms6jnv5cmyqvsnbxbv7ukym   apiserver-ac7ms6jnv5cmyqvsnbxbv7ukym_227c0f36-9cce-487d-9cc5-f99d5b75ad96   65s
+kube-controller-manager                controlplane_3fc48e29-3bac-4575-adf6-fa7e67576dfb                           63s
+kube-scheduler                         controlplane_11814e2a-ad77-4022-aa16-9e812c21344b                           62s
+```
+
+La colonne `HOLDER` indique qui détient le bail, donc qui est le leader. C'est l'option `--leader-elect=true` qu'on voit dans leurs manifestes.
+
+## cloud-controller-manager : le lien avec le cloud
+
+Le dernier composant n'existe que sur un cluster hébergé chez un fournisseur de cloud (AWS, Google Cloud, Azure, Scaleway, OVHcloud…). Il regroupe les contrôleurs qui ont besoin de parler à ce fournisseur :
+
+- **nœuds** : vérifier auprès du fournisseur qu'une machine virtuelle existe toujours, et récupérer ses informations (zone, adresses) ;
+- **routes** : configurer le réseau du fournisseur pour que les Pods de machines différentes se joignent ;
+- **services** : créer un vrai répartiteur de charge chez le fournisseur quand tu demandes un Service de type `LoadBalancer` (chapitre 6).
+
+Chaque fournisseur écrit le sien, ce qui permet à Kubernetes de rester indépendant de tout cloud. Tes clusters de labs n'en ont pas : un Service `LoadBalancer` y restera donc en attente d'adresse externe, et tu verras au chapitre 6 comment faire autrement.
+
+## Essaie : inspecter et casser le control plane
+
+Ouvre le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo). Sur ce cluster, le nœud unique s'appelle `controlplane` et accepte aussi les Pods.
+
+<Etapes>
+<Etape title="Lire les manifestes">
+Dans l'onglet **ssh controlplane** :
+
+```bash
+$ ls /etc/kubernetes/manifests
+$ grep -- '--etcd-servers' /etc/kubernetes/manifests/kube-apiserver.yaml
+$ grep -- '--leader-elect' /etc/kubernetes/manifests/kube-scheduler.yaml
+```
+
+Tu dois trouver l'adresse d'etcd (`https://127.0.0.1:2379`) et `--leader-elect=true`.
+</Etape>
+<Etape title="Fouiller etcd">
+Sur l'onglet **Poste de travail**, crée un Pod, puis cherche sa clé dans etcd :
+
+```bash
+$ kubectl run sonde --image=nginx:1.27
+$ kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/pods/default --prefix --keys-only
+```
+
+Tu dois voir `/registry/pods/default/sonde`.
+</Etape>
+<Etape title="Arrêter le scheduler">
+Dans l'onglet **ssh controlplane**, sors le manifeste du scheduler : `mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/`. Attends une vingtaine de secondes, puis sur le **Poste de travail** :
+
+```bash
+$ kubectl run attente --image=nginx:1.27
+$ kubectl get pod attente -o wide
+$ kubectl describe pod attente
+```
+
+Observe : `Pending`, `NODE <none>`, `Events: <none>`.
+</Etape>
+<Etape title="Le remettre en route">
+Remets le fichier : `mv /root/kube-scheduler.yaml /etc/kubernetes/manifests/`. Relance `kubectl get pod attente -o wide` jusqu'à voir `Running` sur `controlplane`, puis regarde ses événements : la ligne `Scheduled` est apparue.
+</Etape>
+</Etapes>
+
+<Encadre type="astuce">
+Fais la même chose avec le controller manager si tu veux : un `kubectl create deployment` restera à `0/N` sans ReplicaSet tant que le fichier n'est pas revenu. Pense toujours à **remettre** le fichier à sa place.
+</Encadre>
+
+## Erreurs fréquentes et symptômes
+
+| Symptôme | Composant à soupçonner |
+| --- | --- |
+| `The connection to the server controlplane:6443 was refused` sur toutes les commandes | kube-apiserver arrêté (ou etcd, dont il dépend) |
+| Un Pod reste `Pending` avec `NODE <none>` et **aucun** événement | kube-scheduler arrêté |
+| Un Pod reste `Pending` avec un événement `FailedScheduling` | le scheduler marche, mais aucun nœud ne convient (place, taints…) |
+| Un Deployment reste à `0/N` sans ReplicaSet | kube-controller-manager arrêté |
+| `Error from server: etcdserver: request timed out` | etcd surchargé ou injoignable |
+
+<Encadre type="attention" title="Un manifeste statique cassé">
+Si tu modifies un fichier de `/etc/kubernetes/manifests` et que tu y laisses une erreur (une faute de frappe dans le YAML, une option inconnue), le kubelet n'arrive plus à lancer le Pod. Le composant disparaît alors de `kubectl get pods -n kube-system`. Si c'est l'API server, kubectl ne répond plus du tout. Le seul recours est d'aller sur le nœud, de corriger le fichier et de regarder ce que dit le kubelet (on voit comment dans la leçon suivante). Garde **toujours** une copie d'un manifeste avant de le modifier.
+</Encadre>
+
+## À retenir
+
+- Sur un cluster kubeadm, le control plane est décrit par des **Pods statiques** dans `/etc/kubernetes/manifests`, et chaque composant se règle par des options `--nom=valeur`.
+- **kube-apiserver** fait passer chaque requête par authentification, autorisation, admission et validation avant de l'écrire dans etcd. Il est sans état et prévient les autres composants par des **watch**.
+- **etcd** stocke tout sous des clés `/registry/<type>/<namespace>/<nom>`. En production, il tourne en nombre **impair** de membres et a besoin d'une **majorité** (quorum). On ne l'écrit jamais à la main ; on le **sauvegarde**.
+- **kube-scheduler** filtre puis note les nœuds, et inscrit son choix dans `spec.nodeName`. Sans lui : Pods `Pending`, sans aucun événement.
+- **kube-controller-manager** fait tourner les contrôleurs (Deployment, ReplicaSet, Node, Job…). Sans lui : l'état désiré est enregistré, mais rien ne se passe.
+- Le **cloud-controller-manager** relie le cluster à un fournisseur de cloud ; il est absent de tes labs.
+- Un composant arrêté puis relancé **reprend là où l'état en est** : rien n'est perdu, puisque tout est dans etcd.

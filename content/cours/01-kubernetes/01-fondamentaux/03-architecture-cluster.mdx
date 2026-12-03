@@ -1,0 +1,286 @@
+---
+title: L'architecture d'un cluster
+description: Control plane et nœuds, le rôle de chaque composant, qui parle à qui, et où tout ça tourne sur un vrai cluster.
+type: video
+video: /videos/kubernetes/architecture-cluster.mp4
+duration: 15
+---
+
+Dans la leçon précédente, on a vu l'idée centrale de Kubernetes : tu décris un **état désiré**, et des **contrôleurs** font tourner des boucles de réconciliation pour que l'état réel le rejoigne. Ça soulève des questions très concrètes. Où est rangé cet état désiré ? Qui fait tourner les contrôleurs ? Qui choisit la machine d'un Pod, et qui le lance vraiment ?
+
+Cette leçon dresse la **carte** d'un cluster : ses deux familles de machines, ses composants, et la façon dont ils communiquent. La vidéo ci-dessus en donne la vue d'ensemble en deux minutes ; le texte reprend chaque point plus lentement, puis on va voir tout ça sur un vrai cluster. Les deux leçons suivantes zoomeront sur chaque moitié.
+
+## Un cluster, deux familles de machines
+
+Un cluster Kubernetes est un ensemble de **nœuds** (*nodes*) : des machines, physiques ou virtuelles, qui travaillent ensemble. Ces nœuds se répartissent en deux rôles.
+
+- Le **control plane** (en français « plan de contrôle ») prend les **décisions** : il stocke l'état désiré, choisit où placer les Pods, détecte les écarts et les fait corriger. C'est le chef de cuisine de la première leçon.
+- Les **worker nodes** (« nœuds de travail », souvent juste appelés « nœuds ») **exécutent** : c'est sur eux que tournent les conteneurs de tes applications. Ce sont les cuisiniers.
+
+Dans tes labs, le cluster a un nœud de control plane, nommé `controlplane`, et un ou deux workers, nommés `node01` et `node02`. Tu peux les lister :
+
+```bash
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   12d   v1.36.4
+node01         Ready    <none>          12d   v1.36.4
+```
+
+- `STATUS Ready` : le nœud est en bonne santé et peut recevoir des Pods. Un nœud en panne afficherait `NotReady`.
+- `ROLES` : `control-plane` pour le nœud du control plane. Les workers n'ont pas de rôle particulier, d'où `<none>`.
+- `VERSION` : la version de Kubernetes installée sur le nœud.
+
+L'option `-o wide` (pour « sortie large ») ajoute des colonnes :
+
+```bash
+$ kubectl get nodes -o wide
+NAME           STATUS   ROLES           AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE                       KERNEL-VERSION            CONTAINER-RUNTIME
+controlplane   Ready    control-plane   12d   v1.36.4   172.21.0.2    <none>        Debian GNU/Linux 13 (trixie)   7.0.14-linuxkit (arm64)   containerd://2.3.4
+node01         Ready    <none>          12d   v1.36.4   172.21.0.3    <none>        Debian GNU/Linux 13 (trixie)   7.0.14-linuxkit (arm64)   containerd://2.3.4
+```
+
+Chaque nœud a son adresse IP (`INTERNAL-IP`), son système d'exploitation (`OS-IMAGE`, ici Linux Debian) et son **moteur de conteneurs** (`CONTAINER-RUNTIME`, ici containerd en version 2.3). On reviendra sur ce dernier dans la leçon sur les nœuds.
+
+<Encadre type="info" title="Tes clusters de labs">
+Dans ce cours, chaque « machine » du cluster est en réalité un conteneur qui se comporte comme un serveur complet. Pour Kubernetes, ça ne change rien : ce sont de vrais nœuds, installés avec **kubeadm**, l'outil officiel d'installation, exactement comme sur des serveurs en entreprise.
+</Encadre>
+
+## Le control plane : quatre composants
+
+Le control plane n'est pas un programme unique. Il est fait de plusieurs composants, chacun avec un rôle précis.
+
+<Etapes>
+<Etape title="kube-apiserver : la porte d'entrée">
+L'**API server** (serveur d'API) est le centre du cluster. Une **API** est une interface qu'un programme expose pour que d'autres programmes lui parlent ; celle de Kubernetes s'utilise en HTTPS. Toutes les demandes passent par lui : celles de `kubectl`, celles des autres composants, celles de tes outils de déploiement. Il vérifie qui tu es, si tu as le droit, si ta demande est valide, puis l'enregistre. C'est le **seul** composant qui lit et écrit dans etcd.
+</Etape>
+<Etape title="etcd : la mémoire">
+**etcd** (prononcé « ett-cé-dé ») est une base de données clé-valeur, c'est-à-dire un grand dictionnaire où chaque information est rangée sous une clé. Elle stocke **tout l'état du cluster** : chaque Pod, chaque Deployment, chaque nœud, avec leur `spec` (l'état désiré) et leur `status` (l'état observé). Si tu perds etcd sans sauvegarde, tu perds la description de tout ce qui doit tourner.
+</Etape>
+<Etape title="kube-scheduler : le placeur">
+Le **scheduler** (« planificateur ») surveille les Pods qui n'ont pas encore de nœud. Pour chacun, il choisit le nœud le plus adapté, selon la place disponible (processeur, mémoire) et les contraintes que tu as fixées. Il **inscrit** son choix dans le Pod, et c'est tout : il ne lance rien lui-même.
+</Etape>
+<Etape title="kube-controller-manager : les gardiens">
+Le **controller manager** (« gestionnaire de contrôleurs ») regroupe dans un seul programme des dizaines de **contrôleurs** : celui des Deployments, celui des nœuds, celui des tâches… Chacun fait tourner la boucle de réconciliation de la leçon précédente pour son type d'objet : observer, comparer, agir.
+</Etape>
+</Etapes>
+
+Il existe un cinquième composant, le **cloud-controller-manager**, qui n'apparaît que sur les clusters hébergés chez un fournisseur de cloud. Il fait le lien entre Kubernetes et ce fournisseur (créer un répartiteur de charge, détecter qu'une machine virtuelle a été supprimée…). Tes clusters de labs n'en ont pas. On le présente dans la leçon suivante.
+
+## Les nœuds : trois composants (et un plugin)
+
+Chaque nœud, worker ou control plane, fait tourner ces composants :
+
+- **kubelet** : l'agent de Kubernetes sur le nœud. Il regarde quels Pods ont été attribués à **son** nœud, et s'assure que leurs conteneurs tournent. Il remonte aussi l'état du nœud et de ses Pods à l'API server.
+- **le container runtime** (« moteur d'exécution de conteneurs ») : le logiciel qui lance réellement les conteneurs, à la demande du kubelet. Dans tes labs, c'est **containerd**. Docker n'est pas utilisé ici.
+- **kube-proxy** : gère les règles réseau du nœud, pour que le trafic envoyé à un **Service** (une adresse stable devant un groupe de Pods, chapitre 6) arrive à l'un des bons Pods.
+
+S'y ajoute un **plugin réseau** (on dit plugin **CNI**, pour *Container Network Interface*). Il donne une adresse IP à chaque Pod et permet aux Pods de se parler d'un nœud à l'autre. Dans tes labs, ce plugin s'appelle **kindnet**.
+
+## Qui parle à qui ?
+
+C'est le point le plus important de la leçon : **tous les composants parlent à l'API server, et seulement à lui**. Le scheduler ne parle pas au kubelet. Le controller manager ne parle pas au scheduler. Personne, à part l'API server, ne touche à etcd.
+
+```text
+                  ┌──────────────── control plane ────────────────┐
+  kubectl ──────▶ │  kube-apiserver ◀──▶ etcd                     │
+                  │     ▲      ▲                                   │
+                  │     │      └── kube-scheduler                  │
+                  │     └───────── kube-controller-manager         │
+                  └─────┬──────────────────────────────────────────┘
+                        │ (le kubelet de chaque nœud lit et écrit via l'API server)
+             ┌──────────┴──────────┐
+         kubelet (node01)      kubelet (node02)
+             │                     │
+         containerd            containerd
+```
+
+Comment les composants savent-ils alors qu'ils ont du travail ? Ils **surveillent** l'API server. Chacun ouvre une connexion qui reste ouverte, appelée un **watch** : « préviens-moi dès qu'un Pod change ». Quand quelque chose change, l'API server les notifie, et chacun réagit dans son domaine.
+
+<Encadre type="info" title="Une analogie : le tableau des commandes">
+Repense à la cuisine du restaurant. Il y a un grand tableau où sont affichées toutes les commandes. Le serveur y accroche les nouvelles commandes ; le chef y note quel poste doit préparer quoi ; chaque cuisinier regarde le tableau pour savoir ce qui le concerne, et y coche ce qui est prêt. Personne ne se crie dessus à travers la cuisine : **tout passe par le tableau**. Dans Kubernetes, le tableau, c'est l'API server (et etcd, la mémoire où il est rangé).
+</Encadre>
+
+Cette organisation a un gros avantage : chaque composant peut tomber et redémarrer sans casser les autres. Quand il revient, il relit l'état dans l'API server et reprend son travail là où il en était. On le vérifiera dans la leçon suivante en arrêtant le scheduler.
+
+## Ce qui se passe quand tu crées un Pod
+
+Avec cette carte, on peut suivre une demande dans les grandes lignes :
+
+```text
+kubectl apply ──▶ API server ──▶ etcd (enregistre le Pod, sans nœud)
+                       │
+                       ├──▶ scheduler (voit le Pod sans nœud, choisit node01)
+                       │
+                       └──▶ kubelet de node01 (voit un Pod pour lui) ──▶ containerd ──▶ conteneur lancé
+```
+
+<Encadre type="attention" title="Piège classique">
+Le scheduler ne **lance** pas le Pod : il choisit seulement le nœud. C'est le kubelet de ce nœud qui démarre les conteneurs, via le container runtime.
+</Encadre>
+
+Chaque étape de ce trajet mérite qu'on s'y arrête, et on le fera dans la leçon « Le parcours d'une requête ».
+
+## Le control plane… est fait de Pods
+
+Sur un cluster installé avec kubeadm (tes labs, et beaucoup de clusters en entreprise), les composants du control plane tournent eux-mêmes dans des Pods, dans un **namespace** appelé `kube-system`. Un namespace est un espace de noms qui sert à ranger les objets du cluster par groupes ; `kube-system` est réservé aux composants internes de Kubernetes. Le chapitre 4 en parle en détail.
+
+L'option `-n kube-system` demande à kubectl de regarder dans ce namespace :
+
+```bash
+$ kubectl get pods -n kube-system -o wide
+NAME                                   READY   STATUS    RESTARTS   AGE   IP           NODE           NOMINATED NODE   READINESS GATES
+coredns-589f44dc88-nhw77               1/1     Running   0          2m    10.244.0.4   controlplane   <none>           <none>
+coredns-589f44dc88-ttrk4               1/1     Running   0          2m    10.244.0.3   controlplane   <none>           <none>
+etcd-controlplane                      1/1     Running   0          2m    172.21.0.2   controlplane   <none>           <none>
+kindnet-84nx4                          1/1     Running   0          2m    172.21.0.3   node01         <none>           <none>
+kindnet-m879m                          1/1     Running   0          2m    172.21.0.2   controlplane   <none>           <none>
+kube-apiserver-controlplane            1/1     Running   0          2m    172.21.0.2   controlplane   <none>           <none>
+kube-controller-manager-controlplane   1/1     Running   0          2m    172.21.0.2   controlplane   <none>           <none>
+kube-proxy-cccdn                       1/1     Running   0          2m    172.21.0.2   controlplane   <none>           <none>
+kube-proxy-p7dj5                       1/1     Running   0          2m    172.21.0.3   node01         <none>           <none>
+kube-scheduler-controlplane            1/1     Running   0          2m    172.21.0.2   controlplane   <none>           <none>
+```
+
+Lis cette liste ligne par ligne, avec la colonne `NODE` :
+
+- Les quatre composants du control plane (`etcd`, `kube-apiserver`, `kube-controller-manager`, `kube-scheduler`) tournent sur `controlplane`. Leur nom se termine par le nom du nœud qui les héberge.
+- `kube-proxy` et `kindnet` existent en **un exemplaire par nœud** : un sur `controlplane`, un sur `node01`. Ils sont gérés par un **DaemonSet**, un objet qui lance un Pod sur chaque nœud (chapitre 11).
+- `coredns`, en deux exemplaires, est le **DNS interne** du cluster : il permet aux Pods de se trouver par leur nom plutôt que par leur adresse IP (chapitre 6).
+
+Et le kubelet ? Il n'est **pas** dans la liste. Le kubelet n'est pas un Pod : c'est un programme lancé directement par le système de la machine, comme un service Linux classique. Logique, puisque c'est lui qui lance les Pods. Le container runtime non plus n'est pas un Pod, pour la même raison.
+
+<Encadre type="info" title="Des Pods un peu particuliers">
+`kube-apiserver`, `etcd`, `kube-scheduler` et `kube-controller-manager` sont des **Pods statiques** : c'est le kubelet du nœud qui les lance directement, à partir de fichiers YAML posés dans `/etc/kubernetes/manifests`, sans rien demander à l'API server. Il faut bien démarrer l'API server avant de pouvoir lui demander quoi que ce soit ! On regardera ces fichiers dans la leçon suivante, et le chapitre 11 revient sur les Pods statiques.
+</Encadre>
+
+Voici le récapitulatif de qui tourne où, et sous quelle forme, dans un cluster kubeadm :
+
+| Composant | Où | Sous quelle forme |
+| --- | --- | --- |
+| kube-apiserver, etcd, kube-scheduler, kube-controller-manager | nœud du control plane | Pods statiques (fichiers dans `/etc/kubernetes/manifests`) |
+| kubelet | chaque nœud | service système (géré par systemd) |
+| containerd | chaque nœud | service système |
+| kube-proxy, plugin CNI (kindnet) | chaque nœud | un Pod par nœud (DaemonSet) |
+| CoreDNS | n'importe quel nœud | Pods gérés par un Deployment |
+
+## Le nœud du control plane ne reçoit pas tes Pods
+
+Si tu lances une application dans un lab à deux nœuds, ses Pods iront tous sur `node01`, jamais sur `controlplane`. Ce n'est pas un hasard : kubeadm pose une marque sur le nœud du control plane, appelée **taint** (« souillure »), qui dit au scheduler « n'envoie pas de Pods ordinaires ici ». Le but est de protéger les composants critiques du control plane d'applications trop gourmandes.
+
+```bash
+$ kubectl describe node controlplane | grep Taints
+Taints:             node-role.kubernetes.io/control-plane:NoSchedule
+```
+
+`NoSchedule` signifie « ne pas placer de nouveaux Pods ici ». Le chapitre 9 explique les taints en détail. Dans le playground à un seul nœud, cette marque est retirée, sinon aucun Pod ne pourrait tourner.
+
+## Et en production ?
+
+Ton cluster de lab a un seul nœud de control plane. Si cette machine tombe, plus personne ne prend de décision : les Pods déjà lancés continuent de tourner sur les workers, mais plus rien ne peut être créé, modifié ou réparé.
+
+En production, on installe donc plusieurs nœuds de control plane, en général **trois**, chacun avec son API server, son scheduler, son controller manager et son etcd. On parle de **haute disponibilité**. Les copies d'etcd se mettent d'accord entre elles par un vote à la majorité : avec trois copies, le cluster survit à la perte d'une machine. C'est pour ça qu'on choisit toujours un nombre impair.
+
+Chez les grands fournisseurs de cloud (EKS, GKE, AKS…), le control plane est **géré pour toi** : tu ne vois que tes workers, et `kubectl get pods -n kube-system` ne montre ni `kube-apiserver` ni `etcd`. Le fonctionnement est le même, simplement caché.
+
+## Interroger le cluster sur lui-même
+
+Deux commandes pour finir. `kubectl cluster-info` affiche l'adresse de l'API server à laquelle kubectl s'adresse :
+
+```bash
+$ kubectl cluster-info
+Kubernetes control plane is running at https://controlplane:6443
+CoreDNS is running at https://controlplane:6443/api/v1/namespaces/kube-system/services/kube-dns:dns/proxy
+
+To further debug and diagnose cluster problems, use 'kubectl cluster-info dump'.
+```
+
+L'API server écoute sur le port **6443** du nœud `controlplane`. Retiens ce numéro, tu le reverras.
+
+Et l'API server peut faire son propre bilan de santé (sortie raccourcie) :
+
+```bash
+$ kubectl get --raw='/readyz?verbose'
+[+]ping ok
+[+]log ok
+[+]etcd ok
+[+]etcd-readiness ok
+[+]informer-sync ok
+…
+[+]shutdown ok
+readyz check passed
+```
+
+`etcd ok` : l'API server arrive à joindre sa base. `readyz check passed` : il est prêt à répondre.
+
+## Essaie : faire le tour d'un cluster à trois nœuds
+
+Ouvre le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) (un control plane, deux workers).
+
+<Etapes>
+<Etape title="Compter les nœuds et leurs rôles">
+
+```bash
+$ kubectl get nodes -o wide
+```
+
+Tu dois voir `controlplane`, `node01` et `node02`, tous `Ready`, avec `containerd` comme runtime.
+</Etape>
+<Etape title="Repérer qui tourne où">
+
+```bash
+$ kubectl get pods -n kube-system -o wide
+```
+
+Vérifie dans la colonne `NODE` que les quatre composants du control plane sont tous sur `controlplane`, et qu'il y a **trois** Pods `kube-proxy` et **trois** Pods `kindnet` : un par nœud.
+</Etape>
+<Etape title="Vérifier que le kubelet n'est pas un Pod">
+Cherche un Pod nommé kubelet dans tous les namespaces (`-A`) :
+
+```bash
+$ kubectl get pods -A | grep kubelet
+```
+
+Aucun résultat. Ouvre maintenant l'onglet **ssh node01** (au-dessus du terminal) : tu es sur le nœud lui-même. Tape :
+
+```bash
+$ systemctl status kubelet
+```
+
+Tu dois lire `active (running)` : le kubelet est un service du système, pas un Pod.
+</Etape>
+<Etape title="Voir le taint du control plane">
+
+Reviens sur l'onglet **Poste de travail** et lance :
+
+```bash
+$ kubectl create deployment test --image=nginx:1.27 --replicas=4
+$ kubectl get pods -o wide
+```
+
+Les quatre Pods sont répartis entre `node01` et `node02`. Aucun ne va sur `controlplane`. Fais le ménage avec `kubectl delete deployment test`.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+<Encadre type="attention" title="The connection to the server … was refused">
+`The connection to the server controlplane:6443 was refused - did you specify the right host or port?` signifie que kubectl n'arrive pas à joindre l'API server. Soit l'API server est arrêté (le nœud du control plane est en panne, ou son Pod statique ne démarre plus), soit kubectl vise la mauvaise adresse. Comme tout passe par l'API server, plus aucune commande kubectl ne fonctionne dans ce cas. Les applications déjà lancées, elles, continuent de tourner.
+</Encadre>
+
+<Encadre type="attention" title="« Je ne trouve pas le kubelet dans kubectl get pods »">
+C'est normal : le kubelet et containerd sont des services système, pas des Pods. Pour les examiner, il faut aller sur le nœud (onglet ssh) et utiliser `systemctl` et `journalctl`. On le fait dans la leçon sur les nœuds.
+</Encadre>
+
+<Encadre type="attention" title="« Mes Pods ne vont jamais sur controlplane »">
+C'est voulu : le taint `node-role.kubernetes.io/control-plane:NoSchedule` les en empêche. Si tous tes Pods restent bloqués en `Pending` dans un cluster dont les workers sont pleins ou en panne, c'est aussi pour ça : le scheduler n'a le droit de les mettre nulle part.
+</Encadre>
+
+## À retenir
+
+- Un cluster, ce sont des **nœuds** : le **control plane** décide, les **workers** exécutent.
+- Le control plane : **kube-apiserver** (la porte d'entrée), **etcd** (la mémoire), **kube-scheduler** (choisit le nœud), **kube-controller-manager** (les boucles de réconciliation). Sur le cloud, s'y ajoute le **cloud-controller-manager**.
+- Chaque nœud : **kubelet** (lance les Pods de son nœud), **container runtime** (containerd), **kube-proxy** (réseau des Services), et un **plugin CNI** (réseau des Pods).
+- **Tout passe par l'API server**, et lui seul touche à etcd. Les composants le **surveillent** (*watch*) pour savoir quand agir.
+- Sur un cluster kubeadm, le control plane tourne en **Pods statiques** dans `kube-system`. Le kubelet et containerd, eux, sont des services système.
+
+<Schema src="/schemas/kubernetes/architecture-cluster.png" alt="kubectl parle au kube-apiserver du control plane (avec etcd, kube-scheduler et kube-controller-manager), qui transmet aux kubelet des nœuds node01 et node02, où tournent containerd, kube-proxy et les Pods : le control plane décide, les nœuds exécutent." />

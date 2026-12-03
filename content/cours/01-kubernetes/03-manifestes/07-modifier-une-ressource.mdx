@@ -1,0 +1,282 @@
+---
+title: Modifier une ressource
+description: "Les commandes qui modifient un objet directement dans le cluster (edit, patch, set, label, annotate), quand elles sont utiles, et comment éviter que le fichier et le cluster divergent."
+duration: 15
+---
+
+Tu sais maintenant que, dans l'approche déclarative, on modifie un objet en changeant **son fichier**, puis en relançant `kubectl apply`. C'est la bonne méthode. Pourtant, dans la vraie vie, tu modifieras souvent des objets **directement dans le cluster** :
+
+- une correction **urgente** en production, quand chaque minute compte ;
+- un **test rapide** (« et si je changeais l'image ? ») sur un objet jetable ;
+- un **dépannage**, quand tu veux ajouter un label pour isoler un Pod ;
+- l'**examen** de certification, où l'on modifie souvent les objets à la volée.
+
+kubectl offre toute une famille de commandes pour ça : `edit`, `patch`, `set`, `label`, `annotate`… Cette leçon les passe en revue, puis répond à la vraie question : **que devient ton fichier** après une telle modification ?
+
+## Le problème : deux vérités qui divergent
+
+Quand tu modifies un objet dans le cluster sans toucher à son fichier, tu as désormais **deux versions** : celle du fichier (ce que tu crois qui tourne) et celle du cluster (ce qui tourne vraiment). On appelle cet écart une **dérive** (« drift » en anglais).
+
+Une dérive n'est pas grave en soi. Elle le devient quand on l'oublie : au prochain `apply`, ta correction est **écrasée** (règle 1 de la leçon précédente), ou au contraire un changement fait à la main **reste** sans que personne ne le sache (règle 3). Garde ce problème en tête pendant toute la leçon.
+
+On part du Pod `web` géré par `apply`, avec les labels `app: web` et `env: prod` et l'image `nginx:1.27`.
+
+## kubectl label et kubectl annotate
+
+Tu les as croisées : elles ajoutent, modifient ou retirent un label ou une annotation.
+
+```bash
+$ kubectl label pod web env=staging
+error: 'env' already has a value (prod), and --overwrite is false
+$ kubectl label pod web env=staging --overwrite
+pod/web labeled
+$ kubectl label pod web env-
+pod/web unlabeled
+```
+
+Trois choses à retenir :
+
+- `clé=valeur` **ajoute** un label ;
+- si la clé existe déjà, il faut `--overwrite` pour la **changer** : c'est une sécurité pour ne pas écraser un label par erreur ;
+- `clé-` (un tiret collé à la clé) **retire** le label.
+
+`kubectl annotate` marche exactement de la même façon pour les annotations :
+
+```bash
+$ kubectl annotate pod web description="serveur de la vitrine"
+pod/web annotated
+$ kubectl annotate pod web description-
+pod/web annotated
+```
+
+Les guillemets sont nécessaires dès que la valeur contient des espaces, sinon le terminal coupe la commande en plusieurs morceaux. Le chapitre suivant reviendra en détail sur ces deux commandes.
+
+## kubectl set : les modifications courantes
+
+`kubectl set` regroupe des raccourcis pour les changements les plus fréquents. Le plus utilisé : **changer l'image** d'un conteneur.
+
+```bash
+$ kubectl set image pod/web web=nginx:1.28
+pod/web image updated
+$ kubectl set image pod/web nginx=nginx:1.28
+error: unable to find container named "nginx"
+```
+
+La syntaxe est `kubectl set image <type>/<nom> <conteneur>=<image>`. Le nom avant le `=` est celui du **conteneur** (le `name` dans `containers`), pas celui du Pod ni de l'image : une erreur classique.
+
+Changer l'image est l'une des rares modifications autorisées sur un Pod existant : le kubelet arrête l'ancien conteneur et démarre le nouveau, **dans le même Pod** (même nom, même adresse IP). Les événements du Pod le racontent :
+
+```bash
+$ kubectl describe pod web
+…
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  11s   default-scheduler  Successfully assigned default/web to node01
+  Normal  Pulled     11s   kubelet            spec.containers{web}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal  Created    11s   kubelet            spec.containers{web}: Container created
+  Normal  Started    11s   kubelet            spec.containers{web}: Container started
+  Normal  Killing    9s    kubelet            spec.containers{web}: Container web definition changed, will be restarted
+  Normal  Pulling    8s    kubelet            spec.containers{web}: Pulling image "nginx:1.28"
+```
+
+« Container web definition changed, will be restarted » : la définition du conteneur a changé, il va être redémarré avec la nouvelle image.
+
+`kubectl set` a d'autres sous-commandes (`set env`, `set resources`, `set serviceaccount`…), surtout utiles sur les Deployments : sur un Pod, ces champs sont figés.
+
+## kubectl edit : ouvrir l'objet dans un éditeur
+
+`kubectl edit` télécharge l'objet complet, l'ouvre dans un **éditeur de texte** dans ton terminal, et envoie tes modifications quand tu enregistres et quittes.
+
+```bash
+$ kubectl edit pod web
+```
+
+L'éditeur utilisé est celui de la variable d'environnement `KUBE_EDITOR` (ou `EDITOR`). Dans tes labs et playgrounds, c'est **vim**. Le strict nécessaire pour survivre dans vim :
+
+| Touche | Action |
+| --- | --- |
+| `i` | passer en mode insertion, pour taper du texte |
+| `Échap` | sortir du mode insertion |
+| `:wq` puis Entrée | enregistrer et quitter (la modification est envoyée) |
+| `:q!` puis Entrée | quitter **sans** enregistrer (rien n'est envoyé) |
+
+Tu vois l'objet entier, comme avec `kubectl get -o yaml`, avec le `status` et tous les champs ajoutés par le cluster. Change ce que tu veux (ici le label `app: web` en `app: vitrine`), enregistre, quitte :
+
+```bash
+$ kubectl edit pod web
+pod/web edited
+$ kubectl get pod web --show-labels
+NAME   READY   STATUS    RESTARTS   AGE   LABELS
+web    1/1     Running   0          12s   app=vitrine
+```
+
+Si la modification est refusée, par exemple parce que le champ est figé, kubectl **rouvre l'éditeur** avec l'erreur en commentaire tout en haut du fichier. Si tu quittes sans corriger, il garde une copie de ton travail :
+
+```bash
+$ kubectl edit pod web          # restartPolicy: Always → Never, puis :q! à la réouverture
+error: pods "web" is invalid
+A copy of your changes has been stored to "/tmp/kubectl-edit-840939817.yaml"
+error: Edit cancelled, no valid changes were saved.
+```
+
+<Encadre type="astuce" title="Récupérer une modification refusée">
+Le fichier `/tmp/kubectl-edit-….yaml` contient l'objet avec tes modifications. Pour un champ figé, tu peux le réutiliser en dépannage rapide : `kubectl replace --force -f /tmp/kubectl-edit-….yaml` supprime et recrée le Pod avec ta version. À éviter sur un objet géré par tes manifestes : ce fichier temporaire embarque `nodeName`, les volumes projetés et l'ancienne annotation `last-applied-configuration` (modifie plutôt ton manifeste source puis fais `kubectl replace --force --save-config -f`).
+</Encadre>
+
+`kubectl edit` est confortable, mais c'est aussi la commande qui crée le plus de dérive : tu modifies l'objet complet, sans aucune trace dans tes fichiers.
+
+## kubectl patch : une modification en une ligne
+
+`kubectl patch` envoie un **morceau** d'objet (un « patch ») qui est fusionné avec l'objet existant. Il ne contient que ce qui change. Pratique dans un script, ou quand tu sais exactement quel champ modifier.
+
+Le patch s'écrit en JSON (ou en YAML), entre apostrophes pour que le terminal ne l'interprète pas :
+
+```bash
+$ kubectl patch pod web -p '{"metadata":{"labels":{"tier":"front"}}}'
+pod/web patched
+$ kubectl patch pod web -p '{"metadata":{"labels":{"tier":"front"}}}'
+pod/web patched (no change)
+```
+
+Le second patch ne change rien, puisque le label a déjà cette valeur : kubectl le dit.
+
+Il existe trois types de patchs, choisis avec `--type` :
+
+| Type | Option | Principe |
+| --- | --- | --- |
+| **Fusion stratégique** | par défaut | Fusionne en connaissant la structure de Kubernetes : les conteneurs sont retrouvés par leur `name`. C'est le même mécanisme que `apply`. |
+| **Fusion JSON** | `--type=merge` | Fusion simple : un dictionnaire est fusionné, une liste est **remplacée en entier**, `null` supprime une clé. |
+| **Patch JSON** | `--type=json` | Une liste d'opérations précises (`add`, `remove`, `replace`), avec le chemin exact du champ. Les listes s'adressent par leur position (`/spec/containers/0/image`). |
+
+Deux exemples : remettre l'image d'origine avec un patch JSON, puis retirer le label `tier` avec une fusion JSON (`null` supprime la clé) :
+
+```bash
+$ kubectl patch pod web --type=json -p '[{"op":"replace","path":"/spec/containers/0/image","value":"nginx:1.27"}]'
+pod/web patched
+$ kubectl patch pod web --type=merge -p '{"metadata":{"labels":{"tier":null}}}'
+pod/web patched
+```
+
+Le patch passe par les mêmes contrôles que le reste : un champ figé est refusé, et un JSON mal formé aussi :
+
+```bash
+$ kubectl patch pod web -p '{"spec":{"containers":[{"name":"web","ports":[{"containerPort":80}]}]}}'
+The Pod "web" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`, …
+$ kubectl patch pod web -p '{"metadata":{"labels":{"tier":"front"}}'
+Error from server (BadRequest): unexpected end of JSON input
+```
+
+Dans le second, il manque une accolade fermante : le JSON s'arrête trop tôt (« unexpected end of JSON input »). Compte toujours tes accolades.
+
+## Le bilan : la dérive
+
+Après toutes ces commandes, le Pod porte le label `app: vitrine` (posé avec `edit`) et n'a plus de label `env` (retiré avec `label`). L'image a fait un aller-retour et vaut de nouveau `nginx:1.27`. Compare le fichier et le cluster avec `kubectl diff` :
+
+```bash
+$ kubectl diff -f web.yaml
+diff -u -N /tmp/LIVE-2024212827/v1.Pod.default.web /tmp/MERGED-3816474589/v1.Pod.default.web
+--- /tmp/LIVE-2024212827/v1.Pod.default.web	2026-11-24 22:40:19
++++ /tmp/MERGED-3816474589/v1.Pod.default.web	2026-11-24 22:40:19
+@@ -7,7 +7,8 @@
+   creationTimestamp: "2026-11-24T21:40:07Z"
+   generation: 3
+   labels:
+-    app: vitrine
++    app: web
++    env: prod
+   name: web
+   namespace: default
+   resourceVersion: "862"
+```
+
+`kubectl diff` montre ce que changerait un `apply` : les lignes en `-` sont ce qui est dans le cluster, celles en `+` ce que dit ton fichier. Les deux labels modifiés à la main sont des champs **présents dans le fichier** : un `apply` les remettrait d'aplomb. L'image, revenue à sa valeur d'origine, n'apparaît pas. Et `generation: 3` rappelle que la `spec` a changé deux fois depuis la création (les deux changements d'image).
+
+```bash
+$ kubectl apply -f web.yaml
+pod/web configured
+$ kubectl get pod web --show-labels
+NAME   READY   STATUS    RESTARTS   AGE   LABELS
+web    1/1     Running   0          12s   app=web,env=prod
+$ kubectl diff -f web.yaml
+$
+```
+
+`apply` a remis le Pod dans l'état du fichier, et `diff` n'affiche plus rien. Attention cependant : si tu avais ajouté à la main un champ **absent du fichier** (une annotation, un label en plus), `diff` ne l'aurait pas montré et `apply` l'aurait laissé en place (règle 3 de la leçon « Comment marche apply »).
+
+## La bonne pratique : reporter dans le fichier
+
+Les modifications directes ont toute leur place, à condition de suivre une règle simple : **toute modification qui doit durer finit dans le fichier**.
+
+<Etapes>
+<Etape title="Corriger en urgence">
+`kubectl set image pod/web web=nginx:1.28`, ou n'importe quelle commande de cette leçon. Le service est rétabli.
+</Etape>
+<Etape title="Reporter dans le fichier">
+Modifie `web.yaml` pour qu'il dise la même chose (`image: nginx:1.28`), puis range-le dans Git.
+</Etape>
+<Etape title="Réappliquer">
+`kubectl apply -f web.yaml` : il répond `configured`, car il met à jour son annotation `last-applied`, même si l'objet est déjà à jour.
+</Etape>
+<Etape title="Vérifier">
+`kubectl diff -f web.yaml` ne doit plus rien afficher : fichier et cluster sont à nouveau d'accord.
+</Etape>
+</Etapes>
+
+Et pour les modifications de test, qui ne doivent pas durer : retire-les, ou relance `apply` pour revenir à l'état du fichier.
+
+<Encadre type="info" title="Le fichier reste la référence">
+Dans une équipe qui travaille bien, personne ne demande « qu'est-ce qui tourne en production ? » au cluster : on lit les fichiers dans Git. C'est ce qui permet de relire les changements, de revenir en arrière, et de reconstruire le cluster après une panne. Des outils comme Argo CD ou Flux vont plus loin : ils surveillent Git et réappliquent les fichiers en permanence, ce qui annule automatiquement toute dérive.
+</Encadre>
+
+## Quelle commande pour quoi ?
+
+| Je veux… | Commande |
+| --- | --- |
+| Ajouter, changer, retirer un label | `kubectl label` (`--overwrite`, `clé-`) |
+| Ajouter une annotation | `kubectl annotate` |
+| Changer l'image d'un conteneur | `kubectl set image <type>/<nom> <conteneur>=<image>` |
+| Modifier plusieurs champs en regardant l'objet | `kubectl edit` |
+| Modifier un champ précis dans un script | `kubectl patch` |
+| Faire une modification qui doit durer | **le fichier**, puis `kubectl apply -f` |
+
+## Erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `error: 'env' already has a value (prod), and --overwrite is false` | Le label existe : ajoute `--overwrite` |
+| `error: unable to find container named "nginx"` | `set image` attend le nom du **conteneur**, pas celui de l'image |
+| `Forbidden: pod updates may not change fields other than …` | Champ figé d'un Pod, avec `edit`, `patch` ou `apply` |
+| `A copy of your changes has been stored to "/tmp/kubectl-edit-….yaml"` | `edit` refusé : ta version est gardée dans ce fichier |
+| `Error from server (BadRequest): unexpected end of JSON input` | Le JSON du patch est mal formé (accolade ou guillemet manquant) |
+| `pod/web patched (no change)` | Le patch ne changeait rien : l'objet avait déjà ces valeurs |
+
+## Essaie
+
+Dans un [playground Kubernetes](/playgrounds/kubernetes-solo), crée et applique `web.yaml` (Pod `web`, labels `app: web` et `env: prod`, image `nginx:1.27`).
+
+<Etapes>
+<Etape title="Les labels">
+Change `env` en `staging` (tu auras besoin de `--overwrite`), puis retire-le. Vérifie avec `kubectl get pod web --show-labels`.
+</Etape>
+<Etape title="L'image">
+`kubectl set image pod/web web=nginx:1.28`, puis regarde les événements avec `kubectl describe pod web` : retrouve la ligne `Killing … definition changed`.
+</Etape>
+<Etape title="edit">
+`kubectl edit pod web`, change `app: web` en `app: vitrine`, enregistre avec `:wq`. Puis rouvre-le et essaie de changer `restartPolicy` : observe l'erreur en haut du fichier, et quitte avec `:q!`.
+</Etape>
+<Etape title="La dérive">
+`kubectl diff -f web.yaml` : retrouve chacune de tes modifications. Lesquelles manquent, et pourquoi ?
+</Etape>
+<Etape title="Revenir au fichier">
+`kubectl apply -f web.yaml`, puis `kubectl diff -f web.yaml` : plus rien. Vérifie les labels et l'image.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- `kubectl label` / `annotate` (`--overwrite` pour changer, `clé-` pour retirer), `set image <type>/<nom> <conteneur>=<image>`, `edit` (dans vim : `i`, `Échap`, `:wq`, `:q!`) et `patch` (stratégique, `--type=merge`, `--type=json`) modifient un objet **directement dans le cluster**.
+- Elles passent les mêmes contrôles qu'`apply` : un champ figé est refusé partout.
+- Elles ne touchent **pas** à tes fichiers : le cluster et le fichier **dérivent**. `kubectl diff -f` montre la dérive sur les champs du fichier.
+- Au prochain `apply`, les modifications faites à la main sur des champs du fichier sont **annulées** ; celles sur d'autres champs **restent**.
+- La règle : une modification qui doit durer **finit dans le fichier**, suivie d'un `apply`, et `kubectl diff` ne montre plus rien.

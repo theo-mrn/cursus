@@ -1,0 +1,398 @@
+---
+title: Le parcours d'une requête
+description: De kubectl run à un conteneur qui tourne, étape par étape, avec ce que fait chaque composant et les traces qu'il laisse.
+duration: 15
+---
+
+Tu connais maintenant les pièces du cluster : l'API server et etcd, le scheduler et le controller manager, puis sur chaque nœud le kubelet, le container runtime et le plugin réseau. Il est temps de les faire travailler ensemble.
+
+Dans cette leçon, on suit **une seule commande** de bout en bout :
+
+```bash
+$ kubectl run web --image=nginx:1.27
+pod/web created
+```
+
+En une seconde ou deux, un conteneur nginx tourne quelque part dans le cluster. Entre les deux, une dizaine de choses se sont passées, dans un ordre précis, chacune faite par un composant différent. Comprendre ce trajet te servira toute ta vie de praticien Kubernetes : quand un Pod ne démarre pas, la question est toujours **à quelle étape** il s'est arrêté.
+
+`kubectl run` crée un **Pod**, la plus petite unité que Kubernetes lance : ici, un Pod avec un seul conteneur, issu de l'image `nginx:1.27`. Le chapitre 2 est consacré aux Pods ; ici, on s'intéresse au voyage, pas au bagage.
+
+## Étape 0 : kubectl prépare la requête
+
+kubectl est un client : il ne fait rien lui-même dans le cluster. Il commence par lire son fichier de configuration, le **kubeconfig** (leçon 8), pour savoir à quelle adresse joindre l'API server et avec quelle identité se présenter.
+
+Ensuite, il **fabrique l'objet** à envoyer. Tu peux voir exactement ce qu'il fabrique, sans rien envoyer, avec `--dry-run=client -o yaml` (« fais semblant, et montre-moi le résultat en YAML ») :
+
+```bash
+$ kubectl run web --image=nginx:1.27 --dry-run=client -o yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    run: web
+  name: web
+spec:
+  containers:
+  - image: nginx:1.27
+    name: web
+    resources: {}
+  dnsPolicy: ClusterFirst
+  restartPolicy: Always
+status: {}
+```
+
+C'est une description très courte : un Pod nommé `web`, avec un conteneur `web` issu de l'image `nginx:1.27`. Garde-la en tête, on va voir à quel point elle grossit en route.
+
+Enfin, kubectl envoie cet objet à l'API server par une requête **HTTPS POST** (en HTTP, POST signifie « crée cette ressource »). L'option `-v=6` (pour *verbosity*, le niveau de détail) affiche les requêtes HTTP envoyées. Sortie raccourcie :
+
+```bash
+$ kubectl run web --image=nginx:1.27 -v=6
+I1124 22:14:32.103654   92888 loader.go:407] Config loaded from file:  /root/.kube/config
+I1124 22:14:32.116368   92888 round_trippers.go:632] "Response" verb="POST" url="https://controlplane:6443/api/v1/namespaces/default/pods?fieldManager=kubectl-run" status="201 Created" milliseconds=9
+pod/web created
+```
+
+Deux lignes à lire :
+
+- `Config loaded from file: /root/.kube/config` : kubectl a lu le kubeconfig.
+- `verb="POST" url="https://controlplane:6443/api/v1/namespaces/default/pods"` : il a demandé à créer un Pod dans le namespace `default`, et l'API server a répondu `201 Created` en 9 millisecondes.
+
+Retiens bien ceci : quand kubectl affiche `pod/web created`, le conteneur n'existe **pas encore**. L'API server a seulement **enregistré la demande**. Tout le reste va se passer après, sans kubectl.
+
+## Étape 1 : l'API server vérifie, complète et enregistre
+
+On a vu dans la leçon sur le control plane que chaque requête passe par une chaîne de contrôles. Appliquons-la à notre Pod.
+
+1. **Authentification** : le certificat présenté par kubectl identifie l'administrateur du cluster.
+2. **Autorisation** : l'administrateur a le droit de créer des Pods dans `default`.
+3. **Admission mutante et valeurs par défaut** : des contrôleurs d'admission **complètent** l'objet et posent les valeurs par défaut des champs que tu n'as pas précisés. Le contrôleur `ServiceAccount` attache au Pod un compte de service (une identité pour les programmes qui tournent dans le Pod, chapitre 13), et un autre ajoute des **tolérances** par défaut (on y revient dans un instant).
+4. **Validation** : le nom est valide, l'image est renseignée, chaque champ existe et a une valeur autorisée.
+5. **Admission validante** : d'autres contrôleurs vérifient les règles et quotas du cluster sur l'objet complet avant d'accepter l'écriture.
+6. **Enregistrement** dans etcd, sous la clé `/registry/pods/default/web`. L'objet reçoit au passage un identifiant unique (`uid`) et un numéro de version (`resourceVersion`).
+
+Comparons ce que kubectl a envoyé avec ce que le cluster a stocké. Voici la partie `spec` du Pod une fois créé (extrait de `kubectl get pod web -o yaml`) :
+
+```yaml
+spec:
+  containers:
+  - image: nginx:1.27
+    imagePullPolicy: IfNotPresent
+    name: web
+    resources: {}
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+      name: kube-api-access-zkzcl
+      readOnly: true
+  dnsPolicy: ClusterFirst
+  enableServiceLinks: true
+  nodeName: node01
+  priority: 0
+  restartPolicy: Always
+  schedulerName: default-scheduler
+  securityContext: {}
+  serviceAccountName: default
+  terminationGracePeriodSeconds: 30
+  tolerations:
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 300
+  - effect: NoExecute
+    key: node.kubernetes.io/unreachable
+    operator: Exists
+    tolerationSeconds: 300
+  volumes:
+  - name: kube-api-access-zkzcl
+  …
+```
+
+Tous ces champs, tu ne les as pas écrits. Quelques-uns :
+
+- `imagePullPolicy: IfNotPresent` : télécharger l'image seulement si le nœud ne l'a pas déjà (chapitre 2).
+- `terminationGracePeriodSeconds: 30` : à l'arrêt, laisser 30 secondes au conteneur pour se terminer proprement.
+- `serviceAccountName: default` et le volume `kube-api-access-…` : ajoutés par l'admission, pour que le Pod puisse s'identifier auprès de l'API s'il en a besoin.
+- `tolerations` : « si mon nœud devient injoignable ou pas prêt, attends 300 secondes avant de m'évacuer ». C'est ce qui fait qu'un Pod est recréé ailleurs environ cinq minutes après la panne de son nœud.
+- `schedulerName: default-scheduler` : quel scheduler doit s'occuper de ce Pod.
+
+Et `nodeName: node01` ? Il est là parce que j'ai affiché le Pod **après** son placement. Au moment de l'enregistrement, ce champ est **vide**. C'est justement ce qui va déclencher l'étape suivante.
+
+À cet instant précis, le Pod existe dans etcd, en phase `Pending` (« en attente »), sans nœud. Si tu tapes très vite `kubectl get pod web -o wide`, tu le vois ainsi :
+
+```bash
+$ kubectl get pod web -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP       NODE     NOMINATED NODE   READINESS GATES
+web    0/1     Pending   0          0s    <none>   <none>   <none>           <none>
+```
+
+## Étape 2 : le scheduler choisit un nœud
+
+Le scheduler a ouvert un **watch** sur les Pods sans nœud. L'API server le prévient immédiatement : « un nouveau Pod `default/web` attend ».
+
+Le scheduler fait alors son travail en deux temps :
+
+- **filtrer** : `controlplane` est éliminé, car il porte le taint `node-role.kubernetes.io/control-plane:NoSchedule` et notre Pod ne le tolère pas. `node01` est `Ready` et a de la place : il passe le filtre.
+- **noter** : s'il restait plusieurs candidats, il les classerait. Ici, il n'en reste qu'un.
+
+Il écrit sa décision via l'API server : c'est le **binding**, qui remplit `spec.nodeName: node01`. Il laisse un événement et met à jour une **condition** du Pod (une case « vrai/faux » qui décrit un aspect de son état) :
+
+```text
+Normal   Scheduled   pod/web   Successfully assigned default/web to node01
+```
+
+```yaml
+  - type: PodScheduled
+    status: "True"
+```
+
+Le scheduler a fini. Il n'a rien lancé, n'a contacté aucun nœud : il a écrit un nom dans un champ.
+
+## Étape 3 : le kubelet de node01 prépare le terrain
+
+Sur `node01`, le kubelet a lui aussi un watch ouvert sur l'API server, avec un filtre : « préviens-moi des Pods dont `spec.nodeName` vaut `node01` ». Dès que le scheduler a écrit ce champ, le kubelet est notifié : un Pod est pour lui.
+
+Le kubelet ne lance pas les conteneurs lui-même. Il s'adresse au container runtime (containerd) à travers une interface standard, la **CRI** (*Container Runtime Interface*), et lui demande les choses dans cet ordre.
+
+**D'abord, le « bac à sable » du Pod.** Avant tout conteneur applicatif, containerd crée un environnement isolé pour le Pod, appelé **sandbox**. Concrètement, c'est un minuscule conteneur appelé `pause`, qui ne fait rien d'autre que dormir. Son rôle : posséder l'**espace réseau** du Pod (son adresse IP, ses interfaces), que tous les conteneurs du Pod partageront. Si un conteneur applicatif redémarre, le sandbox reste, et le Pod garde son adresse.
+
+**Ensuite, le réseau.** containerd appelle le **plugin CNI** (kindnet dans tes labs). Le plugin choisit une adresse IP libre dans la plage réservée à `node01` (par exemple `10.244.1.0/24`), crée l'interface réseau du Pod et met en place les routes. Le Pod a maintenant une adresse, par exemple `10.244.1.8`. La condition `PodReadyToStartContainers` passe à `True`.
+
+À ce stade, `kubectl get pods` affiche :
+
+```bash
+$ kubectl get pod web -o wide
+NAME   READY   STATUS              RESTARTS   AGE   IP       NODE     NOMINATED NODE   READINESS GATES
+web    0/1     ContainerCreating   0          0s    <none>   node01   <none>           <none>
+```
+
+`ContainerCreating` : le Pod a un nœud, le kubelet s'en occupe, mais le conteneur n'est pas encore lancé.
+
+## Étape 4 : l'image, puis le conteneur
+
+**Télécharger l'image.** Le kubelet demande à containerd l'image `nginx:1.27`. Si le nœud ne l'a jamais vue, containerd la télécharge depuis le registre (Docker Hub). C'est souvent l'étape la plus longue :
+
+```text
+Normal   Pulling   pod/web   Pulling image "nginx:1.27"
+Normal   Pulled    pod/web   Successfully pulled image "nginx:1.27" in 10.459s (10.459s including waiting). Image size: 68857691 bytes.
+```
+
+Si l'image est déjà en cache sur le nœud (et que `imagePullPolicy` est `IfNotPresent`), pas de téléchargement :
+
+```text
+Normal   Pulled    pod/web   Container image "nginx:1.27" already present on machine and can be accessed by the pod
+```
+
+**Créer puis démarrer le conteneur.** containerd crée le conteneur dans le sandbox du Pod, puis le démarre. Sous containerd, un dernier outil, **runc**, fait le travail de bas niveau avec le noyau Linux : isoler le processus, limiter ses ressources, lancer le programme.
+
+```text
+Normal   Created   pod/web   Container created
+Normal   Started   pod/web   Container started
+```
+
+nginx tourne.
+
+## Étape 5 : le kubelet fait son rapport
+
+Le kubelet ne s'arrête pas là. Il met à jour le `status` du Pod via l'API server : la phase passe à `Running`, l'adresse IP est renseignée, et chaque conteneur reçoit son état détaillé. Extrait :
+
+```yaml
+status:
+  conditions:
+  - type: PodReadyToStartContainers
+    status: "True"
+  - type: Initialized
+    status: "True"
+  - type: Ready
+    status: "True"
+  - type: ContainersReady
+    status: "True"
+  - type: PodScheduled
+    status: "True"
+  containerStatuses:
+  - containerID: containerd://b912fccb9db765d0d78fc1eec8dbf09884ef123c61ed16ac9597a6519ede2eff
+    image: docker.io/library/nginx:1.27
+    name: web
+    ready: true
+    restartCount: 0
+    started: true
+    state:
+      running:
+        startedAt: "2026-11-24T21:12:20Z"
+  hostIP: 172.21.0.3
+  phase: Running
+  podIP: 10.244.1.8
+```
+
+C'est ce `status` que lit `kubectl get pods` :
+
+```bash
+$ kubectl get pod web -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web    1/1     Running   0          2s    10.244.1.8   node01   <none>           <none>
+```
+
+`READY 1/1` : un conteneur sur un est prêt. Et le travail du kubelet continue tant que le Pod existe : il surveille le conteneur, le relance s'il s'arrête, et remonte chaque changement.
+
+## Les événements racontent l'histoire
+
+Tu n'as pas besoin de deviner tout ça : le cluster en garde la trace sous forme d'**événements** (*events*), des petits objets qui notent ce qui est arrivé à un autre objet. On les voit en bas de `kubectl describe pod web`, ou directement :
+
+```bash
+$ kubectl get events --field-selector involvedObject.name=web
+LAST SEEN   TYPE     REASON      OBJECT    MESSAGE
+12s         Normal   Scheduled   pod/web   Successfully assigned default/web to node01
+11s         Normal   Pulling     pod/web   Pulling image "nginx:1.27"
+1s          Normal   Pulled      pod/web   Successfully pulled image "nginx:1.27" in 10.459s (10.459s including waiting). Image size: 68857691 bytes.
+1s          Normal   Created     pod/web   Container created
+1s          Normal   Started     pod/web   Container started
+```
+
+`--field-selector involvedObject.name=web` filtre les événements qui concernent l'objet `web` (les filtres sur les champs sont détaillés au chapitre 4). Dans `kubectl describe`, une colonne `From` dit en plus **qui** a écrit chaque événement :
+
+```text
+Events:
+  Type    Reason     Age    From               Message
+  ----    ------     ----   ----               -------
+  Normal  Scheduled  2m18s  default-scheduler  Successfully assigned default/web to node01
+  Normal  Pulled     2m17s  kubelet            spec.containers{web}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal  Created    2m17s  kubelet            spec.containers{web}: Container created
+  Normal  Started    2m17s  kubelet            spec.containers{web}: Container started
+```
+
+`default-scheduler`, puis `kubelet` : on lit littéralement les étapes 2 à 4.
+
+<Encadre type="astuce" title="Les événements ne durent pas">
+Les événements sont effacés automatiquement au bout d'**une heure** par défaut. Si un Pod a un problème depuis longtemps, il peut ne plus rien rester de ses premiers événements. Pense à les regarder tôt.
+</Encadre>
+
+Et sur le nœud lui-même, on peut voir le sandbox du Pod avec **crictl**, l'outil en ligne de commande qui parle au container runtime via la CRI (onglet **ssh node01**) :
+
+```bash
+$ crictl pods --name web
+POD ID              CREATED             STATE               NAME                NAMESPACE           ATTEMPT             RUNTIME
+80bf8ae69c626       2 minutes ago       Ready               web                 default             0                   (default)
+```
+
+## Et avec un Deployment ?
+
+Dans la leçon 2, on n'a pas créé de Pod directement, mais un **Deployment**. Le trajet est le même, avec des étapes en plus au début, chacune faite par un contrôleur différent :
+
+<Etapes>
+<Etape title="kubectl apply → API server">
+Le Deployment est vérifié et enregistré dans etcd. Rien d'autre n'existe encore.
+</Etape>
+<Etape title="Contrôleur des Deployments">
+Il voit un Deployment sans ReplicaSet, et crée un **ReplicaSet** (un objet qui maintient un nombre donné de Pods identiques, chapitre 5).
+</Etape>
+<Etape title="Contrôleur des ReplicaSets">
+Il voit un ReplicaSet qui veut 3 Pods et n'en a aucun : il crée 3 Pods, sans nœud.
+</Etape>
+<Etape title="Scheduler, puis kubelets">
+Pour chacun des 3 Pods, on retrouve exactement les étapes 2 à 5 de cette leçon.
+</Etape>
+</Etapes>
+
+Les événements montrent cette cascade (extrait de `kubectl get events`) :
+
+```text
+Normal   ScalingReplicaSet   deployment/web             Scaled up replica set web-7d876db474 from 0 to 3
+Normal   SuccessfulCreate    replicaset/web-7d876db474  Created pod: web-7d876db474-j2vcw
+Normal   SuccessfulCreate    replicaset/web-7d876db474  Created pod: web-7d876db474-bvjvt
+Normal   SuccessfulCreate    replicaset/web-7d876db474  Created pod: web-7d876db474-z8mnf
+Normal   Scheduled           pod/web-7d876db474-bvjvt   Successfully assigned default/web-7d876db474-bvjvt to node01
+…
+```
+
+Personne ne donne d'ordre à personne. Chaque composant **réagit à un changement dans l'API** : le Deployment déclenche le ReplicaSet, qui déclenche les Pods, qui déclenchent le scheduler, qui déclenche le kubelet. C'est une chaîne de réactions, pas une chaîne de commandement.
+
+## Et la suppression ?
+
+Le chemin inverse suit la même logique :
+
+1. `kubectl delete pod web` envoie une requête **DELETE** à l'API server.
+2. L'API server ne supprime pas tout de suite l'objet : il le **marque** pour suppression. `kubectl get pods` affiche alors `Terminating`.
+3. Le kubelet de `node01` voit ce marquage. Il demande au conteneur de s'arrêter proprement (signal `SIGTERM`), attend au plus `terminationGracePeriodSeconds` (30 s), puis le tue si besoin. Il détruit ensuite le sandbox, et le plugin CNI libère l'adresse IP.
+4. Le kubelet confirme à l'API server, qui retire enfin l'objet d'etcd.
+
+```bash
+$ kubectl delete pod web -v=6
+I1124 22:14:33.673868   92917 round_trippers.go:632] "Response" verb="DELETE" url="https://controlplane:6443/api/v1/namespaces/default/pods/web" status="200 OK" milliseconds=7
+pod "web" deleted from default namespace
+```
+
+## Essaie : suivre une requête en direct
+
+Ouvre le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes).
+
+<Etapes>
+<Etape title="Préparer une surveillance">
+Dans l'onglet **ssh controlplane** (kubectl y fonctionne aussi), lance une surveillance des Pods :
+
+```bash
+$ kubectl get pods -o wide --watch
+```
+
+Laisse-la tourner.
+</Etape>
+<Etape title="Envoyer la requête avec les détails HTTP">
+Sur l'onglet **Poste de travail** :
+
+```bash
+$ kubectl run voyage --image=nginx:1.27 -v=6
+```
+
+Repère la ligne `verb="POST"` et le code `201 Created`.
+</Etape>
+<Etape title="Regarder les étapes défiler">
+Reviens sur **ssh controlplane**. Tu dois voir le Pod passer par `Pending` (sans nœud, puis avec un nœud), `ContainerCreating`, puis `Running`, avec son IP qui apparaît à la fin. Arrête avec `Ctrl+C`.
+</Etape>
+<Etape title="Lire l'histoire">
+Sur le **Poste de travail** :
+
+```bash
+$ kubectl get events --field-selector involvedObject.name=voyage
+$ kubectl get pod voyage -o wide
+```
+
+Note le nœud choisi (`node01` ou `node02`), puis ouvre l'onglet **ssh** de ce nœud et lance `crictl pods --name voyage` : tu dois voir le sandbox du Pod, à l'état `Ready`.
+</Etape>
+<Etape title="Mesurer ce que le cluster a ajouté">
+Compare la version envoyée et la version stockée :
+
+```bash
+$ kubectl run voyage --image=nginx:1.27 --dry-run=client -o yaml
+$ kubectl get pod voyage -o yaml
+```
+
+Cherche dans la seconde les champs absents de la première : `nodeName`, `tolerations`, `serviceAccountName`, `status`…
+</Etape>
+</Etapes>
+
+## Où ça coince ? Lire le symptôme
+
+Ce trajet te donne une grille de lecture pour les Pods qui ne démarrent pas. Le chapitre 2 et le chapitre 14 la reprendront en détail.
+
+| Ce que tu vois | Étape bloquée | Piste |
+| --- | --- | --- |
+| Une erreur dès la commande (`Forbidden`, `BadRequest`, `already exists`…) | 0 ou 1 : l'API server a refusé | lire le message, il dit pourquoi |
+| `Pending`, `NODE <none>`, aucun événement | 2 : pas de scheduler | le scheduler tourne-t-il ? |
+| `Pending`, `NODE <none>`, événement `FailedScheduling` | 2 : aucun nœud ne convient | lire l'événement (place, taints…) |
+| `ContainerCreating` qui dure | 3 ou 4 : réseau ou image | `kubectl describe pod`, en bas |
+| `ErrImagePull` ou `ImagePullBackOff` | 4 : image introuvable | nom ou tag de l'image (chapitre 2) |
+| `CrashLoopBackOff` | après l'étape 4 : le conteneur démarre puis s'arrête | les logs de l'application (chapitre 2) |
+
+<Encadre type="attention" title="« pod/web created » ne veut pas dire que ça marche">
+C'est l'erreur de débutant la plus courante : croire que le message de kubectl confirme que l'application tourne. Il confirme seulement que l'API server a **enregistré** la demande (étape 1). Vérifie toujours ensuite avec `kubectl get pods`, et attends `Running` et `READY 1/1`.
+</Encadre>
+
+## À retenir
+
+- **kubectl** lit le kubeconfig, fabrique l'objet et l'envoie en HTTPS (`POST`) à l'API server. `created` veut dire « enregistré », pas « lancé ».
+- **L'API server** authentifie, autorise, complète (admission, valeurs par défaut), valide, puis écrit dans etcd. Le Pod est `Pending`, sans nœud.
+- **Le scheduler**, prévenu par un watch, filtre et note les nœuds, puis remplit `spec.nodeName` (le binding).
+- **Le kubelet** du nœud choisi, prévenu par un watch, demande au runtime via la **CRI** : un sandbox (conteneur `pause`), le réseau via le **plugin CNI**, l'image, puis le conteneur.
+- **Le kubelet** remonte le `status` : `Running`, adresse IP, conditions.
+- Personne ne donne d'ordre à personne : chaque composant **réagit à un changement dans l'API**. Les **événements** gardent la trace de chaque étape.
+
+<Schema src="/schemas/kubernetes/parcours-d-une-requete.png" alt="Six étapes numérotées : kubectl envoie le Pod, l'API server le vérifie et l'enregistre dans etcd, le scheduler choisit node01, le kubelet de node01 voit le Pod, containerd crée le sandbox et lance le conteneur, le kubelet remonte Running. Chacun réagit à un changement dans l'API." />

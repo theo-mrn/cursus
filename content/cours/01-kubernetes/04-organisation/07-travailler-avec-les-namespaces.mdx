@@ -1,0 +1,303 @@
+---
+title: Travailler avec les namespaces
+description: Le namespace par défaut du contexte, les recherches dans tout le cluster, le DNS entre namespaces, les quotas en aperçu et les bonnes pratiques de découpage.
+duration: 15
+---
+
+La leçon précédente a posé les bases : un namespace découpe le cluster en compartiments, on le vise avec `-n`, on les voit tous avec `-A`. Dans la vraie vie, travailler avec plusieurs namespaces soulève d'autres questions. Comment éviter de taper `-n` cent fois par jour ? Comment une application d'un namespace appelle-t-elle celle d'un autre ? Comment empêcher une équipe de consommer toutes les ressources du cluster ? Et comment découper un cluster proprement ? C'est le programme de cette leçon.
+
+## Le problème : le quotidien à plusieurs namespaces
+
+Prenons un cluster partagé par deux équipes, avec un namespace chacune : `equipe-a` et `equipe-b`. Très vite :
+
+- tu passes ta journée dans `equipe-a`, et taper `-n equipe-a` à chaque commande devient pénible… jusqu'au jour où tu l'oublies et où tu crées tes objets dans `default` ;
+- l'application de `equipe-a` doit appeler le Service `web` de `equipe-b`, et le nom `web` ne marche pas ;
+- un développeur de `equipe-b` lance par erreur 200 Pods, et il n'y a plus de place pour personne.
+
+Voyons comment régler chacun de ces problèmes.
+
+## Le namespace par défaut du contexte
+
+Au chapitre 1, tu as vu qu'un **contexte** regroupe trois choses dans ton fichier kubeconfig : un cluster, un utilisateur… et un **namespace par défaut**. C'est lui que kubectl utilise quand tu ne donnes pas de `-n`. Au départ, il n'est pas renseigné, et kubectl utilise `default` :
+
+```bash
+$ kubectl config get-contexts
+CURRENT   NAME                      CLUSTER   AUTHINFO           NAMESPACE
+*         kubernetes-admin@cursus   cursus    kubernetes-admin
+```
+
+La colonne `NAMESPACE` est vide : c'est `default`. Pour travailler dans `equipe-b` sans taper `-n` :
+
+```bash
+$ kubectl config set-context --current --namespace=equipe-b
+Context "kubernetes-admin@cursus" modified.
+$ kubectl config get-contexts
+CURRENT   NAME                      CLUSTER   AUTHINFO           NAMESPACE
+*         kubernetes-admin@cursus   cursus    kubernetes-admin   equipe-b
+$ kubectl get pods
+NAME                   READY   STATUS    RESTARTS   AGE
+web-7d876db474-vr7hr   1/1     Running   0          3s
+```
+
+Le réglage est enregistré dans le kubeconfig : il reste en place pour toutes les commandes suivantes, et même après avoir fermé le terminal. Pour savoir où tu es :
+
+```bash
+$ kubectl config view --minify -o jsonpath='{..namespace}'
+equipe-b
+```
+
+`--minify` ne garde que le contexte courant, et `{..namespace}` cherche le champ `namespace` où qu'il soit. Pour revenir à `default` : `kubectl config set-context --current --namespace=default`.
+
+<Encadre type="attention" title="kubectl ne vérifie pas que le namespace existe">
+Une faute de frappe dans `--namespace` est acceptée sans un mot. Ensuite, toutes tes commandes renvoient des listes vides :
+
+```bash
+$ kubectl config set-context --current --namespace=nexistepas
+Context "kubernetes-admin@cursus" modified.
+$ kubectl get pods
+No resources found in nexistepas namespace.
+```
+
+Si « tout a disparu » d'un coup, vérifie d'abord le namespace de ton contexte.
+</Encadre>
+
+<Encadre type="astuce" title="Des outils pour aller plus vite">
+L'outil communautaire **kubens** (fourni avec **kubectx**) change de namespace en une commande (`kubens equipe-b`) et liste les namespaces disponibles. Beaucoup d'invites de terminal affichent aussi le contexte et le namespace courants. Ils ne sont pas installés dans tes labs, et `kubectl config set-context` suffit.
+</Encadre>
+
+Changer le namespace par défaut est confortable pour une session de travail. Mais dans un **script** ou un **manifeste**, sois explicite : `-n` dans les commandes, `metadata.namespace` dans les fichiers. Un script qui dépend du contexte de celui qui le lance finit toujours par agir au mauvais endroit.
+
+## Chercher dans tout le cluster
+
+`-A` liste tous les namespaces. Combiné avec les outils des leçons précédentes, il répond aux questions transversales.
+
+**Où est ce Deployment ?** Quand tu connais le nom mais pas le namespace :
+
+```bash
+$ kubectl get deploy web -A
+error: a resource cannot be retrieved by name across all namespaces
+$ kubectl get deploy -A --field-selector metadata.name=web
+NAMESPACE   NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+default     web    3/3     3            3           52s
+equipe-b    web    1/1     1            1           3s
+```
+
+Attention, `kubectl get deploy web -A` ne marche pas : avec un nom précis, kubectl veut un seul namespace. Le field selector `metadata.name` (leçon 4) est fait pour ça.
+
+**Tout ce qui appartient à une équipe, où que ce soit.** Si les ressources portent un label `team` (conventions de la leçon 3), un sélecteur suffit, même si l'équipe a des objets dans plusieurs namespaces :
+
+```bash
+$ kubectl get pods -A -l team=paiement
+$ kubectl get pods -A -L team                 # tous les Pods, avec une colonne TEAM
+```
+
+**Tout, sauf le système** :
+
+```bash
+$ kubectl get pods -A --field-selector metadata.namespace!=kube-system
+```
+
+### Étiqueter les namespaces
+
+Un namespace est un objet comme un autre : il peut porter des labels. C'est utile pour les retrouver, et indispensable pour certaines règles, comme les NetworkPolicies (chapitre 13), qui choisissent des namespaces par sélecteur.
+
+```bash
+$ kubectl label namespace equipe-a team=a
+namespace/equipe-a labeled
+$ kubectl label namespace equipe-b team=b
+namespace/equipe-b labeled
+$ kubectl get ns -l team
+NAME       STATUS   AGE
+equipe-a   Active   3s
+equipe-b   Active   3s
+$ kubectl get ns -L team
+NAME                 STATUS   AGE   TEAM
+default              Active   73s
+equipe-a             Active   3s    a
+equipe-b             Active   3s    b
+kube-node-lease      Active   73s
+kube-public          Active   73s
+kube-system          Active   73s
+local-path-storage   Active   70s
+```
+
+Le label `kubernetes.io/metadata.name`, posé automatiquement, reprend le nom du namespace.
+
+## Le DNS entre namespaces
+
+Le cluster a son propre DNS, **CoreDNS** : chaque Service y reçoit un nom, pour que les applications s'appellent par nom plutôt que par adresse IP. Le chapitre 6 lui consacre une leçon entière ; voici ce qu'il faut savoir côté namespaces.
+
+Le nom complet d'un Service a cette forme :
+
+```
+<service>.<namespace>.svc.cluster.local
+```
+
+Le namespace fait partie du nom. C'est ce qui permet à deux Services `web` d'exister dans deux namespaces, chacun avec son propre nom DNS.
+
+Pour tester, on lance un Pod d'outils dans `equipe-a` (`kubectl run outil -n equipe-a --image=busybox:1.36 -- sleep 3600` : un Pod qui ne fait qu'attendre), et on appelle le Service depuis lui avec `kubectl exec` (chapitre 2). Le Service `web` existe dans `equipe-b`, pas dans `equipe-a` :
+
+```bash
+$ kubectl exec -n equipe-a outil -- wget -qO- -T 3 http://web
+wget: bad address 'web'
+command terminated with exit code 1
+$ kubectl exec -n equipe-a outil -- wget -qO- -T 3 http://web.equipe-b | head -4
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+$ kubectl exec -n equipe-a outil -- nslookup web.equipe-b.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+
+Name:	web.equipe-b.svc.cluster.local
+Address: 10.96.148.12
+```
+
+- `web` tout court **échoue** : un nom court est cherché dans le namespace **du Pod qui appelle** (`equipe-a`), et il n'y a pas de Service `web` dans `equipe-a`.
+- `web.equipe-b` **marche** : on a précisé le namespace.
+- `web.equipe-b.svc.cluster.local` **marche** aussi : c'est le nom complet, on l'appelle **FQDN** (*fully qualified domain name*, nom de domaine complet).
+
+Pourquoi `web.equipe-b` suffit-il ? Grâce au fichier `/etc/resolv.conf` que Kubernetes écrit dans chaque Pod :
+
+```bash
+$ kubectl exec -n equipe-a outil -- cat /etc/resolv.conf
+search equipe-a.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+La ligne `search` liste les suffixes que le système essaie d'ajouter à un nom incomplet, dans l'ordre. Pour `web`, il essaie d'abord `web.equipe-a.svc.cluster.local` : c'est pour cela qu'un nom court reste dans le namespace du Pod. Pour `web.equipe-b`, le deuxième suffixe donne `web.equipe-b.svc.cluster.local` : trouvé.
+
+<Encadre type="info" title="Le namespace ne bloque pas le réseau">
+La requête a abouti : un Pod de `equipe-a` a parlé à un Pod de `equipe-b`. Comme vu dans la leçon précédente, un namespace ne crée pas de frontière réseau. Pour interdire ce trafic, il faut une NetworkPolicy (chapitre 13).
+</Encadre>
+
+<Encadre type="attention" title="Le piège de nslookup dans busybox">
+L'image `busybox` contient un petit `nslookup` qui n'applique pas la ligne `search` à un nom qui contient déjà un point : `nslookup web.equipe-b` y répond `NXDOMAIN`, alors que `wget http://web.equipe-b` marche très bien depuis le même Pod. Pour tester un nom comme le ferait ton application, utilise `wget` ou `curl`, ou donne le nom complet à `nslookup`.
+</Encadre>
+
+La règle pratique : **dans le même namespace, le nom court** (`web`) ; **vers un autre namespace, ajoute-le** (`web.equipe-b`), ou utilise le nom complet dans une configuration qui doit être sans ambiguïté.
+
+## Les quotas, en aperçu
+
+Sur un cluster partagé, rien n'empêche par défaut une équipe de lancer des centaines de Pods et de consommer tout le processeur et toute la mémoire. Le namespace sert ici de périmètre : on peut lui attacher un **ResourceQuota** (« quota de ressources »), qui fixe un plafond pour tout le namespace.
+
+Un quota peut compter des objets (nombre de Pods, de Services, de Secrets…) ou des ressources (processeur, mémoire). Commençons par compter :
+
+```bash
+$ kubectl create quota mini --hard=pods=2,services=1 -n equipe-a
+resourcequota/mini created
+$ kubectl describe quota mini -n equipe-a
+Name:       mini
+Namespace:  equipe-a
+Resource    Used  Hard
+--------    ----  ----
+pods        1     2
+services    0     1
+```
+
+Le namespace `equipe-a` contient déjà un Pod (`outil`). Créons-en d'autres :
+
+```bash
+$ kubectl run p2 -n equipe-a --image=nginx:1.27
+pod/p2 created
+$ kubectl run p3 -n equipe-a --image=nginx:1.27
+Error from server (Forbidden): pods "p3" is forbidden: exceeded quota: mini, requested: pods=1, used: pods=2, limited: pods=2
+```
+
+Le deuxième Pod passe, le troisième est refusé : le quota est atteint. Avec un Deployment, c'est plus sournois, car ce n'est pas toi qui crées les Pods, c'est le ReplicaSet. La commande réussit, mais les Pods n'arrivent jamais :
+
+```bash
+$ kubectl create deployment big -n equipe-a --image=nginx:1.27 --replicas=3
+deployment.apps/big created
+$ kubectl get deploy big -n equipe-a
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+big    0/3     0            0           4s
+$ kubectl get rs -n equipe-a
+NAME             DESIRED   CURRENT   READY   AGE
+big-56dbd7ff54   3         0         0       4s
+$ kubectl get events -n equipe-a --field-selector type=Warning
+LAST SEEN   TYPE      REASON         OBJECT                      MESSAGE
+4s          Warning   FailedCreate   replicaset/big-56dbd7ff54   Error creating: pods "big-56dbd7ff54-dq8lz" is forbidden: exceeded quota: mini, requested: pods=1, used: pods=2, limited: pods=2
+4s          Warning   FailedCreate   replicaset/big-56dbd7ff54   Error creating: pods "big-56dbd7ff54-wl4vc" is forbidden: exceeded quota: mini, requested: pods=1, used: pods=2, limited: pods=2
+…
+```
+
+Le Deployment affiche `0/3` et la raison n'apparaît que dans les événements. Retiens ce réflexe : un Deployment qui n'a pas tous ses Pods, sans erreur visible, c'est peut-être un quota.
+
+Un quota sur le processeur ou la mémoire a une conséquence importante : chaque Pod du namespace doit alors **déclarer** ce qu'il consomme (ses *requests* et *limits*), sinon il est refusé :
+
+```bash
+$ kubectl create quota cpu --hard=requests.cpu=1,limits.cpu=2 -n equipe-b
+resourcequota/cpu created
+$ kubectl run p4 -n equipe-b --image=nginx:1.27
+Error from server (Forbidden): pods "p4" is forbidden: failed quota: cpu: must specify limits.cpu for: p4; requests.cpu for: p4
+```
+
+Tu verras les requests, les limits, les ResourceQuotas et leur complément, le **LimitRange** (qui donne des valeurs par défaut aux Pods qui n'en déclarent pas), au chapitre 9. Pour l'instant, retiens que le namespace est l'endroit où l'on pose ces plafonds.
+
+## Bien découper un cluster
+
+Il n'existe pas de découpage unique, mais quelques principes reviennent partout.
+
+**Choisir un axe de découpage.** Les trois les plus courants :
+
+| Découpage | Exemple | Quand |
+| --- | --- | --- |
+| Par équipe | `paiement`, `catalogue` | Plusieurs équipes sur un cluster, chacune avec ses droits |
+| Par application | `boutique`, `blog` | Une équipe, plusieurs applications indépendantes |
+| Par application et environnement | `boutique-dev`, `boutique-prod` | Dev et prod sur le même cluster (mieux vaut souvent deux clusters pour la prod) |
+
+**Ne pas tout mettre dans `default`.** C'est le namespace de ceux qui n'ont pas choisi. Une application réelle a son namespace, créé exprès.
+
+**Écrire le namespace dans les manifestes**, ou au moins dans les commandes des scripts, pour que l'emplacement ne dépende jamais du contexte de quelqu'un.
+
+**Étiqueter les namespaces** (équipe, environnement), comme les autres objets : c'est ce qui permettra plus tard des règles réseau et des recherches propres.
+
+**Attacher les règles au namespace** : des droits (RBAC, chapitre 13) pour que chaque équipe ne touche qu'à son namespace, des quotas (chapitre 9) pour qu'elle ne déborde pas, des NetworkPolicies (chapitre 13) pour filtrer le trafic. Un namespace sans règle, c'est juste un rangement.
+
+**Ne pas multiplier les namespaces sans raison.** Un namespace par micro-service, c'est beaucoup de `-n` à taper et de règles à dupliquer. Les labels suffisent souvent à distinguer les composants d'une même application.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo) :
+
+<Etapes>
+<Etape title="Deux équipes">
+Crée `equipe-a` et `equipe-b`. Dans `equipe-b`, crée un Deployment `web` (image `nginx:1.27`) et expose-le : `kubectl expose deployment web --port=80 -n equipe-b`.
+</Etape>
+<Etape title="Appeler d'un namespace à l'autre">
+Lance un Pod d'outils dans `equipe-a` : `kubectl run outil -n equipe-a --image=busybox:1.36 -- sleep 3600`. Puis, depuis lui, essaie les trois noms : `kubectl exec -n equipe-a outil -- wget -qO- -T 3 http://web`, puis `http://web.equipe-b`, puis `http://web.equipe-b.svc.cluster.local`. Le premier échoue (`bad address`), les deux autres renvoient la page d'accueil de nginx.
+</Etape>
+<Etape title="Changer de namespace par défaut">
+Passe ton contexte sur `equipe-b`, lance `kubectl get pods` sans `-n` : tu vois les Pods `web`. Vérifie avec `kubectl config get-contexts`, puis reviens sur `default`.
+</Etape>
+<Etape title="Un quota">
+Crée un quota de 2 Pods dans `equipe-a` (`kubectl create quota mini --hard=pods=2 -n equipe-a`), puis essaie de lancer deux Pods de plus. Le second est refusé avec `exceeded quota`. Lis l'état du quota avec `kubectl describe quota mini -n equipe-a`.
+</Etape>
+<Etape title="Nettoyer">
+Supprime les deux namespaces d'un coup : `kubectl delete namespace equipe-a equipe-b`.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+| Symptôme ou message | Ce qu'il veut dire |
+| --- | --- |
+| Toutes les commandes renvoient `No resources found in … namespace.` | Le namespace par défaut de ton contexte n'est pas celui que tu crois (ou n'existe pas). `kubectl config get-contexts`. |
+| `wget: bad address 'web'` ou `NXDOMAIN` depuis un Pod | Le Service est dans un autre namespace : utilise `web.<namespace>`. |
+| `pods "…" is forbidden: exceeded quota: …` | Le ResourceQuota du namespace est atteint. `kubectl describe quota -n <ns>`. |
+| Un Deployment reste à `0/3` sans erreur | Les Pods sont refusés au moment de leur création : regarde `kubectl get events -n <ns>` (quota, par exemple). |
+| `failed quota: …: must specify limits.cpu…` | Un quota sur le processeur ou la mémoire oblige chaque Pod à déclarer ses requests et limits (chapitre 9). |
+| `error: a resource cannot be retrieved by name across all namespaces` | Tu as combiné `-A` avec un nom. Utilise `--field-selector metadata.name=<nom>`. |
+
+## À retenir
+
+- Le **namespace par défaut** est un réglage du contexte : `kubectl config set-context --current --namespace=<ns>`, vérifiable avec `kubectl config get-contexts`. kubectl ne vérifie pas qu'il existe.
+- Dans les scripts et les manifestes, sois explicite : `-n` ou `metadata.namespace`.
+- `-A` combiné avec `-l`, `-L` et `--field-selector` répond aux questions transversales (où est cet objet, tout ce qui appartient à une équipe).
+- Le nom DNS d'un Service contient son namespace : `<service>.<namespace>.svc.cluster.local`. Un nom court reste dans le namespace du Pod qui appelle.
+- Un **ResourceQuota** plafonne un namespace (nombre d'objets, processeur, mémoire). Un Deployment bloqué par un quota ne le dit que dans les événements.
+- Un namespace par équipe ou par application, étiqueté, jamais `default` pour du réel, et des règles (RBAC, quotas, NetworkPolicy) attachées à chacun.

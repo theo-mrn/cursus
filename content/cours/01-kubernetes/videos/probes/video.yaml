@@ -1,0 +1,212 @@
+# Vidéo de l'étape sante/probes.
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/probes
+# Schéma : diagram.html (un nœud, deux Pods, un Service et son EndpointSlice, un terminal, l'état des probes).
+# Messages d'events relevés sur un cluster kubeadm 1.36.
+kicker: "<b>kubernetes</b> · santé et cycle de vie"
+
+scenes:
+  - title: Running ne suffit pas
+    beats:
+      - text: "Pour Kubernetes, un conteneur **Running**, c'est un processus qui tourne. Rien de plus."
+        focus: [ctr, term]
+        flow: [{ path: l-svc-a, at: 0.5 }, { path: l-svc-b, at: 1.2 }]
+      - text: "Or l'appli peut démarrer encore, être débordée ou bloquée. Le processus tourne quand même."
+        focus: [ctr]
+        set: [{ id: ctr-role, text: "bloquée depuis une heure", at: 0.4 }]
+        flow: [{ path: l-svc-a, at: 0.5 }, { path: l-svc-a, at: 2.0 }]
+      - text: "D'où les **probes** : trois tests que le kubelet lance sur le conteneur, chacun avec sa conséquence."
+        show: [probes, l-probe]
+        focus: [kubelet, ctr, probes]
+        flow: [{ path: l-probe, at: 0.6, dur: 0.8 }, { path: l-probe, at: 2.4, dur: 0.8 }]
+
+  - title: "Startup : protéger un démarrage lent"
+    beats:
+      - text: "Le conteneur démarre. Cette appli met 40 secondes à charger son cache."
+        focus: [ctr, pa]
+        set:
+          - { id: ctr-role, text: "démarre… charge son cache" }
+          - { id: pa-ready, text: "0/1" }
+          - { id: eps-a-st, text: "pas prêt" }
+          - { id: term-out, text: "NAME    READY   STATUS    RESTARTS\nweb-a   0/1     Running   0\nweb-b   1/1     <span class=\"ok\">Running</span>   0" }
+        cls:
+          - { id: eps-a, add: off }
+          - { id: eps-a-st, remove: ok }
+          - { id: ctr-state, remove: ok, add: wait }
+        hide: [l-svc-a]
+      - text: "La **startup probe** demande : « as-tu fini de démarrer ? ». Pas encore : connexion refusée."
+        show: [probe-req]
+        focus: [kubelet, ctr, probes]
+        flow: [{ path: l-probe, at: 0.3, dur: 0.7 }, { path: l-probe, at: 2.3, dur: 0.7 }, { path: l-probe, at: 4.3, dur: 0.7 }]
+        set:
+          - { id: ctr-rep, text: "<span class=\"ko\">connexion refusée</span>", at: 1.0 }
+          - { id: pr-s, text: "<span class=\"ko\">échec 1/30</span>", at: 1.0 }
+          - { id: pr-s, text: "<span class=\"ko\">échec 2/30</span>", at: 3.0 }
+          - { id: pr-s, text: "<span class=\"ko\">échec 3/30</span>", at: 5.0 }
+        cls: [{ id: pr-s-k, add: on }]
+      - text: "Tant qu'elle échoue, la readiness et la liveness sont **en pause**."
+        focus: [probes]
+        set:
+          - { id: pr-r, text: "en pause" }
+          - { id: pr-l, text: "en pause" }
+      - text: "Elle laisse au plus `failureThreshold × periodSeconds` : 30 × 5 s, soit 150 s. Au-delà, le conteneur est redémarré."
+        focus: [probes]
+      - text: "À 40 s, l'appli répond. Dès ce premier succès, la startup probe s'arrête pour de bon."
+        focus: [ctr, probes]
+        flow: [{ path: l-probe, at: 0.3, dur: 0.7 }]
+        set:
+          - { id: ctr-rep, text: "<span class=\"ok\">200</span>", at: 1.0 }
+          - { id: ctr-role, text: "démarrée", at: 1.0 }
+          - { id: pr-s, text: "<span class=\"ok\">réussie, terminée</span>", at: 1.0 }
+        cls: [{ id: ctr-state, remove: wait, add: ok, at: 1.0 }]
+
+  - title: "Readiness : retirer du trafic"
+    beats:
+      - text: "La **readiness probe** prend le relais : « peux-tu recevoir du trafic ? »"
+        focus: [kubelet, ctr, probes]
+        flow: [{ path: l-probe, at: 0.3, dur: 0.7 }]
+        set:
+          - { id: probe-req, text: "readiness · GET /ready" }
+          - { id: pr-s, text: "terminée" }
+          - { id: pr-r, text: "<span class=\"ok\">réussie</span>", at: 1.0 }
+          - { id: pr-l, text: "<span class=\"ok\">réussie</span>" }
+          - { id: ctr-rep, text: "<span class=\"ok\">200</span>", at: 1.0 }
+        cls:
+          - { id: pr-s-k, remove: on }
+          - { id: pr-r-k, add: on }
+      - text: "Oui : le Pod devient prêt, le Service lui envoie des requêtes."
+        show: [l-svc-a]
+        focus: [pa, eps, svc]
+        set:
+          - { id: pa-ready, text: "1/1" }
+          - { id: eps-a-st, text: "ready" }
+        cls:
+          - { id: eps-a, remove: off }
+          - { id: eps-a-st, add: ok }
+        flow: [{ path: l-svc-a, at: 0.5 }, { path: l-svc-b, at: 1.0 }, { path: l-svc-a, at: 1.8 }]
+      - text: "Un pic de charge : l'appli répond **503**."
+        focus: [ctr, probes]
+        flow: [{ path: l-probe, at: 0.3, dur: 0.7 }]
+        set:
+          - { id: ctr-role, text: "débordée", at: 0.2 }
+          - { id: ctr-rep, text: "<span class=\"ko\">503</span>", at: 1.0 }
+          - { id: pr-r, text: "<span class=\"ko\">échec</span>", at: 1.0 }
+        cls: [{ id: ctr-state, remove: ok, add: wait, at: 0.2 }]
+      - text: "Le Pod sort des endpoints : le trafic va aux autres Pods. Et le conteneur n'est **pas redémarré**."
+        hide: [l-svc-a]
+        focus: [pa, eps, svc, pb, term]
+        set:
+          - { id: pa-ready, text: "0/1" }
+          - { id: eps-a-st, text: "pas prêt" }
+          - { id: term-out, at: 2.4, text: "NAME    READY   STATUS    RESTARTS\nweb-a   0/1     Running   <span class=\"amber\">0</span>\nweb-b   1/1     <span class=\"ok\">Running</span>   0" }
+        cls:
+          - { id: eps-a, add: off }
+          - { id: eps-a-st, remove: ok }
+        flow: [{ path: l-svc-b, at: 0.6 }, { path: l-svc-b, at: 1.6 }, { path: l-svc-b, at: 2.6 }]
+      - text: "La charge retombe, la probe réussit : le Pod revient dans le Service."
+        show: [l-svc-a]
+        focus: [pa, eps]
+        flow: [{ path: l-probe, at: 0.2, dur: 0.6 }, { path: l-svc-a, at: 1.6 }]
+        set:
+          - { id: ctr-role, text: "démarrée" }
+          - { id: ctr-rep, text: "<span class=\"ok\">200</span>", at: 0.8 }
+          - { id: pr-r, text: "<span class=\"ok\">réussie</span>", at: 0.8 }
+          - { id: pa-ready, text: "1/1", at: 0.8 }
+          - { id: eps-a-st, text: "ready", at: 0.8 }
+          - { id: term-out, at: 0.8, text: "NAME    READY   STATUS    RESTARTS\nweb-a   1/1     <span class=\"ok\">Running</span>   0\nweb-b   1/1     <span class=\"ok\">Running</span>   0" }
+        cls:
+          - { id: ctr-state, remove: wait, add: ok, at: 0.8 }
+          - { id: eps-a, remove: off, at: 0.8 }
+          - { id: eps-a-st, add: ok, at: 0.8 }
+
+  - title: "Liveness : redémarrer"
+    beats:
+      - text: "La **liveness probe**, elle, demande : « es-tu encore en vie ? »"
+        focus: [kubelet, ctr, probes]
+        flow: [{ path: l-probe, at: 0.3, dur: 0.7 }]
+        set:
+          - { id: probe-req, text: "liveness · GET /healthz" }
+          - { id: pr-l, text: "<span class=\"ok\">réussie</span>", at: 1.0 }
+        cls:
+          - { id: pr-r-k, remove: on }
+          - { id: pr-l-k, add: on }
+      - text: "L'appli se bloque : le processus tourne, mais `/healthz` répond **500**."
+        focus: [ctr, probes]
+        flow: [{ path: l-probe, at: 0.6, dur: 0.6 }, { path: l-probe, at: 2.0, dur: 0.6 }, { path: l-probe, at: 3.4, dur: 0.6 }]
+        set:
+          - { id: ctr-role, text: "bloquée", at: 0.2 }
+          - { id: ctr-rep, text: "<span class=\"ko\">500</span>", at: 1.2 }
+          - { id: pr-l, text: "<span class=\"ko\">échec 1/3</span>", at: 1.2 }
+          - { id: pr-l, text: "<span class=\"ko\">échec 2/3</span>", at: 2.6 }
+          - { id: pr-l, text: "<span class=\"ko\">échec 3/3</span>", at: 4.0 }
+      - text: "Au troisième échec, le kubelet tue le conteneur et le relance : RESTARTS passe à 1."
+        hold: 5
+        focus: [term, ctr]
+        set:
+          - { id: term-cmd, text: "<span class=\"p\">$</span> kubectl describe pod web-a" }
+          - { id: term-out, text: "<span class=\"muted\">Events:</span>\n<span class=\"ko\">Unhealthy</span>  Liveness probe failed:\n  HTTP probe failed with statuscode: 500\n<span class=\"amber\">Killing</span>    Container app failed\n  liveness probe, will be restarted" }
+          - { id: ctr-state, text: "Terminated", at: 1.0 }
+          - { id: ctr-state, text: "Running", at: 3.0 }
+          - { id: ctr-role, text: "repart de zéro", at: 3.0 }
+          - { id: ctr-rep, text: "<span class=\"ok\">200</span>", at: 3.6 }
+          - { id: pr-l, text: "<span class=\"ok\">réussie</span>", at: 3.6 }
+          - { id: pa-restarts, text: "<span class=\"amber\">1</span>", at: 3.0 }
+        cls:
+          - { id: ctr-state, remove: ok, add: ko, at: 1.0 }
+          - { id: ctr-state, remove: ko, add: ok, at: 3.0 }
+
+  - title: "Le piège : une liveness trop agressive"
+    beats:
+      - text: "Sans startup probe, avec une liveness serrée : un test toutes les 2 s, un échec suffit."
+        focus: [probes]
+        set:
+          - { id: probe-req, text: "liveness · GET /healthz" }
+          - { id: pr-s, text: "<span class=\"ko\">absente</span>" }
+          - { id: pr-r, text: "—" }
+          - { id: pr-l, text: "toutes les 2 s, seuil 1" }
+          - { id: term-cmd, text: "<span class=\"p\">$</span> kubectl get pods" }
+          - { id: term-out, text: "NAME    READY   STATUS    RESTARTS\nweb-a   0/1     Running   1\nweb-b   1/1     <span class=\"ok\">Running</span>   0" }
+          - { id: pa-restarts, text: "1" }
+          - { id: pa-ready, text: "0/1" }
+          - { id: ctr-role, text: "démarre… 40 s de chargement" }
+          - { id: ctr-rep, text: "—" }
+          - { id: eps-a-st, text: "pas prêt" }
+        cls:
+          - { id: eps-a, add: off }
+          - { id: eps-a-st, remove: ok }
+          - { id: ctr-state, remove: ok, add: wait }
+        hide: [l-svc-a]
+      - text: "À 2 s, l'appli démarre encore : la probe échoue, le conteneur est tué."
+        focus: [kubelet, ctr, pa]
+        flow: [{ path: l-probe, at: 0.4, dur: 0.6 }]
+        set:
+          - { id: ctr-rep, text: "<span class=\"ko\">connexion refusée</span>", at: 1.0 }
+          - { id: pr-l, text: "<span class=\"ko\">échec</span>", at: 1.0 }
+          - { id: ctr-state, text: "Terminated", at: 1.6 }
+          - { id: pa-restarts, text: "2", at: 2.4 }
+          - { id: ctr-state, text: "Running", at: 2.4 }
+        cls:
+          - { id: ctr-state, remove: wait, add: ko, at: 1.6 }
+          - { id: ctr-state, remove: ko, add: wait, at: 2.4 }
+      - text: "Il redémarre, recharge… et il est tué encore."
+        focus: [pa, ctr]
+        flow: [{ path: l-probe, at: 0.4, dur: 0.5 }, { path: l-probe, at: 1.8, dur: 0.5 }, { path: l-probe, at: 3.2, dur: 0.5 }]
+        set:
+          - { id: pa-restarts, text: "3", at: 1.0 }
+          - { id: pa-restarts, text: "4", at: 2.4 }
+          - { id: pa-restarts, text: "5", at: 3.8 }
+      - text: "Statut : **CrashLoopBackOff**. L'appli n'a aucun bug : c'est la probe qui la tue."
+        focus: [term, pa]
+        set:
+          - { id: term-out, text: "NAME    READY   STATUS             RESTARTS\nweb-a   0/1     <span class=\"ko\">CrashLoopBackOff</span>   5\nweb-b   1/1     <span class=\"ok\">Running</span>            0" }
+          - { id: ctr-state, text: "CrashLoopBackOff" }
+        cls: [{ id: ctr-state, remove: wait, add: ko }]
+      - text: "La parade : une startup probe, des seuils larges, et une liveness qui ne teste que le processus."
+        focus: [probes]
+
+  - title: En résumé
+    beats:
+      - text: "**startup** attend la fin du démarrage. **readiness** retire du Service, sans redémarrer. **liveness** redémarre le conteneur."
+        hold: 8
+        hide: [node, kubelet, probe-req, pa, ctr, pb, svc, eps, l-probe, l-svc-a, l-svc-b, term, probes]
+        show: [rc-s, rc-r, rc-l]
+        focus: []

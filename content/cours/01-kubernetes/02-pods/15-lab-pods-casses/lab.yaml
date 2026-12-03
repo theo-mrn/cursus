@@ -1,0 +1,142 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Les cinq manifestes de ~/pods-casses sont appliqués tels quels, chacun avec sa panne :
+# vitrine (image), rapport (configuration), compteur (commande), cache (mémoire), boutique (port).
+setup: |
+  kubectl apply -f /root/pods-casses/
+  # On attend que chaque panne soit visible (au plus 2 min 30), pour commencer avec cinq Pods cassés.
+  get() { kubectl get pod "$1" -o jsonpath="$2" 2>/dev/null || true; }
+  for i in $(seq 1 75); do
+    n=0
+    case "$(get vitrine '{.status.containerStatuses[0].state.waiting.reason}')" in ErrImagePull|ImagePullBackOff) n=$((n+1)) ;; esac
+    for p in rapport compteur cache; do
+      [ "$(get $p '{.status.containerStatuses[0].restartCount}')" -ge 1 ] 2>/dev/null && n=$((n+1))
+    done
+    [ "$(get boutique '{.status.containerStatuses[?(@.name=="admin")].restartCount}')" -ge 1 ] 2>/dev/null && n=$((n+1))
+    [ "$n" -eq 5 ] && exit 0
+    sleep 2
+  done
+  exit 0
+
+tasks:
+  - title: "Panne 1 · Le Pod « vitrine » ne démarre pas. Répare-le : il doit faire tourner nginx:1.27 et être prêt (READY 1/1)."
+    hint: "kubectl describe pod vitrine, section Events : quelle image essaie-t-il de télécharger ? L'image est l'un des rares champs modifiables d'un Pod : kubectl set image pod/vitrine vitrine=<image>."
+    solution: |
+      kubectl describe pod vitrine
+      # Events : Failed to pull image "ngnix:1.27" … repository does not exist → faute de frappe.
+      kubectl set image pod/vitrine vitrine=nginx:1.27
+      kubectl get pod vitrine -w      # attends Running 1/1, puis Ctrl+C
+    solve: |
+      kubectl set image pod/vitrine vitrine=nginx:1.27
+      kubectl wait --for=condition=Ready pod/vitrine --timeout=120s
+    check: |
+      test "$(kubectl get pod vitrine -o jsonpath='{.spec.containers[0].image}')" = "nginx:1.27"
+      test "$(kubectl get pod vitrine -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+
+  - type: choice
+    title: "Panne 2 · Le Pod « rapport » redémarre en boucle. D'après ses logs, pourquoi ?"
+    hint: "kubectl logs rapport : ce sont les logs de la dernière exécution, celle qui a planté."
+    options:
+      - La variable MODE a une valeur que le programme refuse
+      - L'image busybox:1.37 est introuvable
+      - Le conteneur dépasse sa limite de mémoire
+      - La commande sh n'existe pas dans l'image
+    answer: La variable MODE a une valeur que le programme refuse
+    solution: |
+      kubectl logs rapport
+      # rapport : démarrage (MODE=prod)
+      # ERREUR : MODE="prod" n'est pas une valeur valide (production ou test)
+
+  - title: "Panne 2 · Répare « rapport » pour qu'il tourne en mode production, sans redémarrer."
+    hint: "Les variables d'environnement d'un Pod ne se modifient pas : corrige ~/pods-casses/rapport.yaml (value: \"production\"), puis recrée le Pod avec kubectl replace --force -f ~/pods-casses/rapport.yaml."
+    solution: |
+      # Dans ~/pods-casses/rapport.yaml (onglet éditeur), remplace value: "prod" par value: "production", puis :
+      sed -i 's/value: "prod"/value: "production"/' ~/pods-casses/rapport.yaml
+      kubectl replace --force -f ~/pods-casses/rapport.yaml
+      kubectl logs rapport            # rapport généré en mode production
+    solve: |
+      sed -i 's/value: "prod"/value: "production"/' ~/pods-casses/rapport.yaml
+      kubectl replace --force -f ~/pods-casses/rapport.yaml
+      kubectl wait --for=condition=Ready pod/rapport --timeout=120s
+    check: |
+      test "$(kubectl get pod rapport -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      r1=$(kubectl get pod rapport -o jsonpath='{.status.containerStatuses[0].restartCount}')
+      sleep 6
+      test "$(kubectl get pod rapport -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      test "$(kubectl get pod rapport -o jsonpath='{.status.containerStatuses[0].restartCount}')" = "$r1"
+      grep -q "mode production" <<<"$(kubectl logs rapport)"
+
+  - title: "Panne 3 · Le Pod « compteur » n'arrive même pas à lancer son programme. Répare-le : il doit afficher « tic 1 », « tic 2 »… dans ses logs."
+    hint: "kubectl describe pod compteur : regarde Last State (Reason, Message). Quel exécutable est introuvable ? busybox ne contient pas bash, mais il a sh. La commande ne se modifie pas : corrige ~/pods-casses/compteur.yaml puis kubectl replace --force -f."
+    solution: |
+      kubectl describe pod compteur
+      # Last State: Terminated, Reason: StartError
+      # Message: … exec: "bash": executable file not found in $PATH
+      sed -i 's/\["bash", "-c"\]/["sh", "-c"]/' ~/pods-casses/compteur.yaml
+      kubectl replace --force -f ~/pods-casses/compteur.yaml
+      kubectl logs compteur           # tic 1, tic 2…
+    solve: |
+      sed -i 's/\["bash", "-c"\]/["sh", "-c"]/' ~/pods-casses/compteur.yaml
+      kubectl replace --force -f ~/pods-casses/compteur.yaml
+      kubectl wait --for=condition=Ready pod/compteur --timeout=120s
+    check: |
+      test "$(kubectl get pod compteur -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      r1=$(kubectl get pod compteur -o jsonpath='{.status.containerStatuses[0].restartCount}')
+      sleep 6
+      test "$(kubectl get pod compteur -o jsonpath='{.status.containerStatuses[0].restartCount}')" = "$r1"
+      grep -q "tic 1" <<<"$(kubectl logs compteur)"
+
+  - type: choice
+    title: "Panne 4 · Le Pod « cache » redémarre lui aussi. D'après kubectl describe, pourquoi son conteneur s'arrête-t-il ?"
+    hint: "kubectl describe pod cache : regarde Last State, et en particulier Reason et Exit Code."
+    options:
+      - "Il dépasse sa limite de mémoire : le noyau le tue (OOMKilled, code 137)"
+      - "Son programme se termine normalement (Completed, code 0)"
+      - "Sa commande est introuvable (code 127)"
+      - "Son image ne peut pas être téléchargée"
+    answer: "Il dépasse sa limite de mémoire : le noyau le tue (OOMKilled, code 137)"
+    solution: |
+      kubectl describe pod cache
+      # Last State: Terminated
+      #   Reason:    OOMKilled
+      #   Exit Code: 137
+      # Il veut charger 40 Mo, mais sa limite est de 16 Mi.
+
+  - title: "Panne 4 · Répare « cache » : donne-lui une limite de mémoire de 128Mi, pour qu'il charge ses données et reste en vie."
+    hint: "Corrige resources.limits.memory dans ~/pods-casses/cache.yaml (128Mi), puis kubectl replace --force -f ~/pods-casses/cache.yaml. Ses logs doivent finir par « cache : prêt »."
+    solution: |
+      sed -i 's/memory: 16Mi/memory: 128Mi/' ~/pods-casses/cache.yaml
+      kubectl replace --force -f ~/pods-casses/cache.yaml
+      kubectl logs cache              # … cache : prêt
+    solve: |
+      sed -i 's/memory: 16Mi/memory: 128Mi/' ~/pods-casses/cache.yaml
+      kubectl replace --force -f ~/pods-casses/cache.yaml
+      kubectl wait --for=condition=Ready pod/cache --timeout=120s
+    check: |
+      test "$(kubectl get pod cache -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      r1=$(kubectl get pod cache -o jsonpath='{.status.containerStatuses[0].restartCount}')
+      sleep 8
+      test "$(kubectl get pod cache -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      test "$(kubectl get pod cache -o jsonpath='{.status.containerStatuses[0].restartCount}')" = "$r1"
+      grep -q "cache : prêt" <<<"$(kubectl logs cache)"
+
+  - title: "Panne 5 · Le Pod « boutique » affiche READY 1/2. Répare-le : le site (web) doit répondre sur le port 80 et la page d'administration (admin) sur le port 8080."
+    hint: "kubectl logs boutique -c admin : quel port le conteneur admin essaie-t-il d'ouvrir ? Les deux conteneurs partagent la même IP, donc les mêmes ports. Et containerPort n'est qu'une indication : c'est l'option -p de httpd qui compte."
+    solution: |
+      kubectl logs boutique -c admin
+      # httpd: bind: Address already in use → le port 80 est déjà pris par nginx, dans le même Pod.
+      # Dans ~/pods-casses/boutique.yaml, remplace « -p 80 » par « -p 8080 », puis :
+      sed -i 's/-p 80 -h/-p 8080 -h/' ~/pods-casses/boutique.yaml
+      kubectl replace --force -f ~/pods-casses/boutique.yaml
+      kubectl exec boutique -c admin -- wget -qO- http://localhost:8080
+    solve: |
+      sed -i 's/-p 80 -h/-p 8080 -h/' ~/pods-casses/boutique.yaml
+      kubectl replace --force -f ~/pods-casses/boutique.yaml
+      kubectl wait --for=condition=Ready pod/boutique --timeout=120s
+    check: |
+      test "$(kubectl get pod boutique -o jsonpath='{range .status.containerStatuses[*]}{.ready}{" "}{end}')" = "true true "
+      grep -q "administration" <<<"$(kubectl exec boutique -c admin -- wget -qO- http://localhost:8080)"
+      grep -qi "nginx" <<<"$(kubectl exec boutique -c admin -- wget -qO- http://localhost:80)"

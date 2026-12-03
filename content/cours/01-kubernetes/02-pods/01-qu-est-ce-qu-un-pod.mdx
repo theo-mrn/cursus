@@ -1,0 +1,246 @@
+---
+title: Qu'est-ce qu'un Pod, et pourquoi pas directement des conteneurs ?
+description: Ce que Kubernetes ajoute autour d'un conteneur, ce que les conteneurs d'un Pod partagent, et pourquoi un Pod est jetable.
+duration: 15
+---
+
+Au chapitre précédent, tu as vu qu'un cluster Kubernetes sert à faire tourner des conteneurs sur plusieurs machines. Pourtant, si tu cherches une ressource `Container` dans l'API de Kubernetes, tu n'en trouveras pas. Kubernetes ne lance **jamais** un conteneur tout seul : il lance des **Pods**, et chaque Pod contient un ou plusieurs conteneurs.
+
+Cette leçon répond à une question simple : pourquoi ajouter cette enveloppe ? Tant que tu ne l'as pas comprise, le Pod ressemble à une complication inutile. Une fois comprise, beaucoup de choses du cours deviennent logiques : les adresses IP, les volumes, les redémarrages, les sidecars.
+
+## Le problème : un conteneur, c'est un seul processus
+
+Un conteneur est fait pour faire tourner **un processus principal** : un serveur web, une API, une base de données. C'est la règle de Docker et de toutes les images que tu trouveras : un rôle par conteneur. Quand ce processus s'arrête, le conteneur s'arrête.
+
+Or, une application réelle a souvent besoin de petits programmes qui travaillent **à côté** du processus principal :
+
+- un programme qui lit les fichiers de logs du serveur web et les envoie vers un outil de centralisation ;
+- un petit proxy qui chiffre le trafic sortant ;
+- un script qui télécharge régulièrement une nouvelle version de la configuration et la dépose dans un dossier.
+
+Sur un serveur classique, tous ces processus tournent sur la même machine. Ils partagent le même disque, ils se parlent par `localhost`, et on les démarre et on les arrête ensemble.
+
+Avec des conteneurs, tu as deux mauvaises options :
+
+1. **Tout mettre dans le même conteneur** : le serveur web, l'envoi de logs et le proxy. Tu perds tout l'intérêt des conteneurs. L'image devient énorme, il faut un gestionnaire de processus à l'intérieur, et si le petit programme de logs plante, personne ne le relance.
+2. **Lancer des conteneurs séparés, chacun de son côté.** Mais alors, qui garantit qu'ils tournent sur la même machine ? Qu'ils voient les mêmes fichiers ? Qu'ils se joignent par `localhost` ? Qu'on les arrête ensemble ?
+
+Il manque une notion entre « un conteneur » et « une application entière » : un **petit groupe de conteneurs indissociables**, qui vivent ensemble. C'est exactement ce qu'est un Pod.
+
+## Le Pod : la plus petite unité que Kubernetes déploie
+
+Un **Pod** est un groupe d'un ou plusieurs conteneurs qui :
+
+- sont **toujours placés sur le même nœud** (une machine du cluster) ;
+- **partagent la même adresse IP** et se joignent par `localhost` ;
+- **peuvent partager des volumes**, c'est-à-dire des dossiers montés dans chacun d'eux ;
+- sont **créés et supprimés ensemble**.
+
+C'est la **plus petite unité déployable** de Kubernetes : le scheduler place des Pods (pas des conteneurs) sur les nœuds, le kubelet démarre des Pods, et les contrôleurs que tu verras plus tard (Deployment, Job…) créent des Pods.
+
+<Encadre type="info" title="D'où vient le nom ?">
+En anglais, *pod* désigne une cosse de petits pois, et aussi un groupe de baleines. Le logo de Docker étant une baleine, un groupe de conteneurs est devenu un *pod*. On garde le mot anglais : on dit « un Pod », au masculin.
+</Encadre>
+
+### Une analogie : l'appartement en colocation
+
+Imagine un immeuble (le **nœud**) découpé en appartements (les **Pods**). Dans chaque appartement vivent un ou plusieurs colocataires (les **conteneurs**).
+
+- L'appartement a **une seule adresse** : le facteur ne connaît pas les colocataires, il livre à l'appartement. C'est l'adresse IP du Pod.
+- Les colocataires partagent **le salon et la cuisine** : ce sont les volumes que le Pod déclare.
+- Chacun garde **sa chambre** : chaque conteneur a son propre système de fichiers, issu de son image.
+- Deux colocataires ne peuvent pas utiliser **la même boîte aux lettres** : deux conteneurs d'un Pod ne peuvent pas écouter sur le même port.
+- Quand le bail se termine, **tout le monde déménage** : supprimer le Pod arrête tous ses conteneurs.
+
+Et dans 95 % des cas, l'appartement est un studio : **un Pod, un conteneur**. La colocation sert pour des cas précis, que tu verras dans la leçon [Plusieurs conteneurs dans un Pod](/parcours/kubernetes/pods/pods-multi-conteneurs).
+
+## Ce que les conteneurs d'un Pod partagent (et ce qu'ils ne partagent pas)
+
+Sous Linux, un conteneur est un processus isolé grâce à des **namespaces Linux** : des cloisons du noyau qui donnent au processus sa propre vue du réseau, des noms d'hôte, des autres processus… (À ne pas confondre avec les namespaces de Kubernetes, que tu verras au chapitre 4 : même mot, idée différente.)
+
+Les conteneurs d'un même Pod partagent certaines cloisons et pas d'autres :
+
+| Partagé dans le Pod | Ce que ça donne |
+| --- | --- |
+| **Le réseau** (namespace réseau) | Une seule IP pour le Pod, les mêmes ports. Les conteneurs se joignent par `localhost`. |
+| **Le nom d'hôte** (namespace UTS) | `hostname` renvoie le nom du Pod dans chaque conteneur. |
+| **La mémoire partagée** (namespace IPC) | Les conteneurs peuvent communiquer par les mécanismes IPC de Linux (rare en pratique). |
+| **Les volumes déclarés dans le Pod** | Un même dossier peut être monté dans plusieurs conteneurs, chacun à son chemin. |
+
+| Propre à chaque conteneur | Ce que ça donne |
+| --- | --- |
+| **Le système de fichiers** | Chaque conteneur voit les fichiers de **son** image. Un fichier écrit hors d'un volume partagé reste invisible des autres. |
+| **Les processus** | Par défaut, un conteneur ne voit pas les processus des autres. |
+| **Les ressources** | Chaque conteneur a ses propres limites de CPU et de mémoire (chapitre 9). |
+| **Le cycle de vie** | Chaque conteneur peut planter et redémarrer seul, sans que le Pod soit recréé. |
+
+## Comment c'est fait : le conteneur « pause »
+
+Si plusieurs conteneurs partagent la même IP, qui « possède » cette IP ? Si le premier conteneur plante et redémarre, l'IP ne doit pas disparaître avec lui.
+
+Kubernetes résout ce problème avec un conteneur invisible, le **conteneur pause** (on parle aussi de *sandbox*, le « bac à sable » du Pod). Quand le kubelet démarre un Pod, il fait toujours dans cet ordre :
+
+<Etapes>
+<Etape title="Créer le sandbox">
+Le kubelet demande au **container runtime** (containerd, sur nos clusters) de créer le sandbox du Pod : un minuscule conteneur `pause` qui ne fait rien d'autre que dormir. C'est lui qui détient le namespace réseau, donc l'adresse IP.
+</Etape>
+<Etape title="Donner une IP au sandbox">
+Le plugin réseau du cluster (le **CNI**, vu au chapitre 1) branche le sandbox au réseau du cluster et lui attribue une IP.
+</Etape>
+<Etape title="Démarrer tes conteneurs dans le sandbox">
+Tes conteneurs sont démarrés **à l'intérieur** des namespaces du sandbox : ils héritent de son IP. Si l'un d'eux plante et redémarre, le sandbox reste là, et l'IP ne change pas.
+</Etape>
+</Etapes>
+
+Tu ne vois jamais ce conteneur avec `kubectl`, mais il est bien là sur le nœud. Voici ce que montre `crictl`, l'outil qui interroge directement le container runtime, sur le nœud `node01` après un `kubectl run web --image=nginx:1.27` :
+
+```bash
+$ crictl pods
+POD ID              CREATED             STATE               NAME                NAMESPACE           ATTEMPT             RUNTIME
+470b9d8db36b1       11 seconds ago      Ready               web                 default             0                   (default)
+54fda6da56d5e       23 seconds ago      Ready               kindnet-4xb97       kube-system         0                   (default)
+b12c3b0572655       23 seconds ago      Ready               kube-proxy-kms67    kube-system         0                   (default)
+$ crictl ps
+CONTAINER           IMAGE               CREATED                  STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+c3dbf85655c12       7791402a0bf56       Less than a second ago   Running             web                 0                   470b9d8db36b1       web                 default
+8c1720143cd8e       8e13ccc0aaa68       22 seconds ago           Running             kindnet-cni         0                   54fda6da56d5e       kindnet-4xb97       kube-system
+5045c5da3881e       34c98de4a5ef4       22 seconds ago           Running             kube-proxy          0                   b12c3b0572655       kube-proxy-kms67    kube-system
+```
+
+`crictl pods` liste les sandbox : il y en a un pour le Pod `web`, et un pour chacun des Pods système qui tournent sur ce nœud (`kindnet`, le plugin réseau, et `kube-proxy`). `crictl ps` liste les vrais conteneurs, et la colonne `POD ID` montre que le conteneur `web` vit dans le sandbox du Pod `web`. Quant à l'image `pause`, elle est minuscule :
+
+```bash
+$ crictl images | grep -E 'pause|nginx'
+docker.io/library/nginx                         1.27                 7791402a0bf56       68.9MB
+registry.k8s.io/pause                           3.10                 afb61768ce381       268kB
+```
+
+268 ko pour `pause`, contre 69 Mo pour nginx : ce conteneur ne contient presque rien, il se contente d'exister pour tenir le réseau du Pod.
+
+<Encadre type="astuce" title="Pas besoin de crictl au quotidien">
+`crictl` sert à l'administration d'un nœud (chapitre 14). Pour l'instant, retiens juste l'idée : un Pod, ce sont tes conteneurs **plus** un sandbox qui porte le réseau.
+</Encadre>
+
+## Un Pod est jetable
+
+Voici l'idée la plus importante de la leçon, et celle qui surprend le plus les débutants : **un Pod n'est jamais réparé ni déplacé**.
+
+- Si un **conteneur** plante, le kubelet le redémarre **dans le même Pod** (même nom, même IP). Tu verras ça en détail dans la leçon sur les redémarrages.
+- Mais si le **Pod** lui-même disparaît (tu le supprimes, son nœud tombe en panne, le nœud manque de mémoire et l'expulse), il est perdu. Kubernetes ne le « ressuscite » pas, et ne le déplace pas sur un autre nœud.
+- Un nouveau Pod, créé pour le remplacer, aura **un autre nom** (s'il est créé par un contrôleur), **une autre IP**, et repartira de zéro : tout ce qui avait été écrit dans son système de fichiers est perdu.
+
+On compare souvent ça au bétail et aux animaux de compagnie (*cattle vs pets*) : un serveur classique est un animal de compagnie, on le soigne quand il est malade. Un Pod est une tête de bétail : s'il va mal, on le remplace par un autre, identique.
+
+Conséquences pratiques, que tu retrouveras tout au long du cours :
+
+| Parce qu'un Pod est jetable… | …on utilise |
+| --- | --- |
+| on ne crée presque jamais de Pod à la main en production | un **Deployment**, qui recrée les Pods disparus (chapitre 5) |
+| on ne se fie jamais à l'IP d'un Pod | un **Service**, une adresse stable devant des Pods (chapitre 6) |
+| on n'écrit rien d'important dans le système de fichiers d'un conteneur | un **volume persistant** (chapitre 8) |
+
+Dans ce chapitre, tu vas quand même créer des Pods « nus », sans contrôleur. Ce n'est pas ce qu'on fait en production, mais c'est la meilleure façon de comprendre la brique de base : un Deployment ne fait rien d'autre que créer des Pods comme ceux-là, avec la même spec.
+
+## Un Pod est un objet de l'API
+
+Comme tout ce que gère Kubernetes, un Pod est un **objet** enregistré par l'API server dans etcd (revois la leçon sur les objets et l'API au chapitre 1). On le décrit en YAML avec les quatre champs habituels : `apiVersion`, `kind`, `metadata` et `spec`.
+
+```bash
+$ kubectl api-resources | grep -E '^NAME|^pods '
+NAME                                SHORTNAMES   APIVERSION                        NAMESPACED   KIND
+pods                                po           v1                                true         Pod
+```
+
+Ce que dit cette ligne :
+
+- le nom court de la ressource est `po` : `kubectl get po` marche aussi ;
+- elle appartient au groupe de base de l'API, en version `v1` (d'où `apiVersion: v1`) ;
+- elle est **namespacée** : chaque Pod vit dans un namespace (`default` si tu ne précises rien) ;
+- son `kind` est `Pod`.
+
+Un Pod est aussi **lié à un nœud** une fois placé : le scheduler écrit le nom du nœud dans le champ `spec.nodeName`, et ce choix est définitif. Un Pod ne change jamais de nœud au cours de sa vie.
+
+## Un Pod, combien de conteneurs ?
+
+La question revient souvent : « mon appli a un frontend, une API et une base de données, je fais un Pod avec trois conteneurs ? » **Non.** La règle :
+
+> Deux conteneurs vont dans le même Pod seulement s'ils **ne peuvent pas fonctionner l'un sans l'autre** et doivent tourner **sur la même machine**.
+
+Le frontend, l'API et la base sont trois composants qui :
+
+- ne se mettent pas à l'échelle au même rythme (tu voudras peut-être 10 API mais une seule base) ;
+- ne se mettent pas à jour en même temps ;
+- n'ont aucune raison d'être sur la même machine.
+
+Ils vont donc dans **trois Pods différents** (chacun géré par son propre Deployment), qui se parlent par le réseau du cluster. Et pour encaisser plus de trafic, on ne met pas plus de conteneurs dans un Pod : on lance **plus de Pods** identiques.
+
+| Situation | Combien de Pods ? |
+| --- | --- |
+| Un serveur web | 1 Pod, 1 conteneur |
+| Un serveur web et un programme qui lit ses fichiers de logs | 1 Pod, 2 conteneurs (le second est un *sidecar*) |
+| Un frontend, une API, une base de données | 3 Pods (en vrai, 3 Deployments) |
+| Le même serveur web, mais 5 fois pour tenir la charge | 5 Pods identiques |
+
+## Essaie
+
+Ouvre le playground **Kubernetes · 3 nœuds** (menu Playgrounds) et observe un Pod de l'intérieur.
+
+<Etapes>
+<Etape title="Crée un Pod et regarde son IP et son nœud">
+```bash
+$ kubectl run web --image=nginx:1.27
+$ kubectl get pod web -o wide
+```
+Note l'IP (colonne `IP`) et le nœud (colonne `NODE`). Tu verras la commande `kubectl run` en détail dans la leçon suivante.
+</Etape>
+<Etape title="Va voir le sandbox sur le nœud">
+Ouvre l'onglet **ssh** du nœud indiqué dans la colonne `NODE`, puis :
+```bash
+$ crictl pods --name web
+$ crictl ps --name web
+```
+Tu dois voir un sandbox `web` (état `Ready`) et un conteneur `web` dont le `POD ID` est celui du sandbox.
+</Etape>
+<Etape title="Constate que le nom d'hôte est celui du Pod">
+De retour dans le terminal principal :
+```bash
+$ kubectl exec web -- cat /etc/hostname
+web
+```
+</Etape>
+<Etape title="Supprime le Pod, recrée-le, et compare l'IP">
+```bash
+$ kubectl delete pod web
+$ kubectl run web --image=nginx:1.27
+$ kubectl get pod web -o wide
+```
+Même nom (tu l'as choisi), mais très probablement **une autre IP**, voire un autre nœud : c'est un **nouveau** Pod. Fais le ménage avec `kubectl delete pod web`.
+</Etape>
+</Etapes>
+
+## Les confusions fréquentes
+
+**« Je vais redémarrer mon Pod. »** Il n'existe pas de commande `kubectl restart pod`. On peut redémarrer un *conteneur* (il le fait tout seul quand il plante), ou supprimer le Pod pour qu'un contrôleur en crée un nouveau. Avec un Pod nu, le supprimer, c'est le perdre.
+
+**« Mon Pod a changé d'IP, c'est un bug. »** Non : si l'IP a changé, c'est que c'est un autre Pod. C'est normal, et c'est pour ça que les Services existent.
+
+**« Un Pod, c'est un conteneur. »** Presque, mais pas tout à fait : c'est un ou plusieurs conteneurs, plus un sandbox qui porte le réseau, plus des volumes, plus des règles (redémarrage, placement…).
+
+**Les messages d'erreur que tu croiseras tout de suite :**
+
+```bash
+$ kubectl get pods
+No resources found in default namespace.
+$ kubectl get pod web
+Error from server (NotFound): pods "web" not found
+```
+
+Le premier n'est pas une erreur : il n'y a simplement aucun Pod dans le namespace `default`. Le second veut dire que ce Pod n'existe pas **dans le namespace courant** : vérifie le nom, ou cherche dans tous les namespaces avec `kubectl get pods -A`.
+
+## À retenir
+
+- Kubernetes ne gère jamais un conteneur seul : la plus petite unité est le **Pod**, un groupe d'un ou plusieurs conteneurs.
+- Les conteneurs d'un Pod sont sur le **même nœud**, partagent **la même IP** (ils se parlent par `localhost`) et peuvent partager des **volumes**. Chacun garde son système de fichiers.
+- Un conteneur caché, le **sandbox** (`pause`), détient le réseau du Pod : un conteneur peut redémarrer sans que l'IP change.
+- Un Pod est **jetable** : jamais réparé ni déplacé. Un Pod remplacé est un nouveau Pod, avec une nouvelle IP.
+- **Un Pod, un conteneur** dans la grande majorité des cas. Pour tenir la charge, on lance plus de Pods, pas plus de conteneurs.

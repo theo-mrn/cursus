@@ -1,0 +1,350 @@
+---
+title: Les namespaces
+description: Découper un cluster en espaces séparés, créer et viser un namespace, et savoir quelles ressources n'appartiennent à aucun namespace.
+duration: 15
+---
+
+Les labels regroupent des ressources par étiquette, mais tout reste dans un seul grand tas : chacun voit tout, et deux ressources du même type ne peuvent pas porter le même nom. Les **namespaces** (« espaces de noms ») vont plus loin : ils découpent le cluster en **compartiments séparés**. Une équipe, une application ou un environnement par namespace, et chacun travaille dans le sien sans se marcher sur les pieds.
+
+Cette leçon explique ce qu'un namespace sépare (et ce qu'il ne sépare pas), comment en créer un, y travailler, en sortir, et quelles ressources vivent en dehors de tout namespace. La leçon suivante, « Travailler avec les namespaces », passera aux usages du quotidien : le namespace par défaut, le DNS entre namespaces, les quotas.
+
+## Le problème : un cluster, plusieurs occupants
+
+Un cluster Kubernetes coûte cher à installer et à entretenir : des machines, un control plane, des mises à jour, de la surveillance. On en a donc rarement un par équipe ou par environnement. Le plus souvent, **plusieurs équipes partagent le même cluster**, avec souvent un environnement de test à côté de la production.
+
+Sans rien pour les séparer, les ennuis arrivent vite :
+
+- **Les noms entrent en collision.** L'équipe paiement veut un Pod `api`, l'équipe catalogue aussi. Le premier arrivé gagne, le second reçoit `AlreadyExists`.
+- **Tout le monde voit tout.** `kubectl get pods` affiche les centaines de Pods de toutes les équipes.
+- **Les erreurs débordent.** Un `kubectl delete pods -l env=test` un peu large supprime aussi les Pods de test des autres.
+- **Impossible de donner des règles différentes.** On voudrait que l'équipe catalogue ne puisse toucher qu'à ses ressources, ou limiter la mémoire qu'elle consomme.
+
+Les labels n'y suffisent pas : ils décrivent, mais ne séparent rien. Il faut une vraie frontière de rangement.
+
+<Encadre type="info" title="Une analogie : les dossiers de ton ordinateur">
+Sur ton disque, deux fichiers `notes.txt` peuvent coexister s'ils sont dans deux dossiers différents. Tu ouvres un dossier pour travailler dedans, et tu peux donner des droits différents à chaque dossier. Un namespace, c'est un dossier pour les ressources Kubernetes. Avec une différence : il n'y a qu'un seul niveau, on ne range pas un namespace dans un autre.
+</Encadre>
+
+## Ce qu'un namespace sépare
+
+Un namespace est un **regroupement logique** de ressources. Chaque ressource « namespacée » (on verra plus bas que toutes ne le sont pas) appartient à **un et un seul** namespace, indiqué dans son champ `metadata.namespace`. Il apporte trois choses :
+
+- **Des noms indépendants.** Un nom doit être unique pour un type donné… à l'intérieur d'un namespace. Un Pod `api` peut exister dans `dev` et un autre Pod `api` dans `prod`, sans conflit.
+- **Une portée pour les commandes.** `kubectl get pods` ne montre que le namespace courant : chacun voit son compartiment.
+- **Un périmètre pour les règles.** Les droits d'accès (RBAC), les quotas de ressources et les règles réseau s'appliquent par namespace. Tu les verras en détail aux chapitres 9 et 13, avec un aperçu des quotas dans la leçon suivante.
+
+<Encadre type="attention" title="Logique, pas physique">
+Un namespace ne crée **aucune frontière matérielle**. Les Pods de tous les namespaces tournent sur les mêmes nœuds, partagent le même réseau et, par défaut, **peuvent se parler**. Un Pod de `dev` peut joindre un Pod de `prod`. L'isolation réelle vient des règles qu'on attache au namespace (RBAC, NetworkPolicy, quotas…), pas du namespace seul. Si tu as besoin d'une séparation forte (des clients qui ne se font pas confiance, par exemple), il faut des règles strictes, voire des clusters séparés.
+</Encadre>
+
+## Les namespaces de départ
+
+Un cluster neuf contient déjà plusieurs namespaces. `kubectl get namespaces` (ou son raccourci `kubectl get ns`) les liste. Voici ceux de tes labs :
+
+```bash
+$ kubectl get namespaces
+NAME                 STATUS   AGE
+default              Active   12m
+kube-node-lease      Active   12m
+kube-public          Active   12m
+kube-system          Active   12m
+local-path-storage   Active   12m
+```
+
+| Namespace | Contenu |
+| --- | --- |
+| `default` | Là où vont tes ressources si tu ne précises rien |
+| `kube-system` | Les composants du cluster : API server, etcd, scheduler, DNS, réseau… |
+| `kube-public` | Quelques informations lisibles par tous, même sans être connecté |
+| `kube-node-lease` | Les signaux de vie des nœuds (un objet Lease par nœud, renouvelé toutes les 10 s) |
+| `local-path-storage` | Propre à tes labs : le gestionnaire de stockage local (chapitre 8) |
+
+Tu as déjà visité `kube-system` au chapitre 1 : c'est là que tournent les Pods du control plane installé par kubeadm.
+
+```bash
+$ kubectl get pods -n kube-system
+NAME                                   READY   STATUS    RESTARTS   AGE
+coredns-589f44dc88-8q6j7               1/1     Running   0          12m
+coredns-589f44dc88-b6kgv               1/1     Running   0          12m
+etcd-controlplane                      1/1     Running   0          12m
+kindnet-4hc9j                          1/1     Running   0          12m
+kindnet-zdvvt                          1/1     Running   0          12m
+kube-apiserver-controlplane            1/1     Running   0          12m
+kube-controller-manager-controlplane   1/1     Running   0          12m
+kube-proxy-chd9j                       1/1     Running   0          12m
+kube-proxy-qskz5                       1/1     Running   0          12m
+kube-scheduler-controlplane            1/1     Running   0          12m
+```
+
+On ne touche pas aux namespaces `kube-*` sans savoir exactement ce qu'on fait, et on évite d'en créer avec ce préfixe : il est réservé à Kubernetes. Quant à `default`, il est pratique pour un essai, mais en entreprise on y met rarement quelque chose : chaque application a son namespace.
+
+## Créer un namespace
+
+En une commande impérative :
+
+```bash
+$ kubectl create namespace dev
+namespace/dev created
+```
+
+Ou de façon déclarative, avec un manifeste. C'est l'objet le plus court de Kubernetes :
+
+```yaml title="prod.yaml"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod
+```
+
+```bash
+$ kubectl apply -f prod.yaml
+namespace/prod created
+```
+
+Regarde ce que Kubernetes a stocké pour `dev` :
+
+```bash
+$ kubectl get ns dev -o yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  creationTimestamp: "2026-11-23T20:45:54Z"
+  labels:
+    kubernetes.io/metadata.name: dev
+  name: dev
+  resourceVersion: "615"
+  uid: e567c1fd-44c3-408d-9e35-cdb2b546cc43
+spec:
+  finalizers:
+  - kubernetes
+status:
+  phase: Active
+```
+
+Deux détails :
+
+- Kubernetes pose tout seul le label `kubernetes.io/metadata.name`, qui reprend le nom du namespace. Il servira aux règles réseau (chapitre 13), qui choisissent des namespaces… par sélecteur de labels.
+- Le **finalizer** `kubernetes` est une sorte de verrou : tant qu'il est là, le namespace ne peut pas disparaître. Kubernetes le retire lui-même une fois que tout le contenu du namespace a été supprimé. On en reparle plus bas.
+
+Le nom d'un namespace suit les règles d'un nom DNS : minuscules, chiffres et tirets, 63 caractères au plus, une lettre ou un chiffre au début et à la fin.
+
+```bash
+$ kubectl create namespace Dev
+The Namespace "Dev" is invalid: metadata.name: Invalid value: "Dev": a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')
+```
+
+## Viser un namespace
+
+Pour créer ou lire des ressources dans un namespace, deux façons : l'option `-n` (forme longue `--namespace`) sur la ligne de commande, ou le champ `metadata.namespace` dans le manifeste.
+
+### Avec -n
+
+```bash
+$ kubectl run api --image=nginx:1.27 -n dev
+pod/api created
+$ kubectl get pods
+NAME    READY   STATUS    RESTARTS   AGE
+debug   1/1     Running   0          10m
+$ kubectl get pods -n dev
+NAME   READY   STATUS    RESTARTS   AGE
+api    1/1     Running   0          8s
+```
+
+Sans `-n`, kubectl travaille dans le namespace **par défaut de ton contexte**, ici `default` : le Pod `api` de `dev` n'y apparaît pas.
+
+Pour tout voir d'un coup, `-A` (forme longue `--all-namespaces`) liste **tous** les namespaces et ajoute une colonne `NAMESPACE` :
+
+```bash
+$ kubectl get pods -A
+NAMESPACE            NAME                                      READY   STATUS    RESTARTS   AGE
+default              debug                                     1/1     Running   0          10m
+dev                  api                                       1/1     Running   0          8s
+kube-system          coredns-589f44dc88-8q6j7                  1/1     Running   0          12m
+kube-system          etcd-controlplane                         1/1     Running   0          12m
+…
+local-path-storage   local-path-provisioner-56c4685b7c-zj7sx   1/1     Running   0          12m
+```
+
+`-A` se combine avec tout le reste, en particulier avec les sélecteurs de la leçon 1 : `kubectl get pods -A -l app=boutique` cherche la boutique dans tout le cluster.
+
+### Dans le manifeste
+
+```yaml title="web.yaml" {5}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: prod
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+```
+
+Écrire le namespace dans le fichier, c'est la méthode la plus sûre : le fichier dit où il va, impossible de se tromper au moment de l'`apply`. Si `-n` et le fichier se contredisent, kubectl refuse plutôt que de deviner :
+
+```bash
+$ kubectl apply -f web.yaml -n dev
+error: the namespace from the provided object "prod" does not match the namespace "dev". You must pass '--namespace=prod' to perform this operation.
+```
+
+Et si le manifeste n'a **pas** de `namespace:`, c'est `-n` (ou à défaut le contexte) qui décide. Le même fichier peut alors être appliqué dans plusieurs namespaces : pratique pour déployer la même appli en `dev` et en `prod`, risqué si on oublie le `-n`.
+
+### Le namespace doit exister
+
+On ne crée rien dans un namespace qui n'existe pas encore. Kubernetes ne le crée pas pour toi :
+
+```bash
+$ kubectl apply -f web.yaml
+Error from server (NotFound): error when creating "web.yaml": namespaces "prod" not found
+```
+
+Crée d'abord le namespace, puis ce qu'il contient. Dans un dossier de manifestes, on met souvent le Namespace dans un fichier `00-namespace.yaml`, appliqué en premier (rangement vu au chapitre 3).
+
+## Les ressources qui n'ont pas de namespace
+
+Toutes les ressources ne rentrent pas dans un namespace. Celles qui concernent **tout le cluster** vivent en dehors : les nœuds, les namespaces eux-mêmes, les volumes persistants, les classes de stockage, les rôles valables partout… On les appelle des ressources **cluster-wide** (« de tout le cluster »), ou non namespacées. `kubectl api-resources` l'indique dans la colonne `NAMESPACED`, et l'option `--namespaced=false` ne garde que celles-là :
+
+```bash
+$ kubectl api-resources --namespaced=false
+NAME                                SHORTNAMES   APIVERSION                        NAMESPACED   KIND
+componentstatuses                   cs           v1                                false        ComponentStatus
+namespaces                          ns           v1                                false        Namespace
+nodes                               no           v1                                false        Node
+persistentvolumes                   pv           v1                                false        PersistentVolume
+…
+clusterrolebindings                              rbac.authorization.k8s.io/v1      false        ClusterRoleBinding
+clusterroles                                     rbac.authorization.k8s.io/v1      false        ClusterRole
+…
+priorityclasses                     pc           scheduling.k8s.io/v1              false        PriorityClass
+…
+storageclasses                      sc           storage.k8s.io/v1                 false        StorageClass
+…
+```
+
+Et à l'inverse, `--namespaced=true` liste les ressources rangées dans un namespace : Pods, Services, Deployments, ConfigMaps, Secrets…
+
+```bash
+$ kubectl api-resources --namespaced=true
+NAME                        SHORTNAMES   APIVERSION                     NAMESPACED   KIND
+bindings                                 v1                             true         Binding
+configmaps                  cm           v1                             true         ConfigMap
+endpoints                   ep           v1                             true         Endpoints
+events                      ev           v1                             true         Event
+limitranges                 limits       v1                             true         LimitRange
+persistentvolumeclaims      pvc          v1                             true         PersistentVolumeClaim
+pods                        po           v1                             true         Pod
+…
+```
+
+| Dans un namespace | Hors namespace |
+| --- | --- |
+| Pod, Deployment, ReplicaSet | Node |
+| Service, Endpoints, EndpointSlice | Namespace |
+| ConfigMap, Secret | PersistentVolume, StorageClass |
+| PersistentVolumeClaim | ClusterRole, ClusterRoleBinding |
+| Role, RoleBinding, ServiceAccount | PriorityClass, IngressClass |
+
+Pour une ressource hors namespace, `-n` ne change rien, et kubectl ne proteste même pas :
+
+```bash
+$ kubectl get nodes -n dev
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   40m   v1.36.4
+node01         Ready    <none>          40m   v1.36.4
+```
+
+Les nœuds affichés ne « sont » pas dans `dev` : ce sont simplement tous les nœuds du cluster.
+
+## Déplacer une ressource
+
+Il n'existe **pas de commande pour déplacer** une ressource d'un namespace à un autre. Le namespace fait partie de son identité, au même titre que son nom : une fois l'objet créé, `metadata.namespace` ne se modifie plus. Pour « déplacer », on **recrée** la ressource dans le nouveau namespace, puis on **supprime** l'ancienne.
+
+Imaginons un Pod `cache`, créé dans `default` à partir de `cache.yaml`, un manifeste **sans** champ `namespace:`. Le déplacer dans `prod` prend deux commandes :
+
+```bash
+$ kubectl apply -f cache.yaml -n prod     # recréer dans prod
+pod/cache created
+$ kubectl delete -f cache.yaml            # supprimer l'ancien, dans le namespace courant (default)
+pod "cache" deleted from default namespace
+```
+
+Si le manifeste contient un `namespace:`, modifie-le d'abord, puis applique. Et sans manifeste, `kubectl get pod cache -o yaml` en donne un… à nettoyer avant usage : il faut enlever `status`, `uid`, `resourceVersion`, `creationTimestamp`, et changer le `namespace`.
+
+Crée d'abord, supprime ensuite : l'application ne s'arrête jamais complètement. Pour un Deployment, c'est pareil, et c'est ce que tu feras dans le lab « Un cluster pour trois équipes ».
+
+## Supprimer un namespace
+
+```bash
+$ kubectl delete namespace dev
+namespace "dev" deleted
+```
+
+Une seule commande, et **tout ce qu'il contenait disparaît avec lui** : Pods, Deployments, Services, ConfigMaps, Secrets… Rien n'est déplacé ailleurs, il n'y a pas de corbeille.
+
+Ce ménage n'est pas instantané. Pendant que Kubernetes supprime le contenu, le namespace passe par l'état `Terminating`, et il est **interdit d'y créer quoi que ce soit** :
+
+```bash
+$ kubectl delete namespace equipe-a --wait=false
+namespace "equipe-a" deleted
+$ kubectl get ns equipe-a
+NAME       STATUS        AGE
+equipe-a   Terminating   8s
+$ kubectl get pods -n equipe-a
+NAME    READY   STATUS    RESTARTS   AGE
+outil   1/1     Running   0          7s
+p2      1/1     Running   0          5s
+$ kubectl run z -n equipe-a --image=nginx:1.27
+Error from server (Forbidden): pods "z" is forbidden: unable to create new content in namespace equipe-a because it is being terminated
+```
+
+Juste après la commande, les Pods tournent encore : Kubernetes est en train de les arrêter. Une fois le contenu supprimé, Kubernetes retire le finalizer `kubernetes` et le namespace disparaît. En général, cela prend quelques secondes. `--wait=false` rend la main tout de suite au lieu d'attendre la fin.
+
+<Encadre type="danger" title="La commande la plus destructrice du chapitre">
+`kubectl delete namespace` est parfait pour nettoyer un environnement de test entier, et redoutable par erreur : la production d'une équipe peut disparaître en une ligne. Avant de l'utiliser, regarde ce qu'il contient (`kubectl get all -n <nom>`, puis les ConfigMaps, Secrets et volumes) et vérifie deux fois le nom.
+</Encadre>
+
+## Essaie
+
+Ouvre le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo).
+
+<Etapes>
+<Etape title="Deux namespaces, un même nom">
+Crée `dev` et `prod`, puis un Pod `api` dans chacun : `kubectl run api --image=nginx:1.27 -n dev`, puis la même chose avec `-n prod`. Aucun conflit. Lance `kubectl get pods -A -l run=api` : tu vois tes deux Pods `api`, chacun dans son namespace.
+</Etape>
+<Etape title="Le même nom dans le même namespace">
+Relance `kubectl run api --image=nginx:1.27 -n dev`. Cette fois, Kubernetes refuse : `Error from server (AlreadyExists): pods "api" already exists`.
+</Etape>
+<Etape title="Ce qui est hors namespace">
+Lance `kubectl get nodes -n prod`, puis `kubectl get nodes -n nimportequoi`. Les deux affichent le même nœud, sans erreur : un nœud n'appartient à aucun namespace. Fais le même test avec `kubectl get pods -n nimportequoi` : cette fois, `No resources found in nimportequoi namespace.`
+</Etape>
+<Etape title="Tout supprimer d'un coup">
+Lance `kubectl delete namespace dev`, puis tout de suite `kubectl get ns`. Selon la vitesse, tu verras `dev` en `Terminating`, puis plus rien. Le Pod `api` de `dev` a disparu avec lui ; celui de `prod` est toujours là.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `namespaces "prod" not found` | Le namespace visé n'existe pas (ou faute de frappe). Crée-le d'abord. |
+| `No resources found in dev namespace.` | Le namespace existe peut-être, mais rien n'y correspond. Kubernetes dit la même chose pour un namespace inexistant : vérifie avec `kubectl get ns`. |
+| `the namespace from the provided object "prod" does not match the namespace "dev"` | Le fichier dit `prod`, la ligne de commande dit `-n dev`. Enlève l'un des deux. |
+| `pods "api" already exists` | Ce nom est déjà pris **dans ce namespace**. |
+| `unable to create new content in namespace … because it is being terminated` | Le namespace est en cours de suppression. Attends qu'il ait disparu, puis recrée-le. |
+| `a lowercase RFC 1123 label must consist of…` | Nom de namespace invalide : majuscule, point, souligné… |
+
+Le piège le plus courant n'a pas de message d'erreur : **chercher une ressource dans le mauvais namespace**. Tu as créé un Pod avec `-n dev`, tu lances `kubectl get pods` sans `-n`, et il « a disparu ». Le réflexe : `kubectl get pods -A | grep <nom>`, ou mieux, `kubectl get pods -A --field-selector metadata.name=<nom>` (les field selectors sont dans la leçon 4).
+
+<Schema src="/schemas/kubernetes/namespaces.png" alt="Un cluster découpé en trois namespaces (default, dev, prod) : un Pod api existe à la fois dans dev et dans prod sans conflit. En dehors des namespaces, les ressources de tout le cluster : nœuds, namespaces, PersistentVolumes, StorageClasses." />
+
+## À retenir
+
+- Un **namespace** découpe le cluster en compartiments logiques : des noms indépendants, une portée pour les commandes, un périmètre pour les règles (RBAC, quotas, réseau).
+- Il ne sépare **ni les machines ni le réseau** : l'isolation réelle vient des règles qu'on y attache.
+- `default` reçoit ce qui n'a pas de namespace précisé ; `kube-system` contient les composants du cluster.
+- `kubectl create namespace <nom>` ou un manifeste `kind: Namespace`. Le namespace doit exister avant d'y créer quoi que ce soit.
+- `-n <nom>` vise un namespace, `-A` les vise tous. Dans un manifeste, `metadata.namespace` est le plus sûr.
+- Certaines ressources sont **hors namespace** (nœuds, namespaces, PersistentVolumes, StorageClasses, ClusterRoles) : `kubectl api-resources --namespaced=false`.
+- On ne déplace pas une ressource : on la recrée ailleurs, puis on supprime l'ancienne.
+- `kubectl delete namespace` supprime **tout** son contenu, en passant par `Terminating`.

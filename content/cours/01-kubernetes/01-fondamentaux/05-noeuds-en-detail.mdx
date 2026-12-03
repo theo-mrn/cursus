@@ -1,0 +1,393 @@
+---
+title: Les nœuds en détail
+description: Le kubelet, le container runtime et la CRI, kube-proxy et le plugin CNI. Ce qui tourne sur chaque nœud, comment l'inspecter, et pourquoi un nœud passe NotReady.
+duration: 18
+---
+
+Le control plane décide, mais ce sont les nœuds qui font le vrai travail : c'est sur eux que tournent les conteneurs de tes applications. Et c'est souvent là que les problèmes concrets apparaissent : un Pod bloqué en `ContainerCreating`, une image qui ne se télécharge pas, un nœud qui passe soudain en `NotReady`…
+
+Dans cette leçon, on ouvre un nœud et on regarde chacun de ses composants : le **kubelet**, le **container runtime** et l'interface **CRI** qui les relie, **kube-proxy**, et le **plugin CNI**. Pour chacun, on verra son rôle, comment l'observer, et ce qui se passe quand il flanche.
+
+## Ce qui tourne sur un nœud
+
+Ouvre l'onglet **ssh node01** d'un lab : tu es sur le worker. Regardons les processus qui nous intéressent :
+
+```bash
+$ ps -e -o pid,comm | grep -E 'kubelet|containerd|kube-proxy|pause'
+    129 containerd
+    240 kubelet
+    297 containerd-shim
+    319 containerd-shim
+    348 pause
+    360 pause
+    413 kube-proxy
+   2023 containerd-shim
+   2047 pause
+```
+
+On y reconnaît le **kubelet**, **containerd** (le container runtime), **kube-proxy**, et des processus `containerd-shim` et `pause` qu'on va expliquer. Ces composants ne tournent pas tous de la même façon :
+
+| Composant | Rôle | Comment il tourne |
+| --- | --- | --- |
+| kubelet | l'agent de Kubernetes sur le nœud | service système (systemd) |
+| containerd | lance les conteneurs | service système (systemd) |
+| kube-proxy | règles réseau des Services | un Pod par nœud (DaemonSet) |
+| plugin CNI (kindnet) | réseau des Pods | des programmes appelés par containerd, plus un Pod par nœud |
+
+Le nœud du control plane a exactement les mêmes composants : c'est un nœud comme les autres, qui héberge en plus les Pods statiques du control plane.
+
+## Le kubelet : l'agent du nœud
+
+Le kubelet est l'agent principal de Kubernetes **sur chaque nœud** : c'est lui qui enregistre la machine, gère ses Pods et remonte son état à l'API server. On peut le voir comme le chef d'équipe local : il reçoit le travail destiné à son nœud et s'assure qu'il est fait.
+
+### Ce qu'il fait
+
+- **Il enregistre son nœud.** Au démarrage, le kubelet crée l'objet `Node` qui représente sa machine dans l'API, avec ses caractéristiques (processeurs, mémoire, système…).
+- **Il surveille les Pods de son nœud.** Il ouvre un watch sur l'API server : « préviens-moi des Pods dont `spec.nodeName` est le mien » (leçon 6).
+- **Il fait tourner ces Pods.** Pour chaque Pod, il demande au container runtime de créer le sandbox, de télécharger les images, de lancer les conteneurs. Si un conteneur s'arrête, il le relance selon la règle du Pod (la `restartPolicy`, chapitre 2).
+- **Il vérifie la santé des conteneurs.** Il exécute les **sondes** (*probes*) qu'on peut définir sur un conteneur, pour savoir s'il est vivant et prêt (chapitre 10).
+- **Il fait son rapport.** Il met à jour le `status` de chaque Pod, et donne régulièrement des nouvelles de son nœud.
+- **Il lance les Pods statiques.** Il lit les fichiers d'un dossier local et lance les Pods qu'ils décrivent, sans passer par l'API server. Sur `controlplane`, c'est comme ça que démarre le control plane (leçon 4).
+
+### C'est un service système
+
+Le kubelet ne peut pas être un Pod : c'est lui qui lance les Pods. Il est donc lancé par **systemd**, le gestionnaire de services de Linux, comme n'importe quel service de la machine. On l'inspecte avec `systemctl` (sortie raccourcie) :
+
+```bash
+$ systemctl status kubelet
+● kubelet.service - kubelet: The Kubernetes Node Agent
+     Loaded: loaded (/etc/systemd/system/kubelet.service; enabled; preset: enabled)
+    Drop-In: /etc/systemd/system/kubelet.service.d
+             └─10-kubeadm.conf, 11-kind.conf
+     Active: active (running) since Tue 2026-11-24 21:11:22 UTC; 3min 8s ago
+   Main PID: 240 (kubelet)
+     CGroup: /kubelet.slice/kubelet.service
+             └─240 /usr/bin/kubelet --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf --config=/var/lib/kubelet/config.yaml …
+```
+
+- `Active: active (running)` : le kubelet tourne. S'il était arrêté ou planté, tu lirais `inactive (dead)` ou `failed`.
+- `enabled` : il démarre automatiquement avec la machine.
+- La ligne de commande montre ses deux fichiers essentiels : `--kubeconfig=/etc/kubernetes/kubelet.conf` (comment joindre l'API server et avec quelle identité) et `--config=/var/lib/kubelet/config.yaml` (ses réglages).
+
+Ses messages (son **journal**) se lisent avec `journalctl`. C'est le premier endroit où regarder quand un nœud va mal :
+
+```bash
+$ journalctl -u kubelet -n 20            # les 20 dernières lignes
+$ journalctl -u kubelet -f               # suivre en direct (Ctrl+C pour sortir)
+```
+
+### Sa configuration
+
+Le fichier `/var/lib/kubelet/config.yaml` contient les réglages du kubelet. Quelques lignes parlantes :
+
+```yaml title="/var/lib/kubelet/config.yaml (extrait)"
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+clusterDNS:
+- 10.96.0.10
+clusterDomain: cluster.local
+containerRuntimeEndpoint: unix:///run/containerd/containerd.sock
+staticPodPath: /etc/kubernetes/manifests
+```
+
+- `containerRuntimeEndpoint` : où joindre le container runtime (un fichier spécial, appelé **socket**, par lequel les deux programmes se parlent).
+- `staticPodPath` : le dossier des Pods statiques.
+- `clusterDNS` : l'adresse du DNS du cluster, que le kubelet donne à chaque Pod (chapitre 6).
+
+### Donner des nouvelles : l'objet Node et son bail
+
+Pour que le control plane sache qu'un nœud est vivant, le kubelet renouvelle toutes les dix secondes un **Lease** (un bail, comme ceux du scheduler et du controller manager vus à la leçon 4), dans le namespace `kube-node-lease` :
+
+```bash
+$ kubectl get lease -n kube-node-lease
+NAME           HOLDER         AGE
+controlplane   controlplane   60s
+node01         node01         47s
+```
+
+Il met aussi à jour l'objet `Node`, que `kubectl describe node` présente en détail. Extrait :
+
+```bash
+$ kubectl describe node node01
+Name:               node01
+Roles:              <none>
+…
+Taints:             <none>
+Unschedulable:      false
+Lease:
+  HolderIdentity:  node01
+  RenewTime:       Tue, 24 Nov 2026 22:14:26 +0100
+Conditions:
+  Type             Status  …  Reason                       Message
+  ----             ------  …  ------                       -------
+  MemoryPressure   False   …  KubeletHasSufficientMemory   kubelet has sufficient memory available
+  DiskPressure     False   …  KubeletHasNoDiskPressure     kubelet has no disk pressure
+  PIDPressure      False   …  KubeletHasSufficientPID      kubelet has sufficient PID available
+  Ready            True    …  KubeletReady                 kubelet is posting ready status
+Addresses:
+  InternalIP:  172.21.0.3
+  Hostname:    node01
+Capacity:
+  cpu:                10
+  memory:             8124516Ki
+  pods:               110
+Allocatable:
+  cpu:                10
+  memory:             8124516Ki
+  pods:               110
+System Info:
+  Kernel Version:             7.0.14-linuxkit
+  OS Image:                   Debian GNU/Linux 13 (trixie)
+  Container Runtime Version:  containerd://2.3.4
+  Kubelet Version:            v1.36.4
+PodCIDR:                      10.244.1.0/24
+Non-terminated Pods:          (3 in total)
+  Namespace                   Name                CPU Requests  CPU Limits  Memory Requests  Memory Limits  Age
+  ---------                   ----                ------------  ----------  ---------------  -------------  ---
+  default                     web                 0 (0%)        0 (0%)      0 (0%)           0 (0%)         2m11s
+  kube-system                 kindnet-84nx4       100m (1%)     0 (0%)      50Mi (0%)        0 (0%)         3m8s
+  kube-system                 kube-proxy-p7dj5    0 (0%)        0 (0%)      0 (0%)           0 (0%)         3m8s
+…
+```
+
+Les sections à savoir lire :
+
+- **Conditions** : quatre voyants. Les trois `…Pressure` doivent être à `False` (pas de manque de mémoire, de disque ou de processus). `Ready` doit être à `True` : c'est lui qui donne la colonne `STATUS` de `kubectl get nodes`.
+- **Capacity** et **Allocatable** : ce que la machine possède, et ce qui est réellement disponible pour les Pods (une partie peut être réservée au système). Ici 10 processeurs, environ 8 Gio de mémoire, et au plus **110 Pods** par nœud, la limite par défaut.
+- **System Info** : versions du système, du runtime et du kubelet.
+- **PodCIDR** : la plage d'adresses IP réservée aux Pods de ce nœud (on y revient avec le CNI).
+- **Non-terminated Pods** : les Pods qui tournent actuellement sur ce nœud.
+
+### Quand le kubelet se tait : NotReady
+
+Si le kubelet s'arrête (ou si la machine plante, ou si le réseau la coupe du control plane), il cesse de renouveler son bail. Le **contrôleur des nœuds** du controller manager (leçon 4) attend un peu, puis constate qu'il n'a plus de nouvelles. Arrêtons le kubelet de `node01` pour voir :
+
+```bash
+$ systemctl stop kubelet          # sur node01
+```
+
+Moins d'une minute plus tard, depuis le poste de travail :
+
+```bash
+$ kubectl get nodes
+NAME           STATUS     ROLES           AGE   VERSION
+controlplane   Ready      control-plane   5m    v1.36.4
+node01         NotReady   <none>          5m    v1.36.4
+$ kubectl describe node node01
+…
+Conditions:
+  Type             Status    …  Reason              Message
+  ----             ------    …  ------              -------
+  MemoryPressure   Unknown   …  NodeStatusUnknown   Kubelet stopped posting node status.
+  DiskPressure     Unknown   …  NodeStatusUnknown   Kubelet stopped posting node status.
+  PIDPressure      Unknown   …  NodeStatusUnknown   Kubelet stopped posting node status.
+  Ready            Unknown   …  NodeStatusUnknown   Kubelet stopped posting node status.
+…
+```
+
+`Unknown` et `Kubelet stopped posting node status` : le control plane ne sait plus ce qui se passe sur ce nœud. Il pose alors des taints sur le nœud (`node.kubernetes.io/unreachable`) pour que plus aucun Pod n'y soit placé. Et au bout de **5 minutes** (les tolérances de 300 secondes qu'on verra dans la leçon suivante), les Pods gérés par un Deployment sont recréés sur d'autres nœuds.
+
+Point important : arrêter le kubelet **n'arrête pas les conteneurs** déjà lancés. containerd continue de les faire tourner ; simplement, plus personne ne les surveille ni ne remonte leur état. On relance le kubelet, et tout rentre dans l'ordre en quelques secondes :
+
+```bash
+$ systemctl start kubelet         # sur node01
+```
+
+## Le container runtime et la CRI
+
+Le **container runtime** est le logiciel qui crée et lance réellement les conteneurs. Le kubelet ne sait pas le faire lui-même : il délègue.
+
+### La CRI : une prise standard
+
+Pour parler au runtime, le kubelet utilise une interface standard appelée **CRI** (*Container Runtime Interface*). C'est comme une prise électrique normalisée : n'importe quel runtime qui respecte la CRI peut être branché, sans modifier Kubernetes. Les deux runtimes les plus répandus sont :
+
+- **containerd** : le plus courant, utilisé par tes labs et la plupart des offres cloud ;
+- **CRI-O** : un runtime conçu spécialement pour Kubernetes, utilisé notamment par OpenShift.
+
+La CRI définit quelques opérations simples : créer un sandbox de Pod, télécharger une image, créer un conteneur, le démarrer, l'arrêter, lister les conteneurs… Ce sont exactement les étapes du parcours d'une requête (leçon 6).
+
+### Et Docker ?
+
+Au début, Kubernetes utilisait Docker pour lancer les conteneurs. Mais Docker n'a jamais respecté la CRI : il fallait un adaptateur maintenu par l'équipe Kubernetes, appelé *dockershim*. Il a été retiré en **2022, avec Kubernetes 1.24**. Depuis, les nœuds utilisent directement containerd (qui, au passage, est le moteur qui tourne **sous** Docker).
+
+<Encadre type="info" title="Tes images Docker marchent toujours">
+Cela ne change rien pour tes images. Une image construite avec `docker build` respecte un format standard, le format **OCI** (*Open Container Initiative*). containerd et CRI-O savent lancer n'importe quelle image OCI. Tu continues de construire tes images avec Docker et de les pousser dans un registre ; Kubernetes les lance avec containerd.
+</Encadre>
+
+### Sous containerd : shim, runc et pause
+
+Dans la liste des processus du début, tu as vu `containerd-shim` et `pause`. Voici qui fait quoi, du plus haut au plus bas :
+
+1. **containerd** reçoit les demandes du kubelet par la CRI, gère les images et les conteneurs.
+2. Pour chaque Pod, il lance un petit processus **containerd-shim**, qui surveille les conteneurs du Pod. Grâce à lui, on peut redémarrer containerd sans tuer les conteneurs.
+3. Le shim utilise **runc**, l'outil de bas niveau qui demande au noyau Linux d'isoler le processus (ses propres fichiers, son propre réseau, ses limites de ressources) puis lance le programme.
+4. Dans chaque Pod, le premier conteneur est un conteneur **pause** : il ne fait rien, mais il détient l'espace réseau du Pod (le *sandbox*, leçon 6).
+
+### crictl : regarder les conteneurs depuis le nœud
+
+Sur un nœud, il n'y a pas de commande `docker`. L'outil pour interroger le runtime est **crictl**, qui parle la CRI. Ses commandes ressemblent à celles de Docker :
+
+```bash
+$ crictl ps
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+b912fccb9db76       7791402a0bf56       2 minutes ago       Running             web                 0                   80bf8ae69c626       web                 default
+c322330b0d1d6       8e13ccc0aaa68       3 minutes ago       Running             kindnet-cni         0                   f40e96801de41       kindnet-84nx4       kube-system
+cdb811d36b96f       34c98de4a5ef4       3 minutes ago       Running             kube-proxy          0                   5964002ffd3a1       kube-proxy-p7dj5    kube-system
+$ crictl pods
+POD ID              CREATED             STATE               NAME                NAMESPACE           ATTEMPT             RUNTIME
+80bf8ae69c626       2 minutes ago       Ready               web                 default             0                   (default)
+5964002ffd3a1       3 minutes ago       Ready               kube-proxy-p7dj5    kube-system         0                   (default)
+f40e96801de41       3 minutes ago       Ready               kindnet-84nx4       kube-system         0                   (default)
+$ crictl images
+IMAGE                                           TAG                  IMAGE ID            SIZE
+docker.io/kindest/kindnetd                      v20260820-69b56db7   8e13ccc0aaa68       35.7MB
+docker.io/library/nginx                         1.27                 7791402a0bf56       68.9MB
+registry.k8s.io/coredns/coredns                 v1.14.2              fe81a497e85f1       20.8MB
+registry.k8s.io/kube-proxy                      v1.36.4              34c98de4a5ef4       83.4MB
+registry.k8s.io/pause                           3.10                 afb61768ce381       268kB
+…
+```
+
+| Commande | Effet |
+| --- | --- |
+| `crictl ps` | les conteneurs qui tournent (`-a` pour inclure les arrêtés) |
+| `crictl pods` | les sandbox des Pods présents sur ce nœud |
+| `crictl images` | les images en cache sur ce nœud |
+| `crictl logs <id>` | les logs d'un conteneur |
+| `crictl inspect <id>` | le détail d'un conteneur |
+
+Au quotidien, tu utiliseras `kubectl` (logs, describe…), qui marche depuis n'importe où. `crictl` sert quand kubectl ne suffit plus : l'API server est en panne, le kubelet ne remonte plus rien, ou tu veux savoir ce qui tourne **vraiment** sur une machine. Le chapitre 14 s'en sert pour dépanner un nœud.
+
+## kube-proxy : le réseau des Services
+
+Un **Service** (chapitre 6) donne une adresse IP stable à un groupe de Pods qui, eux, changent sans arrêt. Mais cette adresse n'appartient à aucune machine : c'est une adresse virtuelle. Il faut donc, sur chaque nœud, des règles qui disent « ce qui part vers l'adresse du Service, envoie-le à l'un de ces Pods ». C'est le travail de **kube-proxy**.
+
+kube-proxy tourne en un Pod par nœud, géré par un DaemonSet :
+
+```bash
+$ kubectl get daemonset -n kube-system
+NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kindnet      2         2         2       2            2           kubernetes.io/os=linux   3m10s
+kube-proxy   2         2         2       2            2           kubernetes.io/os=linux   3m12s
+```
+
+`DESIRED 2` : un Pod voulu par nœud, et il y a deux nœuds.
+
+Il surveille les Services et la liste des Pods derrière chacun (les **EndpointSlices**, chapitre 6) via l'API server, et traduit tout ça en règles dans le noyau Linux du nœud. Malgré son nom, kube-proxy ne fait pas passer le trafic par lui-même : il **écrit des règles**, et c'est le noyau qui aiguille les paquets. Il a plusieurs façons de les écrire, qu'on appelle des **modes** : `iptables` (le mode par défaut sous Linux, utilisé dans tes labs), `nftables` (stable depuis Kubernetes 1.33, le successeur recommandé), et l'ancien `ipvs` (déprécié depuis 1.35). Le chapitre 6 les compare.
+
+## Le plugin CNI : le réseau des Pods
+
+Kubernetes a une règle réseau simple : **chaque Pod a sa propre adresse IP, et tous les Pods peuvent se joindre directement**, même s'ils sont sur des nœuds différents. Mais Kubernetes ne fournit pas lui-même ce réseau. Il délègue à un **plugin réseau** qui respecte une interface standard : la **CNI** (*Container Network Interface*), une autre « prise normalisée », côté réseau cette fois.
+
+### Comment ça s'organise
+
+Le controller manager attribue à chaque nœud une plage d'adresses pour ses Pods, son **PodCIDR** :
+
+```bash
+$ kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.podCIDR}{"\n"}{end}'
+controlplane	10.244.0.0/24
+node01	10.244.1.0/24
+```
+
+Tous les Pods de `node01` auront une adresse en `10.244.1.x`, ceux de `controlplane` en `10.244.0.x`. (La notation `/24` désigne une plage de 256 adresses ; pas besoin d'en savoir plus pour l'instant.)
+
+Quand un Pod démarre, containerd appelle le plugin CNI, qui :
+
+1. choisit une adresse libre dans la plage du nœud ;
+2. crée l'interface réseau du Pod dans son sandbox ;
+3. met en place les routes, pour que le Pod joigne les autres Pods, y compris ceux des autres nœuds.
+
+### Ses fichiers sur le nœud
+
+Le plugin CNI, ce sont des **programmes** dans `/opt/cni/bin`, et une **configuration** dans `/etc/cni/net.d` :
+
+```bash
+$ ls /etc/cni/net.d /opt/cni/bin
+/etc/cni/net.d:
+10-kindnet.conflist
+
+/opt/cni/bin:
+host-local
+loopback
+portmap
+ptp
+```
+
+```json title="/etc/cni/net.d/10-kindnet.conflist (extrait)"
+{
+  "cniVersion": "0.3.1",
+  "name": "kindnet",
+  "plugins": [
+    {
+      "type": "ptp",
+      "ipam": {
+        "type": "host-local",
+        "ranges": [[ { "subnet": "10.244.1.0/24" } ]]
+      }
+    },
+    { "type": "portmap", "capabilities": { "portMappings": true } }
+  ]
+}
+```
+
+On y retrouve la plage du nœud (`10.244.1.0/24`). Dans tes labs, le plugin s'appelle **kindnet** : simple et léger. En entreprise, on rencontre surtout **Calico** ou **Cilium** (qui ajoutent notamment le filtrage du trafic entre Pods via les NetworkPolicies, chapitre 13), ou encore **Flannel** pour des besoins plus simples. Le chapitre 6 explique comment les Pods se parlent, sur un nœud et entre nœuds.
+
+<Encadre type="attention" title="Pas de CNI, pas de nœud prêt">
+Sans plugin CNI configuré, le kubelet refuse de déclarer son nœud prêt : impossible de donner une adresse aux Pods. Le nœud reste `NotReady`, avec un message du type `container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized`. C'est ce qu'on voit juste après un `kubeadm init`, tant qu'on n'a pas installé de plugin réseau.
+</Encadre>
+
+## Essaie : inspecter un nœud, puis le rendre muet
+
+Ouvre le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes).
+
+<Etapes>
+<Etape title="Lire la fiche d'un nœud">
+Sur le **Poste de travail** :
+
+```bash
+$ kubectl describe node node01
+```
+
+Repère les quatre conditions, la capacité en Pods (`pods: 110`), la version du runtime et le `PodCIDR`.
+</Etape>
+<Etape title="Visiter le nœud">
+Ouvre l'onglet **ssh node01** :
+
+```bash
+$ systemctl status kubelet
+$ crictl pods
+$ crictl ps
+$ ls /etc/cni/net.d
+```
+
+Compare la liste de `crictl pods` avec la section `Non-terminated Pods` de l'étape précédente : ce sont les mêmes.
+</Etape>
+<Etape title="Faire taire le kubelet">
+Toujours sur **ssh node01** : `systemctl stop kubelet`. Retourne sur le **Poste de travail** et lance `kubectl get nodes -w`. Au bout de 40 à 50 secondes, `node01` passe en `NotReady`. Arrête avec `Ctrl+C`, puis regarde les conditions avec `kubectl describe node node01`.
+</Etape>
+<Etape title="Vérifier que les conteneurs tournent encore">
+Sur **ssh node01**, `crictl ps` : les conteneurs sont toujours là. Le kubelet est muet, pas les conteneurs.
+</Etape>
+<Etape title="Le réveiller">
+Sur **ssh node01** : `systemctl start kubelet`. Sur le **Poste de travail**, `kubectl get nodes` : `node01` redevient `Ready` en quelques secondes.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+| Symptôme | Ce que ça veut dire | Où regarder |
+| --- | --- | --- |
+| Nœud `NotReady`, conditions `Unknown`, `Kubelet stopped posting node status` | le kubelet ne donne plus de nouvelles : arrêté, planté, ou nœud injoignable | sur le nœud : `systemctl status kubelet`, `journalctl -u kubelet` |
+| Nœud `NotReady`, `NetworkPluginNotReady … cni plugin not initialized` | aucun plugin CNI configuré | `/etc/cni/net.d`, Pods du plugin réseau dans `kube-system` |
+| Condition `DiskPressure` ou `MemoryPressure` à `True` | le nœud manque de disque ou de mémoire, et commence à évacuer des Pods | `kubectl describe node` (chapitre 14) |
+| `kubectl get pods -A` ne montre aucun kubelet | normal : c'est un service système, pas un Pod | `systemctl status kubelet` sur le nœud |
+| `docker: command not found` sur un nœud | normal : les nœuds utilisent containerd | `crictl` |
+
+## À retenir
+
+- Sur chaque nœud : le **kubelet** et **containerd** (services système), **kube-proxy** et le **plugin CNI** (un Pod par nœud, via un DaemonSet).
+- Le **kubelet** enregistre son nœud, lance les Pods qui lui sont attribués (et les Pods statiques), vérifie leur santé et remonte leur état. Il renouvelle un **Lease** pour prouver qu'il est vivant ; sans nouvelles, le nœud passe `NotReady`.
+- Le kubelet parle au container runtime par la **CRI**. Le runtime (containerd ou CRI-O) lance des images au format **OCI**, donc tes images Docker. Docker lui-même n'est plus utilisé sur les nœuds depuis Kubernetes 1.24.
+- Sur un nœud, on inspecte avec `systemctl` et `journalctl` (le kubelet) et **crictl** (les conteneurs).
+- **kube-proxy** traduit les Services en règles réseau du noyau (mode `iptables` dans tes labs).
+- Le **plugin CNI** donne à chaque Pod une adresse dans le **PodCIDR** de son nœud et relie les Pods entre nœuds. Sans lui, le nœud reste `NotReady`.
