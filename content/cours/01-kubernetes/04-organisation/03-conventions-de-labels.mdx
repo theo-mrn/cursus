@@ -1,0 +1,224 @@
+---
+title: Conventions de labels
+description: Les labels recommandés app.kubernetes.io/*, ceux que Kubernetes pose tout seul, et des règles simples pour l'environnement, l'équipe et la version.
+duration: 12
+---
+
+Tu sais poser des labels (leçon 1) et tu sais qu'ils relient les objets entre eux (leçon 2). Reste une question très concrète : **quelles clés choisir ?** Kubernetes te laisse totalement libre, et c'est justement le problème. Cette leçon donne les conventions qui évitent le désordre : les labels recommandés par Kubernetes, ceux qu'il pose tout seul, et quelques règles de bon sens.
+
+## Le problème : chacun ses étiquettes
+
+Sur un cluster partagé, sans règle commune, voici ce qu'on finit par trouver :
+
+```bash
+$ kubectl get pods -A --show-labels
+NAMESPACE   NAME                       …   LABELS
+catalogue   vitrine-6d8f7c9b5-k2x4p    …   app=vitrine,environment=production
+paiement    caisse-7b9c8d6f4-m3n7q     …   application=caisse,env=prod,owner=paiement
+paiement    fraude-5f6d7c8b9-p8r2s     …   name=fraude,stage=PROD
+support     helpdesk-8c7b6d5f4-t5v9w   …   app.kubernetes.io/name=helpdesk,team=support
+```
+
+Quatre équipes, quatre façons de dire « production » (`environment=production`, `env=prod`, `stage=PROD`… et rien du tout pour la dernière). Résultat : impossible d'écrire **un** sélecteur qui liste toute la production du cluster, ni tous les Pods d'une équipe. Les labels ne servent que si tout le monde parle la même langue.
+
+Deux sources de conventions existent : les **labels recommandés** par le projet Kubernetes, que les outils connaissent, et les **conventions de ton équipe**, pour ce que Kubernetes ne prévoit pas.
+
+## Les labels recommandés : app.kubernetes.io/*
+
+Kubernetes propose un jeu de labels communs, tous sous le préfixe `app.kubernetes.io/`. Ce préfixe (le nom de domaine devant le `/`, vu en leçon 1) garantit qu'ils ne se mélangent pas avec tes propres clés.
+
+| Label | Ce qu'il décrit | Exemple |
+| --- | --- | --- |
+| `app.kubernetes.io/name` | Le nom de l'application, au sens « logiciel » | `api`, `mysql` |
+| `app.kubernetes.io/instance` | Une installation précise de cette application | `boutique-api`, `mysql-paiement` |
+| `app.kubernetes.io/version` | La version de l'application | `"2.4.1"` |
+| `app.kubernetes.io/component` | Le rôle dans l'architecture | `frontend`, `backend`, `database` |
+| `app.kubernetes.io/part-of` | L'ensemble plus large dont elle fait partie | `boutique` |
+| `app.kubernetes.io/managed-by` | L'outil qui gère l'objet | `Helm`, `kubectl`, `argocd` |
+
+La différence entre `name` et `instance` est la plus importante. Si deux équipes installent chacune une base MySQL, les deux ont `app.kubernetes.io/name=mysql`, mais l'une a `instance=mysql-paiement` et l'autre `instance=mysql-catalogue`. `name` dit **quoi**, `instance` dit **laquelle**.
+
+Voici un Deployment qui les utilise, avec deux labels maison en plus (`team` et `env`) :
+
+```yaml title="boutique-api.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: boutique-api
+  labels:
+    app.kubernetes.io/name: api
+    app.kubernetes.io/instance: boutique-api
+    app.kubernetes.io/version: "2.4.1"
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/part-of: boutique
+    app.kubernetes.io/managed-by: kubectl
+    team: paiement
+    env: prod
+spec:
+  replicas: 2
+  selector:
+    matchLabels:                          # seulement ce qui ne change jamais
+      app.kubernetes.io/name: api
+      app.kubernetes.io/instance: boutique-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+        app.kubernetes.io/instance: boutique-api
+        app.kubernetes.io/version: "2.4.1"
+        app.kubernetes.io/component: backend
+        app.kubernetes.io/part-of: boutique
+        team: paiement
+        env: prod
+    spec:
+      containers:
+        - name: api
+          image: nginx:1.27
+```
+
+Remarque les guillemets autour de `"2.4.1"` : prends ce réflexe pour tous les numéros de version, car sans guillemets une version à un seul point comme `2.4` ou `1.27` serait lue comme un nombre par YAML et l'objet serait refusé (leçon 1).
+
+Avec ces labels, les questions de tous les jours ont une réponse en une commande :
+
+```bash
+$ kubectl get pods -l app.kubernetes.io/part-of=boutique -L app.kubernetes.io/component,app.kubernetes.io/version,team
+NAME                            READY   STATUS    RESTARTS   AGE   COMPONENT   VERSION   TEAM
+boutique-api-6f9d8c7b5d-7xk2p   1/1     Running   0          21s   backend     2.4.1     paiement
+boutique-api-6f9d8c7b5d-q4m8z   1/1     Running   0          21s   backend     2.4.1     paiement
+```
+
+Et `kubectl get all -l …` liste d'un coup tous les objets courants (Pods, Services, Deployments, ReplicaSets…) d'une application :
+
+```bash
+$ kubectl get all -l app.kubernetes.io/part-of=boutique
+NAME                                READY   STATUS    RESTARTS   AGE
+pod/boutique-api-749d65bc7f-467zc   1/1     Running   0          1s
+pod/boutique-api-749d65bc7f-xlbvx   1/1     Running   0          1s
+
+NAME                           READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/boutique-api   2/2     2            2           1s
+
+NAME                                      DESIRED   CURRENT   READY   AGE
+replicaset.apps/boutique-api-749d65bc7f   2         2         2       1s
+```
+
+Le Deployment apparaît grâce à ses propres `metadata.labels`. Le ReplicaSet et les Pods, eux, apparaissent grâce aux labels du **template** : le Deployment les recopie sur ce qu'il crée. Si `part-of` n'était que dans les `metadata.labels` du Deployment, seul le Deployment sortirait. D'où une règle simple : **les mêmes labels sur l'objet et sur son template**.
+
+<Encadre type="info" title="Les outils les posent pour toi">
+Helm, le gestionnaire de paquets de Kubernetes (chapitre 16), pose automatiquement `app.kubernetes.io/managed-by: Helm`, `app.kubernetes.io/instance` (le nom de l'installation) et souvent les autres. Les tableaux de bord et outils de surveillance savent lire ces labels pour regrouper les objets par application. Adopter les mêmes clés, c'est être compris par tout l'écosystème.
+</Encadre>
+
+## Les labels que Kubernetes pose tout seul
+
+Tu n'es pas le seul à étiqueter. Kubernetes pose ses propres labels, sous des préfixes qui lui sont réservés (`kubernetes.io/`, `k8s.io/`). Tu en as déjà vu plusieurs :
+
+| Label | Sur | Posé par |
+| --- | --- | --- |
+| `run=<nom>` | Pods créés par `kubectl run` | kubectl (leçon 1) |
+| `app=<nom>` | Deployments créés par `kubectl create deployment` | kubectl (leçon 2) |
+| `pod-template-hash` | Pods et ReplicaSets d'un Deployment | le contrôleur des Deployments (leçon 2) |
+| `kubernetes.io/metadata.name` | chaque namespace | l'API server (leçon 6) |
+| `kubernetes.io/service-name` | EndpointSlices | le contrôleur des EndpointSlices (leçon 2) |
+
+Même les composants du cluster sont étiquetés. Dans `kube-system`, les Pods du control plane portent `component` et `tier`, ceux du DNS `k8s-app=kube-dns` :
+
+```bash
+$ kubectl get pods -n kube-system --show-labels
+NAME                                   READY   STATUS    RESTARTS   AGE   LABELS
+coredns-589f44dc88-8q6j7               1/1     Running   0          41s   k8s-app=kube-dns,pod-template-hash=589f44dc88
+coredns-589f44dc88-b6kgv               1/1     Running   0          41s   k8s-app=kube-dns,pod-template-hash=589f44dc88
+etcd-controlplane                      1/1     Running   0          49s   component=etcd,tier=control-plane
+kube-apiserver-controlplane            1/1     Running   0          48s   component=kube-apiserver,tier=control-plane
+kube-controller-manager-controlplane   1/1     Running   0          48s   component=kube-controller-manager,tier=control-plane
+kube-scheduler-controlplane            1/1     Running   0          48s   component=kube-scheduler,tier=control-plane
+…
+```
+
+Tu peux donc écrire `kubectl get pods -n kube-system -l tier=control-plane` pour ne voir que le control plane.
+
+Les **nœuds** aussi ont leurs labels, que le kubelet pose au démarrage :
+
+```bash
+$ kubectl get nodes --show-labels
+NAME           STATUS   ROLES           AGE   VERSION   LABELS
+controlplane   Ready    control-plane   15m   v1.36.4   beta.kubernetes.io/arch=arm64,beta.kubernetes.io/os=linux,kubernetes.io/arch=arm64,kubernetes.io/hostname=controlplane,kubernetes.io/os=linux,node-role.kubernetes.io/control-plane=,node.kubernetes.io/exclude-from-external-load-balancers=
+node01         Ready    <none>          15m   v1.36.4   beta.kubernetes.io/arch=arm64,beta.kubernetes.io/os=linux,kubernetes.io/arch=arm64,kubernetes.io/hostname=node01,kubernetes.io/os=linux
+```
+
+- `kubernetes.io/hostname` : le nom du nœud.
+- `kubernetes.io/os` et `kubernetes.io/arch` : le système et l'architecture du processeur (`amd64` sur un PC classique, `arm64` sur un Mac récent ou certains serveurs).
+- `node-role.kubernetes.io/control-plane` : ce nœud fait partie du control plane. La valeur est vide : seule la présence de la clé compte. C'est d'ailleurs ce label que lit la colonne `ROLES`.
+- Les labels `beta.kubernetes.io/…` sont d'anciens noms, gardés pour compatibilité.
+
+Chez un fournisseur de cloud, on trouve aussi `topology.kubernetes.io/zone` et `topology.kubernetes.io/region`, qui disent où se trouve physiquement la machine. Ces labels de nœuds servent à **choisir où placer les Pods** (« seulement sur des nœuds `arm64` », « répartis entre plusieurs zones ») : c'est le sujet du chapitre 9.
+
+<Encadre type="attention" title="Ne touche pas à leurs labels">
+Ne modifie pas et ne retire pas les labels posés par Kubernetes (`pod-template-hash`, `kubernetes.io/…`) : des contrôleurs comptent dessus. Tu peux en revanche ajouter tes propres labels à côté, y compris sur les nœuds (`kubectl label node node01 disque=ssd`).
+</Encadre>
+
+## Tes propres conventions
+
+Les labels recommandés décrivent l'application. Pour le reste (l'équipe, l'environnement, le centre de coût…), c'est à ton organisation de fixer des règles. Quelques principes qui marchent :
+
+### Un vocabulaire fermé, écrit quelque part
+
+Choisis **une** clé et **une** liste de valeurs, et note-les dans un document partagé :
+
+| Clé | Valeurs autorisées | Sens |
+| --- | --- | --- |
+| `env` | `dev`, `test`, `staging`, `prod` | Environnement |
+| `team` | `paiement`, `catalogue`, `support` | Équipe responsable |
+| `tier` | `front`, `back`, `cache`, `db` | Couche de l'application (si tu n'utilises pas `component`) |
+
+Pour tes conventions maison, garde tout en minuscules et sans variante : `prod` et jamais `production`, `PROD` ou `Prod` (même si certains outils externes comme `Helm` posent une majuscule). Les sélecteurs sont **sensibles à la casse** : `env=Prod` ne trouve pas `env=prod`.
+
+### Des labels stables dans les sélecteurs
+
+C'est la règle la plus importante, et elle découle de la leçon 2. Un sélecteur de Deployment ne peut plus changer après sa création (`field is immutable`). Il ne doit donc contenir **que des labels qui ne changeront jamais** pendant la vie de l'application : typiquement `app.kubernetes.io/name` et `app.kubernetes.io/instance`, ou simplement `app`.
+
+**Jamais la version dans un sélecteur.** Si le sélecteur contient `version: "2.4.1"`, la mise à jour en `2.5.0` change les labels des nouveaux Pods… qui ne correspondent plus au sélecteur, et kubectl refuse la modification. La version va dans les labels du template, **pas** dans le sélecteur, comme dans `boutique-api.yaml` plus haut.
+
+### Les mêmes labels partout
+
+Mets les labels communs (application, équipe, environnement) sur **tous** les objets d'une application : Deployment, template de Pod, Service, ConfigMap… Ainsi, `kubectl get all,configmaps -l app.kubernetes.io/part-of=boutique` montre vraiment tout, et `kubectl delete … -l` nettoie vraiment tout.
+
+### Pas trop de labels non plus
+
+Un label sert à **sélectionner**. Une information qu'on ne filtrera jamais (une adresse e-mail, un lien, une description) n'a rien à faire dans un label : c'est une **annotation**, le sujet de la leçon 5.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Lire les labels des nœuds">
+Lance `kubectl get nodes -L kubernetes.io/arch,node-role.kubernetes.io/control-plane`. Repère l'architecture de tes nœuds et lequel porte le rôle control-plane.
+</Etape>
+<Etape title="Appliquer un manifeste bien étiqueté">
+Copie `boutique-api.yaml` dans un fichier et applique-le. Puis lance `kubectl get pods -l app.kubernetes.io/component=backend -L app.kubernetes.io/version`.
+</Etape>
+<Etape title="Constater que le sélecteur est figé">
+Dans le fichier, ajoute `app.kubernetes.io/version: "2.4.1"` dans `spec.selector.matchLabels`, puis relance `kubectl apply`. Lis le message : `field is immutable`. Remets le fichier comme avant.
+</Etape>
+<Etape title="Ajouter un label à un nœud">
+Étiquette un worker : `kubectl label node node01 disque=ssd`, puis `kubectl get nodes -l disque=ssd`. Retire-le avec `kubectl label node node01 disque-`.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+| Symptôme | Cause |
+| --- | --- |
+| `-l env=prod` ne trouve pas des Pods de production | Une autre clé (`environment`) ou une autre valeur (`Prod`, `production`). Vérifie avec `--show-labels`. |
+| `spec.selector: Invalid value: …: field is immutable` | Tu as changé le sélecteur d'un Deployment existant. Remets l'ancien, ou supprime et recrée le Deployment. |
+| `metadata.labels: Invalid value: "prod ok": a valid label must be…` | Espace (ou accent, caractère spécial) dans une valeur de label. |
+| Un objet manque dans `kubectl get all -l …` | Il ne porte pas le label, ou ce n'est pas un type couvert par `all` (ConfigMap, Secret…). |
+
+## À retenir
+
+- Sans convention commune, les labels ne servent à rien : impossible d'écrire un sélecteur qui marche pour tout le cluster.
+- Les **labels recommandés** `app.kubernetes.io/name`, `instance`, `version`, `component`, `part-of`, `managed-by` sont compris par les outils (Helm, tableaux de bord…).
+- Kubernetes pose ses propres labels (`pod-template-hash`, `kubernetes.io/hostname`, `kubernetes.io/os`, `node-role.kubernetes.io/…`) : on les lit, on ne les modifie pas.
+- Pour l'équipe et l'environnement : une clé, une liste fermée de valeurs, en minuscules.
+- Dans un **sélecteur**, seulement des labels **stables** : jamais la version.
+- Les mêmes labels sur tous les objets d'une application ; une information qu'on ne filtre pas va dans une annotation.

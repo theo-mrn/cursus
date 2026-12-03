@@ -1,0 +1,380 @@
+---
+title: À quoi servent vraiment les labels
+description: Comment les Deployments, les ReplicaSets et les Services retrouvent leurs Pods grâce aux sélecteurs, et ce qui se passe quand un label change.
+duration: 15
+---
+
+Dans la leçon précédente, les labels servaient à **toi** : trier une liste, supprimer un groupe. Mais leur vrai rôle est ailleurs. **C'est grâce aux labels que les objets Kubernetes se trouvent entre eux.** Un Deployment retrouve ses Pods par leurs labels, un Service envoie le trafic aux Pods dont les labels correspondent à son sélecteur. Jamais par leur nom.
+
+Cette leçon montre ce mécanisme en action, sur un vrai cluster. Tu vas voir des objets que tu n'as pas encore étudiés en détail (Deployment, ReplicaSet, Service) : pas d'inquiétude, ils ont chacun leur chapitre (5 et 6). Ici, on ne regarde qu'une chose : **comment ils retrouvent leurs Pods**.
+
+## Le problème : des Pods qui changent tout le temps
+
+Une application qui tourne en production, ce n'est pas un Pod, c'est plusieurs copies du même Pod. Et ces copies **changent sans arrêt** : un Pod plante et il est remplacé, une mise à jour remplace tous les Pods par des neufs, une montée en charge en ajoute dix. À chaque fois, les nouveaux Pods ont **un nouveau nom** et **une nouvelle adresse IP**.
+
+Deux objets ont pourtant besoin de savoir, à chaque instant, quels Pods composent l'application :
+
+- **Celui qui maintient le bon nombre de copies.** S'il doit garder 3 Pods en vie, il doit pouvoir compter les Pods qui existent vraiment.
+- **Celui qui distribue le trafic.** Il doit envoyer les requêtes aux Pods en vie, pas à ceux qui viennent de disparaître.
+
+Si ces objets gardaient une liste de noms de Pods, il faudrait la mettre à jour à chaque remplacement. C'est fragile et compliqué. Kubernetes fait autrement : ces objets ne gardent pas de liste, ils gardent **un sélecteur**, et ils posent la question en permanence : « quels Pods portent ces labels, maintenant ? ».
+
+<Encadre type="info" title="Une analogie : la liste de diffusion dynamique">
+Dans une entreprise, la liste de diffusion « compta » peut être une liste de noms, qu'il faut corriger à chaque arrivée et à chaque départ. Ou bien une règle : « tous les employés dont le service est Comptabilité ». Avec la règle, un nouvel arrivé reçoit les messages dès son premier jour, et celui qui change de service cesse de les recevoir, sans que personne ne touche à la liste. Un sélecteur Kubernetes, c'est cette règle.
+</Encadre>
+
+## Les contrôleurs retrouvent leurs Pods par sélecteur
+
+Un **contrôleur** est un programme du control plane qui surveille un type d'objet et agit pour que la réalité corresponde à ce que tu as demandé (la boucle de réconciliation du chapitre 1). Le contrôleur des **ReplicaSets**, par exemple, garde un nombre donné de Pods identiques en vie. Le **Deployment**, lui, pilote des ReplicaSets pour gérer les mises à jour. On les verra en détail au chapitre 5.
+
+Crée un Deployment de trois Pods :
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=3
+deployment.apps/web created
+```
+
+Puis regarde les labels de tout ce qui a été créé :
+
+```bash
+$ kubectl get deploy,rs,pods --show-labels
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE   LABELS
+deployment.apps/web   3/3     3            3           12s   app=web
+
+NAME                             DESIRED   CURRENT   READY   AGE   LABELS
+replicaset.apps/web-7d876db474   3         3         3       12s   app=web,pod-template-hash=7d876db474
+
+NAME                       READY   STATUS    RESTARTS   AGE   LABELS
+pod/web-7d876db474-bqst2   1/1     Running   0          12s   app=web,pod-template-hash=7d876db474
+pod/web-7d876db474-bwphz   1/1     Running   0          12s   app=web,pod-template-hash=7d876db474
+pod/web-7d876db474-l2nvr   1/1     Running   0          12s   app=web,pod-template-hash=7d876db474
+```
+
+Trois étages d'objets, et à chaque étage, des labels :
+
+- Le **Deployment** `web` porte `app=web`. `kubectl create deployment` l'a posé tout seul, à partir du nom.
+- Le **ReplicaSet** `web-…` porte `app=web` et un label en plus, `pod-template-hash`. C'est le contrôleur des Deployments qui l'ajoute : une empreinte du modèle de Pod, différente à chaque version. Elle permet de distinguer les Pods de l'ancienne et de la nouvelle version pendant une mise à jour.
+- Les trois **Pods** portent les mêmes labels que leur ReplicaSet.
+
+Et voici comment le Deployment est décrit :
+
+```bash
+$ kubectl get deploy web -o yaml
+…
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 3
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: web
+  strategy:
+    …
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - image: nginx:1.27
+        name: nginx
+…
+```
+
+Deux blocs comptent ici :
+
+- `spec.selector.matchLabels` : le **sélecteur**, c'est-à-dire la question « quels Pods sont à moi ? ». Ici : ceux qui portent `app=web`.
+- `spec.template.metadata.labels` : les labels que recevront les Pods **créés à partir du modèle** (*template*).
+
+Les deux doivent concorder : les Pods qu'un Deployment crée doivent correspondre à son propre sélecteur, sinon il ne les retrouverait pas. Kubernetes le vérifie, et refuse un Deployment incohérent (voir « Erreurs fréquentes »).
+
+<Encadre type="attention" title="Les labels du Deployment lui-même ne sélectionnent rien">
+Un Deployment a **trois** endroits où l'on voit des labels : `metadata.labels` (les labels du Deployment lui-même, pour le trier), `spec.selector` (la question) et `spec.template.metadata.labels` (la réponse que porteront les Pods). Seuls les deux derniers participent à la sélection. Mettre `team: paiement` dans `metadata.labels` ne met pas ce label sur les Pods : il faut l'ajouter dans le template.
+</Encadre>
+
+### Qui est le propriétaire ?
+
+Chaque Pod garde aussi une trace de l'objet qui l'a créé, dans `metadata.ownerReferences` (« références au propriétaire ») :
+
+```bash
+$ kubectl get pod web-7d876db474-l2nvr -o jsonpath='{.metadata.ownerReferences}'
+[{"apiVersion":"apps/v1","blockOwnerDeletion":true,"controller":true,"kind":"ReplicaSet","name":"web-7d876db474","uid":"c7762a0d-2649-4819-800c-754822d17750"}]
+```
+
+Le Pod appartient au ReplicaSet `web-…`, qui lui-même appartient au Deployment. Cette référence sert surtout au ménage : quand tu supprimes le Deployment, Kubernetes supprime en cascade ce qui lui appartient. Mais pour **compter** ses Pods, le ReplicaSet utilise bien son sélecteur, comme tu vas le voir.
+
+## Les Services retrouvent leurs Pods par sélecteur
+
+Un **Service** donne une adresse stable devant un groupe de Pods et répartit le trafic entre eux (chapitre 6). Lui non plus ne connaît pas les noms des Pods : il a un sélecteur. `kubectl expose` crée un Service qui reprend le sélecteur du Deployment :
+
+```bash
+$ kubectl expose deployment web --port=80
+service/web exposed
+$ kubectl describe svc web
+Name:                     web
+Namespace:                default
+Labels:                   app=web
+Annotations:              <none>
+Selector:                 app=web
+Type:                     ClusterIP
+IP Family Policy:         SingleStack
+IP Families:              IPv4
+IP:                       10.96.45.19
+IPs:                      10.96.45.19
+Port:                     <unset>  80/TCP
+TargetPort:               80/TCP
+Endpoints:                10.244.1.3:80,10.244.1.2:80,10.244.1.4:80
+Session Affinity:         None
+Internal Traffic Policy:  Cluster
+Events:                   <none>
+```
+
+Les lignes à lire sont `Selector`, la question posée par le Service, et `Endpoints`, la réponse : les adresses IP des Pods qui correspondent **en ce moment**. Les trois IP sont celles de nos trois Pods :
+
+```bash
+$ kubectl get pods -l app=web -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web-7d876db474-bqst2   1/1     Running   0          12s   10.244.1.4   node01   <none>           <none>
+web-7d876db474-bwphz   1/1     Running   0          12s   10.244.1.3   node01   <none>           <none>
+web-7d876db474-l2nvr   1/1     Running   0          12s   10.244.1.2   node01   <none>           <none>
+```
+
+Derrière cette ligne `Endpoints`, Kubernetes range la liste dans des objets **EndpointSlice**, tenus à jour par un contrôleur. Et devine comment on retrouve les EndpointSlices d'un Service ? Avec un label, `kubernetes.io/service-name` :
+
+```bash
+$ kubectl get endpointslices -l kubernetes.io/service-name=web
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                          AGE
+web-r6q2v   IPv4          80      10.244.1.3,10.244.1.2,10.244.1.4   5s
+```
+
+Les labels sont partout, jusque dans la tuyauterie interne de Kubernetes.
+
+## L'expérience : changer un label à chaud
+
+Puisque tout passe par les sélecteurs, que se passe-t-il si un Pod **change de label** ? Prends le premier Pod et remplace son `app=web` par `app=debug` :
+
+```bash
+$ kubectl label pod web-7d876db474-bqst2 app=debug --overwrite
+pod/web-7d876db474-bqst2 labeled
+$ kubectl get pods -L app
+NAME                   READY   STATUS    RESTARTS   AGE   APP
+web-7d876db474-bqst2   1/1     Running   0          16s   debug
+web-7d876db474-bwphz   1/1     Running   0          16s   web
+web-7d876db474-k7qh9   1/1     Running   0          4s    web
+web-7d876db474-l2nvr   1/1     Running   0          16s   web
+```
+
+Deux choses se sont passées, sans que tu les demandes :
+
+1. **Le ReplicaSet a créé un nouveau Pod**, `web-7d876db474-k7qh9`. Il voulait 3 Pods qui correspondent à son sélecteur, il n'en voyait plus que 2 : il en a créé un troisième, tout neuf (regarde son `AGE`).
+2. **Le Pod modifié est toujours là**, en `Running`, sans avoir redémarré. Il n'est simplement plus à personne : le ReplicaSet l'a relâché, on dit qu'il est **orphelin**. Son champ `ownerReferences` est maintenant vide :
+
+```bash
+$ kubectl get pod web-7d876db474-bqst2 -o jsonpath='{.metadata.ownerReferences}'
+
+$
+```
+
+Et le Service ?
+
+```bash
+$ kubectl describe svc web
+…
+Selector:                 app=web
+…
+Endpoints:                10.244.1.3:80,10.244.1.2:80,10.244.1.5:80
+…
+```
+
+Les `Endpoints` contiennent toujours trois adresses… mais plus celle du Pod modifié : c'est celle du nouveau Pod qui l'a remplacée. Le Pod `app=debug` ne reçoit plus aucun trafic.
+
+<Encadre type="astuce" title="Une vraie technique de dépannage">
+Ce comportement est très utile en production. Un Pod se comporte bizarrement ? Change son label : il sort du Service (plus aucun utilisateur ne tombe dessus), le ReplicaSet le remplace (l'application garde sa capacité), et toi, tu peux l'examiner tranquillement (`logs`, `exec`…) avant de le supprimer.
+</Encadre>
+
+### Le revers : un intrus reçoit du trafic
+
+Ce mécanisme marche dans les deux sens. Crée maintenant un Pod à la main, sans aucun rapport avec le Deployment, mais qui porte **par hasard** le label `app=web` :
+
+```bash
+$ kubectl run intrus --image=nginx:1.27 --labels=app=web
+pod/intrus created
+$ kubectl get pods -L app
+NAME                   READY   STATUS    RESTARTS   AGE   APP
+intrus                 1/1     Running   0          4s    web
+web-7d876db474-bqst2   1/1     Running   0          20s   debug
+web-7d876db474-bwphz   1/1     Running   0          20s   web
+web-7d876db474-k7qh9   1/1     Running   0          8s    web
+web-7d876db474-l2nvr   1/1     Running   0          20s   web
+```
+
+Le ReplicaSet n'y touche pas : il a toujours ses 3 Pods (`bwphz`, `k7qh9`, `l2nvr`). Pourquoi ignore-t-il ce Pod qui porte pourtant `app=web` ? Regarde son sélecteur complet :
+
+```bash
+$ kubectl get rs -l app=web -o wide
+NAME             DESIRED   CURRENT   READY   AGE   CONTAINERS   IMAGES       SELECTOR
+web-7d876db474   3         3         3       20s   nginx        nginx:1.27   app=web,pod-template-hash=7d876db474
+```
+
+Le sélecteur du ReplicaSet n'est pas seulement `app=web` : le Deployment y a ajouté `pod-template-hash`. L'intrus n'a pas ce label, il ne correspond donc pas. C'est justement l'une des raisons d'être de ce label : protéger les ReplicaSets d'un Deployment contre les Pods étrangers. Un ReplicaSet créé à la main, avec le sélecteur `app=web` tout court, aurait **adopté** l'intrus (il l'aurait compté comme un des siens, puis aurait supprimé un Pod en trop) : tu le verras au chapitre 5.
+
+Le Service, lui, n'a que `app=web` dans son sélecteur. L'intrus y correspond, et il reçoit du trafic :
+
+```bash
+$ kubectl get endpointslices -l kubernetes.io/service-name=web -o wide
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                                      AGE
+web-r6q2v   IPv4          80      10.244.1.3,10.244.1.2,10.244.1.5 + 1 more...   8s
+```
+
+Quatre adresses au lieu de trois (« + 1 more… ») : une partie des requêtes destinées à l'application `web` tombe maintenant sur un Pod qui n'a rien à voir avec elle. C'est pour cela qu'il faut des labels **assez précis** pour ne pas entrer en collision entre applications. Deux équipes qui étiquettent toutes deux leurs Pods `app=web` dans le même namespace vont avoir des surprises. La leçon suivante, « Conventions de labels », donne les règles qui évitent ça.
+
+### Remettre le Pod dans le groupe
+
+Dernière expérience : remets `app=web` sur le Pod orphelin. Il porte toujours son `pod-template-hash`, il correspond donc de nouveau au sélecteur du ReplicaSet, qui le reprend. Le ReplicaSet voit alors **4** Pods pour 3 voulus, et il en supprime un :
+
+```bash
+$ kubectl label pod web-7d876db474-bqst2 app=web --overwrite
+pod/web-7d876db474-bqst2 labeled
+$ kubectl get pods -l app=web
+NAME                   READY   STATUS    RESTARTS   AGE
+intrus                 1/1     Running   0          8s
+web-7d876db474-bqst2   1/1     Running   0          24s
+web-7d876db474-bwphz   1/1     Running   0          24s
+web-7d876db474-l2nvr   1/1     Running   0          24s
+```
+
+Le ReplicaSet a supprimé `k7qh9`, le Pod qu'il venait de créer, et gardé `bqst2`. Quant à l'intrus, il est toujours là : il n'a jamais compté pour le ReplicaSet, mais il reçoit toujours le trafic du Service.
+
+## Un sélecteur avec une faute de frappe
+
+C'est la panne la plus classique liée aux labels. Le Service `api` ci-dessous a une lettre inversée dans son sélecteur (`aip` au lieu de `api`) :
+
+```yaml title="svc-api.yaml" {6}
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector:
+    app: aip
+  ports:
+    - port: 80
+```
+
+Kubernetes l'accepte sans broncher : un sélecteur qui ne trouve rien n'est pas une erreur (leçon 1). Mais le Service n'a aucun endpoint, et toute requête échoue :
+
+```bash
+$ kubectl apply -f svc-api.yaml
+service/api created
+$ kubectl describe svc api
+Name:                     api
+Namespace:                default
+Labels:                   <none>
+Annotations:              <none>
+Selector:                 app=aip
+Type:                     ClusterIP
+…
+Endpoints:
+…
+$ kubectl get endpointslices -l kubernetes.io/service-name=api
+NAME        ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+api-hc7dv   IPv4          <unset>   <unset>     0s
+```
+
+`Endpoints:` vide, et une EndpointSlice sans aucune adresse : c'est le signe qu'aucun Pod ne correspond. La méthode : compare le `Selector` du Service aux labels des Pods, trouve la différence, puis corrige le Service (dans le fichier, ou avec `kubectl patch`, chapitre 3) :
+
+```bash
+$ kubectl get pods -l app=api --show-labels
+NAME                   READY   STATUS    RESTARTS   AGE   LABELS
+api-6cdcdd79bd-jlmvs   1/1     Running   0          19s   app=api,pod-template-hash=6cdcdd79bd
+api-6cdcdd79bd-plwcb   1/1     Running   0          19s   app=api,pod-template-hash=6cdcdd79bd
+$ kubectl patch svc api -p '{"spec":{"selector":{"app":"api"}}}'
+service/api patched
+$ kubectl get endpointslices -l kubernetes.io/service-name=api
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS               AGE
+api-hc7dv   IPv4          80      10.244.1.9,10.244.1.8   3s
+```
+
+Tu dépanneras ce genre de Service dans le lab « Un cluster pour trois équipes », et plus en profondeur au chapitre 6.
+
+## Partout, le même principe
+
+Les sélecteurs de labels reviennent dans presque tous les objets que tu vas rencontrer. Le principe est toujours le même : un objet désigne un groupe d'autres objets par leurs labels.
+
+| Objet | Champ | Ce qu'il sélectionne | Chapitre |
+| --- | --- | --- | --- |
+| ReplicaSet, Deployment | `spec.selector` | les Pods à maintenir en vie | 5 |
+| Service | `spec.selector` | les Pods qui reçoivent le trafic | 6 |
+| Job, DaemonSet, StatefulSet | `spec.selector` | leurs Pods | 11 |
+| Pod | `spec.nodeSelector`, affinités | les **nœuds** où il peut tourner | 9 |
+| NetworkPolicy | `podSelector`, `namespaceSelector` | les Pods et namespaces concernés par une règle réseau | 13 |
+
+Deux familles d'écriture coexistent, comme avec kubectl (leçon 1). Les Services n'acceptent que la forme simple, une liste de paires `clé: valeur` qui doivent toutes correspondre. Les Deployments, ReplicaSets, Jobs et NetworkPolicies acceptent en plus `matchExpressions`, l'équivalent des sélecteurs d'ensemble :
+
+```yaml
+selector:
+  matchLabels:
+    app: web
+  matchExpressions:
+    - key: env
+      operator: In          # In, NotIn, Exists, DoesNotExist
+      values: [prod, staging]
+```
+
+## Essaie
+
+Ouvre le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo) et refais l'expérience.
+
+<Etapes>
+<Etape title="Créer l'application">
+`kubectl create deployment web --image=nginx:1.27 --replicas=3`, puis `kubectl expose deployment web --port=80`. Vérifie avec `kubectl get pods --show-labels` et `kubectl describe svc web` : trois Pods, trois adresses dans `Endpoints`.
+</Etape>
+<Etape title="Observer en direct">
+Ouvre un second terminal et lance `kubectl get pods -L app --watch` (`--watch` laisse la commande ouverte et affiche chaque changement). Garde-le sous les yeux.
+</Etape>
+<Etape title="Sortir un Pod du groupe">
+Dans le premier terminal, change le label d'un Pod : `kubectl label pod <nom> app=debug --overwrite`. Dans le second, tu dois voir sa colonne `APP` passer à `debug` et un nouveau Pod `web-…` apparaître aussitôt. Vérifie que l'adresse du Pod `debug` n'est plus dans `kubectl describe svc web`.
+</Etape>
+<Etape title="Le remettre">
+Remets `app=web` sur ce Pod. Le ReplicaSet en supprime un pour revenir à 3. Lequel ? En général le plus récent, mais ne compte pas dessus.
+</Etape>
+<Etape title="Tout nettoyer">
+`kubectl delete deployment web` puis `kubectl delete service web`. Les Pods disparaissent avec le Deployment, grâce aux `ownerReferences`.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+**Un sélecteur qui ne correspond pas au template.** Le Deployment est refusé, car il ne retrouverait jamais ses propres Pods :
+
+```bash
+$ kubectl apply -f dep-bad.yaml
+The Deployment "api" is invalid: spec.template.metadata.labels: Invalid value: {"app":"apii"}: `selector` does not match template `labels`
+```
+
+Les labels de `spec.template.metadata.labels` doivent contenir toutes les paires de `spec.selector.matchLabels`.
+
+**Changer le sélecteur d'un Deployment existant.** Le sélecteur d'un Deployment est **figé** après sa création :
+
+```bash
+$ kubectl apply -f api.yaml          # sélecteur et template passés de app: api à app: api2
+The Deployment "api" is invalid: spec.selector: Invalid value: {"matchLabels":{"app":"api2"}}: field is immutable
+```
+
+Pour changer de sélecteur, il faut supprimer le Deployment et le recréer. D'où la règle de la leçon suivante : ne mettre dans un sélecteur que des labels qui ne changeront jamais.
+
+**Un Service sans endpoints.** Pas d'erreur, mais `Endpoints:` vide dans `kubectl describe svc` : son sélecteur ne correspond à aucun Pod (faute de frappe, label oublié dans le template, mauvais namespace…).
+
+**Deux applications avec le même label.** Si deux Deployments du même namespace utilisent le même sélecteur, les deux Deployments se disputent leurs ReplicaSets, et le Service de l'un envoie du trafic aux Pods de l'autre. Pas de message clair, juste un comportement incompréhensible. Des labels précis et des namespaces séparés l'évitent.
+
+<Schema src="/schemas/kubernetes/labels-dans-les-objets.png" alt="Un Deployment possède un ReplicaSet ; le ReplicaSet (sélecteur app=web plus pod-template-hash) et le Service web (sélecteur app=web) désignent tous deux les trois mêmes Pods app=web. Un quatrième Pod, dont le label a été changé en app=debug, n'est plus vu ni par le ReplicaSet ni par le Service." />
+
+## À retenir
+
+- Les objets Kubernetes ne se désignent **jamais par leur nom**, toujours par un **sélecteur de labels**, réévalué en permanence.
+- Un Deployment a un sélecteur (`spec.selector`) et un modèle (`spec.template`) dont les labels doivent correspondre. Le ReplicaSet et les Pods reçoivent en plus `pod-template-hash`.
+- Un Service envoie le trafic aux Pods qui correspondent à son sélecteur : la ligne `Endpoints` de `kubectl describe svc` montre la réponse du moment.
+- Changer le label d'un Pod le **sort** du groupe : le ReplicaSet le remplace, le Service l'oublie, le Pod continue de tourner. À l'inverse, un Pod étranger qui porte les bons labels reçoit le trafic du Service : choisis des labels précis.
+- Le ReplicaSet d'un Deployment a `pod-template-hash` en plus dans son sélecteur, ce qui le protège des Pods étrangers.
+- Le sélecteur d'un Deployment est **figé** après sa création.
+- Un Service dont le sélecteur ne trouve rien ne donne aucune erreur, juste des `Endpoints` vides : compare son sélecteur aux labels des Pods.

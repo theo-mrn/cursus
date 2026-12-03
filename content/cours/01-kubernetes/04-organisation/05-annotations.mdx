@@ -1,0 +1,237 @@
+---
+title: "Annotations : à quoi elles servent, qui les lit"
+description: Des informations libres attachées aux ressources, pour les humains et surtout pour les outils, et la règle pour choisir entre label et annotation.
+duration: 10
+---
+
+Les labels servent à **sélectionner** : retrouver des objets, les regrouper, relier un Service à ses Pods. Mais on a souvent besoin d'attacher à une ressource des informations qui ne servent à aucun tri : qui la maintient, d'où elle vient, pourquoi elle a changé, ou un réglage destiné à un outil. Pour ça, Kubernetes a un second rangement dans `metadata` : les **annotations**.
+
+## Le problème : des informations qui ne sont pas des étiquettes
+
+Imagine que tu veuilles noter sur le Deployment de l'API :
+
+- l'adresse e-mail de l'équipe à prévenir en cas de panne ;
+- le lien vers la procédure de dépannage ;
+- le commit Git qui a produit l'image en service ;
+- la raison de la dernière mise à jour.
+
+Tu pourrais essayer d'en faire des labels, mais ça coince vite : une URL contient des `/` et des `:`, une phrase contient des espaces et des accents, et un label est limité à 63 caractères. Surtout, ça n'a pas de sens : personne ne lancera jamais `kubectl get pods -l contact=equipe-web@exemple.fr`. Ces informations **décrivent** l'objet, elles ne servent pas à le **retrouver**.
+
+C'est le rôle des annotations : un endroit pour du texte libre, rangé avec l'objet, sans contrainte de format.
+
+<Encadre type="info" title="Une analogie : l'étiquette et la notice">
+Sur un carton de déménagement, l'étiquette « cuisine » sert à trier : c'est un label. La feuille scotchée à côté, « vaisselle de mamie, verres emballés un par un, ne pas empiler », personne ne trie avec, mais celui qui ouvre le carton est content de la trouver : c'est une annotation.
+</Encadre>
+
+## Comme un label, mais pour autre chose
+
+Une annotation est aussi une paire clé-valeur, rangée dans `metadata.annotations` :
+
+```yaml title="api.yaml" {5-8}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  annotations:
+    description: "API de la boutique, maintenue par l'équipe web"
+    contact: equipe-web@exemple.fr
+    git-commit: "4f2a9c1"
+  labels:
+    app: boutique
+spec:
+  containers:
+    - name: api
+      image: nginx:1.27
+```
+
+Les **clés** suivent les mêmes règles que celles des labels (leçon 1) : un préfixe facultatif en forme de nom de domaine, puis 63 caractères au plus. Les **valeurs**, en revanche, sont libres : une phrase avec des accents, une URL, un bloc JSON entier… La seule limite est la taille : **256 Ko au total** pour toutes les annotations d'un objet.
+
+| | Labels | Annotations |
+| --- | --- | --- |
+| Rôle | Identifier et regrouper | Décrire, informer, configurer un outil |
+| Sélection avec `-l` | Oui | **Non** |
+| Utilisés par Services et contrôleurs | Oui (leçon 2) | Non |
+| Valeur | Courte (63 caractères), caractères limités | Texte libre, jusqu'à 256 Ko au total |
+| Exemple | `app: boutique`, `env: prod` | `description`, une URL, du JSON |
+
+La règle pour choisir tient en une phrase : **si tu dois retrouver ou regrouper des ressources avec cette information, c'est un label. Sinon, c'est une annotation.** En cas de doute, demande-toi si tu écriras un jour `-l clé=valeur` avec elle.
+
+<Encadre type="attention" title="Toujours des textes">
+Une valeur d'annotation (comme de label) est **toujours une chaîne de caractères**. `surveille: true` ou `port: 8080` sont refusés, car YAML les lit comme un booléen et un nombre (voir « Erreurs fréquentes »). Mets des guillemets : `surveille: "true"`, `port: "8080"`.
+</Encadre>
+
+## kubectl annotate
+
+La commande marche exactement comme `kubectl label` : ajouter, modifier avec `--overwrite`, retirer avec un tiret.
+
+```bash
+$ kubectl annotate pod api description="API de la boutique, équipe web"
+pod/api annotated
+$ kubectl annotate pod api description="autre"
+error: --overwrite is false but found the following declared annotation(s): 'description' already has a value (API de la boutique, équipe web)
+$ kubectl annotate pod api description="autre" --overwrite
+pod/api annotated
+$ kubectl annotate pod api description-          # retirer l'annotation
+pod/api annotated
+```
+
+Comme pour les labels, on peut viser un groupe avec un sélecteur, ou tous les objets d'un type avec `--all` :
+
+```bash
+$ kubectl annotate pods -l app=web equipe=web
+$ kubectl annotate pods --all revue="2026-11"
+```
+
+Note bien la différence : on **choisit** les Pods avec un sélecteur de labels (`-l app=web`), et on leur **ajoute** une annotation. L'inverse est impossible, une annotation ne se sélectionne pas :
+
+```bash
+$ kubectl get pods -l equipe=web
+No resources found in default namespace.
+```
+
+Pas d'erreur, juste rien : `-l` ne regarde que les labels.
+
+## Lire les annotations
+
+`kubectl describe` les affiche juste sous les labels :
+
+```bash
+$ kubectl describe pod api
+Name:             api
+Namespace:        default
+Priority:         0
+Service Account:  default
+Node:             node01/172.18.0.3
+Start Time:       Mon, 23 Nov 2026 21:45:38 +0100
+Labels:           app=boutique
+                  env=prod
+                  team=web
+                  tier=back
+Annotations:      contact: equipe-web@exemple.fr
+                  git-commit: 4f2a9c1
+Status:           Running
+…
+```
+
+`-o yaml` les montre sous `metadata.annotations`. Et pour en extraire une seule, `jsonpath` :
+
+```bash
+$ kubectl get pod api -o jsonpath='{.metadata.annotations.contact}'
+equipe-web@exemple.fr
+```
+
+Quand la clé contient des points (c'est le cas de toutes les annotations préfixées), il faut les protéger par une barre oblique inverse, sinon jsonpath croit que chaque point descend d'un niveau :
+
+```bash
+$ kubectl get deploy web -o jsonpath='{.metadata.annotations.kubernetes\.io/change-cause}'
+première version
+```
+
+## Qui les utilise ?
+
+Toi, pour documenter tes ressources. Mais surtout **les outils** : une annotation est l'endroit idéal pour qu'un programme range une information sur un objet, ou pour que tu lui donnes un réglage, sans toucher à la `spec`. Kubernetes en pose déjà plusieurs tout seul.
+
+### Celles que kubectl et les contrôleurs posent
+
+Tu as déjà croisé la première au chapitre 3. Quand tu fais `kubectl apply`, kubectl range une copie de ton fichier dans l'objet, pour calculer les différences la fois suivante :
+
+```bash
+$ kubectl get pod web -n prod -o yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"v1","kind":"Pod","metadata":{"annotations":{},"name":"web","namespace":"prod"},"spec":{"containers":[{"image":"nginx:1.27","name":"web"}]}}
+  creationTimestamp: "2026-11-23T20:45:55Z"
+…
+```
+
+Le contrôleur des Deployments numérote les versions successives avec `deployment.kubernetes.io/revision`, et toi, tu peux expliquer une mise à jour avec `kubernetes.io/change-cause`. Cette annotation apparaît dans l'historique du Deployment :
+
+```bash
+$ kubectl annotate deployment web kubernetes.io/change-cause="première version"
+deployment.apps/web annotated
+$ kubectl rollout history deployment/web
+deployment.apps/web
+REVISION  CHANGE-CAUSE
+1         première version
+```
+
+Et `kubectl rollout restart`, qui redémarre tous les Pods d'un Deployment, fonctionne… avec une annotation : il en pose une, `kubectl.kubernetes.io/restartedAt`, dans le **modèle de Pod** du Deployment. Le modèle ayant changé, le Deployment remplace ses Pods. Tu verras tout cela au chapitre 5.
+
+```bash
+$ kubectl rollout restart deployment/web
+deployment.apps/web restarted
+$ kubectl get deploy web -o jsonpath='{.spec.template.metadata.annotations}'
+{"kubectl.kubernetes.io/restartedAt":"2026-11-24T22:49:57+01:00"}
+```
+
+### Celles que tu poses pour un outil
+
+| Annotation | Posée par | À quoi elle sert |
+| --- | --- | --- |
+| `kubectl.kubernetes.io/last-applied-configuration` | `kubectl apply` | Garder ton dernier fichier appliqué, pour calculer les différences (chapitre 3) |
+| `kubernetes.io/change-cause` | toi | Expliquer une mise à jour dans l'historique d'un Deployment (chapitre 5) |
+| `deployment.kubernetes.io/revision` | le contrôleur des Deployments | Numéroter les versions successives (chapitre 5) |
+| `kubectl.kubernetes.io/restartedAt` | `kubectl rollout restart` | Forcer le remplacement des Pods (chapitre 5) |
+| `nginx.org/…` | toi | Régler le contrôleur Ingress NGINX : redirections, délais… (chapitre 12) |
+
+Les annotations préfixées par un domaine (`kubernetes.io/`, `nginx.org/`…) appartiennent à un outil précis : on ne les invente pas, on les trouve dans la documentation de l'outil. Pour les tiennes, choisis des clés simples (`contact`, `description`) ou un préfixe à ton nom de domaine (`exemple.fr/contact`).
+
+<Encadre type="info" title="Kubernetes ne les interprète pas">
+Pour l'API server, une annotation n'est qu'un texte stocké avec l'objet. Elle ne change rien au fonctionnement de la ressource, **sauf si un outil la lit**. C'est ce qui les rend si pratiques pour étendre Kubernetes sans modifier ses objets… et c'est aussi leur piège : une faute de frappe dans le nom ne provoque aucune erreur, l'outil ne la voit simplement pas.
+</Encadre>
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo) :
+
+<Etapes>
+<Etape title="Documenter un Deployment">
+Crée un Deployment : `kubectl create deployment web --image=nginx:1.27`. Ajoute-lui deux annotations : `contact=toi@exemple.fr` et `runbook=https://wiki.exemple.fr/web`. Vérifie avec `kubectl describe deploy web` : elles apparaissent sous `Annotations`, à côté de `deployment.kubernetes.io/revision: 1`, posée par Kubernetes.
+</Etape>
+<Etape title="Une annotation qui sert">
+Lance `kubectl annotate deploy web kubernetes.io/change-cause="création"`, puis `kubectl rollout history deployment/web`. Ton texte apparaît dans la colonne `CHANGE-CAUSE`.
+</Etape>
+<Etape title="Une annotation qui ne se sélectionne pas">
+Lance `kubectl get deploy -l contact=toi@exemple.fr`. Tu obtiens une erreur (le `@` est même interdit dans un label) — et même avec une valeur autorisée, la liste resterait vide : `-l` ne lit que les labels.
+</Etape>
+<Etape title="Extraire une valeur">
+Récupère seulement le runbook : `kubectl get deploy web -o jsonpath='{.metadata.annotations.runbook}'`.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+**Modifier sans `--overwrite`.** Comme pour les labels : `error: --overwrite is false but found the following declared annotation(s): 'description' already has a value (…)`.
+
+**Un booléen ou un nombre sans guillemets.** Avec `surveille: true` et `port: 8080` dans `metadata.annotations`, kubectl refuse le fichier avant même de l'envoyer (ici, il bute sur le nombre) :
+
+```bash
+$ kubectl apply -f annot-bool.yaml
+error: unable to decode "annot-bool.yaml": json: cannot unmarshal number into Go struct field ObjectMeta.metadata.annotations of type string
+```
+
+**Une annotation trop grosse.** Au-delà de 256 Ko pour l'ensemble des annotations, l'API refuse :
+
+```bash
+$ kubectl annotate deploy web gros="$(cat gros-fichier.txt)"      # un fichier de 270 Ko
+The Deployment "web" is invalid: metadata.annotations: Too long: may not be more than 262144 bytes
+```
+
+Une annotation n'est pas un endroit pour stocker des données : pour un fichier de configuration, il y a les ConfigMaps (chapitre 7).
+
+**Un point oublié dans jsonpath.** `{.metadata.annotations.kubernetes.io/change-cause}` ne renvoie rien : sans `\.`, jsonpath cherche une clé `kubernetes`, puis une clé `io/change-cause` à l'intérieur.
+
+<Encadre type="astuce" title="À l'examen">
+`kubectl annotate` revient régulièrement à la CKAD, souvent sous la forme « ajoute l'annotation … au Pod … ». Retiens que la syntaxe est celle de `kubectl label`, suppression par tiret final (`clé-`) comprise.
+</Encadre>
+
+## À retenir
+
+- Une **annotation** est une paire clé-valeur dans `metadata.annotations`. La valeur est un texte libre (256 Ko au total par objet), toujours une chaîne.
+- Labels pour **sélectionner**, annotations pour **décrire** : si tu ne filtreras jamais avec, c'est une annotation.
+- `kubectl annotate` s'utilise comme `kubectl label` : `clé=valeur`, `--overwrite`, `clé-`, `-l`, `--all`.
+- `describe` les affiche, `jsonpath` en extrait une (avec `\.` pour les points de la clé).
+- Kubernetes ne les interprète pas, mais **les outils les lisent** : `kubectl apply`, l'historique des Deployments, `rollout restart`, les contrôleurs Ingress…

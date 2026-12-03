@@ -1,0 +1,111 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# La boutique en production vient de ~/boutique.yaml ; s'y ajoutent, en vrac dans default,
+# des Pods de test, un Pod de préproduction et un Pod de débogage.
+setup: |
+  kubectl apply -f /root/boutique.yaml
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: front-test
+    labels: { app: boutique, tier: front, env: test }
+  spec:
+    containers: [{ name: front, image: "nginx:1.27" }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: api-test
+    labels: { app: boutique, tier: back, env: test }
+  spec:
+    containers: [{ name: api, image: "nginx:1.27" }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: front-staging
+    labels: { app: boutique, tier: front, env: staging }
+  spec:
+    containers: [{ name: front, image: "nginx:1.27" }]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: debug
+    labels: { run: debug }
+  spec:
+    containers: [{ name: debug, image: "nginx:1.27" }]
+  YAML
+
+tasks:
+  - type: input
+    title: Combien de Pods portent le label tier=front ?
+    hint: kubectl get pods -l tier=front
+    answer: "4"
+    solution: |
+      kubectl get pods -l tier=front
+      # front-1, front-2, front-staging et front-test : 4 Pods
+
+  - type: input
+    title: Un seul Pod n'a pas de label app. Quel est son nom ?
+    hint: "Regarde la colonne LABELS de kubectl get pods --show-labels, ou sélectionne l'absence de la clé : -l '!app' (avec les guillemets)."
+    answer: debug
+    solution: |
+      kubectl get pods -l '!app'
+      # NAME    READY   STATUS    RESTARTS   AGE
+      # debug   1/1     Running   0          2m
+
+  - type: input
+    title: Combien de Pods ont un label env qui vaut test ou staging ?
+    hint: "Un sélecteur d'ensemble : -l 'env in (…,…)', avec les guillemets."
+    answer: "3"
+    solution: |
+      kubectl get pods -l 'env in (test,staging)'
+      # api-test, front-staging et front-test : 3 Pods
+
+  - title: La préproduction est abandonnée. Change la valeur du label env du Pod « front-staging » en test.
+    hint: kubectl label refuse de remplacer une valeur existante… sauf si tu le lui demandes avec une option.
+    solution: kubectl label pod front-staging env=test --overwrite
+    check: |
+      test "$(kubectl get pod front-staging -n default -o jsonpath='{.metadata.labels.env}')" = "test"
+
+  - title: En une seule commande, supprime tous les Pods dont le label env vaut test.
+    hint: kubectl delete accepte un sélecteur avec -l. Vérifie d'abord avec kubectl get pods -l … ce qui va disparaître.
+    solution: |
+      kubectl get pods -l env=test      # api-test, front-staging, front-test
+      kubectl delete pods -l env=test
+    check: |
+      # plus aucun Pod env=test (un Pod en cours d'arrêt compte comme supprimé)…
+      left=$(kubectl get pods -n default -l env=test -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}} {{end}}{{end}}')
+      test -z "$left"
+      ! grep -qx staging <<<"$(kubectl get pod front-staging -n default -o jsonpath='{.metadata.labels.env}' 2>/dev/null)"
+      # … mais la production et le Pod debug sont toujours là
+      test "$(kubectl get pods -A -l app=boutique,env=prod --no-headers | wc -l)" -ge 5
+      grep -q ' debug ' <<<"$(kubectl get pods -A --no-headers)"
+
+  - title: Crée le namespace « boutique », puis déplaces-y les 5 Pods de production décrits dans ~/boutique.yaml (ils ne doivent plus être dans default).
+    hint: "Un Pod ne se déplace pas : on le recrée ailleurs, puis on supprime l'ancien. Le fichier n'indique pas de namespace : -n choisit où l'appliquer… et où le supprimer."
+    solution: |
+      kubectl create namespace boutique
+      kubectl apply -f ~/boutique.yaml -n boutique     # d'abord recréer dans boutique
+      kubectl delete -f ~/boutique.yaml -n default     # puis supprimer les anciens
+    check: |
+      kubectl get namespace boutique >/dev/null
+      for p in front-1 front-2 api-1 api-2 redis; do
+        test "$(kubectl get pod "$p" -n boutique -o jsonpath='{.metadata.labels.app}')" = "boutique"
+        if kubectl get pod "$p" -n default >/dev/null 2>&1; then
+          test -n "$(kubectl get pod "$p" -n default -o jsonpath='{.metadata.deletionTimestamp}')"
+        fi
+      done
+
+  - title: Tu vas maintenant travailler sur la boutique. Fais de « boutique » le namespace par défaut de ton contexte, pour que kubectl get pods liste ses Pods sans -n.
+    hint: Le namespace par défaut est un réglage du contexte courant (kubectl config set-context …).
+    solution: |
+      kubectl config set-context --current --namespace=boutique
+      kubectl get pods        # les 5 Pods de la boutique
+    check: |
+      test "$(kubectl config view --minify -o jsonpath='{..namespace}')" = "boutique"

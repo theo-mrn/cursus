@@ -1,0 +1,267 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Un cluster partagé par deux équipes, paiement et catalogue, avec quelques erreurs de rangement :
+# - facturation (équipe paiement) a été appliqué dans le namespace catalogue ;
+# - le Service caisse a une faute de frappe dans son sélecteur (caise) ;
+# - une préproduction de l'équipe catalogue traîne dans default (Deployment, Service, ConfigMap).
+# Pods team=catalogue : vitrine (3) + recherche (1) + vitrine-preprod (1) = 5.
+# Pods du namespace catalogue : vitrine (3) + recherche (1) + facturation (2) = 6.
+setup: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: paiement
+    labels: { team: paiement }
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: catalogue
+    labels: { team: catalogue }
+  YAML
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: caisse
+    namespace: paiement
+    labels: { app: caisse, team: paiement }
+  spec:
+    replicas: 2
+    selector: { matchLabels: { app: caisse } }
+    template:
+      metadata:
+        labels: { app: caisse, team: paiement }
+      spec:
+        containers: [{ name: caisse, image: "nginx:1.27" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: caisse
+    namespace: paiement
+    labels: { app: caisse, team: paiement }
+  spec:
+    selector: { app: caise, team: paiement }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: fraude
+    namespace: paiement
+    labels: { app: fraude, team: paiement }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: fraude } }
+    template:
+      metadata:
+        labels: { app: fraude, team: paiement }
+      spec:
+        containers: [{ name: fraude, image: "nginx:1.27" }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: vitrine
+    namespace: catalogue
+    labels: { app: vitrine, team: catalogue }
+  spec:
+    replicas: 3
+    selector: { matchLabels: { app: vitrine } }
+    template:
+      metadata:
+        labels: { app: vitrine, team: catalogue }
+      spec:
+        containers: [{ name: vitrine, image: "nginx:1.27" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: vitrine
+    namespace: catalogue
+    labels: { app: vitrine, team: catalogue }
+  spec:
+    selector: { app: vitrine }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: recherche
+    namespace: catalogue
+    labels: { app: recherche, team: catalogue }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: recherche } }
+    template:
+      metadata:
+        labels: { app: recherche, team: catalogue }
+      spec:
+        containers: [{ name: recherche, image: "nginx:1.27" }]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: vitrine-preprod
+    namespace: default
+    labels: { app: vitrine-preprod, team: catalogue }
+  spec:
+    replicas: 1
+    selector: { matchLabels: { app: vitrine-preprod } }
+    template:
+      metadata:
+        labels: { app: vitrine-preprod, team: catalogue }
+      spec:
+        containers: [{ name: vitrine, image: "nginx:1.27" }]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: vitrine-preprod
+    namespace: default
+    labels: { app: vitrine-preprod, team: catalogue }
+  spec:
+    selector: { app: vitrine-preprod }
+    ports: [{ port: 80 }]
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: vitrine-preprod
+    namespace: default
+    labels: { app: vitrine-preprod, team: catalogue }
+  data:
+    MODE: preprod
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: outils
+    namespace: default
+    labels: { app: outils }
+  spec:
+    containers: [{ name: outils, image: "nginx:1.27" }]
+  YAML
+  kubectl apply -f /root/equipes/facturation.yaml -n catalogue
+
+tasks:
+  - type: input
+    title: "Échauffement : combien de Pods portent le label team=catalogue, tous namespaces confondus ?"
+    hint: "Un sélecteur de labels (-l) combiné avec -A. Attention : un Pod du namespace catalogue n'appartient pas forcément à l'équipe catalogue, et inversement."
+    answer: "5"
+    solution: |
+      kubectl get pods -A -l team=catalogue
+      # 3 Pods vitrine et 1 Pod recherche dans catalogue, plus 1 Pod vitrine-preprod dans default : 5.
+      # kubectl get pods -n catalogue en montre 6, car les 2 Pods facturation (team=paiement) y sont rangés.
+
+  - type: input
+    title: Dans quel namespace se trouve le Deployment « facturation » ?
+    hint: "kubectl get deploy -A liste les Deployments de tous les namespaces. Pour ne garder que celui-là : --field-selector metadata.name=facturation."
+    answer: catalogue
+    solution: |
+      kubectl get deploy -A --field-selector metadata.name=facturation
+      # NAMESPACE   NAME          READY   UP-TO-DATE   AVAILABLE   AGE
+      # catalogue   facturation   2/2     2            2           3m
+      kubectl get deploy facturation -n catalogue --show-labels   # … alors qu'il porte team=paiement
+
+  - title: "Une troisième équipe arrive. Crée le namespace « support », avec le label team=support. Déploies-y un Deployment « helpdesk » : image nginx:1.27, 2 réplicas, et des Pods qui portent les labels app=helpdesk et team=support."
+    hint: "Les labels des Pods se règlent dans spec.template.metadata.labels du Deployment, pas dans ses propres metadata.labels. Pars de kubectl create deployment … --dry-run=client -o yaml, puis ajoute team: support au template."
+    solution: |
+      kubectl create namespace support
+      kubectl label namespace support team=support
+      kubectl apply -f - <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: helpdesk
+        namespace: support
+        labels:
+          app: helpdesk
+          team: support
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: helpdesk
+        template:
+          metadata:
+            labels:
+              app: helpdesk
+              team: support
+          spec:
+            containers:
+              - name: helpdesk
+                image: nginx:1.27
+      EOF
+      kubectl get pods -n support --show-labels
+    check: |
+      test "$(kubectl get namespace support -o jsonpath='{.metadata.labels.team}')" = "support"
+      test "$(kubectl get deploy helpdesk -n support -o jsonpath='{.spec.replicas}')" = "2"
+      test "$(kubectl get deploy helpdesk -n support -o jsonpath='{.spec.template.spec.containers[0].image}')" = "nginx:1.27"
+      test "$(kubectl get deploy helpdesk -n support -o jsonpath='{.spec.template.metadata.labels.app}')" = "helpdesk"
+      test "$(kubectl get deploy helpdesk -n support -o jsonpath='{.spec.template.metadata.labels.team}')" = "support"
+      test "$(kubectl get pods -n support -l app=helpdesk,team=support --field-selector status.phase=Running --no-headers | wc -l)" -ge 2
+
+  - title: "L'équipe paiement se plaint : son Service « caisse » ne trouve aucun Pod. Corrige le Service (pas les Pods) pour qu'il envoie le trafic aux 2 Pods caisse."
+    hint: "Compare le sélecteur du Service (kubectl describe svc caisse -n paiement, ligne Selector) aux labels des Pods (kubectl get pods -n paiement --show-labels). Une lettre manque."
+    solution: |
+      kubectl describe svc caisse -n paiement          # Selector: app=caise,team=paiement   Endpoints: (vide)
+      kubectl get pods -n paiement --show-labels       # les Pods portent app=caisse
+      kubectl patch service caisse -n paiement -p '{"spec":{"selector":{"app":"caisse"}}}'
+      kubectl get endpointslices -n paiement -l kubernetes.io/service-name=caisse   # 2 adresses
+    check: |
+      test "$(kubectl get svc caisse -n paiement -o jsonpath='{.spec.selector.app}')" = "caisse"
+      n=$(kubectl get endpointslices -n paiement -l kubernetes.io/service-name=caisse -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\n"}{end}' | grep -c .)
+      test "$n" -ge 2
+
+  - type: choice
+    title: "L'équipe support veut appeler la caisse depuis ses Pods (namespace support). Quel nom DNS complet (FQDN) désigne le Service « caisse » de l'équipe paiement ?"
+    hint: "La forme complète d'un nom de Service : <service>.<namespace>.svc.cluster.local. Tu peux le vérifier depuis helpdesk : kubectl exec -n support deploy/helpdesk -- curl -s -o /dev/null -w '%{http_code}\\n' http://<nom>"
+    options:
+      - caisse
+      - caisse.support.svc.cluster.local
+      - caisse.paiement.svc.cluster.local
+      - paiement.caisse.svc.cluster.local
+    answer: caisse.paiement.svc.cluster.local
+    solution: |
+      kubectl exec -n support deploy/helpdesk -- curl -s -o /dev/null -w '%{http_code}\n' http://caisse.paiement.svc.cluster.local
+      # 200 : le nom contient le namespace du Service (paiement), pas celui du Pod qui appelle.
+      # « caisse » tout court chercherait un Service caisse dans support, qui n'existe pas.
+
+  - title: "Range « facturation » chez son équipe : il doit tourner dans le namespace paiement (au moins un Pod prêt) et ne plus exister dans catalogue. Son manifeste est dans ~/equipes/facturation.yaml."
+    hint: "Un objet ne change pas de namespace : on le recrée dans le bon, puis on supprime l'ancien. Le fichier n'indique pas de namespace : -n choisit où l'appliquer… et où le supprimer."
+    solution: |
+      kubectl apply -f ~/equipes/facturation.yaml -n paiement      # d'abord recréer dans paiement
+      kubectl rollout status deployment/facturation -n paiement
+      kubectl delete -f ~/equipes/facturation.yaml -n catalogue    # puis supprimer l'ancien
+    check: |
+      test "$(kubectl get deploy facturation -n paiement -o jsonpath='{.metadata.labels.team}')" = "paiement"
+      ready=$(kubectl get deploy facturation -n paiement -o jsonpath='{.status.readyReplicas}')
+      test "${ready:-0}" -ge 1
+      if kubectl get deploy facturation -n catalogue >/dev/null 2>&1; then
+        test -n "$(kubectl get deploy facturation -n catalogue -o jsonpath='{.metadata.deletionTimestamp}')"
+      fi
+
+  - title: "L'équipe catalogue quitte le cluster. Supprime tout ce qui lui appartient (label team=catalogue), où que ce soit, ainsi que son namespace, sans rien casser chez les autres."
+    hint: "Liste d'abord avec kubectl get … -A -l team=catalogue. Le namespace catalogue n'est pas tout : sa préproduction traîne ailleurs. Et « all » ne couvre pas tous les types : il oublie, par exemple, les ConfigMaps."
+    solution: |
+      kubectl get all,configmaps -A -l team=catalogue      # voir ce qui va disparaître
+      kubectl delete all,configmaps -A -l team=catalogue   # Deployments, Services, ConfigMap… dans default et catalogue
+      kubectl delete namespace catalogue                    # le namespace et ce qu'il contient encore
+    check: |
+      phase=$(kubectl get namespace catalogue -o jsonpath='{.status.phase}' 2>/dev/null || true)
+      test -z "$phase" || test "$phase" = "Terminating"
+      # plus rien de l'équipe catalogue hors de son namespace (en cours de suppression)
+      left=$(kubectl get deploy,svc,configmaps,pods -A -l team=catalogue -o go-template='{{range .items}}{{if ne .metadata.namespace "catalogue"}}{{if not .metadata.deletionTimestamp}}{{.metadata.namespace}}/{{.metadata.name}} {{end}}{{end}}{{end}}')
+      test -z "$left"
+      # les autres équipes n'ont rien perdu
+      for o in deploy/caisse deploy/fraude deploy/facturation svc/caisse; do
+        kubectl get "$o" -n paiement >/dev/null
+      done
+      kubectl get deploy helpdesk -n support >/dev/null
+      kubectl get pod outils -n default >/dev/null
