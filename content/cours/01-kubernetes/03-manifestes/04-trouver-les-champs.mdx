@@ -1,0 +1,459 @@
+---
+title: Trouver les bons champs
+description: "Ne plus jamais deviner un nom de champ : kubectl explain pour la documentation intégrée, la documentation officielle pour les exemples, et --dry-run=client -o yaml pour générer un manifeste de départ."
+duration: 15
+---
+
+Tu connais maintenant la forme de tout manifeste : `apiVersion`, `kind`, `metadata`, `spec`. Reste la vraie difficulté : **que mettre dans la `spec` ?** Un Pod accepte plus de quarante champs dans sa `spec`, et chacun de ses conteneurs une trentaine. Personne ne les connaît tous par cœur, pas même les administrateurs les plus expérimentés.
+
+Ce qui distingue un débutant d'un professionnel, ce n'est donc pas la mémoire. C'est de savoir **où trouver l'information en quelques secondes**. Cette leçon te donne les trois outils pour ça, du plus rapide au plus complet :
+
+1. **`kubectl explain`** : la documentation de chaque champ, directement dans le terminal ;
+2. **`--dry-run=client -o yaml`** : un manifeste de départ généré par kubectl ;
+3. **la documentation officielle** : des exemples complets et des explications.
+
+## Le problème : deviner coûte cher
+
+Imagine que tu veuilles exposer le port 80 de ton conteneur. Est-ce `port`, `ports`, `containerPort` ? Est-ce une liste ou un dictionnaire ? Va-t-il dans `spec` ou dans le conteneur ? Si tu devines, tu tombes sur `unknown field`, tu corriges, tu retombes sur une autre erreur… Dix minutes perdues pour une ligne.
+
+À l'examen de certification (CKA, CKAD), c'est pire : le temps est compté, et l'accès à Internet est limité à la documentation officielle. Savoir trouver vite est une compétence à part entière.
+
+## kubectl explain : la documentation dans le terminal
+
+Tu as découvert `kubectl explain` au premier chapitre. Voyons-le en détail. Il interroge le cluster, qui connaît la description exacte de tous ses types (son **schéma**), et l'affiche. L'information est donc toujours **à jour pour la version de ton cluster**.
+
+### Partir du type
+
+```bash
+$ kubectl explain pod
+KIND:       Pod
+VERSION:    v1
+
+DESCRIPTION:
+    Pod is a collection of containers that can run on a host. This resource is
+    created by clients and scheduled onto hosts.
+
+FIELDS:
+  apiVersion	<string>
+    APIVersion defines the versioned schema of this representation of an object.
+    …
+
+  kind	<string>
+    Kind is a string value representing the REST resource this object
+    represents. …
+
+  metadata	<ObjectMeta>
+    Standard object's metadata. …
+
+  spec	<PodSpec>
+    Specification of the desired behavior of the pod. …
+
+  status	<PodStatus>
+    Most recently observed status of the pod. This data may not be up to date.
+    Populated by the system. Read-only. …
+```
+
+Tu reconnais les cinq champs de la leçon précédente. Note la description de `status` : « Populated by the system. Read-only. », rempli par le système, en lecture seule.
+
+La réponse commence par le **type** (`KIND`) et sa **version** ; pour un type rangé dans un groupe, une ligne `GROUP` s'ajoute (le Pod est dans le groupe principal, qui n'a pas de nom). Puis une description en anglais, et la liste des champs de premier niveau. Chaque champ est suivi de son **type** entre chevrons :
+
+| Notation | Ce qu'elle veut dire |
+| --- | --- |
+| `<string>` | du texte |
+| `<integer>`, `<boolean>` | un nombre entier, un booléen (`true`/`false`) |
+| `<Object>` ou un nom comme `<ObjectMeta>`, `<PodSpec>` | un dictionnaire, qui a ses propres champs (on peut descendre dedans) |
+| `<[]Container>`, `<[]string>` | une **liste** (les crochets `[]`) d'éléments de ce type |
+| `<map[string]string>` | un dictionnaire libre de textes, comme les labels |
+| `-required-` | un champ **obligatoire** |
+
+Ce typage répond directement aux pièges de la leçon « YAML avancé » : il dit si une valeur doit être un texte (donc parfois entre guillemets) ou un nombre.
+
+### Descendre dans l'arbre
+
+On descend avec des **points**, comme les chemins de champs que tu sais lire. Pas de crochets pour les listes : `pod.spec.containers.ports` et non `containers[0]`.
+
+```bash
+$ kubectl explain pod.spec.containers.ports
+KIND:       Pod
+VERSION:    v1
+
+FIELD: ports <[]ContainerPort>
+
+DESCRIPTION:
+    List of ports to expose from the container. Not specifying a port here DOES
+    NOT prevent that port from being exposed. … Cannot be updated.
+    ContainerPort represents a network port in a single container.
+
+FIELDS:
+  containerPort	<integer> -required-
+    Number of port to expose on the pod's IP address. This must be a valid port
+    number, 0 < x < 65536.
+
+  hostIP	<string>
+    What host IP to bind the external port to.
+
+  hostPort	<integer>
+    Number of port to expose on the host. …
+
+  name	<string>
+    If specified, this must be an IANA_SVC_NAME and unique within the pod. …
+
+  protocol	<string>
+  enum: SCTP, TCP, UDP
+    Protocol for port. Must be UDP, TCP, or SCTP. Defaults to "TCP".
+```
+
+Tout y est : `ports` est une **liste** (`<[]ContainerPort>`), et chaque élément a un `containerPort` **obligatoire**, de type **entier**, entre 1 et 65535. `protocol` n'accepte que trois valeurs (`enum`), et vaut `TCP` par défaut. Remarque aussi « Cannot be updated » dans la description : ce champ est figé une fois le Pod créé (on en reparle dans la leçon suivante). Plus besoin de deviner.
+
+Un champ simple affiche sa description, et parfois les valeurs possibles :
+
+```bash
+$ kubectl explain pod.spec.restartPolicy
+KIND:       Pod
+VERSION:    v1
+
+FIELD: restartPolicy <string>
+ENUM:
+    Always
+    Never
+    OnFailure
+
+DESCRIPTION:
+    Restart policy for all containers within the pod. One of Always, OnFailure,
+    Never. In some contexts, only a subset of those values may be permitted.
+    Default to Always. …
+```
+
+`ENUM` liste les seules valeurs acceptées, et la description donne la valeur par défaut (`Always`).
+
+<Encadre type="attention" title="-required- ne dit pas tout">
+`kubectl explain pod.spec.containers.image` ne marque pas `image` comme obligatoire : la description explique que le champ est facultatif pour permettre à des outils de le remplir plus tard. Pourtant, un Pod sans image est refusé (`spec.containers[0].image: Required value`). `-required-` indique ce que le schéma impose ; la validation de l'API server peut en exiger un peu plus.
+</Encadre>
+
+### Tout voir d'un coup : --recursive
+
+`--recursive` affiche toute l'arborescence sous un champ, sans les descriptions. Idéal pour retrouver un nom dont tu te souviens à moitié :
+
+```bash
+$ kubectl explain pod.spec.containers --recursive
+KIND:       Pod
+VERSION:    v1
+
+FIELD: containers <[]Container>
+
+DESCRIPTION:
+    List of containers belonging to the pod. …
+
+FIELDS:
+  args	<[]string>
+  command	<[]string>
+  env	<[]EnvVar>
+    name	<string> -required-
+    value	<string>
+    valueFrom	<EnvVarSource>
+      configMapKeyRef	<ConfigMapKeySelector>
+        key	<string> -required-
+        name	<string>
+        optional	<boolean>
+      fieldRef	<ObjectFieldSelector>
+        apiVersion	<string>
+        fieldPath	<string> -required-
+      …
+  envFrom	<[]EnvFromSource>
+  …
+```
+
+L'indentation montre l'emboîtement : `name` et `value` sont dans chaque élément de `env`. Et tu vois que `env.value` est un `<string>` : c'est pour ça que `value: 8080` est refusé (leçon « YAML avancé »).
+
+L'arbre est long : combine-le avec `grep` pour chercher un mot, par exemple `kubectl explain pod.spec --recursive | grep -i probe`.
+
+### N'importe quel type, n'importe quel nom
+
+`explain` accepte les mêmes noms que `kubectl get` : `pod`, `pods`, `po`, `deployment`, `deploy`… Et il marche pour tous les types du cluster, y compris ceux que tu ne connais pas encore :
+
+```bash
+$ kubectl explain deploy
+GROUP:      apps
+KIND:       Deployment
+VERSION:    v1
+
+DESCRIPTION:
+    Deployment enables declarative updates for Pods and ReplicaSets.
+…
+$ kubectl explain deployment.spec.replicas
+GROUP:      apps
+KIND:       Deployment
+VERSION:    v1
+
+FIELD: replicas <integer>
+
+DESCRIPTION:
+    Number of desired pods. This is a pointer to distinguish between explicit
+    zero and not specified. Defaults to 1.
+```
+
+`GROUP: apps` et `VERSION: v1` : voilà l'`apiVersion` d'un Deployment, `apps/v1`.
+
+Une faute de frappe dans le chemin est signalée :
+
+```bash
+$ kubectl explain pods.spec.containerz
+KIND:       Pod
+VERSION:    v1
+
+error: field "containerz" does not exist
+```
+
+<Encadre type="astuce" title="Le bon réflexe">
+Avant d'écrire un champ dont tu n'es pas sûr, tape `kubectl explain <type>.<chemin>`. Cinq secondes, et tu connais le nom exact, le type et s'il est obligatoire.
+</Encadre>
+
+## --dry-run=client -o yaml : faire écrire le manifeste par kubectl
+
+`explain` te dit quels champs existent. Mais partir d'une page blanche reste long et risqué. La technique que tous les professionnels utilisent : **faire générer le squelette par kubectl**, puis le compléter.
+
+Les commandes impératives `kubectl run` et `kubectl create <type>` savent créer des ressources simples. Avec deux options, elles ne créent rien et affichent le manifeste à la place :
+
+- **`--dry-run=client`** : « fais semblant », kubectl prépare l'objet **sans l'envoyer** au cluster ;
+- **`-o yaml`** : affiche le résultat en YAML.
+
+On redirige la sortie vers un fichier avec `>` :
+
+```bash
+$ kubectl run web2 --image=nginx:1.27 --port=80 --labels=app=web,tier=front --env=MODE=prod --dry-run=client -o yaml > web2.yaml
+$ cat web2.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: web
+    tier: front
+  name: web2
+spec:
+  containers:
+  - env:
+    - name: MODE
+      value: prod
+    image: nginx:1.27
+    name: web2
+    ports:
+    - containerPort: 80
+    resources: {}
+  dnsPolicy: ClusterFirst
+  restartPolicy: Always
+status: {}
+```
+
+Quelques remarques sur ce qui est généré :
+
+- `status: {}` et `resources: {}` sont des champs vides : tu peux les supprimer, ou les laisser, ils ne gênent pas.
+- kubectl a traduit chaque option en champ : `--port` en `containerPort`, `--labels` en `labels`, `--env` en `env`. Sans `--labels`, il aurait posé un label `run: web2`.
+- Le conteneur porte le même nom que le Pod (`name: web2`).
+- Le fichier est **valide tel quel** : `kubectl apply -f web2.yaml` marcherait déjà. Tu le complètes ensuite avec ce que les options ne savent pas faire.
+
+### Les options utiles de kubectl run
+
+| Option | Ce qu'elle génère |
+| --- | --- |
+| `--image=nginx:1.27` | l'image du conteneur (obligatoire) |
+| `--port=80` | `ports: - containerPort: 80` |
+| `--labels=app=web,tier=front` | les labels (remplacent `run: <nom>`) |
+| `--env=MODE=prod` | une variable d'environnement |
+| `--restart=Never` | `restartPolicy: Never` |
+| `-- sleep 3600` | après `--` : les **arguments** du conteneur (`args`) |
+| `--command -- sh -c "…"` | avec `--command` : la **commande** du conteneur (`command`) |
+
+Regarde la différence entre `args` et `command` :
+
+```bash
+$ kubectl run outil --image=busybox:1.37 --restart=Never --dry-run=client -o yaml -- sleep 3600
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    run: outil
+  name: outil
+spec:
+  containers:
+  - args:
+    - sleep
+    - "3600"
+    image: busybox:1.37
+    name: outil
+    resources: {}
+  dnsPolicy: ClusterFirst
+  restartPolicy: Never
+status: {}
+$ kubectl run outil --image=busybox:1.37 --dry-run=client -o yaml --command -- sh -c 'echo bonjour; sleep 3600'
+…
+spec:
+  containers:
+  - command:
+    - sh
+    - -c
+    - echo bonjour; sleep 3600
+    image: busybox:1.37
+…
+```
+
+Note les guillemets autour de `"3600"` : kubectl sait que les arguments sont des textes, et protège ceux qui ressemblent à un nombre. La différence entre `command` et `args` a été vue au chapitre sur les Pods.
+
+### kubectl create : pour les autres types
+
+`kubectl run` ne crée que des Pods. Pour les autres types, `kubectl create <type>` a des sous-commandes. La liste complète :
+
+```bash
+$ kubectl create --help
+…
+Available Commands:
+  clusterrole           Create a cluster role
+  clusterrolebinding    Create a cluster role binding for a particular cluster role
+  configmap             Create a config map from a local file, directory or literal value
+  cronjob               Create a cron job with the specified name
+  deployment            Create a deployment with the specified name
+  ingress               Create an ingress with the specified name
+  job                   Create a job with the specified name
+  namespace             Create a namespace with the specified name
+  poddisruptionbudget   Create a pod disruption budget with the specified name
+  priorityclass         Create a priority class with the specified name
+  quota                 Create a quota with the specified name
+  role                  Create a role with single rule
+  rolebinding           Create a role binding for a particular role or cluster role
+  secret                Create a secret using a specified subcommand
+  service               Create a service using a specified subcommand
+  serviceaccount        Create a service account with the specified name
+  token                 Request a service account token
+…
+```
+
+Quelques exemples que tu utiliseras dans les prochains chapitres :
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=3 --port=80 --dry-run=client -o yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: web
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - image: nginx:1.27
+        name: nginx
+        ports:
+        - containerPort: 80
+        resources: {}
+status: {}
+$ kubectl create configmap reglages --from-literal=couleur=bleu --from-literal=mode=normal --dry-run=client -o yaml
+apiVersion: v1
+data:
+  couleur: bleu
+  mode: normal
+kind: ConfigMap
+metadata:
+  name: reglages
+$ kubectl create namespace boutique --dry-run=client -o yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: boutique
+spec: {}
+status: {}
+```
+
+Le Deployment généré est déjà complet et cohérent (son `selector` correspond aux labels de son `template`), alors qu'il est long à écrire à la main sans erreur. Tu comprendras chacun de ses champs au chapitre 5. Remarque aussi que kubectl a nommé le conteneur d'après l'image (`nginx`).
+
+Chaque sous-commande a son aide, avec des exemples : `kubectl create deployment --help`.
+
+<Encadre type="info" title="Pourquoi « client » ?">
+Il existe aussi `--dry-run=server`, qui envoie l'objet à l'API server pour une validation complète, sans l'enregistrer. Pour générer un fichier, `client` suffit et marche même sans accès au cluster. La différence entre les deux est détaillée dans la leçon « Valider avant d'appliquer ».
+</Encadre>
+
+### La méthode complète
+
+<Etapes>
+<Etape title="Générer">
+`kubectl run web --image=nginx:1.27 --port=80 --dry-run=client -o yaml > web.yaml`
+</Etape>
+<Etape title="Compléter">
+Ouvre `web.yaml` et ajoute ce qui manque. Pour chaque nouveau champ, vérifie son nom et sa place avec `kubectl explain pod.spec.containers.<champ>`.
+</Etape>
+<Etape title="Appliquer">
+`kubectl apply -f web.yaml`
+</Etape>
+</Etapes>
+
+### Et pour un objet qui existe déjà ?
+
+`kubectl get pod web -o yaml` affiche l'objet complet, mais avec tout ce que le cluster a ajouté (tu l'as vu dans la leçon précédente) : `status`, `uid`, `resourceVersion`, `generation`, `creationTimestamp`, les valeurs par défaut…
+
+```bash
+$ kubectl get pod web -o yaml | wc -l
+127
+```
+
+127 lignes pour un Pod de 10. C'est utilisable comme point de départ, mais il faut faire un sérieux ménage. Pour un nouvel objet, préfère toujours `--dry-run=client -o yaml`.
+
+## La documentation officielle
+
+Le site [kubernetes.io/docs](https://kubernetes.io/docs/) est la troisième source, la plus complète. Il est en anglais, mais il est surtout fait d'**exemples de manifestes** qui se comprennent très bien. Trois parties servent tous les jours :
+
+| Partie | Ce qu'on y trouve | Quand l'utiliser |
+| --- | --- | --- |
+| **Concepts** | L'explication de chaque objet, avec des manifestes d'exemple | Pour comprendre un objet et copier un exemple complet |
+| **Tasks** | Des guides pas à pas (« Configure a Pod to use a ConfigMap »…) | Quand tu sais ce que tu veux faire, mais pas comment |
+| **Reference** → API | La liste exhaustive des champs de chaque type, version par version | Comme `kubectl explain`, en plus lisible |
+
+La barre de recherche du site est efficace : cherche le nom de l'objet ou du champ (`pod readiness probe`, `configmap volume`). Chaque exemple a un bouton pour le copier.
+
+<Encadre type="astuce" title="À l'examen">
+Pendant les examens CKA et CKAD, kubernetes.io/docs est la référence principale autorisée. Habitue-toi dès maintenant à y chercher un exemple, plutôt que dans un moteur de recherche. Et combine : `--dry-run=client -o yaml` pour le squelette, un exemple de la doc pour la partie compliquée, `kubectl explain` pour vérifier un champ.
+</Encadre>
+
+## Erreurs fréquentes
+
+| Situation | Explication |
+| --- | --- |
+| `error: field "containerz" does not exist` | Faute de frappe dans le chemin donné à `explain` |
+| `kubectl explain pod.spec.containers[0]` ne marche pas | `explain` descend avec des points, sans numéros : `pod.spec.containers.image` |
+| Le fichier généré contient `run: web` alors que tu voulais `app: web` | Passe `--labels=app=web` à `kubectl run`, ou corrige le fichier |
+| Les arguments après `--` se retrouvent dans `args` alors que tu voulais remplacer la commande | Ajoute `--command` avant `--` |
+| `kubectl run … -o yaml` a **créé** le Pod | Tu as oublié `--dry-run=client` : `-o yaml` seul affiche l'objet **après** l'avoir créé. Supprime-le avec `kubectl delete pod <nom>` |
+
+## Essaie
+
+Dans un [playground Kubernetes](/playgrounds/kubernetes-solo), sans regarder plus haut :
+
+<Etapes>
+<Etape title="Trouve un champ">
+Avec `kubectl explain`, trouve comment s'appelle le champ qui fixe le **répertoire de travail** d'un conteneur, et son type. (Indice : `kubectl explain pod.spec.containers --recursive | grep -i dir`.)
+</Etape>
+<Etape title="Génère un Pod">
+Génère dans `outil.yaml` le manifeste d'un Pod `outil`, image `busybox:1.37`, qui lance `sleep 3600`, avec le label `role=debug` et `restartPolicy: Never`. Vérifie que rien n'a été créé avec `kubectl get pods`.
+</Etape>
+<Etape title="Complète et applique">
+Ajoute dans le fichier le répertoire de travail `/tmp` (le champ trouvé à l'étape 1), applique, puis vérifie avec `kubectl get pod outil -o jsonpath='{.spec.containers[0].workingDir}{"\n"}'`.
+</Etape>
+<Etape title="Un autre type">
+Génère le manifeste d'un Deployment `api` avec 2 réplicas et l'image `nginx:1.27`. Repère son `apiVersion`, et lance `kubectl explain deployment.spec.replicas`.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- **`kubectl explain <type>.<chemin>`** affiche la description, le **type** et le caractère **obligatoire** de chaque champ, à jour pour ton cluster. On descend avec des points ; `--recursive` montre tout l'arbre.
+- `<[]X>` est une liste, `<Object>` un dictionnaire, `<string>` du texte, `<integer>` un nombre, `-required-` un champ obligatoire.
+- **`--dry-run=client -o yaml > fichier.yaml`** fait générer un manifeste de départ par `kubectl run` (Pods) ou `kubectl create <type>` (Deployments, ConfigMaps, Services, Jobs…), sans rien créer.
+- `kubectl get … -o yaml` montre un objet existant, mais avec beaucoup de bruit à nettoyer.
+- **kubernetes.io/docs** donne des exemples complets ; c'est le seul site autorisé à l'examen.
+- La méthode : générer, compléter en vérifiant avec `explain`, appliquer.

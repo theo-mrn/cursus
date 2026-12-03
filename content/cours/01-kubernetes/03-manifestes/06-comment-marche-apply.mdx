@@ -1,0 +1,347 @@
+---
+title: Comment marche apply
+description: "Ce que fait kubectl apply sous le capot : l'annotation last-applied, la fusion à trois voies qui décide quoi ajouter, modifier ou retirer, les managedFields et le server-side apply."
+duration: 15
+---
+
+Dans la leçon précédente, tu as vu que `kubectl apply -f` crée ou met à jour un objet pour qu'il corresponde à ton fichier. Ça a l'air simple : « rendre le cluster identique au fichier ». En réalité, c'est impossible à faire naïvement, et comprendre pourquoi t'évitera bien des surprises.
+
+Cette leçon ouvre le capot. À la fin, tu sauras prévoir exactement ce que fera un `apply`, y compris dans les cas qui semblent bizarres : un label qui ne disparaît pas, une valeur modifiée à la main qui revient, un champ supprimé du fichier qui disparaît du cluster.
+
+## Le problème : le cluster contient bien plus que ton fichier
+
+Rappelle-toi la leçon « Anatomie d'un manifeste » : ton Pod de 10 lignes devient, dans le cluster, un objet de plus de 120 lignes. Il contient des **valeurs par défaut** (`restartPolicy`, `dnsPolicy`…), des champs ajoutés **par d'autres composants** (`nodeName`, posé par le scheduler), et peut-être des modifications faites **à la main** par un collègue (un label posé avec `kubectl label`).
+
+Maintenant, tu retires une ligne de ton fichier, par exemple le label `env: prod`, et tu relances `apply`. kubectl compare ton fichier au cluster et voit que l'objet réel a un label `env`, absent du fichier. Doit-il le supprimer ?
+
+- Si oui, avec la même logique, il devrait aussi supprimer `nodeName`, `restartPolicy` et le label du collègue, qui ne sont pas non plus dans ton fichier. Catastrophe.
+- Si non, il ne peut jamais rien retirer. Ton fichier ne serait plus la source de vérité.
+
+Pour s'en sortir, kubectl a besoin d'une information de plus : **ce que tu avais demandé la dernière fois**. Avec ça, il peut distinguer « tu as retiré ce champ » de « ce champ ne t'a jamais appartenu ».
+
+## La mémoire d'apply : l'annotation last-applied
+
+À chaque `apply`, kubectl enregistre une copie de ton fichier (convertie en JSON) dans une **annotation** de l'objet : `kubectl.kubernetes.io/last-applied-configuration`. Une annotation est une information libre attachée à un objet, dans ses `metadata` (on les détaille au chapitre suivant).
+
+```bash
+$ kubectl get pod web -o jsonpath='{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}'
+{"apiVersion":"v1","kind":"Pod","metadata":{"annotations":{},"labels":{"app":"web","env":"prod"},"name":"web","namespace":"default"},"spec":{"containers":[{"image":"nginx:1.27","name":"web"}]}}
+```
+
+(Dans `jsonpath`, les points du nom de l'annotation sont précédés d'un antislash, pour ne pas être pris pour des niveaux de l'arbre.)
+
+Tu y retrouves exactement ton fichier, ni plus ni moins : pas de `nodeName`, pas de valeurs par défaut. Une commande dédiée l'affiche plus lisiblement, en YAML :
+
+```bash
+$ kubectl apply view-last-applied pod/web
+apiVersion: v1
+kind: Pod
+metadata:
+  annotations: {}
+  labels:
+    app: web
+    env: prod
+  name: web
+  namespace: default
+spec:
+  containers:
+  - image: nginx:1.27
+    name: web
+```
+
+## La fusion à trois voies
+
+À chaque `apply`, kubectl compare donc **trois versions** de l'objet :
+
+| Version | D'où elle vient | Ce qu'elle représente |
+| --- | --- | --- |
+| **Le fichier** | Ton manifeste, maintenant | Ce que tu veux **aujourd'hui** |
+| **La dernière configuration appliquée** | L'annotation `last-applied-configuration` | Ce que tu voulais **la dernière fois** |
+| **L'objet réel** (« live ») | Le cluster | Ce qui **est**, avec les ajouts des autres |
+
+C'est la **fusion à trois voies** (« three-way merge »). Pour chaque champ, kubectl applique trois règles :
+
+1. **Le champ est dans le fichier** → l'objet réel prend la valeur du fichier. Si quelqu'un l'avait modifié à la main, sa modification est écrasée.
+2. **Le champ était dans la dernière configuration, mais n'est plus dans le fichier** → tu l'as retiré : kubectl le **supprime** de l'objet réel.
+3. **Le champ n'est ni dans le fichier, ni dans la dernière configuration** → il ne t'appartient pas (valeur par défaut, scheduler, collègue) : kubectl n'y **touche pas**.
+
+Une analogie : tu partages un frigo en colocation. Tu tiens une liste de ce que **tu** y as mis. Quand tu fais le tri, tu jettes ce qui est sur ta liste mais que tu ne veux plus. Tu ne touches jamais à ce qui n'est pas sur ta liste : c'est à quelqu'un d'autre.
+
+### Les trois règles en action
+
+Partons du Pod `web` créé par `apply` avec deux labels, `app: web` et `env: prod`. Un collègue ajoute un troisième label à la main :
+
+```bash
+$ kubectl label pod web equipe=paiement
+pod/web labeled
+```
+
+Toi, tu retires `env: prod` de ton fichier, qui ne garde que `app: web`. Avant d'appliquer, demande à kubectl ce qui va changer avec `kubectl diff` (détaillé dans la leçon « Valider avant d'appliquer ») :
+
+```bash
+$ kubectl diff -f web.yaml
+diff -u -N /tmp/LIVE-1255851507/v1.Pod.default.web /tmp/MERGED-1357566528/v1.Pod.default.web
+--- /tmp/LIVE-1255851507/v1.Pod.default.web	2026-11-24 22:40:02
++++ /tmp/MERGED-1357566528/v1.Pod.default.web	2026-11-24 22:40:02
+@@ -8,7 +8,6 @@
+   generation: 1
+   labels:
+     app: web
+-    env: prod
+     equipe: paiement
+   name: web
+   namespace: default
+```
+
+Seul `env` va disparaître (la ligne en `-`). Le label `equipe` du collègue apparaît comme simple contexte, sans `-` : il ne sera pas touché.
+
+```bash
+$ kubectl apply -f web.yaml
+pod/web configured
+$ kubectl get pod web --show-labels
+NAME   READY   STATUS    RESTARTS   AGE   LABELS
+web    1/1     Running   0          3s    app=web,equipe=paiement
+```
+
+Récapitulons, label par label :
+
+| Label | Dans le fichier ? | Dans la dernière configuration ? | Règle | Résultat |
+| --- | --- | --- | --- | --- |
+| `app: web` | oui | oui | 1 | gardé, valeur du fichier |
+| `env: prod` | non | oui | 2 | **supprimé** |
+| `equipe: paiement` | non | non | 3 | **pas touché** |
+
+### La règle 1 : la valeur du fichier gagne
+
+Autre exemple, avec une **ConfigMap** (un objet qui range des réglages en paires clé-valeur dans `data`, détaillé au chapitre 7 ; à la différence d'un Pod, tout son contenu est modifiable). Elle est créée par `apply` avec `couleur: bleu`, puis quelqu'un la modifie à la main avec `kubectl patch` (leçon « Modifier une ressource ») :
+
+```yaml title="config.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reglages
+data:
+  couleur: bleu
+  mode: normal
+```
+
+```bash
+$ kubectl apply -f config.yaml
+configmap/reglages created
+$ kubectl patch configmap reglages -p '{"data":{"couleur":"rouge"}}'
+configmap/reglages patched
+$ kubectl apply -f config.yaml
+configmap/reglages configured
+$ kubectl get configmap reglages -o jsonpath='{.data}'
+{"couleur":"bleu","mode":"normal"}
+```
+
+`couleur` est dans ton fichier : la règle 1 s'applique, la modification faite à la main est écrasée. C'est voulu : le fichier fait foi. Mais c'est aussi un piège. Une correction d'urgence faite à la main, sans être reportée dans le fichier, **disparaît au prochain apply**.
+
+### Le piège de la règle 3
+
+La règle 3 a une conséquence surprenante : un champ ajouté **à la main** n'est **jamais** retiré par `apply`, même s'il est absent de ton fichier. Le label `equipe: paiement` restera là pour toujours, quel que soit le nombre d'`apply`. `kubectl diff` ne le signalera pas non plus. Pour s'en débarrasser, il faut le retirer explicitement (`kubectl label pod web equipe-`).
+
+Même chose pour un objet créé avec `kubectl run` ou `create`, sans annotation : au premier `apply`, la « dernière configuration » est vide. Rien ne peut donc être retiré lors de ce premier passage :
+
+```bash
+$ kubectl run solo --image=nginx:1.27
+pod/solo created
+$ kubectl apply -f solo.yaml          # labels: app: solo
+Warning: resource pods/solo is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.
+pod/solo configured
+$ kubectl get pod solo --show-labels
+NAME   READY   STATUS              RESTARTS   AGE   LABELS
+solo   0/1     ContainerCreating   0          0s    app=solo,run=solo
+```
+
+Le label `run: solo`, posé par `kubectl run`, n'est pas dans le fichier… et il reste. Pour `apply`, il ne lui a jamais appartenu.
+
+## Les listes : fusionner élément par élément
+
+Pour les dictionnaires comme `labels`, la fusion se fait clé par clé. Pour les listes, c'est plus subtil : `apply` utilise une **fusion stratégique** (« strategic merge »), qui connaît la structure de chaque type Kubernetes. Pour certaines listes d'objets comme `containers` ou `env`, il sait que chaque élément est identifié par son `name` et fusionne les champs au lieu de remplacer toute la liste (les listes simples comme `args` ou `command`, elles, sont remplacées en entier).
+
+Tu n'as pas besoin de connaître ces règles au quotidien : retiens que **le `name` d'un conteneur sert d'identifiant**. Le renommer revient, pour `apply`, à retirer un conteneur et en ajouter un autre.
+
+## managedFields : qui gère quel champ
+
+L'annotation `last-applied` a une limite : elle ne connaît qu'un seul gestionnaire, `kubectl apply`. Pour avoir une vision plus complète, l'API server tient lui-même un registre : pour chaque champ de l'objet, **qui l'a posé en dernier**. Ce registre s'appelle `managedFields`. kubectl le cache par défaut, car il est très verbeux ; `--show-managed-fields` l'affiche :
+
+```bash
+$ kubectl get pod web -o yaml --show-managed-fields
+apiVersion: v1
+kind: Pod
+metadata:
+  …
+  managedFields:
+  - apiVersion: v1
+    fieldsType: FieldsV1
+    fieldsV1:
+      f:status:
+        f:conditions:
+          …
+        f:phase: {}
+        f:podIP: {}
+        …
+    manager: kubelet
+    operation: Update
+    subresource: status
+    time: "2026-11-24T21:40:00Z"
+  - apiVersion: v1
+    fieldsType: FieldsV1
+    fieldsV1:
+      f:metadata:
+        f:annotations:
+          .: {}
+          f:kubectl.kubernetes.io/last-applied-configuration: {}
+        f:labels:
+          .: {}
+          f:app: {}
+      f:spec:
+        f:containers:
+          k:{"name":"web"}:
+            .: {}
+            f:image: {}
+            f:imagePullPolicy: {}
+            f:name: {}
+            …
+        f:dnsPolicy: {}
+        f:restartPolicy: {}
+        …
+    manager: kubectl-client-side-apply
+    operation: Update
+    time: "2026-11-24T21:40:02Z"
+  - apiVersion: v1
+    fieldsType: FieldsV1
+    fieldsV1:
+      f:metadata:
+        f:labels:
+          f:equipe: {}
+    manager: kubectl-label
+    operation: Update
+    time: "2026-11-24T21:40:02Z"
+  name: web
+  …
+```
+
+Chaque bloc correspond à un **gestionnaire** (« field manager ») : `kubectl-client-side-apply` pour les champs posés par `apply`, `kubectl-label` pour le label du collègue, `kubelet` pour le `status`… et la liste des champs qu'il gère (`f:labels`, `f:equipe`…). Le conteneur apparaît sous `k:{"name":"web"}` : on retrouve l'identification par le `name` vue plus haut. Tu n'auras presque jamais à lire ce bloc, mais c'est lui qui rend possible la suite.
+
+## Server-side apply
+
+Depuis quelques années, Kubernetes propose une autre façon de faire `apply` : le **server-side apply** (« apply côté serveur »). Au lieu que kubectl calcule la fusion avec l'annotation, il envoie ton fichier à l'API server, qui fait la fusion lui-même en s'appuyant sur `managedFields`.
+
+```bash
+$ kubectl apply --server-side -f config.yaml
+configmap/reglages serverside-applied
+$ kubectl get configmap reglages -o yaml --show-managed-fields
+apiVersion: v1
+data:
+  couleur: bleu
+  mode: normal
+kind: ConfigMap
+metadata:
+  creationTimestamp: "2026-11-24T21:40:06Z"
+  managedFields:
+  - apiVersion: v1
+    fieldsType: FieldsV1
+    fieldsV1:
+      f:data:
+        f:couleur: {}
+        f:mode: {}
+    manager: kubectl
+    operation: Apply
+    time: "2026-11-24T21:40:06Z"
+  name: reglages
+  namespace: default
+  resourceVersion: "814"
+  uid: c116c506-f7e8-4fdc-90a2-982a8dd13efa
+```
+
+L'objet n'a pas d'annotation `last-applied-configuration` : le registre `managedFields` (gestionnaire `kubectl`, opération `Apply`) la remplace.
+
+La grande différence : le server-side apply **détecte les conflits**. Si un autre gestionnaire a modifié un champ que ton fichier veut changer, il refuse au lieu d'écraser en silence :
+
+```bash
+$ kubectl patch configmap reglages -p '{"data":{"couleur":"rouge"}}'
+configmap/reglages patched
+$ kubectl apply --server-side -f config.yaml
+error: Apply failed with 1 conflict: conflict with "kubectl-patch" using v1: .data.couleur
+Please review the fields above--they currently have other managers. Here
+are the ways you can resolve this warning:
+* If you intend to manage all of these fields, please re-run the apply
+  command with the `--force-conflicts` flag.
+* If you do not intend to manage all of the fields, please edit your
+  manifest to remove references to the fields that should keep their
+  current managers.
+* You may co-own fields by updating your manifest to match the existing
+  value; in this case, you'll become the manager if the other manager(s)
+  stop managing the field (remove it from their configuration).
+See https://kubernetes.io/docs/reference/using-api/server-side-apply/#conflicts
+```
+
+Le conflit porte sur `.data.couleur`, modifié par le gestionnaire `kubectl-patch`.
+
+Le message te laisse le choix : forcer (`--force-conflicts`) pour reprendre la main sur le champ, retirer ce champ de ton fichier pour le laisser à l'autre gestionnaire, ou mettre dans ton fichier la même valeur que lui pour le partager.
+
+```bash
+$ kubectl apply --server-side --force-conflicts -f config.yaml
+configmap/reglages serverside-applied
+$ kubectl get configmap reglages -o jsonpath='{.data}'
+{"couleur":"bleu","mode":"normal"}
+```
+
+| | Apply classique (côté client) | Server-side apply |
+| --- | --- | --- |
+| Commande | `kubectl apply -f` | `kubectl apply --server-side -f` |
+| Qui calcule la fusion | kubectl | l'API server |
+| Mémoire | annotation `last-applied-configuration` | `managedFields` |
+| Modification faite par un autre | écrasée en silence | **conflit** signalé |
+| Limite de taille | l'annotation est limitée (262 144 octets pour toutes les annotations) | pas de limite liée à une annotation |
+
+Dans ce cours, et dans la plupart des équipes, l'apply classique est la norme : c'est celui qu'on utilise partout. Le server-side apply est surtout utilisé par les outils qui déploient automatiquement (Argo CD, Flux) et pour les très gros objets. **Évite de mélanger les deux** sur un même objet sans raison : choisis-en un.
+
+## Erreurs fréquentes
+
+| Situation | Explication |
+| --- | --- |
+| Un label posé à la main ne disparaît pas après `apply` | Règle 3 : il n'a jamais été dans la dernière configuration. Retire-le avec `kubectl label <objet> <clé>-` |
+| Une correction faite à la main est annulée par un `apply` | Règle 1 : le fichier fait foi. Reporte la correction dans le fichier |
+| `Warning: resource … is missing the kubectl.kubernetes.io/last-applied-configuration annotation` | L'objet a été créé sans `apply` : l'annotation est posée maintenant, rien ne peut être retiré lors de ce premier passage |
+| `error: Apply failed with 1 conflict: conflict with "…"` | Server-side apply : un autre gestionnaire possède ce champ. `--force-conflicts` ou retirer le champ du fichier |
+| `metadata.annotations: Too long: must have at most 262144 bytes` | Objet trop gros pour l'annotation (rare, gros ConfigMaps) : `apply --server-side` |
+
+## Essaie
+
+Dans un [playground Kubernetes](/playgrounds/kubernetes-solo), crée `web.yaml` avec un Pod `web` portant les labels `app: web` et `env: prod`, et applique-le.
+
+<Etapes>
+<Etape title="Lis la mémoire d'apply">
+`kubectl apply view-last-applied pod/web`. Compare avec `kubectl get pod web -o yaml` : seuls tes champs y sont.
+</Etape>
+<Etape title="Ajoute un label à la main">
+`kubectl label pod web equipe=paiement`. Puis `kubectl apply -f web.yaml` : `unchanged`, et le label est toujours là (`kubectl get pod web --show-labels`).
+</Etape>
+<Etape title="Retire un label du fichier">
+Supprime la ligne `env: prod` du fichier. `kubectl diff -f web.yaml` puis `kubectl apply -f web.yaml`. `env` a disparu, `equipe` est resté.
+</Etape>
+<Etape title="Regarde les gestionnaires">
+`kubectl get pod web -o yaml --show-managed-fields | less` : retrouve les blocs `kubectl-client-side-apply` et `kubectl-label`.
+</Etape>
+<Etape title="Provoque un conflit">
+Crée une ConfigMap avec `kubectl apply --server-side -f`, modifie une valeur avec `kubectl patch configmap <nom> -p '{"data":{"cle":"autre"}}'`, puis relance l'apply côté serveur. Lis le conflit, puis force-le.
+</Etape>
+</Etapes>
+
+<Schema src="/schemas/kubernetes/comment-marche-apply.png" alt="Fusion à trois voies : pour chaque label, kubectl apply compare la dernière configuration appliquée, le fichier et l’objet réel. app, présent dans le fichier, est gardé ; env, retiré du fichier mais présent la dernière fois, est supprimé ; equipe, posé à la main et jamais appliqué, n’est pas touché." />
+
+## À retenir
+
+- `apply` mémorise ton fichier dans l'annotation **`kubectl.kubernetes.io/last-applied-configuration`** ; `kubectl apply view-last-applied` l'affiche.
+- Il fait une **fusion à trois voies** entre le fichier, la dernière configuration appliquée et l'objet réel :
+  1. dans le fichier → la valeur du fichier gagne ;
+  2. retiré du fichier depuis la dernière fois → supprimé ;
+  3. jamais appliqué → pas touché.
+- Conséquences : une modification faite à la main sur un champ du fichier est **écrasée** au prochain `apply` ; un champ ajouté à la main hors du fichier **reste**.
+- Les listes de conteneurs sont fusionnées par **`name`**.
+- L'API server tient le registre **`managedFields`** : qui gère quel champ (`--show-managed-fields`).
+- **`kubectl apply --server-side`** fait la fusion côté serveur et signale les **conflits** au lieu d'écraser ; `--force-conflicts` reprend la main.

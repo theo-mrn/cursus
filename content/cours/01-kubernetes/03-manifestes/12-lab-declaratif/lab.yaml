@@ -1,0 +1,111 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# L'appli « vitrine » est déployée à partir de ~/appli/, puis quelqu'un y touche à la main :
+# la ConfigMap est modifiée par patch, et le Pod cache reçoit un label posé avec kubectl label.
+setup: |
+  kubectl apply -f /root/appli/
+  kubectl patch configmap vitrine-config -p '{"data":{"couleur":"rouge"}}'
+  kubectl label pod cache debug=true
+
+tasks:
+  - type: choice
+    title: "Quelqu'un a modifié l'appli à la main depuis le dernier apply. Lance kubectl diff -f ~/appli/ : quelle différence vois-tu ?"
+    hint: "Les lignes en - montrent ce qui est dans le cluster maintenant, les lignes en + ce qu'il y aurait après un apply de tes fichiers."
+    options:
+      - "vitrine-config : couleur vaut rouge dans le cluster, bleu dans le fichier"
+      - "vitrine-config : couleur vaut bleu dans le cluster, rouge dans le fichier"
+      - "Pod web : l'image est nginx:1.28 dans le cluster, nginx:1.27 dans le fichier"
+      - "Aucune différence : le cluster est conforme aux fichiers"
+    answer: "vitrine-config : couleur vaut rouge dans le cluster, bleu dans le fichier"
+    solve: "true"
+    solution: |
+      kubectl diff -f ~/appli/
+      # -  couleur: rouge     ← ce qui est dans le cluster
+      # +  couleur: bleu      ← ce que donnerait un apply du fichier
+
+  - title: "Remets le cluster en conformité avec tes fichiers, sans modifier les fichiers. À la fin, kubectl diff -f ~/appli/ ne doit plus rien afficher."
+    hint: "Les fichiers font foi : il suffit de les réappliquer. kubectl apply accepte un dossier entier."
+    solution: |
+      kubectl apply -f ~/appli/
+      kubectl diff -f ~/appli/ && echo "rien à signaler"
+    check: |
+      test "$(kubectl get configmap vitrine-config -o jsonpath='{.data.couleur}')" = "bleu"
+      test "$(kubectl create --dry-run=client -f /root/appli/config.yaml -o jsonpath='{.data.couleur}')" = "bleu"
+      kubectl diff -f /root/appli/ >/dev/null
+
+  - title: "Passe la vitrine en maintenance, par fichier : dans ~/appli/config.yaml, mets mode à maintenance et ajoute une clé message valant « Retour à 14 h », puis applique."
+    hint: "Ajoute « message: Retour à 14 h » sous data, au même niveau que couleur et mode. Vérifie avec kubectl diff avant d'appliquer."
+    solution: |
+      # ~/appli/config.yaml, section data :
+      #   couleur: bleu
+      #   mode: maintenance
+      #   message: Retour à 14 h
+      kubectl diff -f ~/appli/config.yaml
+      kubectl apply -f ~/appli/config.yaml
+    solve: |
+      sed -i 's/^  mode: normal$/  mode: maintenance\n  message: Retour à 14 h/' /root/appli/config.yaml
+      kubectl apply -f /root/appli/config.yaml
+    check: |
+      test "$(kubectl get configmap vitrine-config -o jsonpath='{.data.mode}')" = "maintenance"
+      test -n "$(kubectl get configmap vitrine-config -o jsonpath='{.data.message}')"
+      test "$(kubectl create --dry-run=client -f /root/appli/config.yaml -o jsonpath='{.data.mode}')" = "maintenance"
+      grep -q '"mode":"maintenance"' <<<"$(kubectl get configmap vitrine-config -o jsonpath='{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}')"
+
+  - title: "Urgence : passe tout de suite le Pod web en nginx:1.28 avec kubectl set image, puis reporte le changement dans ~/appli/web.yaml et réapplique. kubectl diff -f ~/appli/ ne doit plus rien afficher."
+    hint: "kubectl set image pod/web web=nginx:1.28 (le nom avant le = est celui du conteneur). Ensuite, corrige l'image dans le fichier et relance kubectl apply : il met à jour l'annotation last-applied."
+    solution: |
+      kubectl set image pod/web web=nginx:1.28
+      # puis dans ~/appli/web.yaml : image: nginx:1.28
+      kubectl apply -f ~/appli/web.yaml
+      kubectl diff -f ~/appli/ && echo "rien à signaler"
+    solve: |
+      kubectl set image pod/web web=nginx:1.28
+      sed -i 's/image: nginx:1.27/image: nginx:1.28/' /root/appli/web.yaml
+      kubectl apply -f /root/appli/web.yaml
+    check: |
+      test "$(kubectl get pod web -o jsonpath='{.spec.containers[0].image}')" = "nginx:1.28"
+      test "$(kubectl create --dry-run=client -f /root/appli/web.yaml -o jsonpath='{.spec.containers[0].image}')" = "nginx:1.28"
+      kubectl diff -f /root/appli/ >/dev/null
+
+  - title: "La maintenance est finie : dans ~/appli/config.yaml, remets mode à normal et supprime la ligne message, puis applique. La clé message doit disparaître du cluster."
+    hint: "Retire simplement la ligne du fichier : apply sait qu'il l'avait posée (annotation last-applied), il la supprime donc du cluster."
+    solution: |
+      # ~/appli/config.yaml, section data :
+      #   couleur: bleu
+      #   mode: normal
+      kubectl diff -f ~/appli/config.yaml     # on voit la ligne message en -
+      kubectl apply -f ~/appli/config.yaml
+    solve: |
+      sed -i -e 's/^  mode: maintenance$/  mode: normal/' -e '/^  message:/d' /root/appli/config.yaml
+      kubectl apply -f /root/appli/config.yaml
+    check: |
+      test "$(kubectl get configmap vitrine-config -o jsonpath='{.data.mode}')" = "normal"
+      test -z "$(kubectl get configmap vitrine-config -o jsonpath='{.data.message}')"
+      kubectl diff -f /root/appli/ >/dev/null
+
+  - type: choice
+    title: "Le Pod cache porte toujours le label debug=true, posé à la main avec kubectl label. Il n'est pas dans ~/appli/cache.yaml, et pourtant ni kubectl diff ni kubectl apply ne s'en occupent. Pourquoi ?"
+    hint: "Regarde ce que contient l'annotation : kubectl apply view-last-applied pod/cache"
+    options:
+      - "apply ne retire que ce qu'il a lui-même posé : debug n'a jamais figuré dans la dernière configuration appliquée"
+      - "apply ne touche jamais aux labels d'un Pod"
+      - "Un label posé avec kubectl label est verrouillé et ne peut plus être retiré"
+      - "Il faudrait ajouter l'option --force à kubectl apply"
+    answer: "apply ne retire que ce qu'il a lui-même posé : debug n'a jamais figuré dans la dernière configuration appliquée"
+    solve: "true"
+    solution: |
+      kubectl apply view-last-applied pod/cache
+      # pas de « debug » : pour apply, ce label appartient à quelqu'un d'autre, il le laisse en place.
+
+  - title: "Fais disparaître le label debug du Pod cache, sans supprimer le Pod. Le cluster doit rester conforme à tes fichiers."
+    hint: "Le fichier est déjà juste (il n'a pas ce label) : il reste à retirer la modification faite à la main. Avec kubectl label, un tiret après la clé retire le label."
+    solution: |
+      kubectl label pod cache debug-
+      kubectl get pod cache --show-labels
+    check: |
+      test "$(kubectl get pod cache -o jsonpath='{.metadata.labels.app}')" = "vitrine"
+      test -z "$(kubectl get pod cache -o jsonpath='{.metadata.labels.debug}')"
+      kubectl diff -f /root/appli/ >/dev/null

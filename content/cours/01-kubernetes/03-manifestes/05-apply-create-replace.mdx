@@ -1,0 +1,316 @@
+---
+title: "Impératif ou déclaratif : create, apply, replace, delete -f"
+description: Les trois façons de gérer des objets avec kubectl, ce que fait exactement chaque commande, et pourquoi on préfère apply pour tout ce qui doit durer.
+video: /videos/kubernetes/approche-declarative.mp4
+duration: 18
+---
+
+Depuis le début du cours, tu as créé des Pods de deux façons : avec `kubectl run`, en une ligne, et avec `kubectl apply -f` à partir d'un fichier. Tu as peut-être aussi croisé `kubectl create -f`. Toutes ces commandes créent des objets. Alors, laquelle utiliser ?
+
+La réponse n'est pas une question de goût. Chaque commande correspond à une **manière de travailler**, avec ses forces et ses pièges. Choisir la mauvaise, c'est s'exposer à des surprises : un changement qui disparaît, une commande qui échoue sans raison apparente, un collègue qui ne comprend pas ce qui tourne dans le cluster.
+
+## Le problème : qui sait ce qui doit tourner ?
+
+Imagine une équipe de trois personnes qui gère une application dans un cluster. Lundi, Alice crée le Pod avec `kubectl run`. Mardi, Bruno ajoute un label avec `kubectl label`. Mercredi, Chloé change l'image avec `kubectl set image`. Jeudi, le cluster est reconstruit après une panne.
+
+Question : **comment recréer exactement la même application ?** Personne ne le sait. Les commandes ont été tapées dans trois terminaux différents, l'historique est perdu, et l'état voulu n'existe nulle part ailleurs que dans le cluster… qui vient de disparaître.
+
+C'est le problème que résout l'approche **déclarative**, vue au premier chapitre : l'état voulu est écrit dans des **fichiers**, rangés dans Git. Les fichiers sont la **source de vérité** (la référence qui fait foi) : pour savoir ce qui doit tourner, on lit les fichiers ; pour le recréer, on les rejoue.
+
+## Trois façons de gérer les objets
+
+La documentation de Kubernetes distingue trois techniques :
+
+| | Commandes impératives | Configuration impérative d'objets | Configuration déclarative d'objets |
+| --- | --- | --- | --- |
+| Principe | Un ordre, sans fichier | Un ordre, appliqué à un fichier | Un fichier qui décrit l'état voulu |
+| Commandes | `kubectl run`, `create <type>`, `label`, `set`, `scale`, `delete <type> <nom>` | `kubectl create -f`, `replace -f`, `delete -f` | `kubectl apply -f` |
+| Tu dis | « Crée ce Pod » | « Crée (ou remplace) l'objet de ce fichier » | « Voici ce que je veux : fais le nécessaire » |
+| Historique | Aucun | Les fichiers | Les fichiers |
+| Idéal pour | Tester, dépanner, générer un fichier | Rarement utile aujourd'hui | Tout ce qui doit durer |
+
+Voyons chacune avec de vraies commandes, sur le Pod `web` des leçons précédentes.
+
+## Les commandes impératives
+
+Ce sont des **ordres directs**, sans fichier. Tu les connais déjà :
+
+```bash
+$ kubectl run cache --image=redis:7.4
+pod/cache created
+$ kubectl delete pod cache
+pod "cache" deleted from default namespace
+$ kubectl create configmap reglages --from-literal=couleur=bleu
+configmap/reglages created
+$ kubectl create configmap reglages --from-literal=couleur=vert
+error: failed to create configmap: configmaps "reglages" already exists
+```
+
+La dernière ligne montre leur limite : `create` crée, il ne sait pas mettre à jour.
+
+Ces commandes sont **rapides** et parfaites pour tester une idée, dépanner, ou générer un manifeste avec `--dry-run=client -o yaml` (leçon précédente). Leur défaut : elles ne laissent **aucune trace**. Rien ne dit, après coup, comment l'objet a été créé ni pourquoi.
+
+## create -f : créer, et seulement créer
+
+`kubectl create -f` lit un fichier et crée l'objet décrit. **Seulement créer** : si l'objet existe déjà, c'est une erreur.
+
+```bash
+$ kubectl create -f web.yaml
+pod/web created
+$ kubectl create -f web.yaml
+Error from server (AlreadyExists): error when creating "web.yaml": pods "web" already exists
+```
+
+Ce comportement est logique (« crée » ne veut pas dire « mets à jour »), mais il rend `create -f` peu pratique au quotidien : tu ne peux pas relancer la même commande après avoir modifié ton fichier.
+
+## replace -f : remplacer l'objet entier
+
+`kubectl replace -f` fait l'inverse : il **remplace** un objet existant par le contenu du fichier. S'il n'existe pas, c'est une erreur :
+
+```bash
+$ kubectl replace -f web.yaml
+Error from server (NotFound): error when replacing "web.yaml": pods "web" not found
+```
+
+Sur un objet existant, il envoie le fichier tel quel, qui **remplace complètement** l'ancienne version : rien n'est fusionné. Prenons une **ConfigMap** (un objet qui range des réglages en paires clé-valeur, vu au chapitre 7 ; contrairement à un Pod, tout son contenu est modifiable). Un collègue lui a ajouté un label à la main, puis tu changes `couleur` dans ton fichier et tu lances `replace` :
+
+```yaml title="reglages.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reglages
+  labels:
+    app: boutique
+data:
+  couleur: vert        # c'était « bleu »
+```
+
+```bash
+$ kubectl get configmap reglages --show-labels
+NAME       DATA   AGE   LABELS
+reglages   1      3m    app=boutique,equipe=paiement
+$ kubectl replace -f reglages.yaml
+configmap/reglages replaced
+$ kubectl get configmap reglages -o jsonpath='{.data.couleur}'
+vert
+$ kubectl get configmap reglages --show-labels
+NAME       DATA   AGE   LABELS
+reglages   1      3m    app=boutique
+```
+
+Attention au mot « complètement » : tout ce qui n'est pas dans ton fichier est **perdu**. Le label `equipe` posé par le collègue a disparu sans prévenir, puisque ton fichier ne le contient pas.
+
+Sur un Pod, c'est encore plus radical. Même pour changer seulement l'image, qui est pourtant modifiable, `replace` est refusé :
+
+```bash
+$ kubectl replace -f web.yaml        # seule l'image a changé dans le fichier
+The Pod "web" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`, …
+@@ -1,93 +1,5 @@
+ {
+- "Volumes": [
+-  {
+-   "Name": "kube-api-access-r2qnn",
+…
+```
+
+Le détail de l'erreur montre pourquoi : ton fichier ne contient pas les champs que Kubernetes avait ajoutés au Pod (le volume `kube-api-access-…`, le `nodeName`, les tolérances…). Remplacer l'objet par le fichier reviendrait à les **retirer**, ce qui est interdit. `replace` sans option est donc presque inutilisable sur un Pod.
+
+## apply -f : créer ou mettre à jour
+
+`kubectl apply -f` est la commande de l'approche déclarative. Elle **compare** ton fichier à ce qui existe dans le cluster, puis fait le nécessaire : créer ce qui manque, mettre à jour ce qui a changé, ne rien faire si tout est déjà conforme.
+
+```bash
+$ kubectl apply -f web.yaml
+pod/web created
+$ kubectl apply -f web.yaml
+pod/web unchanged
+```
+
+Trois réponses possibles :
+
+| Réponse | Ce qui s'est passé |
+| --- | --- |
+| `created` | L'objet n'existait pas, il a été créé |
+| `configured` | L'objet existait et différait du fichier : il a été mis à jour |
+| `unchanged` | L'objet était déjà conforme : rien n'a été fait |
+
+Tu peux donc relancer `apply` **autant de fois que tu veux** : le résultat sera toujours le même, un cluster conforme au fichier. On dit que la commande est **idempotente** (un mot savant pour « la rejouer ne change rien de plus »). C'est ce qui rend l'approche déclarative si confortable : tu n'as pas à te demander dans quel état est le cluster avant de lancer la commande.
+
+Pour faire évoluer l'objet, tu **modifies le fichier**, puis tu relances `apply`. Ajoutons un label `env: prod` dans `web.yaml` :
+
+```yaml title="web.yaml" {7}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+    env: prod
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+```
+
+```bash
+$ kubectl apply -f web.yaml
+pod/web configured
+$ kubectl apply -f web.yaml
+pod/web unchanged
+$ kubectl get pod web --show-labels
+NAME   READY   STATUS    RESTARTS   AGE   LABELS
+web    1/1     Running   0          1s    app=web,env=prod
+```
+
+Le fichier reste la source de vérité : il décrit toujours exactement ce qui tourne.
+
+<Encadre type="info" title="Comment apply sait ce qui a changé">
+À chaque `apply`, kubectl enregistre une copie de ton fichier dans une annotation de l'objet, `kubectl.kubernetes.io/last-applied-configuration`. Au passage suivant, il s'en sert pour savoir ce que tu as ajouté, modifié **ou retiré**, sans écraser ce que d'autres ont modifié. Tout le mécanisme est détaillé dans la leçon suivante, « Comment marche apply ».
+</Encadre>
+
+### apply sur un objet créé autrement
+
+Si l'objet a été créé avec `create` ou `run`, cette annotation n'existe pas encore. `apply` fonctionne quand même, mais te prévient :
+
+```bash
+$ kubectl create -f web.yaml
+pod/web created
+$ kubectl apply -f web.yaml
+Warning: resource pods/web is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.
+pod/web configured
+```
+
+Ce n'est pas grave : kubectl pose l'annotation (« will be patched automatically ») et, à partir de là, l'objet est géré par `apply`. Mais c'est le signe qu'on a **mélangé** les méthodes. Le message le dit : un objet devrait être créé **soit** avec `create --save-config`, **soit** avec `apply`, et ensuite toujours mis à jour avec `apply`.
+
+## delete -f : supprimer ce que décrit un fichier
+
+`kubectl delete -f` supprime les objets décrits dans un fichier. Le contenu de la `spec` n'a pas d'importance : kubectl lit seulement le `kind`, le `name` et le `namespace` de chaque objet.
+
+```bash
+$ kubectl delete -f web.yaml
+pod "web" deleted from default namespace
+$ kubectl delete -f web.yaml
+Error from server (NotFound): error when deleting "web.yaml": pods "web" not found
+$ kubectl delete -f web.yaml --ignore-not-found
+$
+```
+
+`--ignore-not-found` rend la commande silencieuse quand l'objet n'existe déjà plus : pratique dans un script. Et comme `apply`, `delete -f` accepte un fichier à plusieurs documents ou un dossier entier.
+
+## Les champs qu'on ne peut pas modifier
+
+Certains champs sont **figés** (on dit **immuables**) une fois l'objet créé. Le Pod en est l'exemple le plus frappant : après sa création, presque toute sa `spec` est figée. Seuls l'image des conteneurs et quelques champs rares peuvent changer. Les `metadata` (labels, annotations), elles, restent modifiables.
+
+Ajoutons un port au conteneur dans le fichier, puis appliquons :
+
+```yaml title="web.yaml" {12-13}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+    env: prod
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+      ports:
+        - containerPort: 80
+```
+
+```bash
+$ kubectl apply -f web.yaml
+The Pod "web" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)
+@@ -96,7 +96,15 @@
+    "Command": null,
+    "Args": null,
+    "WorkingDir": "",
+-   "Ports": null,
++   "Ports": [
++    {
++     "Name": "",
++     "HostPort": 0,
++     "ContainerPort": 80,
++     "Protocol": "TCP",
++     "HostIP": ""
++    }
++   ],
+    "EnvFrom": null,
+    "Env": null,
+```
+
+Le message liste les seuls champs modifiables d'un Pod (l'image des conteneurs, `activeDeadlineSeconds`, l'ajout de `tolerations`…), puis montre ce que tu voulais changer : les lignes en `-` sont l'état actuel, celles en `+` ta demande.
+
+`replace` est refusé de la même façon. La seule solution est de **supprimer et recréer** le Pod. `replace --force` le fait en une commande (ajoute `--save-config` sur un Pod géré par `apply`, pour qu'il pose l'annotation `last-applied-configuration` et évite un avertissement au prochain `apply`) :
+
+```bash
+$ kubectl get pod web -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web    1/1     Running   0          2m    10.244.1.4   node01   <none>           <none>
+$ kubectl replace --force --save-config -f web.yaml
+pod "web" deleted from default namespace
+pod/web replaced
+$ kubectl get pod web -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web    1/1     Running   0          1s    10.244.1.5   node01   <none>           <none>
+```
+
+Le Pod a été **supprimé** puis recréé : son conteneur a été arrêté, et le nouveau Pod a une autre adresse IP. C'est une coupure de service. Dans la vraie vie, on ne gère d'ailleurs presque jamais des Pods à la main : un **Deployment** s'en charge, et sait les remplacer proprement, sans coupure. C'est l'objet du chapitre 5. Le principe déclaratif reste le même : tu modifies le fichier du Deployment, tu fais `apply`, et le Deployment se charge de remplacer les Pods.
+
+## Quelle commande, quand ?
+
+| Situation | Commande |
+| --- | --- |
+| Tester une image, lancer un Pod jetable | `kubectl run` |
+| Générer un manifeste de départ | `kubectl run` ou `create <type>` avec `--dry-run=client -o yaml` |
+| Créer ou faire évoluer une appli qui doit durer | **modifier le fichier**, puis `kubectl apply -f` |
+| Changer un champ immuable d'un Pod | `kubectl replace --force --save-config -f` (ou mieux : passer par un Deployment) |
+| Supprimer une appli décrite par des fichiers | `kubectl delete -f` |
+| Dépanner en urgence | une commande impérative… puis **reporter le changement dans le fichier** (leçon « Modifier une ressource ») |
+
+<Encadre type="attention" title="La règle d'or">
+Un objet créé avec `apply` se met à jour avec `apply`. Mélanger `apply`, `replace` et des modifications à la main, c'est s'exposer à voir des changements disparaître au prochain `apply` ou au prochain `replace`.
+</Encadre>
+
+## Erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `Error from server (AlreadyExists): … already exists` | `create` sur un objet qui existe : utilise `apply` |
+| `Error from server (NotFound): … not found` (sur `replace` ou `delete`) | L'objet n'existe pas (ou pas dans ce namespace) |
+| `Forbidden: pod updates may not change fields other than …` | Champ immuable d'un Pod : recrée-le (`replace --force`) |
+| `Warning: resource pods/web is missing the kubectl.kubernetes.io/last-applied-configuration annotation` | `apply` sur un objet créé avec `create` ou `run` : sans gravité, l'annotation est ajoutée |
+
+## Essaie
+
+Dans un [playground Kubernetes](/playgrounds/kubernetes-solo), avec le `web.yaml` de la leçon « Anatomie d'un manifeste » (sans le label `env` ni le port) :
+
+<Etapes>
+<Etape title="create, deux fois">
+`kubectl create -f web.yaml`, deux fois de suite. Observe `AlreadyExists`.
+</Etape>
+<Etape title="apply, trois fois">
+`kubectl apply -f web.yaml` : lis l'avertissement. Relance : `unchanged`. Ajoute `env: prod` dans le fichier, relance : `configured`. Vérifie avec `kubectl get pod web --show-labels`.
+</Etape>
+<Etape title="replace écrase">
+Crée `config.yaml` avec une ConfigMap `reglages` (`data:` puis `couleur: bleu`) et applique-le. Ajoute un label à la main : `kubectl label configmap reglages equipe=front`. Change `bleu` en `vert` dans le fichier, puis `kubectl replace -f config.yaml`, et regarde les labels (`kubectl get configmap reglages --show-labels`) : `equipe` a disparu. Essaie aussi `kubectl replace -f web.yaml` sur ton Pod : refusé.
+</Etape>
+<Etape title="Le champ figé">
+Ajoute le port 80 dans le fichier, puis `kubectl apply -f web.yaml` : refusé. Note l'adresse IP du Pod (`kubectl get pod web -o wide`), puis `kubectl replace --force -f web.yaml`, et compare : nouvelle IP, nouveau Pod.
+</Etape>
+<Etape title="Ménage">
+`kubectl delete -f web.yaml`, puis relance la même commande avec `--ignore-not-found`.
+</Etape>
+</Etapes>
+
+<Schema src="/schemas/kubernetes/apply-create-replace.png" alt="Tableau comparant create -f et apply -f : au premier lancement, les deux créent le Pod ; relancé tel quel ou après modification du fichier, create échoue avec AlreadyExists, alors qu’apply répond unchanged ou configured." />
+
+## À retenir
+
+- **Impératif** : tu donnes des ordres (`run`, `create`, `label`, `set`, `delete`). Rapide, mais sans trace. **Déclaratif** : tu décris l'état voulu dans un fichier, et `kubectl apply -f` fait le nécessaire.
+- `create -f` crée seulement (erreur `AlreadyExists` si l'objet existe). `replace -f` remplace un objet existant **en entier** (erreur `NotFound` sinon, et perte de tout ce qui n'est pas dans le fichier).
+- `apply -f` crée **ou** met à jour, et peut être relancé sans risque : `created`, `configured` ou `unchanged`.
+- `delete -f` supprime ce que décrit un fichier ou un dossier ; `--ignore-not-found` évite l'erreur si c'est déjà fait.
+- Certains champs sont **immuables** (presque toute la `spec` d'un Pod) : il faut recréer l'objet, avec `replace --force -f`, ce qui coupe le service.
+- Le fichier est la **source de vérité** : pour changer un objet géré par `apply`, on modifie le fichier, puis on relance `apply`.

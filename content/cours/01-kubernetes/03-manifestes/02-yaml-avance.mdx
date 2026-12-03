@@ -1,0 +1,349 @@
+---
+title: YAML avancé
+description: Plusieurs ressources dans un fichier, des textes sur plusieurs lignes, les types que YAML devine (et quand mettre des guillemets), et pourquoi éviter les ancres.
+duration: 12
+---
+
+La leçon précédente t'a donné les trois briques du YAML (valeurs, dictionnaires, listes) et la règle d'or de l'indentation. Avec ça, tu peux écrire 90 % des manifestes. Les 10 % restants posent des problèmes bien précis :
+
+- livrer une application complète, avec plusieurs ressources, **dans un seul fichier** ;
+- mettre dans un manifeste un **texte de plusieurs lignes** : un script, un fichier de configuration ;
+- éviter que YAML **devine mal le type** d'une valeur, ce qui provoque des erreurs déroutantes ;
+- savoir quoi faire des **ancres**, une fonctionnalité de YAML que tu croiseras parfois.
+
+## Plusieurs documents dans un fichier
+
+Un fichier YAML peut contenir plusieurs **documents**, séparés par une ligne de trois tirets `---`. Pour kubectl, chaque document est une ressource à part entière.
+
+```yaml title="appli.yaml"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reglages
+  namespace: demo
+data:
+  couleur: bleu
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: front
+  namespace: demo
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+```
+
+Ce fichier décrit trois ressources : un **Namespace** (un espace de rangement dans le cluster, détaillé au chapitre suivant), une **ConfigMap** (un objet qui stocke des réglages sous forme de paires clé-valeur, vu au chapitre 7) et un Pod. Une seule commande les crée toutes :
+
+```bash
+$ kubectl apply -f appli.yaml
+namespace/demo created
+configmap/reglages created
+pod/front created
+```
+
+kubectl traite les documents **dans l'ordre du fichier**, de haut en bas. C'est pour ça que le Namespace est en premier. Voici ce que donne le même fichier avec le Namespace placé **à la fin** :
+
+```bash
+$ kubectl apply -f appli.yaml
+namespace/demo created
+Error from server (NotFound): error when creating "appli.yaml": namespaces "demo" not found
+Error from server (NotFound): error when creating "appli.yaml": namespaces "demo" not found
+$ kubectl apply -f appli.yaml
+configmap/reglages created
+pod/front created
+namespace/demo unchanged
+```
+
+Au premier passage, la ConfigMap et le Pod sont refusés : leur namespace n'existe pas encore quand kubectl les envoie (les erreurs s'affichent à la fin, après les réussites). Le Namespace, lui, est créé. Au second passage, tout passe. Retiens la règle : **les Namespaces en premier**.
+
+Le même fichier sert ensuite à tout regarder, ou à tout supprimer :
+
+```bash
+$ kubectl get -f appli.yaml
+NAME             STATUS   AGE
+namespace/demo   Active   0s
+
+NAME                 DATA   AGE
+configmap/reglages   1      0s
+
+NAME        READY   STATUS    RESTARTS   AGE
+pod/front   0/1     Pending   0          0s
+
+$ kubectl delete -f appli.yaml
+namespace "demo" deleted
+configmap "reglages" deleted from demo namespace
+pod "front" deleted from demo namespace
+```
+
+<Encadre type="info" title="Un fichier ou plusieurs ?">
+Les deux se font. Un seul fichier est pratique pour une petite appli qu'on livre d'un bloc. Plusieurs fichiers, un par ressource, se relisent mieux quand l'appli grandit. La leçon « Organiser ses manifestes » en parle en détail.
+</Encadre>
+
+Quelques détails sur `---` :
+
+- Un `---` tout en haut du fichier, avant le premier document, est permis et courant. Il ne crée pas de document vide.
+- Un document vide (deux `---` qui se suivent) est simplement ignoré.
+- Les trois tirets doivent être **seuls sur leur ligne**, en début de ligne.
+
+## Les textes sur plusieurs lignes
+
+Il arrive souvent qu'une valeur soit un texte long : un petit script de démarrage, le contenu d'un fichier de configuration à mettre dans une ConfigMap. YAML propose deux **blocs** pour ça, qui s'écrivent avec un symbole après les deux-points, puis le texte indenté sur les lignes suivantes.
+
+### Le bloc littéral `|` : garder les retours à la ligne
+
+Avec `|`, chaque retour à la ligne est **conservé tel quel**. C'est celui qu'on utilise dans 95 % des cas : scripts, fichiers de configuration.
+
+```yaml
+args:
+  - |
+    echo "démarrage"
+    exec nginx -g "daemon off;"
+```
+
+### Le bloc plié `>` : une longue phrase coupée pour la lisibilité
+
+Avec `>`, les retours à la ligne simples sont **remplacés par des espaces** : le texte est « replié » en une seule ligne. Une ligne vide, elle, devient un vrai retour à la ligne. Utile pour une longue description qu'on veut couper dans le fichier sans la couper pour de vrai.
+
+### Le tiret final : `|-` et `>-`
+
+Par défaut, les deux blocs ajoutent un **retour à la ligne final** à la fin du texte. Ajouter un tiret (`|-` ou `>-`) le retire. Ça compte quand le programme qui lit la valeur est pointilleux, par exemple pour un mot de passe ou un nom d'hôte.
+
+Voici ce que donne chaque bloc, dans une vraie ConfigMap :
+
+```yaml title="blocs.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blocs
+data:
+  litteral: |
+    ligne 1
+    ligne 2
+  litteral-strip: |-
+    ligne 1
+    ligne 2
+  plie: >
+    ligne 1
+    ligne 2
+
+    paragraphe 2
+  plie-strip: >-
+    une très longue phrase
+    coupée en deux
+```
+
+```bash
+$ kubectl apply -f blocs.yaml
+configmap/blocs created
+$ kubectl get configmap blocs -o json | jq .data
+{
+  "litteral": "ligne 1\nligne 2\n",
+  "litteral-strip": "ligne 1\nligne 2",
+  "plie": "ligne 1 ligne 2\nparagraphe 2\n",
+  "plie-strip": "une très longue phrase coupée en deux"
+}
+```
+
+`jq` est un petit outil qui filtre du JSON : ici, il n'affiche que la partie `data`. Il est installé sur le poste de tes labs.
+
+Dans la sortie JSON, `\n` représente un retour à la ligne. Tu vois que `|` garde tout, que `>` remplace le retour simple par une espace, et que la variante avec tiret n'a pas de `\n` final.
+
+<Encadre type="attention" title="L'indentation du bloc">
+Le texte d'un bloc doit être plus indenté que la clé qui l'introduit, et toutes ses lignes doivent partir de la même colonne. Le bloc s'arrête à la première ligne moins indentée. Une ligne de script mal alignée termine le bloc trop tôt, et la suite devient une erreur de syntaxe.
+</Encadre>
+
+## Les types : ce que YAML devine
+
+Quand tu écris une valeur sans guillemets, YAML **devine son type** :
+
+| Tu écris | YAML comprend | Type |
+| --- | --- | --- |
+| `web`, `nginx:1.27` | du texte | chaîne (string) |
+| `3`, `8080` | un nombre entier | entier (integer) |
+| `1.5`, `1.10` | un nombre à virgule | décimal (float) |
+| `true`, `false` | vrai ou faux | booléen |
+| `null`, `~` ou rien du tout | « pas de valeur » | nul |
+
+De son côté, chaque champ de Kubernetes attend **un type précis**. `containerPort` attend un entier, `image` une chaîne, la valeur d'une variable d'environnement une chaîne. Si le type deviné ne correspond pas, l'API server refuse.
+
+### Piège n° 1 : un nombre là où il faut du texte
+
+C'est le piège le plus courant. Une variable d'environnement a toujours une valeur **texte**, même quand ce texte ressemble à un nombre :
+
+```yaml title="nombre.yaml" {10}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nombre
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+      env:
+        - name: PORT
+          value: 8080
+```
+
+```bash
+$ kubectl apply -f nombre.yaml
+Error from server (BadRequest): error when creating "nombre.yaml": Pod in version "v1" cannot be handled as a Pod: json: cannot unmarshal number into Go struct field EnvVar.spec.containers.env.value of type string
+```
+
+Lis le message de droite à gauche : le champ `spec.containers.env.value` attend une chaîne (`of type string`), et il a reçu un nombre (`cannot unmarshal number`). La correction : `value: "8080"`, avec des guillemets.
+
+Même chose pour les **labels** et les **annotations**, dont les valeurs sont toujours du texte. `version: 1.10` est lu comme le nombre 1,1 (et le zéro final est perdu !) :
+
+```bash
+$ kubectl apply -f label-version.yaml
+error: unable to decode "label-version.yaml": json: cannot unmarshal number into Go struct field ObjectMeta.metadata.labels of type string
+```
+
+Correction : `version: "1.10"`.
+
+### Piège n° 2 : yes, no, on, off
+
+Kubernetes lit le YAML selon une ancienne version de la norme (YAML 1.1), dans laquelle `yes`, `no`, `on` et `off` sont aussi des **booléens** :
+
+```bash
+$ kubectl apply -f booleen.yaml        # value: yes
+Error from server (BadRequest): error when creating "booleen.yaml": Pod in version "v1" cannot be handled as a Pod: json: cannot unmarshal bool into Go struct field EnvVar.spec.containers.env.value of type string
+$ kubectl apply -f on.yaml             # value: on
+Error from server (BadRequest): error when creating "on.yaml": Pod in version "v1" cannot be handled as a Pod: json: cannot unmarshal bool into Go struct field EnvVar.spec.containers.env.value of type string
+```
+
+Le jour où une variable d'environnement doit valoir `yes` ou `off`, mets des guillemets : `value: "yes"`.
+
+### Piège n° 3 : des guillemets là où il faut un nombre
+
+L'inverse existe aussi. Le port d'un conteneur doit être un entier :
+
+```bash
+$ kubectl apply -f portstr.yaml          # containerPort: "80"
+Error from server (BadRequest): error when creating "portstr.yaml": Pod in version "v1" cannot be handled as a Pod: json: cannot unmarshal string into Go struct field ContainerPort.spec.containers.ports.containerPort of type int32
+```
+
+`int32` est un type de nombre entier. **Ne mets pas de guillemets autour d'un nombre que Kubernetes attend comme un nombre** : `replicas`, les ports, les durées en secondes…
+
+### La règle simple
+
+- Un champ qui attend du **texte** et dont la valeur ressemble à un nombre, un booléen ou `null` : **guillemets**.
+- Un champ qui attend un **nombre** ou un **booléen** : **pas de guillemets**.
+- En cas de doute sur ce qu'attend un champ, `kubectl explain` donne son type (on le verra dans la leçon « Trouver les bons champs »).
+
+### Guillemets doubles ou simples ?
+
+Les deux transforment la valeur en texte, avec une différence :
+
+- Entre **guillemets doubles** `"…"`, l'antislash est un caractère spécial : `"a\tb\n"` contient une tabulation et un retour à la ligne.
+- Entre **guillemets simples** `'…'`, tout est pris à la lettre. Pour écrire une apostrophe, on la double : `'l''apostrophe'`.
+
+Dans un manifeste, les guillemets doubles sont les plus courants. Utilise les simples quand la valeur contient des antislashs que tu veux garder tels quels, comme une expression régulière.
+
+### Les caractères qui demandent des guillemets
+
+Certaines valeurs texte doivent être entre guillemets, sinon YAML les interprète :
+
+- une valeur qui contient **« deux-points espace »** (`: `) : `message: "Attention: fragile"`. Sans guillemets, c'est une erreur de syntaxe :
+
+  ```bash
+  $ kubectl apply -f msg.yaml            # message: Attention: fragile
+  error: error parsing msg.yaml: error converting YAML to JSON: yaml: line 6: mapping values are not allowed in this context
+  ```
+
+- une valeur qui contient **« espace dièse »** (` #`), sinon la suite devient un commentaire : `titre: "Lot #4"` ;
+- une valeur qui **commence** par `*`, `&`, `!`, `{`, `[`, `@`, `%` ou une apostrophe inversée.
+
+## Les ancres : à connaître, à éviter
+
+YAML permet de nommer un morceau du fichier avec une **ancre** (`&nom`), puis de le réutiliser ailleurs avec un **alias** (`*nom`). L'idée : ne pas recopier deux fois la même chose.
+
+```yaml title="ancres.yaml" {10,16}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ancres
+spec:
+  containers:
+    - name: a
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      env: &env-commun
+        - name: MODE
+          value: prod
+    - name: b
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      env: *env-commun
+```
+
+kubectl l'accepte : il remplace l'alias par le contenu de l'ancre avant d'envoyer la ressource. Mais regarde ce que le cluster a enregistré :
+
+```bash
+$ kubectl apply -f ancres.yaml
+pod/ancres created
+$ kubectl get pod ancres -o yaml | grep -A3 "env:"
+    env:
+    - name: MODE
+      value: prod
+    image: busybox:1.37
+--
+    env:
+    - name: MODE
+      value: prod
+    image: busybox:1.37
+```
+
+L'ancre a disparu : l'objet contient simplement deux copies de la liste. Si tu récupères ce manifeste avec `kubectl get -o yaml`, la factorisation est perdue.
+
+Pourquoi les éviter :
+
+- elles rendent le fichier **difficile à lire** : pour comprendre un conteneur, il faut aller chercher l'ancre ailleurs ;
+- une ancre ne vit **que dans un fichier** : impossible de la partager entre deux manifestes ;
+- certains outils de l'écosystème les gèrent mal.
+
+Pour partager de la configuration entre plusieurs manifestes, Kubernetes a de vrais outils : les **ConfigMaps** (chapitre 7), et **Kustomize** ou **Helm** (chapitre 16). Retiens juste ce qu'est une ancre si tu en croises une.
+
+## Erreurs fréquentes
+
+| Message | Cause probable |
+| --- | --- |
+| `cannot unmarshal number into Go struct field … of type string` | Un nombre là où il faut du texte : ajoute des guillemets |
+| `cannot unmarshal bool into Go struct field … of type string` | `yes`, `no`, `on`, `off`, `true` ou `false` lu comme booléen : ajoute des guillemets |
+| `cannot unmarshal string into Go struct field … of type int32` | Des guillemets autour d'un nombre (un port, par exemple) : retire-les |
+| `namespaces "demo" not found` | Dans un fichier à plusieurs documents, le Namespace vient après la ressource qui l'utilise |
+| `mapping values are not allowed in this context` | Une valeur qui contient `: ` sans guillemets, ou un bloc `|` mal indenté |
+
+## Essaie
+
+Dans un [playground Kubernetes](/playgrounds/kubernetes-solo) :
+
+<Etapes>
+<Etape title="Un fichier, trois ressources">
+Recopie `appli.yaml` ci-dessus, puis `kubectl apply -f appli.yaml`. Tu dois voir trois lignes `created`. Lance `kubectl get -f appli.yaml`, puis `kubectl delete -f appli.yaml`.
+</Etape>
+<Etape title="L'ordre compte">
+Déplace le document du Namespace tout à la fin du fichier, et relance `kubectl apply -f appli.yaml`. Observe les deux erreurs `namespaces "demo" not found`. Relance la même commande : cette fois, tout passe, puisque le Namespace a été créé au premier essai. Fais le ménage avec `kubectl delete -f appli.yaml`.
+</Etape>
+<Etape title="Les blocs">
+Applique `blocs.yaml`, puis `kubectl get configmap blocs -o json` : retrouve les `\n` de chaque bloc.
+</Etape>
+<Etape title="Le piège du nombre">
+Crée `nombre.yaml` et applique-le : lis l'erreur. Ajoute les guillemets autour de `8080`, relance : `pod/nombre created`.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- `---` sépare **plusieurs documents** dans un fichier ; kubectl les traite dans l'ordre, du haut vers le bas. Mets les Namespaces en premier.
+- `kubectl apply`, `get` et `delete` acceptent un fichier à plusieurs documents avec `-f`.
+- `|` garde les retours à la ligne (scripts, fichiers de configuration), `>` les replie en espaces ; le tiret (`|-`, `>-`) retire le retour à la ligne final.
+- YAML **devine les types**. Un texte qui ressemble à un nombre ou à un booléen (`"8080"`, `"1.10"`, `"yes"`, `"on"`) doit être entre guillemets ; un nombre attendu comme nombre (ports, réplicas) jamais.
+- Les **ancres** (`&nom`, `*nom`) sont acceptées mais disparaissent dans le cluster, et nuisent à la lecture : préfère ConfigMaps, Kustomize ou Helm.

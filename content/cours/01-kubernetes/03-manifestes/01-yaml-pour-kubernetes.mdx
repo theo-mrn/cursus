@@ -1,0 +1,399 @@
+---
+title: Le YAML qu'il faut connaître
+description: Les règles du YAML qui suffisent pour Kubernetes (clés, indentation, listes, dictionnaires), comment lire un manifeste comme un arbre, et les pièges qui font perdre du temps.
+duration: 18
+---
+
+Au chapitre précédent, tu as écrit ton premier manifeste : un petit fichier `pod.yaml` que tu as donné à `kubectl apply -f`. Ce fichier est écrit en **YAML**. Et ce ne sera pas le dernier : dans Kubernetes, presque tout se décrit en YAML. Pods, Deployments, Services, configuration, droits d'accès… Un administrateur Kubernetes passe une bonne partie de ses journées à lire et à écrire ce format.
+
+Bonne nouvelle : tu n'as besoin que d'une **petite partie** du langage. Mauvaise nouvelle : une seule espace de trop suffit à tout casser, et les messages d'erreur ne sont pas toujours clairs. Cette leçon te donne les règles, la façon de lire un fichier YAML comme un arbre, et les erreurs que tu croiseras forcément.
+
+## Le problème : décrire un objet dans un fichier
+
+Rappelle-toi l'approche déclarative du premier chapitre : au lieu de donner des ordres un par un, tu **décris l'état voulu**, et Kubernetes se charge d'y arriver. Il faut donc un moyen d'écrire cette description. Elle doit être :
+
+- **lisible par un humain**, parce que tu vas la relire, la corriger, la faire relire à un collègue ;
+- **lisible par une machine**, sans ambiguïté, parce que l'API server doit la comprendre ;
+- **un simple fichier texte**, pour pouvoir le ranger dans Git, voir l'historique des changements, le rejouer sur un autre cluster.
+
+En interne, l'API de Kubernetes parle **JSON**, un format de données très répandu sur le web. Le JSON est précis, mais pénible à écrire à la main : des accolades, des crochets et des guillemets partout. Le YAML décrit **exactement les mêmes données**, mais avec beaucoup moins de ponctuation : c'est l'indentation qui fait la structure. Quand tu lances `kubectl apply -f pod.yaml`, kubectl convertit ton YAML en JSON, puis l'envoie à l'API server.
+
+Compare le même Pod dans les deux formats :
+
+```yaml title="pod.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+```
+
+```json title="pod.json"
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "web",
+    "labels": { "app": "web" }
+  },
+  "spec": {
+    "containers": [
+      { "name": "web", "image": "nginx:1.27" }
+    ]
+  }
+}
+```
+
+C'est le même objet. Garde ce parallèle en tête : dès qu'un fichier YAML te paraît confus, demande-toi « à quoi ressemblerait-il en JSON ? ». On verra plus bas comment demander à kubectl de faire la conversion pour toi.
+
+<Encadre type="info" title="YAML n'est pas un langage de programmation">
+YAML (« YAML Ain't Markup Language ») est un format de **données**, comme un formulaire rempli. Il n'y a ni variables, ni conditions, ni boucles. Il décrit, c'est tout.
+</Encadre>
+
+## Trois briques, et c'est tout
+
+Tout fichier YAML, aussi long soit-il, est construit avec seulement trois briques :
+
+| Brique | En YAML | En JSON | Exemple |
+| --- | --- | --- | --- |
+| **Valeur simple** (scalaire) | `nginx:1.27`, `3`, `true` | `"nginx:1.27"`, `3`, `true` | une image, un nombre de réplicas |
+| **Dictionnaire** (des paires clé-valeur) | `clé: valeur` sur plusieurs lignes | `{ … }` | `metadata`, `labels` |
+| **Liste** (des éléments dans l'ordre) | des lignes qui commencent par `- ` | `[ … ]` | `containers`, `ports`, `args` |
+
+Un dictionnaire peut contenir des listes, une liste peut contenir des dictionnaires, et ainsi de suite. Un manifeste Kubernetes n'est qu'un emboîtement de ces trois briques.
+
+## Des clés et des valeurs
+
+La brique de base est la paire **`clé: valeur`**. **L'espace après les deux-points est obligatoire.**
+
+```yaml
+name: web
+replicas: 3
+enabled: true
+# Ceci est un commentaire : tout ce qui suit un # est ignoré.
+```
+
+Sans cette espace, YAML ne voit plus une paire clé-valeur mais un simple texte `name:web`. Dans un manifeste, ça donne une erreur assez obscure :
+
+```yaml title="deuxpoints.yaml" {4}
+apiVersion: v1
+kind: Pod
+metadata:
+  name:deuxpoints
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+```
+
+```bash
+$ kubectl apply -f deuxpoints.yaml
+error: unable to decode "deuxpoints.yaml": json: cannot unmarshal string into Go struct field metadataOnlyObject.metadata of type v1.ObjectMeta
+```
+
+Traduction : `metadata` devait être un dictionnaire (`ObjectMeta`), et kubectl y a trouvé un simple texte (`string`), le texte `name:deuxpoints`. On reviendra sur ce genre de message en fin de leçon.
+
+Les valeurs sont **devinées** : `3` est lu comme un nombre, `true` comme un booléen (vrai ou faux), `web` comme du texte. Le plus souvent, c'est ce que tu veux. Parfois non : la prochaine leçon, « YAML avancé », détaille ces pièges de types et quand mettre des guillemets.
+
+Dans un même dictionnaire, **chaque clé doit être unique**. Attention, kubectl ne t'avertit pas si tu écris deux fois la même clé au même niveau : il garde **la dernière**, sans rien dire.
+
+```yaml title="doublon.yaml" {4-5}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: doublon
+  name: doublon-bis
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+```
+
+```bash
+$ kubectl apply -f doublon.yaml
+pod/doublon-bis created
+```
+
+C'est un piège classique après un copier-coller : un champ écrit deux fois, dont seule la seconde valeur compte.
+
+## L'indentation fait la structure
+
+Ce sont les **espaces en début de ligne** (l'indentation) qui disent qui contient quoi. Une clé plus indentée que la ligne du dessus **appartient** à cette ligne :
+
+```yaml
+metadata:            # niveau 0 : metadata
+  name: web          # niveau 1 : « name » est dans « metadata »
+  labels:            # niveau 1 : « labels » est dans « metadata »
+    app: web         # niveau 2 : « app » est dans « labels »
+    tier: front      # niveau 2 : « tier » aussi, même alignement que « app »
+spec:                # niveau 0 : on est ressorti de metadata
+```
+
+Trois règles à graver :
+
+1. **Des espaces, jamais de tabulations.** YAML interdit la tabulation pour indenter.
+2. **Toujours le même nombre d'espaces par niveau** dans un bloc. La convention dans Kubernetes : **2 espaces**.
+3. **Les éléments d'un même niveau sont alignés exactement**, au caractère près. `app` et `tier` ci-dessus commencent à la même colonne : ils sont frères.
+
+Une bonne façon de visualiser l'indentation, c'est une arborescence de dossiers. `metadata` est un dossier, qui contient un fichier `name` et un sous-dossier `labels`, lequel contient `app` et `tier`.
+
+<Encadre type="danger" title="Jamais de tabulation">
+L'éditeur VS Code de tes labs et playgrounds est déjà réglé pour insérer 2 espaces quand tu appuies sur Tab dans un fichier YAML. Méfie-toi en revanche des copier-coller depuis une page web ou un traitement de texte : ils peuvent glisser des tabulations ou des espaces bizarres.
+</Encadre>
+
+## Les listes
+
+Une liste se fait avec des **tirets** suivis d'une espace (`- `). Chaque tiret commence un nouvel élément. Un élément peut être une simple valeur :
+
+```yaml
+args:
+  - "--port"
+  - "8080"
+```
+
+… ou un dictionnaire, avec plusieurs clés :
+
+```yaml
+containers:
+  - name: web              # premier élément : un dictionnaire avec name et image
+    image: nginx:1.27
+  - name: sidecar          # second élément
+    image: busybox:1.37
+```
+
+C'est ici que se cache **l'erreur numéro un** des débutants. Le tiret marque le **début** d'un élément ; les autres clés de ce même élément s'alignent sur le **premier caractère après le tiret**. Dans l'exemple, `image` est alignée sous le `n` de `name`, pas sous le tiret.
+
+Regarde la différence :
+
+```yaml
+containers:
+  - name: web
+    image: nginx:1.27      # ✅ aligné sous « name » : même élément
+  - name: sidecar
+  - image: busybox:1.37    # ❌ un nouveau tiret : c'est un TROISIÈME élément, sans name
+```
+
+La seconde version est du YAML valide, mais elle décrit trois conteneurs : `web` (complet), `sidecar` sans image, et un troisième sans nom. Kubernetes la refusera. Avec seulement deux lignes, le problème est le même :
+
+```yaml title="deuxtirets.yaml" {7-8}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deuxtirets
+spec:
+  containers:
+    - name: web
+    - image: nginx:1.27
+```
+
+```bash
+$ kubectl apply -f deuxtirets.yaml
+The Pod "deuxtirets" is invalid: 
+* spec.containers[0].image: Required value
+* spec.containers[1].name: Required value
+```
+
+Le premier conteneur n'a pas d'image, le second n'a pas de nom. On apprendra à lire ces chemins (`containers[0]`, `containers[1]`) un peu plus bas.
+
+### Deux façons d'indenter une liste
+
+Les deux écritures suivantes sont **strictement équivalentes** :
+
+```yaml
+containers:
+  - name: web
+    image: nginx:1.27
+```
+
+```yaml
+containers:
+- name: web
+  image: nginx:1.27
+```
+
+Dans la seconde, le tiret est au même niveau que `containers`. C'est permis : pour YAML, le tiret compte comme une partie de l'indentation. Tu croiseras les deux styles. `kubectl get -o yaml` produit le second, beaucoup de documentations le premier. Choisis-en un par fichier et tiens-t'y.
+
+### Le style compact
+
+Pour une liste ou un dictionnaire court, YAML accepte aussi une écriture sur une seule ligne, avec crochets et accolades, comme en JSON :
+
+```yaml
+args: ["--port", "8080"]                  # une liste
+labels: {app: web, tier: front}           # un dictionnaire
+command: ["sh", "-c", "echo bonjour"]     # très courant pour les commandes
+```
+
+D'ailleurs, **tout fichier JSON est aussi un fichier YAML valide**. `kubectl apply -f pod.json` fonctionne.
+
+## Lire un manifeste comme un arbre
+
+Les messages d'erreur de Kubernetes, et l'outil `kubectl explain` que tu as découvert au premier chapitre, désignent un champ par son **chemin** dans l'arbre : `spec.containers[0].image`. Il faut savoir le lire.
+
+- Un **point** descend d'un niveau dans un dictionnaire : `spec.containers` est la clé `containers` dans `spec`.
+- Des **crochets avec un numéro** désignent un élément de liste, **en comptant à partir de 0** : `containers[0]` est le premier conteneur, `containers[1]` le deuxième.
+
+```yaml
+spec:                         # spec
+  containers:                 # spec.containers
+    - name: web               # spec.containers[0].name
+      image: nginx:1.27       # spec.containers[0].image
+      ports:                  # spec.containers[0].ports
+        - containerPort: 80   # spec.containers[0].ports[0].containerPort
+    - name: sidecar           # spec.containers[1].name
+      image: busybox:1.37     # spec.containers[1].image
+```
+
+Quand kubectl te répondra `unknown field "spec.containers[1].imagee"`, tu sauras immédiatement où regarder : dans le deuxième conteneur, la clé mal orthographiée.
+
+## Voir comment kubectl a compris ton fichier
+
+Voici l'astuce qui vaut toutes les explications : demande à kubectl de relire ton fichier **sans rien créer**, et de te le réafficher en JSON.
+
+```bash
+$ kubectl create --dry-run=client -f pod.yaml -o json
+{
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+        "labels": {
+            "app": "web"
+        },
+        "name": "web",
+        "namespace": "default"
+    },
+    "spec": {
+        "containers": [
+            {
+                "image": "nginx:1.27",
+                "name": "web"
+            }
+        ]
+    }
+}
+```
+
+`--dry-run=client` veut dire « fais semblant, sans envoyer la demande pour de vrai » (on y reviendra en détail dans la leçon « Valider avant d'appliquer »). `-o json` affiche le résultat en JSON. (kubectl a ajouté au passage le namespace dans lequel l'objet serait créé, `default`.) Si un conteneur se retrouve dans le mauvais dictionnaire, ou si une liste n'en est pas une, ça saute aux yeux.
+
+## Quand le YAML est faux
+
+kubectl lit ton fichier **avant** de contacter le cluster. Si le YAML est mal formé, il refuse tout de suite et indique un numéro de ligne. Voici les erreurs que tu croiseras le plus, avec de vrais messages.
+
+### « mapping values are not allowed in this context »
+
+```yaml title="indentation.yaml" {8}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: indentation
+spec:
+  containers:
+  - name: web
+     image: nginx:1.27
+```
+
+```bash
+$ kubectl apply -f indentation.yaml
+error: error parsing indentation.yaml: error converting YAML to JSON: yaml: line 8: mapping values are not allowed in this context
+```
+
+`image` est décalée d'**une** espace par rapport à `name` : elle n'est alignée avec rien. Pour YAML, cette ligne n'a plus de sens. Ce message signifie presque toujours **un problème d'indentation sur la ligne indiquée, ou juste au-dessus**. Il apparaît aussi quand une valeur contient elle-même « deux-points espace » sans guillemets, par exemple `message: Attention: fragile`.
+
+### « found a tab character that violates indentation »
+
+```bash
+$ kubectl apply -f tab.yaml
+error: error parsing tab.yaml: error converting YAML to JSON: yaml: line 8: found a tab character that violates indentation
+```
+
+Le message est clair : la ligne 8 commence par une **tabulation**. Elle est invisible dans la plupart des éditeurs. Pour la voir dans le terminal, `cat -A tab.yaml` affiche les tabulations sous la forme `^I` :
+
+```bash
+$ cat -A tab.yaml
+…
+  - name: web$
+^Iimage: nginx:1.27$
+```
+
+Remplace-la par des espaces.
+
+### « did not find expected key »
+
+```yaml title="tiret.yaml" {9}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tiret
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+   - name: autre
+    image: busybox:1.37
+```
+
+```bash
+$ kubectl apply -f tiret.yaml
+error: error parsing tiret.yaml: error converting YAML to JSON: yaml: line 8: did not find expected key
+```
+
+Le second tiret est décalé d'une espace vers la droite : il n'est aligné ni avec le premier tiret (ce serait un nouvel élément de la liste), ni avec `image` (ce serait une clé du premier élément). YAML attendait une clé et ne la trouve pas. Note que le numéro de ligne donné (8) est celui **juste au-dessus** de la ligne fautive (9) : regarde toujours les deux.
+
+### « cannot unmarshal … into Go struct field »
+
+```yaml title="liste.yaml" {7-8}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: liste
+spec:
+  containers:
+    name: web
+    image: nginx:1.27
+```
+
+```bash
+$ kubectl apply -f liste.yaml
+Error from server (BadRequest): error when creating "liste.yaml": Pod in version "v1" cannot be handled as a Pod: json: cannot unmarshal object into Go struct field PodSpec.spec.containers of type []v1.Container
+```
+
+Celui-ci ne vient plus de la lecture du YAML, qui est correct, mais de Kubernetes : la **forme** des données ne correspond pas à ce qu'il attend. Ici, `containers` doit être une liste (`[]v1.Container`, les crochets voulant dire « liste de »), et tu lui as donné un dictionnaire (`object`) : il manque le tiret devant `name`. Le message parle de « Go struct » parce que Kubernetes est écrit en Go ; retiens surtout le **chemin du champ** (`spec.containers`) et le type attendu.
+
+## Essaie
+
+Ouvre un [playground Kubernetes](/playgrounds/kubernetes-solo) et crée un fichier `pod.yaml` dans l'éditeur, avec le Pod du début de cette leçon. Puis, dans le terminal :
+
+<Etapes>
+<Etape title="Vérifie comment kubectl le comprend">
+`kubectl create --dry-run=client -f pod.yaml -o json`. Repère la liste `containers` (crochets) et le dictionnaire `labels` (accolades).
+</Etape>
+<Etape title="Casse l'indentation">
+Ajoute une espace devant `image`, enregistre, relance la même commande. Tu dois obtenir `mapping values are not allowed in this context`, avec le numéro de ligne de `image`.
+</Etape>
+<Etape title="Ajoute un tiret en trop">
+Remets l'indentation, puis ajoute un tiret devant `image` (`- image: nginx:1.27`, aligné sous le premier tiret). La commande passe, mais regarde le JSON : `containers` contient maintenant **deux** éléments. Lance `kubectl apply -f pod.yaml` pour voir Kubernetes refuser un conteneur sans nom.
+</Etape>
+<Etape title="Oublie le tiret">
+Remets le fichier d'origine, puis remplace le tiret devant `name` par une espace, pour que `name` reste aligné sur `image`. Lance `kubectl apply -f pod.yaml` : c'est l'erreur `cannot unmarshal object`.
+</Etape>
+</Etapes>
+
+<Encadre type="astuce">
+Plutôt que d'écrire un manifeste de zéro, fais-le générer par kubectl, puis complète-le. On voit comment dans la leçon « Trouver les bons champs ».
+</Encadre>
+
+<Schema src="/schemas/kubernetes/yaml-pour-kubernetes.png" alt="Deux versions du même manifeste : à gauche, image est décalée d’une espace par rapport à name et kubectl répond mapping values are not allowed ; à droite, image est alignée sur name, juste après le tiret, et le Pod est créé." />
+
+## À retenir
+
+- Un manifeste est un fichier **YAML**, que kubectl convertit en **JSON** avant de l'envoyer à l'API server. Les deux formats décrivent les mêmes données.
+- Trois briques seulement : **valeurs simples**, **dictionnaires** (`clé: valeur`, avec une espace après les deux-points) et **listes** (`- élément`).
+- **L'indentation fait la structure** : des espaces (2 par niveau), jamais de tabulation, des frères alignés au caractère près.
+- Dans une liste de dictionnaires, les clés d'un même élément s'alignent sur le **premier caractère après le tiret**. Un tiret de trop crée un nouvel élément.
+- Un champ se désigne par son chemin : `spec.containers[0].image` (les listes comptent à partir de 0).
+- `kubectl create --dry-run=client -f fichier.yaml -o json` montre comment kubectl a compris ton fichier.
+- `mapping values are not allowed` et `did not find expected key` : indentation. `found a tab character` : tabulation. `cannot unmarshal` : la forme ne correspond pas (une liste attendue, par exemple).
