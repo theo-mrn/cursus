@@ -1,0 +1,408 @@
+---
+title: Le DNS du cluster
+description: "CoreDNS, les noms des Services (service.namespace.svc.cluster.local), les noms courts et la ligne search, ndots, les enregistrements SRV et ce qui se passe quand le DNS tombe."
+duration: 15
+---
+
+Dans la leçon sur ClusterIP, le Pod `client` a appelé `http://web`, sans jamais connaître l'IP du Service. C'est le **DNS** du cluster qui a fait la traduction, comme le DNS d'Internet traduit `wikipedia.org` en adresse IP. Cette leçon explique qui répond, comment un Pod sait à qui demander, pourquoi `web` marche mais pas toujours, et quoi faire quand plus rien ne se résout.
+
+## Le problème : retrouver un Service par son nom
+
+Les ClusterIP sont stables, mais personne ne veut écrire `10.96.16.170` dans la configuration d'une application : l'adresse change d'un cluster à l'autre (dev, préprod, prod), et elle change si l'on recrée le Service. Les variables d'environnement `WEB_SERVICE_HOST` vues dans la leçon sur ClusterIP ont un défaut rédhibitoire : elles n'existent que pour les Services créés **avant** le Pod.
+
+Il faut un annuaire, toujours à jour, que tous les Pods peuvent interroger : un **serveur DNS** qui connaît tous les Services du cluster.
+
+## CoreDNS, le DNS du cluster
+
+Chaque cluster fait tourner un serveur DNS, **CoreDNS**, dans le namespace `kube-system`. Il surveille les Services (et leurs EndpointSlices) via l'API server, et répond aux questions des Pods. On le trouve derrière un Service nommé `kube-dns` (un nom historique, gardé pour la compatibilité avec l'ancien serveur DNS de Kubernetes) :
+
+```bash
+$ kubectl get deploy,svc -n kube-system -l k8s-app=kube-dns
+NAME                      READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/coredns   2/2     2            2           2m58s
+
+NAME               TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)                  AGE
+service/kube-dns   ClusterIP   10.96.0.10   <none>        53/UDP,53/TCP,9153/TCP   2m58s
+```
+
+Un Deployment de deux réplicas, et un Service : le DNS lui-même est une application Kubernetes comme les autres. Le port 53 est celui du DNS (en UDP, et en TCP pour les grosses réponses), le 9153 sert à la supervision. Sa ClusterIP, `10.96.0.10`, est fixée à l'installation : c'est l'une des rares ClusterIP choisies à l'avance, parce que tous les Pods doivent la connaître.
+
+### Sa configuration : le Corefile
+
+CoreDNS se configure avec un fichier appelé **Corefile**, rangé dans une ConfigMap :
+
+```bash
+$ kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}'
+.:53 {
+    errors
+    health {
+       lameduck 5s
+    }
+    ready
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+       pods insecure
+       fallthrough in-addr.arpa ip6.arpa
+       ttl 30
+    }
+    prometheus :9153
+    forward . /etc/resolv.conf {
+       max_concurrent 1000
+    }
+    cache 30 {
+       disable success cluster.local
+       disable denial cluster.local
+    }
+    loop
+    reload
+    loadbalance
+}
+```
+
+Chaque ligne active un **plugin** de CoreDNS. Trois comptent vraiment pour toi :
+
+- **`kubernetes cluster.local …`** : répond aux noms qui finissent par `cluster.local` (le **domaine du cluster**) à partir des objets Kubernetes. C'est le cœur du DNS du cluster.
+- **`forward . /etc/resolv.conf`** : tout ce qui n'est pas du cluster (`kubernetes.io`, `github.com`…) est transmis aux serveurs DNS du **nœud**. C'est ainsi que les Pods résolvent les noms d'Internet.
+- **`cache 30`** : garde les réponses externes 30 secondes, pour ne pas recalculer sans cesse (le cache est désactivé pour `cluster.local` juste au-dessus : CoreDNS répond directement depuis son cache en mémoire des Services et EndpointSlices).
+
+## Comment un Pod connaît son DNS
+
+Au démarrage de chaque Pod, le kubelet écrit son fichier `/etc/resolv.conf`, le fichier standard de Linux qui indique où envoyer les questions DNS :
+
+```bash
+$ kubectl exec client -- cat /etc/resolv.conf
+search default.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+Trois lignes, trois idées :
+
+- **`nameserver 10.96.0.10`** : le serveur à interroger, la ClusterIP du Service `kube-dns`.
+- **`search …`** : les **suffixes** à essayer quand un nom est incomplet. Le premier contient le **namespace du Pod** (`default` ici). Un Pod du namespace `boutique` aurait `search boutique.svc.cluster.local svc.cluster.local cluster.local`.
+- **`options ndots:5`** : un nom qui contient **moins de 5 points** est d'abord essayé avec les suffixes de `search`, avant d'être essayé tel quel.
+
+## Le nom complet d'un Service
+
+Chaque Service reçoit un nom DNS de la forme :
+
+```text
+<service>.<namespace>.svc.cluster.local
+```
+
+`svc` indique qu'il s'agit d'un Service, et `cluster.local` est le domaine du cluster (la valeur par défaut). Un tel nom, complet jusqu'au domaine, s'appelle un **FQDN** (*Fully Qualified Domain Name*). Le Service `web` du namespace `default` s'appelle donc `web.default.svc.cluster.local`, et ce nom donne sa ClusterIP :
+
+```bash
+$ kubectl exec client -- nslookup web.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+Name:	web.default.svc.cluster.local
+Address: 10.96.16.170
+```
+
+`nslookup` interroge le DNS et affiche la réponse : le serveur qui a répondu (`Server`), puis le nom et son adresse.
+
+## Les noms courts, grâce à `search`
+
+Grâce à la ligne `search`, tu n'as presque jamais besoin du nom complet. Quand un Pod de `default` demande `web` (zéro point, donc moins de 5), sa bibliothèque DNS essaie dans l'ordre :
+
+1. `web.default.svc.cluster.local` → trouvé, c'est fini ;
+2. (sinon) `web.svc.cluster.local` ;
+3. (sinon) `web.cluster.local` ;
+4. (sinon) `web` tel quel.
+
+D'où ce tableau, depuis un Pod du namespace `default` :
+
+| Tu écris | Le premier essai | Résultat |
+| --- | --- | --- |
+| `web` | `web.default.svc.cluster.local` | le Service `web` **du même namespace** |
+| `web.prod` | `web.prod.default.svc.cluster.local` (échoue), puis `web.prod.svc.cluster.local` | le Service `web` du namespace `prod` |
+| `web.prod.svc` | … puis `web.prod.svc.cluster.local` | idem |
+| `web.prod.svc.cluster.local` | les suffixes `search` (3 points < 5), puis `web.prod.svc.cluster.local` tel quel | idem |
+| `web.prod.svc.cluster.local.` | `web.prod.svc.cluster.local.` directement (le point final court-circuite `search`) | idem |
+
+Le nom court seul ne marche donc que **dans le même namespace**. Pour joindre un Service d'un autre namespace, ajoute le nom du namespace (tu l'as déjà vu au chapitre 4, avec les namespaces). Prépare un Service `catalogue` dans un namespace `boutique` :
+
+```bash
+$ kubectl create namespace boutique
+$ kubectl create deployment catalogue --image=traefik/whoami:v1.11.0 -n boutique
+$ kubectl expose deployment catalogue --port=80 -n boutique
+```
+
+Lance un Pod `client` dans ce namespace, et regarde ce que voit un Pod de `boutique` quand il cherche le Service `web` du namespace `default` :
+
+```bash
+$ kubectl run client -n boutique --image=busybox:1.37 -- sleep 3600
+pod/client created
+$ kubectl exec -n boutique client -- cat /etc/resolv.conf
+search boutique.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+$ kubectl exec -n boutique client -- nslookup web
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+** server can't find web.cluster.local: NXDOMAIN
+
+** server can't find web.boutique.svc.cluster.local: NXDOMAIN
+
+** server can't find web.boutique.svc.cluster.local: NXDOMAIN
+
+** server can't find web.cluster.local: NXDOMAIN
+
+** server can't find web.svc.cluster.local: NXDOMAIN
+
+** server can't find web.svc.cluster.local: NXDOMAIN
+
+command terminated with exit code 1
+$ kubectl exec -n boutique client -- wget -qO- -T 3 http://web.default | head -1
+Hostname: web-6fc6c4574d-2j47k
+```
+
+La ligne `search` commence cette fois par `boutique.svc.cluster.local`. Depuis `boutique`, `web` est donc cherché sous `web.boutique.svc.cluster.local`, puis `web.svc.cluster.local`, puis `web.cluster.local` : aucun n'existe (chaque nom apparaît deux fois, car busybox demande l'adresse IPv4 puis IPv6). Avec `web.default`, la recherche passe par `web.default.svc.cluster.local`, qui existe.
+
+Quand un nom n'existe nulle part, `wget` répond `bad address`, sa façon de dire « je n'ai pas trouvé d'adresse pour ce nom » :
+
+```bash
+$ kubectl exec client -- wget -qO- -T 3 http://nexiste-pas
+wget: bad address 'nexiste-pas'
+command terminated with exit code 1
+```
+
+<Encadre type="astuce" title="nslookup de busybox, un peu bavard">
+`nslookup web` (nom court) dans une image busybox affiche la bonne réponse, au milieu de lignes `** server can't find …: NXDOMAIN` pour les autres suffixes essayés, et se termine en erreur :
+
+```bash
+$ kubectl exec client -- nslookup web
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+** server can't find web.cluster.local: NXDOMAIN
+
+
+Name:	web.default.svc.cluster.local
+Address: 10.96.16.170
+
+** server can't find web.svc.cluster.local: NXDOMAIN
+
+** server can't find web.svc.cluster.local: NXDOMAIN
+
+** server can't find web.cluster.local: NXDOMAIN
+
+command terminated with exit code 1
+```
+
+Rien de grave : cherche la ligne `Name:` suivie de `Address:`. `NXDOMAIN` (*non-existent domain*) est la réponse DNS officielle pour « ce nom n'existe pas ».
+</Encadre>
+
+<Encadre type="attention" title="nslookup de busybox et les noms avec un point">
+Piège à connaître : le `nslookup` de busybox **n'utilise la ligne `search` que pour les noms sans point**. `nslookup web.default` ou `nslookup catalogue.boutique` répondent `** server can't find web.default: NXDOMAIN`, alors que `wget http://web.default` marche très bien, parce que `wget` passe par la bibliothèque DNS normale du système, qui applique `search`. Avec `nslookup`, donne toujours le **nom complet** (`web.default.svc.cluster.local`) dès que le nom contient un point.
+</Encadre>
+
+<Encadre type="info" title="Le point final">
+Un nom qui se termine par un point (`web.default.svc.cluster.local.`) est dit **absolu** : il n'est jamais complété avec `search`. Avec `ndots:5`, un nom externe comme `api.github.com` (deux points) est d'abord essayé avec les trois suffixes du cluster avant d'être essayé tel quel : trois requêtes inutiles. Pour une application qui appelle beaucoup de noms externes, écrire le point final, ou baisser `ndots` (voir plus bas), évite ce gaspillage.
+</Encadre>
+
+## Les autres enregistrements
+
+Le DNS ne connaît pas que les ClusterIP des Services. Les **types d'enregistrement** les plus utiles :
+
+| Enregistrement | Nom demandé | Réponse |
+| --- | --- | --- |
+| **A** d'un Service | `web.default.svc.cluster.local` | sa ClusterIP |
+| **A** d'un Service headless | `web-headless.default.svc.cluster.local` | les IP de ses Pods prêts (leçon *Services particuliers*) |
+| **CNAME** d'un ExternalName | `docs.default.svc.cluster.local` | l'autre nom (leçon *Services particuliers*) |
+| **SRV** d'un port nommé | `_http._tcp.api.default.svc.cluster.local` | le **numéro de port** et le nom du Service |
+| **A** d'un Pod | `10-244-2-4.default.pod.cluster.local` | l'IP du Pod (peu utilisé) |
+
+Un enregistrement **SRV** (*service*) répond à la question « sur quel port trouve-t-on tel service ? ». Kubernetes en crée un pour chaque **port nommé** d'un Service, sous la forme `_<nom du port>._<protocole>.<service>.<namespace>.svc.cluster.local`. Avec le Service `api` à deux ports de la leçon sur les ports :
+
+```bash
+$ kubectl exec client -- nslookup -type=SRV _admin._tcp.api.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+_admin._tcp.api.default.svc.cluster.local	service = 0 100 9090 api.default.svc.cluster.local
+
+$ kubectl exec client -- nslookup -type=SRV _http._tcp.api.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+_http._tcp.api.default.svc.cluster.local	service = 0 100 80 api.default.svc.cluster.local
+```
+
+Lis `service = 0 100 9090 api.default.svc.cluster.local` comme : priorité 0, poids 100, **port 9090**, sur la machine `api.default.svc.cluster.local`. C'est le `port` du Service (9090), pas le targetPort du conteneur. Peu d'applications s'en servent, mais certaines (des clients de bases de données, des outils de découverte) le lisent pour trouver le bon port tout seuls.
+
+Le nom des **Pods** existe aussi (l'IP, avec des tirets à la place des points : `kubectl exec client -- nslookup 10-244-2-4.default.pod.cluster.local` renvoie `10.244.2.4`, l'IP du Pod `client`), mais il ne sert presque à rien : il faut déjà connaître l'IP pour l'écrire. On ne joint pas un Pod par son nom, puisqu'il est éphémère : on passe par un Service, ou un Service headless avec un StatefulSet (chapitre 11).
+
+Et les noms d'Internet passent par `forward` :
+
+```bash
+$ kubectl exec client -- nslookup kubernetes.io
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+Non-authoritative answer:
+Name:	kubernetes.io
+Address: 15.197.167.90
+Name:	kubernetes.io
+Address: 3.33.186.135
+
+Non-authoritative answer:
+```
+
+`Non-authoritative answer` : CoreDNS n'est pas responsable de ce nom, il a relayé la réponse d'un autre serveur.
+
+## Régler le DNS d'un Pod : `dnsPolicy` et `dnsConfig`
+
+Par défaut, tous les Pods utilisent le DNS du cluster : c'est la politique **`ClusterFirst`**. Le champ `spec.dnsPolicy` du Pod permet d'en changer :
+
+| `dnsPolicy` | `/etc/resolv.conf` du Pod |
+| --- | --- |
+| `ClusterFirst` (défaut) | CoreDNS, avec les suffixes du cluster |
+| `Default` | celui du **nœud** : les noms du cluster ne marchent plus (le nom est trompeur, ce n'est pas le défaut !) |
+| `ClusterFirstWithHostNet` | CoreDNS, pour un Pod en `hostNetwork: true` (comme kindnet ou kube-proxy) |
+| `None` | rien d'automatique : tout vient de `spec.dnsConfig` |
+
+`spec.dnsConfig` complète (ou remplace, avec `None`) la configuration : serveurs, suffixes, options. Par exemple, pour un Pod qui appelle surtout des noms externes, on baisse `ndots` :
+
+```yaml title="Extrait de la spec d'un Pod"
+dnsConfig:
+  options:
+    - name: ndots
+      value: "2"
+```
+
+Voici deux Pods busybox pour comparer : `dns-default`, avec `dnsPolicy: Default`, et `dns-perso`, avec `dnsPolicy: None` et un `dnsConfig` complet qui le fait chercher d'abord dans le namespace `boutique` (alors qu'il tourne dans `default`) :
+
+```yaml title="dns-perso (extrait)"
+spec:
+  dnsPolicy: None
+  dnsConfig:
+    nameservers: ["10.96.0.10"]
+    searches: ["boutique.svc.cluster.local", "svc.cluster.local", "cluster.local"]
+    options:
+      - name: ndots
+        value: "2"
+```
+
+```bash
+$ kubectl exec dns-default -- cat /etc/resolv.conf
+nameserver 192.168.65.254
+options ndots:0
+$ kubectl exec dns-default -- nslookup web
+Server:		192.168.65.254
+Address:	192.168.65.254:53
+
+** server can't find web: NXDOMAIN
+
+** server can't find web: NXDOMAIN
+
+command terminated with exit code 1
+$ kubectl exec dns-perso -- cat /etc/resolv.conf
+search boutique.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:2
+$ kubectl exec dns-perso -- wget -qO- -T 3 http://catalogue | head -1
+Hostname: catalogue-684b955749-f7699
+```
+
+`dns-default` a hérité du DNS du nœud (ici, celui de Docker) : il ne connaît plus aucun Service. `dns-perso` joint `catalogue` par son nom court, comme s'il vivait dans `boutique`.
+
+À l'examen comme au travail, tu toucheras rarement à ces champs. Mais savoir que `dnsPolicy: Default` coupe le DNS du cluster évite de longues recherches.
+
+## Quand le DNS tombe
+
+Que se passe-t-il si CoreDNS ne répond plus ? Essaie, dans un playground (jamais sur un vrai cluster partagé) : mets ses réplicas à zéro.
+
+```bash
+$ kubectl -n kube-system scale deploy coredns --replicas=0
+deployment.apps/coredns scaled
+$ kubectl get pods -n kube-system -l k8s-app=kube-dns
+No resources found in kube-system namespace.
+$ kubectl exec client -- nslookup web.default.svc.cluster.local
+nslookup: write to '10.96.0.10': Connection refused
+;; connection timed out; no servers could be reached
+
+command terminated with exit code 1
+$ kubectl exec client -- wget -qO- -T 5 http://web
+wget: bad address 'web'
+command terminated with exit code 1
+$ kubectl exec client -- wget -qO- -T 3 http://10.96.16.170 | head -1
+Hostname: web-6fc6c4574d-j9fsf
+```
+
+Les noms ne se résolvent plus : le Service `kube-dns` n'a plus d'endpoint, donc kube-proxy rejette les requêtes (le `Connection refused` de `nslookup`), mais le Service `web` marche toujours par **son IP** : le DNS et le routage des Services sont deux mécanismes indépendants. Remets CoreDNS en route :
+
+```bash
+$ kubectl -n kube-system scale deploy coredns --replicas=2
+deployment.apps/coredns scaled
+$ kubectl -n kube-system rollout status deploy/coredns
+Waiting for deployment "coredns" rollout to finish: 0 of 2 updated replicas are available...
+Waiting for deployment "coredns" rollout to finish: 1 of 2 updated replicas are available...
+deployment "coredns" successfully rolled out
+$ kubectl -n kube-system logs deploy/coredns --tail=8
+Found 2 pods, using pod/coredns-589f44dc88-28csn
+maxprocs: Leaving GOMAXPROCS=10: CPU quota undefined
+.:53
+[INFO] plugin/reload: Running configuration SHA512 = 1b226df79860026c6a52e67daa10d7f0d57ec5b023288ec00c5e05f93523c894564e15b91770d3a07ae1cfbe861d15b37d4a0027e69c546ab112970993a3b03b
+CoreDNS-1.14.2
+linux/arm64, go1.26.1, dd1df4f
+```
+
+Un CoreDNS en bonne santé écrit peu : sa version, et sa configuration chargée. Des lignes `[ERROR]` répétées (par exemple vers les serveurs de `forward`) sont le signe d'un problème.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Prépare deux namespaces">
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0
+$ kubectl expose deployment web --port=80
+$ kubectl create namespace boutique
+$ kubectl create deployment catalogue --image=traefik/whoami:v1.11.0 -n boutique
+$ kubectl expose deployment catalogue --port=80 -n boutique
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+$ kubectl run client -n boutique --image=busybox:1.37 -- sleep 3600
+```
+</Etape>
+<Etape title="Compare les resolv.conf">
+`kubectl exec client -- cat /etc/resolv.conf`, puis `kubectl exec -n boutique client -- cat /etc/resolv.conf`. Seule la ligne `search` change : le premier suffixe contient le namespace du Pod.
+</Etape>
+<Etape title="Croise les appels">
+Depuis le `client` de `default`, appelle `http://catalogue` (échec), puis `http://catalogue.boutique`. Depuis le `client` de `boutique`, appelle `http://web` (échec), puis `http://web.default`.
+</Etape>
+<Etape title="Regarde le Corefile">
+`kubectl -n kube-system get cm coredns -o yaml`, et repère les plugins `kubernetes`, `forward` et `cache`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **`wget: bad address 'catalogue'`** : le nom n'existe pas **depuis ce namespace**. Ajoute le namespace (`catalogue.boutique`), ou vérifie l'orthographe avec `kubectl get svc -A`.
+- **`** server can't find catalogue.default.svc.cluster.local: NXDOMAIN`** : même chose, vu par `nslookup`.
+- **`;; connection timed out; no servers could be reached`** (souvent précédé de `nslookup: write to '10.96.0.10': Connection refused`) : personne ne répond sur `10.96.0.10`. CoreDNS est en panne, ou injoignable : `kubectl get pods -n kube-system -l k8s-app=kube-dns`, puis leurs logs (`kubectl logs -n kube-system deploy/coredns`).
+- **Le nom externe marche, pas les noms du cluster** : le Pod a sans doute `dnsPolicy: Default`. Regarde son `/etc/resolv.conf`.
+- **Écrire `catalogue.boutique.svc` dans `externalName`** ou dans une configuration qui ne passe pas par `search` : un nom incomplet n'est complété que par la bibliothèque DNS du Pod. En cas de doute, écris le FQDN.
+
+Fais le ménage :
+
+```bash
+$ kubectl delete pod client
+$ kubectl delete deployment,service web
+$ kubectl delete namespace boutique
+```
+
+## À retenir
+
+- **CoreDNS** (Service `kube-dns`, `10.96.0.10`) est le DNS du cluster. Il lit les Services dans l'API et transmet le reste au DNS du nœud (`forward`).
+- Le kubelet écrit le **`/etc/resolv.conf`** de chaque Pod : `nameserver` (CoreDNS), `search` (suffixes, le **namespace du Pod** en premier), `ndots:5`.
+- Nom complet d'un Service : **`<service>.<namespace>.svc.cluster.local`**. Le nom court ne marche que **dans le même namespace** ; ailleurs, écris au moins `<service>.<namespace>`.
+- Un **port nommé** donne un enregistrement **SRV** `_<port>._tcp.<service>.<namespace>.svc.cluster.local`.
+- `dnsPolicy: ClusterFirst` est le défaut ; `Default` utilise le DNS du nœud (et perd les noms du cluster).
+- DNS en panne : les noms échouent, les **IP** des Services marchent toujours.
+
+<Schema src="/schemas/kubernetes/dns-interne.png" alt="Le nom web.boutique.svc.cluster.local se découpe en quatre parties : le nom du Service, son namespace, svc, et le domaine du cluster. Depuis le même namespace, web suffit ; depuis un autre, web.boutique." />

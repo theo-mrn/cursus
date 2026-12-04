@@ -1,0 +1,290 @@
+---
+title: "Dépanner le réseau : la méthode"
+description: Une méthode couche par couche (Pod, Service, endpoints, DNS, port) pour trouver vite pourquoi une appli ne répond pas, et ce que veulent dire les messages d'erreur.
+duration: 18
+---
+
+« Le front n'arrive pas à joindre l'API. » Tu entendras cette phrase souvent, au travail comme à l'examen. Le réflexe des débutants : tout supprimer et tout recréer, ou modifier trois choses au hasard. Ça marche parfois, mais on ne sait jamais pourquoi, et la panne revient. Cette leçon te donne une **méthode** : un ordre de vérification, et la lecture des messages d'erreur, qui suffit à trouver la cause dans l'immense majorité des cas.
+
+Elle rassemble tout le chapitre : le modèle réseau, les Services et leurs ports, kube-proxy, le DNS et les EndpointSlices. Si un point te semble flou, reviens à sa leçon.
+
+## Le chemin d'une requête
+
+Pour dépanner, il faut avoir en tête tout ce que traverse une requête `wget http://api` lancée depuis un Pod. Chaque étape peut casser :
+
+<Etapes>
+<Etape title="1. Le nom devient une IP (DNS)">
+Le Pod demande à CoreDNS l'adresse de `api`. Le nom court est complété avec le namespace du Pod (`api.default.svc.cluster.local`). CoreDNS répond avec la ClusterIP du Service… s'il existe dans ce namespace.
+</Etape>
+<Etape title="2. La ClusterIP devient une IP de Pod (kube-proxy)">
+Le noyau du nœud applique les règles de kube-proxy : la ClusterIP et le **port** du Service sont remplacés par l'IP et le **targetPort** d'un Pod pris dans les EndpointSlices.
+</Etape>
+<Etape title="3. La liste des Pods (EndpointSlices)">
+Cette liste ne contient que les Pods qui correspondent au **sélecteur** du Service **et** qui sont **prêts**.
+</Etape>
+<Etape title="4. Le paquet voyage jusqu'au Pod (CNI)">
+Le plugin CNI achemine le paquet jusqu'au Pod, sur le même nœud ou sur un autre. Une NetworkPolicy peut le bloquer en route.
+</Etape>
+<Etape title="5. L'application répond">
+Un processus doit écouter sur ce port, dans le conteneur, et répondre correctement.
+</Etape>
+</Etapes>
+
+## Le message d'erreur dit déjà où chercher
+
+Avant toute commande, **lis le message**. Avec `wget` de busybox (l'outil de tes Pods de test), trois messages couvrent presque tout :
+
+| Message | Ce qui s'est passé | Où chercher |
+| --- | --- | --- |
+| `wget: bad address 'api'` | le nom n'a pas pu être traduit en IP : aucune connexion tentée | étape 1 : nom, namespace, CoreDNS |
+| `wget: can't connect to remote host (10.96.x.x): Connection refused` | l'IP a été trouvée, mais la connexion a été rejetée tout de suite | étapes 2, 3, 5 : endpoints vides, mauvais targetPort, appli qui n'écoute pas |
+| `wget: download timed out` | la connexion est partie, mais rien n'a répondu dans le délai | étape 4 ou un port non déclaré : NetworkPolicy, port absent du Service, IP injoignable |
+
+Avec `curl` (sur le poste), les équivalents sont `Could not resolve host`, `Connection refused` et `Connection timed out`. Et si tu reçois une **réponse HTTP** (même une erreur 404 ou 500), le réseau fonctionne : le problème est dans l'application.
+
+<Encadre type="astuce" title="Toujours un délai court">
+Ajoute `-T 3` à `wget` (ou `-m 3` à `curl`). Sans délai, une connexion qui ne répond pas peut bloquer de longues minutes, et tu crois que la commande est figée.
+</Encadre>
+
+## La méthode, étape par étape
+
+On remonte le chemin **de l'application vers le client** : d'abord vérifier que ce qui est au bout marche, puis ajouter une couche à la fois. Chaque étape qui passe élimine toute une famille de causes.
+
+Suivons un vrai incident. Dans un playground, on a lancé une application `api` (deux Pods `traefik/whoami`, qui écoutent sur le port 80) et un Service `api`, puis on teste depuis un Pod `client` (busybox) du même namespace :
+
+```bash
+$ kubectl exec client -- wget -qO- -T 3 http://api
+wget: can't connect to remote host (10.96.120.218): Connection refused
+command terminated with exit code 1
+```
+
+Le message dit déjà beaucoup : le nom `api` a bien été traduit en IP (`10.96.120.218`), donc le DNS fonctionne. La connexion a été **refusée** : on cherche du côté des endpoints ou du port. Déroulons quand même la méthode dans l'ordre, pour voir ce que chaque étape apporte.
+
+### Étape 1 : les Pods tournent-ils et sont-ils prêts ?
+
+```bash
+$ kubectl get pods -l app=api -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE           NOMINATED NODE   READINESS GATES
+api-7c998c54c8-vgdfj   1/1     Running   0          12s   10.244.0.7   controlplane   <none>           <none>
+api-7c998c54c8-zr456   1/1     Running   0          12s   10.244.0.6   controlplane   <none>           <none>
+```
+
+Il faut `Running` **et** `READY 1/1`. C'est le cas. Un Pod `Running` mais `0/1` n'est pas prêt : il ne reçoit pas de trafic (sa readiness probe échoue, voir le chapitre 10). Un Pod en `CrashLoopBackOff` ou `Pending` : le problème n'est pas réseau, retourne aux méthodes du chapitre 2.
+
+### Étape 2 : l'application répond-elle sur l'IP du Pod ?
+
+Appelle un Pod **directement**, par son IP et le port où l'appli est censée écouter (80 pour whoami). On contourne ainsi le DNS, le Service et kube-proxy :
+
+```bash
+$ kubectl exec client -- wget -qO- -T 3 http://10.244.0.7:80 | head -1
+Hostname: api-7c998c54c8-vgdfj
+```
+
+- Ça répond, comme ici : l'application et le réseau des Pods vont bien. Le problème est **au-dessus** : Service, endpoints ou DNS.
+- `Connection refused` : rien n'écoute sur ce port dans le conteneur. Vérifie le port de l'application (documentation de l'image, `kubectl logs`), et compare avec ce que tu as mis dans le Service.
+- `download timed out` : le paquet n'arrive pas. Une NetworkPolicy, ou un problème de CNI (voir plus bas).
+
+### Étape 3 : le Service existe-t-il, avec le bon port ?
+
+```bash
+$ kubectl get svc api
+NAME   TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)   AGE
+api    ClusterIP   10.96.120.218   <none>        80/TCP    12s
+```
+
+Vérifie le **nom**, le **namespace** (`-n`, ou `-A` pour chercher partout), et le **port** : c'est celui-là que le client doit appeler. Ici, le port 80, que le client appelle bien. Un Service introuvable donnerait `Error from server (NotFound): services "api" not found`.
+
+### Étape 4 : le Service a-t-il des endpoints ?
+
+C'est **la** commande du dépannage réseau, celle qui tranche le plus de cas :
+
+```bash
+$ kubectl describe svc api
+Name:                     api
+Namespace:                default
+Labels:                   app=api
+Annotations:              <none>
+Selector:                 app=api
+Type:                     ClusterIP
+IP Family Policy:         SingleStack
+IP Families:              IPv4
+IP:                       10.96.120.218
+IPs:                      10.96.120.218
+Port:                     80-8080  80/TCP
+TargetPort:               8080/TCP
+Endpoints:                10.244.0.6:8080,10.244.0.7:8080
+Session Affinity:         None
+Internal Traffic Policy:  Cluster
+Events:                   <none>
+```
+
+Trois lignes à lire ensemble :
+
+- **`Endpoints`** : pas vide, les deux Pods sont trouvés. Une ligne vide voudrait dire que le sélecteur ne trouve aucun Pod prêt : compare alors `Selector` avec les labels des Pods (`kubectl get pods -l app=api` doit renvoyer tes Pods ; s'il ne renvoie rien, le sélecteur est faux ; s'il renvoie des Pods `0/1`, ils ne sont pas prêts).
+- **`TargetPort`** : `8080`. Or l'étape 2 a montré que l'appli écoute sur **80**. Les endpoints le confirment : `10.244.0.6:8080`. **Voilà la panne** : le Service envoie le trafic sur un port où rien n'écoute, d'où le `Connection refused`.
+- **`Port`** : le port que le client doit appeler (80, nommé `80-8080` par `kubectl create service`).
+
+On corrige le **Service** (pas le Deployment), puis on vérifie :
+
+```bash
+$ kubectl patch svc api --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+service/api patched
+$ kubectl describe svc api | grep -E 'TargetPort|Endpoints'
+TargetPort:               80/TCP
+Endpoints:                10.244.0.6:80,10.244.0.7:80
+```
+
+### Étape 5 : le Service répond-il par son IP ?
+
+```bash
+$ kubectl exec client -- wget -qO- -T 3 http://10.96.120.218:80 | head -1
+Hostname: api-7c998c54c8-vgdfj
+```
+
+Si l'étape 2 marchait et que celle-ci échoue alors que les endpoints sont bons, le problème est du côté de **kube-proxy** : regarde ses Pods (`kubectl get pods -n kube-system -l k8s-app=kube-proxy`) et leurs logs. C'est rare, mais c'est la seule couche qui reste.
+
+### Étape 6 : le nom se résout-il ?
+
+```bash
+$ kubectl exec client -- nslookup api.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+
+Name:	api.default.svc.cluster.local
+Address: 10.96.120.218
+
+$ kubectl exec client -- wget -qO- -T 3 http://api | head -1
+Hostname: api-7c998c54c8-vgdfj
+```
+
+- L'adresse renvoyée doit être la ClusterIP de l'étape 3. C'est le cas, et l'appel par le nom marche enfin.
+- `NXDOMAIN` ou `bad address` avec le nom complet : le Service n'existe pas sous ce nom, ou pas dans ce namespace.
+- Ça marche avec le nom complet mais pas avec le nom court : le client est dans **un autre namespace**. Il doit écrire `api.<namespace>`.
+- `connection timed out; no servers could be reached` : CoreDNS ne répond pas. Regarde ses Pods : `kubectl get pods -n kube-system -l k8s-app=kube-dns`.
+
+Dans cet incident, le message `Connection refused` désignait déjà la bonne couche : l'étape 4 a suffi. Mais dérouler la méthode en entier ne prend qu'une minute, et évite de se tromper de piste quand le message est moins clair.
+
+### Étape 7 : depuis l'extérieur
+
+Si tout marche depuis un Pod, mais pas depuis l'extérieur :
+
+- le Service est-il bien de type **NodePort** ou **LoadBalancer** ? Une ClusterIP n'est jamais joignable du dehors ;
+- appelles-tu le **nodePort** (30000-32767), et non le `port` ?
+- avec **`externalTrafficPolicy: Local`**, seuls les nœuds qui hébergent un Pod prêt répondent ;
+- un `<pending>` dans `EXTERNAL-IP` : pas de fournisseur pour créer le load balancer, mais le NodePort fonctionne.
+
+## Les outils de test
+
+Tout se fait depuis **un Pod**, puisque les ClusterIP et les noms du cluster ne sont visibles que de l'intérieur.
+
+**Un Pod de test jetable**, supprimé dès que la commande se termine (`--rm`). Avec `-i`, tu vois sa sortie :
+
+```bash
+$ kubectl run tmp --rm -i --restart=Never --image=busybox:1.37 -- sh -c 'sleep 2; wget -qO- -T 3 http://web | head -1'
+All commands and output from this session will be recorded in container logs, including credentials and sensitive information passed through the command prompt.
+If you don't see a command prompt, try pressing enter.
+Hostname: web-6fc6c4574d-5z629
+pod "tmp" deleted from default namespace
+```
+
+Les deux premières lignes sont des messages de kubectl, sans importance. Le `sleep 2` laisse à kubectl le temps de s'attacher au conteneur : sans lui, une commande très rapide se termine avant, et kubectl affiche un avertissement (`couldn't attach to pod/tmp, falling back to streaming logs`) puis la sortie en double.
+
+Pour un shell interactif, remplace la commande par `sh` et ajoute `-t` : `kubectl run tmp --rm -it --restart=Never --image=busybox:1.37 -- sh`. Tu peux y enchaîner `nslookup`, `wget`, `cat /etc/resolv.conf`…
+
+**Tester juste l'ouverture d'un port**, sans HTTP, avec `nc` (netcat) :
+
+```bash
+$ kubectl exec client -- nc -zv -w 2 api 80
+api (10.96.120.218:80) open
+$ kubectl exec client -- nc -zv -w 2 api 81
+nc: api (10.96.120.218:81): Connection timed out
+command terminated with exit code 1
+```
+
+`-z` teste sans envoyer de données, `-v` affiche le résultat, `-w 2` fixe le délai. Le port 81 n'est pas déclaré dans le Service : délai dépassé. Pratique pour une base de données ou tout service qui ne parle pas HTTP.
+
+**Une boîte à outils complète** : l'image `nicolaka/netshoot` contient `curl`, `dig`, `tcpdump`, `ss` et bien d'autres. Plus lourde que busybox, mais `dig` y affiche les réponses DNS en détail :
+
+```bash
+$ kubectl run netshoot --image=nicolaka/netshoot:v0.13 --restart=Never -- sleep 600
+pod/netshoot created
+$ kubectl exec netshoot -- dig +short web.default.svc.cluster.local
+10.96.16.170
+$ kubectl exec netshoot -- curl -sS -m 3 -o /dev/null -w '%{http_code}\n' http://web
+200
+$ kubectl exec netshoot -- curl -sS -m 3 http://web.default.svc.cluster.local:81
+curl: (28) Connection timed out after 3002 milliseconds
+command terminated with exit code 28
+```
+
+**Un conteneur de débogage dans un Pod existant**, avec `kubectl debug`, quand l'image de l'appli ne contient aucun outil (c'est le cas de `traefik/whoami`, qui n'a même pas de shell) : `kubectl debug -it <pod> --image=busybox:1.37 -- sh` ajoute au Pod un conteneur temporaire qui partage son réseau. Le chapitre 14 y revient.
+
+## Les causes, de la plus fréquente à la plus rare
+
+| Symptôme | Cause | Correction |
+| --- | --- | --- |
+| `Endpoints` vide, Pods `1/1` | sélecteur du Service ≠ labels des Pods | corriger `spec.selector` du Service |
+| `Endpoints` vide, Pods `0/1` | Pods pas prêts (readiness probe) | réparer la probe ou l'appli (chapitre 10) |
+| `Connection refused`, endpoints présents | `targetPort` ≠ port de l'appli | corriger `targetPort` |
+| `bad address` avec le nom court | Service dans un autre namespace | appeler `service.namespace` |
+| `bad address` même avec le nom complet | faute dans le nom, ou Service absent | `kubectl get svc -A` |
+| `download timed out` vers un Service | port non déclaré, ou NetworkPolicy | vérifier `Port`, puis `kubectl get networkpolicy` |
+| plus aucun nom ne se résout | CoreDNS en panne | Pods et logs de CoreDNS |
+| les IP de Pods d'un autre nœud ne répondent pas | réseau des Pods (CNI) | Pods du plugin CNI, routes, nœud `NotReady` |
+
+## Le cas des NetworkPolicies
+
+Une **NetworkPolicy** est un objet qui filtre le trafic entre Pods (tout le chapitre 13 en parle). Dès qu'une politique sélectionne un Pod, tout le trafic entrant qu'elle n'autorise pas explicitement est bloqué. Le plugin kindnet de tes labs les applique. Le symptôme est très reconnaissable : **tout semble parfait** (Pods prêts, endpoints corrects, DNS qui répond), mais les connexions finissent en délai dépassé.
+
+```bash
+$ kubectl exec client -- wget -qO- -T 3 http://web
+wget: download timed out
+command terminated with exit code 1
+$ kubectl get networkpolicy
+NAME         POD-SELECTOR   AGE
+bloque-web   app=web        8s
+```
+
+Réflexe : quand tout est vert et que ça ne passe pas, `kubectl get networkpolicy -A`.
+
+## Et si c'est le réseau des Pods lui-même ?
+
+Plus rare, mais à savoir reconnaître : un Pod n'arrive pas à joindre l'IP d'un Pod d'**un autre nœud**, alors que ceux de son propre nœud répondent. Les causes sont alors du côté du plugin CNI (leçon *CNI : comment les Pods se parlent*) :
+
+- un nœud `NotReady` avec `NetworkPluginNotReady` dans ses conditions ;
+- un Pod du plugin (`kindnet-…` dans tes labs) qui ne tourne pas sur ce nœud ;
+- des Pods bloqués en `ContainerCreating`, avec `failed to setup network for sandbox` dans leurs événements.
+
+## Essaie : deux pannes à trouver
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), prépare une application volontairement cassée. Ne lis pas les commandes de préparation trop attentivement : le but est de trouver les pannes avec la méthode, pas en relisant la recette.
+
+```bash
+$ kubectl create deployment front --image=nginx:1.27 --replicas=2
+$ kubectl expose deployment front --port=80 --selector=app=frontend
+$ kubectl create namespace outils
+$ kubectl run client -n outils --image=busybox:1.37 -- sleep 3600
+$ kubectl exec -n outils client -- wget -qO- -T 3 http://front
+```
+
+Le Pod `client` du namespace `outils` doit afficher la page d'accueil de nginx. Déroule les étapes dans l'ordre et note, pour chacune, ce que tu observes :
+
+1. Quel message `wget` donne-t-il, et quelle couche désigne-t-il ?
+2. `kubectl get svc -A` : où est le Service `front` ? Corrige l'adresse appelée, et relance `wget`. Le message a-t-il changé ?
+3. `kubectl get pods -l app=front` puis `kubectl describe svc front` : les Pods sont prêts, mais que dit la ligne `Endpoints` ? Compare `Selector` avec `kubectl get pods --show-labels`.
+4. Corrige le sélecteur du **Service** (`kubectl edit svc front`, ou `kubectl patch svc front -p '{"spec":{"selector":{"app":"front"}}}'`), sans toucher au Deployment, et rappelle le Service.
+
+Ce que tu dois trouver : d'abord un `bad address 'front'`, parce que le client est dans `outils` et que le nom court y est cherché sous `front.outils.svc.cluster.local` (il faut appeler `front.default`). Une fois le nom corrigé, le message devient `Connection refused` : le DNS est réglé, mais le Service n'a aucun endpoint, car son sélecteur `app=frontend` ne correspond pas au label `app=front` des Pods. Deux pannes, deux messages différents, deux couches différentes.
+
+Fais le ménage : `kubectl delete deployment front`, `kubectl delete svc front`, `kubectl delete namespace outils`.
+
+## À retenir
+
+- **Lis le message** : `bad address` → DNS ; `Connection refused` → endpoints ou port ; `timed out` → filtrage, port non déclaré ou réseau.
+- Remonte le chemin **de l'appli vers le client** : Pods prêts → IP du Pod → Service et port → **endpoints** → ClusterIP → nom DNS → extérieur.
+- `kubectl describe svc` (lignes `Selector`, `TargetPort`, `Endpoints`) tranche la plupart des pannes.
+- Teste toujours **depuis un Pod** (`kubectl run tmp --rm -i …`, `kubectl exec client …`), avec un délai court.
+- Tout est vert mais ça ne passe pas : cherche une **NetworkPolicy**.
+
+<Schema src="/schemas/kubernetes/depanner-le-reseau.png" alt="Trois messages, trois pistes : bad address mène au DNS (nom mal écrit, autre namespace, CoreDNS en panne) ; Connection refused mène aux endpoints et au port (sélecteur faux, Pods pas prêts, mauvais targetPort) ; timed out mène au filtrage ou au port (NetworkPolicy, port non déclaré, ClusterIP vue du dehors). La commande qui tranche le plus souvent : kubectl describe svc." />

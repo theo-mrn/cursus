@@ -1,0 +1,309 @@
+---
+title: Endpoints, EndpointSlices et port-forward
+description: La liste des Pods derrière un Service et ce qui la fait varier, le premier réflexe quand un Service ne répond pas, et le tunnel pour tester depuis ton poste.
+duration: 12
+---
+
+Un Service choisit ses Pods par labels. Mais où est rangée la liste des Pods choisis ? Qui la tient à jour, et pourquoi un Pod qui tourne peut-il en être absent ? Et comment tester un Service depuis ton poste, sans l'exposer à tout le monde ? Deux outils à connaître par cœur : les **EndpointSlices** et **`kubectl port-forward`**.
+
+Pour suivre, recrée l'application des leçons précédentes :
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=3
+$ kubectl expose deployment web --port=80
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+```
+
+## Le problème : relier un sélecteur à des adresses
+
+Le Service dit « je veux les Pods `app=web` ». kube-proxy, lui, a besoin d'adresses IP concrètes pour écrire ses règles (leçon *kube-proxy*). Entre les deux, quelqu'un doit faire le lien, et le refaire à chaque Pod créé, supprimé, prêt ou plus prêt. Il serait très coûteux que chaque kube-proxy de chaque nœud recalcule tout ça en surveillant tous les Pods du cluster. Kubernetes confie donc ce travail à un seul contrôleur, qui publie le résultat dans des objets dédiés.
+
+## EndpointSlice : la liste à jour des Pods
+
+Un contrôleur du control plane (dans `kube-controller-manager`), le **contrôleur EndpointSlice**, surveille en permanence les Pods et les Services. Pour chaque Service qui a un sélecteur, il cherche les Pods qui correspondent, et range leurs adresses dans des objets **EndpointSlice** (littéralement, des « tranches de points d'arrivée » : un *endpoint* est une adresse IP et un port vers lesquels envoyer le trafic). C'est cette liste que lisent kube-proxy pour ses règles et CoreDNS pour les Services headless.
+
+```bash
+$ kubectl get endpointslices -l kubernetes.io/service-name=web
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                          AGE
+web-jzhfk   IPv4          80      10.244.1.3,10.244.1.2,10.244.1.4   2m50s
+```
+
+Les EndpointSlices d'un Service portent le label `kubernetes.io/service-name`, d'où le `-l`. Leur nom, lui, prend un suffixe au hasard. La colonne `PORTS` montre les **targetPorts** (le port des conteneurs), pas le port du Service. Regarde le détail :
+
+```bash
+$ kubectl get endpointslice web-jzhfk -o yaml
+addressType: IPv4
+apiVersion: discovery.k8s.io/v1
+endpoints:
+- addresses:
+  - 10.244.1.3
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: node01
+  targetRef:
+    kind: Pod
+    name: web-5fb4d8db55-59zwz
+    namespace: default
+- addresses:
+  - 10.244.1.2
+  …
+kind: EndpointSlice
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    kubernetes.io/service-name: web
+  name: web-jzhfk
+  namespace: default
+ports:
+- name: ""
+  port: 80
+  protocol: TCP
+```
+
+Pour chaque Pod : son IP, son nœud, une référence vers le Pod (`targetRef`), et trois **conditions** :
+
+- **`ready`** : le Pod est prêt à recevoir du trafic. **Seuls les endpoints `ready` reçoivent du trafic** ;
+- **`serving`** : comme `ready`, mais reste vrai pendant l'arrêt du Pod tant qu'il répond encore ;
+- **`terminating`** : le Pod est en cours d'arrêt.
+
+Le label `managed-by` dit qui gère cette tranche : ici le contrôleur. Une EndpointSlice écrite à la main (leçon *Services particuliers*) porte une autre valeur, et le contrôleur n'y touche pas.
+
+La liste suit les changements toute seule. Passe à 4 réplicas, et regarde :
+
+```bash
+$ kubectl scale deployment web --replicas=4
+deployment.apps/web scaled
+$ kubectl get endpointslices -l kubernetes.io/service-name=web
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                                     AGE
+web-jzhfk   IPv4          80      10.244.1.3,10.244.1.2,10.244.1.4 + 1 more...   3m40s
+```
+
+## Prêt, ou pas prêt
+
+Un Pod `Running` n'est pas forcément **prêt**. Le kubelet considère qu'un conteneur est prêt quand il a démarré **et** que sa *readiness probe* (une vérification régulière, par exemple une requête HTTP, que tu verras au chapitre 10) réussit. Tant que ce n'est pas le cas, le Pod figure bien dans l'EndpointSlice, mais avec `ready: false`, et ne reçoit **aucun** trafic.
+
+Pour le voir, crée un Deployment dont la readiness probe vise un port où rien n'écoute (nginx écoute sur 80, la sonde interroge le 81) :
+
+```yaml title="lent.yaml" {18-22}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lent
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: lent
+  template:
+    metadata:
+      labels:
+        app: lent
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 81
+            periodSeconds: 3
+```
+
+```bash
+$ kubectl apply -f lent.yaml
+deployment.apps/lent created
+$ kubectl expose deployment lent --port=80
+service/lent exposed
+$ kubectl get pods -l app=lent
+NAME                    READY   STATUS    RESTARTS   AGE
+lent-6d8459d456-bfjwx   0/1     Running   0          20s
+lent-6d8459d456-kjgdk   0/1     Running   0          20s
+$ kubectl describe svc lent | grep Endpoints
+Endpoints:
+$ kubectl get endpointslices -l kubernetes.io/service-name=lent
+NAME         ADDRESSTYPE   PORTS   ENDPOINTS                 AGE
+lent-s65b7   IPv4          80      10.244.1.25,10.244.1.24   20s
+$ kubectl get endpointslices -l kubernetes.io/service-name=lent -o yaml | grep -A4 'addresses:'
+  - addresses:
+    - 10.244.1.25
+    conditions:
+      ready: false
+      serving: false
+--
+  - addresses:
+    - 10.244.1.24
+    conditions:
+      ready: false
+      serving: false
+$ kubectl exec client -- wget -qO- -T 3 http://lent
+wget: can't connect to remote host (10.96.101.153): Connection refused
+command terminated with exit code 1
+```
+
+Les Pods tournent (`Running`), mais sont `0/1` : pas prêts. Attention au piège : la colonne `ENDPOINTS` de `kubectl get endpointslices` affiche **quand même** leurs IP, puisque l'EndpointSlice les contient. Il faut lire le détail (`ready: false`) pour voir qu'ils sont mis de côté. La ligne `Endpoints` de `describe svc`, elle, ne montre que les Pods prêts : elle est vide. Et le Service refuse la connexion, exactement comme si aucun Pod ne correspondait. C'est le mécanisme qui protège les clients pendant le démarrage d'une application, ou quand elle va mal : le Service n'envoie le trafic qu'aux Pods qui disent pouvoir le traiter. Tu le retrouveras en détail au chapitre 10.
+
+<Encadre type="info" title="Et Endpoints, sans « Slice » ?">
+Avant les EndpointSlices, il existait un seul objet **Endpoints** par Service, avec toute la liste dedans. Pour de gros Services (des milliers de Pods), chaque changement réécrivait l'objet entier et l'envoyait à tous les nœuds. Les EndpointSlices découpent la liste en tranches (100 adresses au plus par défaut). L'ancienne API est obsolète depuis Kubernetes 1.33, mais elle répond encore, avec un avertissement :
+
+```bash
+$ kubectl get endpoints web
+Warning: v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice
+NAME   ENDPOINTS                                               AGE
+web    10.244.1.2:80,10.244.1.3:80,10.244.1.4:80 + 1 more...   4m
+```
+</Encadre>
+
+## Le premier réflexe quand un Service ne répond pas
+
+`kubectl describe svc` résume tout sur une seule page, y compris la liste des endpoints prêts :
+
+```bash
+$ kubectl describe svc web
+Name:                     web
+Namespace:                default
+Labels:                   app=web
+Annotations:              <none>
+Selector:                 app=web
+Type:                     ClusterIP
+IP Family Policy:         SingleStack
+IP Families:              IPv4
+IP:                       10.96.73.162
+IPs:                      10.96.73.162
+Port:                     <unset>  80/TCP
+TargetPort:               80/TCP
+Endpoints:                10.244.1.3:80,10.244.1.2:80,10.244.1.4:80 + 1 more...
+Session Affinity:         None
+Internal Traffic Policy:  Cluster
+Events:                   <none>
+```
+
+Quand un Service ne répond pas, regarde la ligne `Endpoints` :
+
+<Etapes>
+<Etape title="Endpoints vide : le Service ne trouve aucun Pod prêt">
+Soit le **sélecteur** ne correspond aux labels d'aucun Pod (une faute de frappe suffit), soit les Pods ne sont **pas prêts**. Compare `Selector` avec les labels des Pods : `kubectl get pods --show-labels`, ou directement `kubectl get pods -l app=web`. Si cette commande ne renvoie rien, le sélecteur est faux. Si elle renvoie des Pods `0/1`, ils ne sont pas prêts.
+</Etape>
+<Etape title="Endpoints rempli, mais « Connection refused »">
+Les Pods sont bien trouvés, mais rien n'écoute sur le port visé. Compare `TargetPort` (et le port affiché après chaque IP) avec le port sur lequel le conteneur écoute vraiment.
+</Etape>
+<Etape title="Tout semble bon, mais le client n'arrive pas">
+Vérifie l'adresse qu'il appelle : le bon nom (et le namespace, s'il est ailleurs), et le bon **port** du Service, celui de la ligne `Port`.
+</Etape>
+</Etapes>
+
+Exemple de sélecteur faux : `kubectl create service clusterip` pose le sélecteur `app=<nom du Service>`. Si le Service ne porte pas le même nom que l'application, il ne trouve rien :
+
+```bash
+$ kubectl create service clusterip web-svc --tcp=80:80
+service/web-svc created
+$ kubectl get endpointslices -l kubernetes.io/service-name=web-svc
+NAME            ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+web-svc-r2cmg   IPv4          <unset>   <unset>     2s
+$ kubectl describe svc web-svc | grep -E 'Selector|Endpoints'
+Selector:                 app=web-svc
+Endpoints:
+$ kubectl exec client -- wget -qO- -T 3 http://web-svc
+wget: can't connect to remote host (10.96.114.105): Connection refused
+command terminated with exit code 1
+```
+
+Sans aucun endpoint, kube-proxy fait rejeter la connexion (la règle `REJECT` vue dans la leçon *kube-proxy*) : le client voit un refus immédiat. La dernière leçon du chapitre transforme ces réflexes en méthode complète.
+
+## port-forward : un tunnel jusqu'à ton poste
+
+Pour tester un Service depuis ton poste, sans le passer en NodePort, `kubectl port-forward` ouvre un tunnel :
+
+```bash
+$ kubectl port-forward svc/web 8080:80
+Forwarding from 127.0.0.1:8080 -> 80
+Forwarding from [::1]:8080 -> 80
+```
+
+Tant que la commande tourne, le port `8080` de ton poste mène au port `80` du Service. Dans un autre terminal (ou dans l'onglet **navigateur** du lab, sur `http://localhost:8080`) :
+
+```bash
+$ curl -s http://localhost:8080 | head -1
+Hostname: web-6fc6c4574d-k56v2
+$ curl -s http://localhost:8080 | head -1
+Hostname: web-6fc6c4574d-k56v2
+```
+
+La commande reste au premier plan : `Ctrl+C` ferme le tunnel. Pour garder la main dans le même terminal, lance-la en arrière-plan avec `&` à la fin, et arrête-la plus tard avec `kill %1`.
+
+### Comment ça marche
+
+Le tunnel ne passe **pas** par le réseau des Pods ni par kube-proxy : kubectl se connecte à l'**API server**, qui relaie jusqu'au **kubelet** du nœud du Pod, qui ouvre la connexion dans le namespace réseau du Pod. Conséquences :
+
+- il marche même quand le réseau entre ton poste et les nœuds est fermé, tant que `kubectl` fonctionne ;
+- avec `svc/web`, kubectl **choisit un seul Pod** du Service au démarrage et s'y tient : pas de répartition de charge (d'où le même `Hostname` à chaque appel ci-dessus). Si ce Pod disparaît, le tunnel casse ;
+- le second nombre est un **port du Service**, que kubectl traduit en targetPort. Avec le Service `api` à deux ports de la leçon sur les ports, le port 9090 du Service devient le 8080 du conteneur :
+
+  ```bash
+  $ kubectl port-forward svc/api 8085:80 8090:9090
+  Forwarding from 127.0.0.1:8085 -> 80
+  Forwarding from [::1]:8085 -> 80
+  Forwarding from 127.0.0.1:8090 -> 8080
+  Forwarding from [::1]:8090 -> 8080
+  ```
+
+- un port qui n'est pas un port du Service est refusé : `error: Service web does not have a service port 8080` ;
+- curieusement, le Pod choisi n'a pas besoin d'être prêt : `port-forward svc/lent` ouvre le tunnel vers un Pod `0/1`. C'est même pratique pour déboguer un Pod que le Service écarte.
+
+### Les variantes utiles
+
+| Commande | Effet |
+| --- | --- |
+| `kubectl port-forward pod/web-5fb4… 8080:80` | vers un Pod précis |
+| `kubectl port-forward deploy/web 8080:80` | vers un Pod du Deployment |
+| `kubectl port-forward svc/api 8080:80 9090:9090` | plusieurs ports en même temps |
+| `kubectl port-forward svc/web :80` | port local choisi au hasard, affiché au démarrage (`Forwarding from 127.0.0.1:33369 -> 80`) |
+| `kubectl port-forward --address 0.0.0.0 deploy/web 8084:80` | écoute sur toutes les interfaces du poste (`Forwarding from 0.0.0.0:8084 -> 80`), pas seulement `localhost` : à éviter, tout le réseau y accède |
+| `kubectl port-forward -n boutique svc/catalogue 8080:80` | dans un autre namespace |
+
+Par défaut, le tunnel n'écoute que sur `localhost` du poste : personne d'autre ne peut l'utiliser. C'est l'outil idéal pour **déboguer** : ouvrir l'interface d'un outil interne, interroger une base de données depuis ton poste… Mais ce n'est pas une façon d'exposer une application : pour ça, il y a NodePort, LoadBalancer et l'Ingress.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo) :
+
+<Etapes>
+<Etape title="Observe la liste vivre">
+Crée `web` (3 réplicas) et son Service. Dans un terminal, lance `kubectl get endpointslices -l kubernetes.io/service-name=web -w` (`-w` suit les changements ; `Ctrl+C` pour arrêter). Dans un autre, supprime un Pod, puis passe à 5 réplicas. Regarde la liste se mettre à jour.
+</Etape>
+<Etape title="Des Pods pas prêts">
+Applique `lent.yaml` et expose-le. Compare `kubectl get pods -l app=lent` (`0/1`), `kubectl describe svc lent` (endpoints vides) et `kubectl get endpointslices -l kubernetes.io/service-name=lent -o yaml` (cherche `ready: false`).
+</Etape>
+<Etape title="Ouvre un tunnel">
+`kubectl port-forward svc/web 8080:80 &`, puis `curl -s http://localhost:8080 | head -1` plusieurs fois : toujours le même Pod. Ouvre aussi `http://localhost:8080` dans l'onglet navigateur. Ferme le tunnel avec `kill %1`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Endpoints vide, Pods `1/1`** : le sélecteur ne correspond pas aux labels. Corrige le **Service** (pas les Pods, qui appartiennent à leur Deployment).
+- **Endpoints vide, Pods `0/1`** : les Pods ne sont pas prêts ; la readiness probe échoue (chapitre 10).
+- **`Unable to listen on port 8080: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:8080: bind: address already in use …]`**, suivi de `error: unable to listen on any of the requested ports: [{8080 80}]` : un autre programme (souvent un ancien port-forward oublié) occupe déjà ce port du poste. Choisis-en un autre, ou arrête l'ancien (`jobs`, puis `kill %1`).
+- **`error: unable to forward port because pod is not running. Current status=Pending`** : le Pod visé n'a pas démarré (image introuvable, pas de place…). Règle d'abord ce problème.
+- **port-forward vers un Service dont le sélecteur ne trouve aucun Pod** : la commande n'affiche rien et reste bloquée à attendre un Pod (jusqu'à expiration après 1 minute par défaut avec `timed out waiting for the condition`). `Ctrl+C`, puis vérifie le sélecteur.
+- **`error: Service web does not have a service port 8080`** : tu as donné le port du conteneur au lieu du port du Service.
+- **Le tunnel s'est coupé** (`lost connection to pod`) : le Pod choisi a été remplacé. Relance la commande.
+
+Fais le ménage :
+
+```bash
+$ kubectl delete deployment web lent
+$ kubectl delete service web lent
+$ kubectl delete pod client
+```
+
+## À retenir
+
+- Le **contrôleur EndpointSlice** traduit le sélecteur d'un Service en **EndpointSlices** : la liste des IP de Pods (et de leurs targetPorts), lue par kube-proxy et CoreDNS.
+- Seuls les endpoints **`ready`** reçoivent du trafic : un Pod `Running` mais pas prêt (`0/1`) est mis de côté.
+- `kubectl get endpointslices -l kubernetes.io/service-name=<svc>` et la ligne **`Endpoints`** de `kubectl describe svc` : le premier réflexe quand un Service ne répond pas.
+- L'objet **Endpoints** est obsolète depuis la 1.33 : utilise les EndpointSlices.
+- **`kubectl port-forward svc/<nom> <local>:<port>`** ouvre un tunnel par l'API server vers **un seul** Pod, sur le `localhost` du poste. Pour déboguer, pas pour exposer.
+
+<Schema src="/schemas/kubernetes/endpoints-et-port-forward.png" alt="Le contrôleur EndpointSlice compare le sélecteur app=web du Service aux Pods : les deux Pods prêts entrent dans l'EndpointSlice, le Pod qui démarre et le Pod d'une autre appli n'y sont pas. kube-proxy lit cette liste." />

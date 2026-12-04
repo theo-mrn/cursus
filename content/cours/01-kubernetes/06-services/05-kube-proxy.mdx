@@ -1,0 +1,221 @@
+---
+title: "kube-proxy : comment le trafic arrive au bon Pod"
+description: Le composant qui fait exister les ClusterIP et les NodePorts sur chaque nœud, ses modes (iptables, nftables, IPVS), et les règles qu'il écrit, lues sur un vrai nœud.
+duration: 15
+---
+
+Tu sais créer un Service, et tu sais que sa ClusterIP est **virtuelle** : aucune interface ne la porte, aucun programme n'écoute dessus. Pourtant, `wget http://10.96.16.170` répond, et un Pod différent à chaque fois. Comment ? C'est le travail de **kube-proxy**. Cette leçon ouvre le capot : tu vas lire, sur un vrai nœud, les règles qui font exister un Service.
+
+## Le problème : une adresse que personne ne porte
+
+Rappelle-toi la leçon sur le CNI : un paquet vers `10.244.2.3` trouve son chemin grâce aux routes des nœuds. Mais aucune route ne mène à `10.96.16.170`. Si rien ne se passait, le paquet partirait vers la route par défaut et se perdrait.
+
+Il faut donc, **avant** que le paquet ne soit routé, remplacer sa destination « ClusterIP:port » par « IP d'un Pod:targetPort ». Et il faut le faire sur **chaque nœud**, puisque n'importe quel Pod, sur n'importe quel nœud, peut appeler n'importe quel Service.
+
+Une solution naïve serait un vrai proxy : un programme qui écoute sur la ClusterIP, reçoit chaque connexion et la recopie vers un Pod. C'est d'ailleurs ce que faisait la toute première version de kube-proxy (d'où son nom). Mais recopier chaque octet coûte cher. Aujourd'hui, kube-proxy ne touche plus aux paquets : il **écrit des règles** dans le noyau Linux, et c'est le noyau qui fait la traduction, très vite.
+
+## Ce que fait kube-proxy
+
+kube-proxy tourne sur **chaque nœud**, sous la forme d'un **DaemonSet** dans `kube-system` (un Pod par nœud) :
+
+```bash
+$ kubectl get ds kube-proxy -n kube-system
+NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kube-proxy   3         3         3       3            3           kubernetes.io/os=linux   2m24s
+$ kubectl get pods -n kube-system -l k8s-app=kube-proxy -o wide
+NAME               READY   STATUS    RESTARTS   AGE     IP           NODE           NOMINATED NODE   READINESS GATES
+kube-proxy-2srb5   1/1     Running   0          2m17s   172.19.0.4   controlplane   <none>           <none>
+kube-proxy-6vjk4   1/1     Running   0          2m17s   172.19.0.2   node01         <none>           <none>
+kube-proxy-mxf24   1/1     Running   0          2m16s   172.19.0.3   node02         <none>           <none>
+```
+
+Comme les Pods de kindnet, ils ont l'IP du nœud (`hostNetwork: true`) : leur travail est de modifier le réseau du nœud. Leur boucle est simple :
+
+<Etapes>
+<Etape title="Observer">
+kube-proxy surveille, via l'API server, tous les **Services** et toutes les **EndpointSlices** du cluster (la liste à jour des Pods prêts de chaque Service).
+</Etape>
+<Etape title="Traduire">
+Pour chaque Service, il calcule les règles nécessaires : « vers telle ClusterIP et tel port, choisir un de ces Pods » ; « vers tel NodePort, idem » ; « Service sans Pod : rejeter ».
+</Etape>
+<Etape title="Écrire">
+Il écrit ces règles dans le noyau de son nœud, et les met à jour à chaque changement (un Pod qui devient prêt, un Service supprimé…).
+</Etape>
+</Etapes>
+
+Conséquence importante : **le trafic ne passe pas par kube-proxy**. Si son Pod s'arrête, les règles déjà écrites restent dans le noyau et continuent de fonctionner ; simplement, elles ne sont plus mises à jour. C'est aussi pour cela que la traduction se fait **sur le nœud du client** : le paquet part directement vers le Pod choisi, sans passer par un point central.
+
+## Les modes de kube-proxy
+
+kube-proxy sait écrire ses règles avec plusieurs mécanismes du noyau :
+
+| Mode | Principe | Statut dans Kubernetes 1.36 |
+| --- | --- | --- |
+| **iptables** | des chaînes de règles dans la table `nat` de **netfilter**, le pare-feu du noyau Linux | mode par défaut sous Linux |
+| **nftables** | le successeur d'iptables dans le noyau, plus efficace avec beaucoup de Services | stable depuis la 1.33, à choisir explicitement |
+| **IPVS** | le répartiteur de charge intégré au noyau, avec plusieurs algorithmes | obsolète depuis la 1.35 : on migre vers nftables |
+
+Le mode se règle dans la configuration de kube-proxy, rangée dans une ConfigMap (un objet qui contient de la configuration, chapitre 7). Dans tes labs, le champ `mode` est vide, ce qui veut dire « le défaut », donc iptables :
+
+```bash
+$ kubectl -n kube-system get cm kube-proxy -o yaml | grep -E '^ *(mode|clusterCIDR):'
+    clusterCIDR: 10.244.0.0/16
+    mode: ""
+```
+
+Le journal de kube-proxy confirme le choix au démarrage, et le nœud peut te le dire directement (kube-proxy répond sur le port 10249 du nœud) :
+
+```bash
+$ kubectl -n kube-system logs kube-proxy-2srb5 | grep -i 'iptables'
+I1124 21:29:49.302764       1 server_linux.go:49] "Using iptables proxy"
+I1124 21:29:49.507102       1 server_linux.go:137] "Using iptables Proxier"
+I1124 21:29:49.510619       1 proxier.go:241] "Setting route_localnet=1 to allow node-ports on localhost; to change this either disable iptables.localhostNodePorts (--iptables-localhost-nodeports) or set nodePortAddresses (--nodeport-addresses) to filter loopback addresses" ipFamily="IPv4"
+root@node01:~# curl -s localhost:10249/proxyMode
+iptables
+```
+
+<Encadre type="info" title="Et sans kube-proxy ?">
+Certains plugins CNI, comme **Cilium**, savent remplacer complètement kube-proxy grâce à **eBPF** (de petits programmes chargés dans le noyau, vus dans la leçon sur le CNI). Le principe reste le même : traduire la ClusterIP en IP de Pod sur le nœud du client. Seule la mécanique change.
+</Encadre>
+
+## Lire les règles iptables d'un Service
+
+Passons à la pratique. Dans le cluster, le Service `web` (ClusterIP `10.96.16.170`, port 80) a trois Pods : `10.244.1.7`, `10.244.1.8` et `10.244.1.9`. Sur un nœud, `iptables-save -t nat` affiche toute la table `nat`, où kube-proxy range ses règles. On filtre sur le nom du Service, que kube-proxy met en commentaire de chaque règle (le motif `default/web[ :"]` évite d'attraper aussi `default/web-externe` ou `default/web-headless`) :
+
+```bash
+root@node01:~# iptables-save -t nat | grep -E 'default/web[ :"]'
+-A KUBE-SEP-77YT4VVOJLTS77WQ -s 10.244.1.7/32 -m comment --comment "default/web" -j KUBE-MARK-MASQ
+-A KUBE-SEP-77YT4VVOJLTS77WQ -p tcp -m comment --comment "default/web" -m tcp -j DNAT --to-destination 10.244.1.7:80
+-A KUBE-SEP-C3IAUT4UL2MRNDDG -s 10.244.1.9/32 -m comment --comment "default/web" -j KUBE-MARK-MASQ
+-A KUBE-SEP-C3IAUT4UL2MRNDDG -p tcp -m comment --comment "default/web" -m tcp -j DNAT --to-destination 10.244.1.9:80
+-A KUBE-SEP-FLE5UKLVGJA7ZMOA -s 10.244.1.8/32 -m comment --comment "default/web" -j KUBE-MARK-MASQ
+-A KUBE-SEP-FLE5UKLVGJA7ZMOA -p tcp -m comment --comment "default/web" -m tcp -j DNAT --to-destination 10.244.1.8:80
+-A KUBE-SERVICES -d 10.96.16.170/32 -p tcp -m comment --comment "default/web cluster IP" -m tcp --dport 80 -j KUBE-SVC-LOLE4ISW44XBNF3G
+-A KUBE-SVC-LOLE4ISW44XBNF3G ! -s 10.244.0.0/16 -d 10.96.16.170/32 -p tcp -m comment --comment "default/web cluster IP" -m tcp --dport 80 -j KUBE-MARK-MASQ
+-A KUBE-SVC-LOLE4ISW44XBNF3G -m comment --comment "default/web -> 10.244.1.7:80" -m statistic --mode random --probability 0.33333333349 -j KUBE-SEP-77YT4VVOJLTS77WQ
+-A KUBE-SVC-LOLE4ISW44XBNF3G -m comment --comment "default/web -> 10.244.1.8:80" -m statistic --mode random --probability 0.50000000000 -j KUBE-SEP-FLE5UKLVGJA7ZMOA
+-A KUBE-SVC-LOLE4ISW44XBNF3G -m comment --comment "default/web -> 10.244.1.9:80" -j KUBE-SEP-C3IAUT4UL2MRNDDG
+```
+
+Ça a l'air indigeste, mais c'est un simple aiguillage en trois étages. Les noms en majuscules sont des **chaînes**, des listes de règles ; `-j` veut dire « saute vers » (*jump*).
+
+<Etapes>
+<Etape title="KUBE-SERVICES : quel Service ?">
+Tout paquet passe par la chaîne `KUBE-SERVICES`, qui contient une règle par port de Service. La nôtre dit : « destination `10.96.16.170`, TCP, port 80 ? Saute vers `KUBE-SVC-LOLE4…` », la chaîne du Service `web`.
+</Etape>
+<Etape title="KUBE-SVC-… : quel Pod ?">
+La chaîne du Service contient une règle par Pod, avec une **probabilité**. La première est prise une fois sur trois (`0.333`). Sinon, la deuxième est prise une fois sur deux (`0.5`). Sinon, la troisième, sans condition. Au total, chaque Pod a bien un tiers des connexions. C'est le tirage au sort que tu as observé avec whoami.
+</Etape>
+<Etape title="KUBE-SEP-… : la traduction">
+Chaque Pod a sa chaîne `KUBE-SEP` (*Service EndPoint*), qui fait le **DNAT** (*Destination NAT*) : la destination `10.96.16.170:80` devient, par exemple, `10.244.1.7:80`. C'est ici que le **targetPort** s'applique.
+</Etape>
+</Etapes>
+
+Les règles `KUBE-MARK-MASQ` marquent certains paquets pour une traduction d'adresse **source** à la sortie (le SNAT qu'on retrouve aussi avec NodePort dans la leçon suivante) : par exemple quand un Pod appelle un Service et tombe sur lui-même, ou quand le trafic vient de l'extérieur du cluster. Pas besoin d'aller plus loin.
+
+<Encadre type="astuce" title="Pas besoin de savoir écrire ces règles">
+Personne ne modifie ces règles à la main : kube-proxy les réécrirait aussitôt. Ce qu'il faut savoir, c'est **les retrouver** (grep sur `namespace/service`) et **les lire** dans les grandes lignes : une règle par port de Service, une par Pod prêt, un DNAT vers `IP:targetPort`. Le jour où un Service se comporte bizarrement, voir qu'un Pod manque dans la chaîne est un indice précieux.
+</Encadre>
+
+Le nombre de règles grandit avec le nombre de Services et de Pods. Avec des dizaines de milliers de Services, iptables devient lent à mettre à jour : c'est la raison d'être de nftables.
+
+### Un Service sans Pod : une règle de rejet
+
+Crée un Service dont le sélecteur ne trouve aucun Pod :
+
+```bash
+$ kubectl create service clusterip vide --tcp=80:80
+service/vide created
+```
+
+kube-proxy ne peut envoyer le trafic nulle part. Il écrit alors une règle de **rejet**, dans la table `filter` cette fois (`80-80` est le nom du port que `create service` a donné au port 80) :
+
+```bash
+root@controlplane:~# iptables-save | grep 'default/vide'
+-A KUBE-SERVICES -d 10.96.122.126/32 -p tcp -m comment --comment "default/vide:80-80 has no endpoints" -m tcp --dport 80 -j REJECT --reject-with icmp-port-unreachable
+```
+
+`has no endpoints`, et un `REJECT` : c'est exactement pour cela qu'un Service sans endpoint donne un **refus immédiat** (`Connection refused`) plutôt qu'un délai dépassé. Le message d'erreur te renseigne déjà sur la cause.
+
+### Les NodePorts
+
+Pour un Service NodePort (détaillé dans la leçon suivante, *NodePort et LoadBalancer*), par exemple un Service `web-externe` exposé sur le port `30080`, kube-proxy ajoute une chaîne `KUBE-NODEPORTS`, qui intercepte le trafic arrivant sur le port du nœud et l'envoie vers la même chaîne de répartition :
+
+```bash
+root@node01:~# iptables-save -t nat | grep -E 'KUBE-NODEPORTS|KUBE-EXT' | grep web-externe
+-A KUBE-EXT-XP4F57Q7YTPJ6GKX -m comment --comment "masquerade traffic for default/web-externe external destinations" -j KUBE-MARK-MASQ
+-A KUBE-NODEPORTS -d 127.0.0.0/8 -p tcp -m comment --comment "default/web-externe" -m tcp --dport 30080 -m nfacct --nfacct-name  localhost_nps_accepted_pkts -j KUBE-EXT-XP4F57Q7YTPJ6GKX
+-A KUBE-NODEPORTS -p tcp -m comment --comment "default/web-externe" -m tcp --dport 30080 -j KUBE-EXT-XP4F57Q7YTPJ6GKX
+root@node01:~# ss -ltn | grep 30080 || echo "aucun processus n'écoute sur 30080"
+aucun processus n'écoute sur 30080
+```
+
+Port 30080 (sur n'importe quelle adresse du nœud, y compris `127.0.0.1`) → chaîne `KUBE-EXT-…`, qui marque le paquet pour le SNAT (le comportement par défaut `externalTrafficPolicy: Cluster`) puis l'envoie vers la chaîne de répartition du Service → un Pod. Et aucun processus n'écoute vraiment sur 30080 : tout est dans les règles du noyau.
+
+## Le suivi des connexions
+
+Dernier rouage : comment les réponses du Pod retrouvent-elles le client, alors que la destination a été réécrite ? Le noyau garde une table des connexions traduites, **conntrack** (*connection tracking*). Pour chaque connexion, il retient la traduction faite, et applique l'inverse aux paquets de réponse : le client croit parler à la ClusterIP du début à la fin.
+
+Sur le nœud, l'outil `conntrack` affiche cette table. Voici trois connexions récentes du Pod `client` (`10.244.2.4`) vers le Service `web` :
+
+```bash
+root@node01:~# conntrack -L -p tcp 2>/dev/null | grep 'dport=80 ' | head -3
+tcp      6 84 TIME_WAIT src=10.244.2.4 dst=10.244.1.8 sport=45434 dport=80 src=10.244.1.8 dst=10.244.2.4 sport=80 dport=45434 [ASSURED] mark=0 use=1
+tcp      6 84 TIME_WAIT src=10.244.2.4 dst=10.244.1.7 sport=45432 dport=80 src=10.244.1.7 dst=10.244.2.4 sport=80 dport=45432 [ASSURED] mark=0 use=1
+tcp      6 84 TIME_WAIT src=10.244.2.4 dst=10.244.1.7 sport=45414 dport=80 src=10.244.1.7 dst=10.244.2.4 sport=80 dport=45414 [ASSURED] mark=0 use=1
+```
+
+Chaque ligne décrit l'aller (`src=… dst=…`) puis le retour attendu. Ces entrées-là ont été relevées sur `node01`, le nœud des Pods : la traduction de la ClusterIP a déjà eu lieu sur le nœud du client, et le paquet est arrivé avec l'IP du Pod comme destination. Deux connexions sont tombées sur `10.244.1.7`, une sur `10.244.1.8` : le hasard du tirage.
+
+C'est aussi conntrack qui explique que la répartition se fasse **par connexion** et pas par requête : le tirage au sort n'a lieu qu'au premier paquet d'une connexion. Une application qui garde une connexion ouverte longtemps (HTTP/2, gRPC, une connexion à une base) restera sur le même Pod.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Prépare un Service">
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=3
+$ kubectl expose deployment web --port=80
+$ kubectl get svc web
+$ kubectl get pods -l app=web -o wide
+```
+</Etape>
+<Etape title="Trouve ses règles sur un nœud">
+Ouvre un shell sur `node01`, puis : `curl -s localhost:10249/proxyMode`, et `iptables-save -t nat | grep 'default/web'`. Retrouve la ClusterIP, les trois IP de Pods et leurs probabilités.
+</Etape>
+<Etape title="Fais varier le nombre de Pods">
+Dans le terminal du poste : `kubectl scale deployment web --replicas=5`. Sur le nœud, relance le `grep` : il y a maintenant cinq chaînes `KUBE-SEP`, et les probabilités sont devenues `0.2`, `0.25`, `0.333`, `0.5`, puis la dernière sans condition.
+</Etape>
+<Etape title="Un Service sans Pod">
+`kubectl scale deployment web --replicas=0`, puis sur le nœud `iptables-save | grep 'default/web'` : il ne reste qu'une règle `REJECT` avec `has no endpoints`. Remets 3 réplicas, et fais le ménage.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **`ping` vers une ClusterIP** : jamais de réponse, puisqu'il n'y a de règle que pour les ports TCP (ou UDP) déclarés. Ce n'est pas une panne.
+- **Tester juste après avoir créé un Service** : kube-proxy met en général une à deux secondes à écrire les règles. Un appel lancé dans la foulée peut finir en délai dépassé ; relance-le.
+- **Appeler un port non déclaré** (`wget http://web:8080` alors que le Service ne déclare que 80) : aucune règle ne correspond, le paquet part vers la route par défaut et se perd. Le client attend, puis `wget: download timed out`.
+- **Pods de kube-proxy en panne sur un nœud** : les Services marchent encore (les règles restent), mais plus aucun changement n'est pris en compte sur ce nœud. Les nouveaux Services n'y répondent pas, les Pods supprimés y reçoivent encore du trafic. Réflexe : `kubectl get pods -n kube-system -l k8s-app=kube-proxy -o wide` et leurs logs.
+- **Chercher le trafic dans les logs de kube-proxy** : il n'y est pas, puisque kube-proxy ne voit passer aucune requête. Ses logs ne parlent que de synchronisation de règles.
+
+Fais le ménage :
+
+```bash
+$ kubectl delete deployment web
+$ kubectl delete service web
+```
+
+## À retenir
+
+- **kube-proxy** tourne sur chaque nœud (DaemonSet). Il **observe** Services et EndpointSlices, et **écrit des règles** dans le noyau. Le trafic ne passe pas par lui.
+- La traduction **ClusterIP:port → IP de Pod:targetPort** (DNAT) se fait **sur le nœud du client**, au premier paquet de chaque connexion.
+- Mode par défaut sous Linux : **iptables** ; **nftables** est son successeur ; **IPVS** est obsolète.
+- Dans iptables : `KUBE-SERVICES` (quel Service) → `KUBE-SVC-…` (quel Pod, au hasard) → `KUBE-SEP-…` (DNAT). Retrouve-les avec `iptables-save -t nat | grep 'namespace/service'`.
+- Un Service **sans endpoint** a une règle **REJECT** : d'où le `Connection refused` immédiat.
+- **conntrack** retient chaque traduction pour que les réponses reviennent au client.
+
+<Schema src="/schemas/kubernetes/kube-proxy.png" alt="Sur node01, kube-proxy surveille les Services et les EndpointSlices de l'API server et écrit des règles iptables dans le noyau. Le Pod client envoie un paquet vers 10.96.73.162:80 ; le noyau choisit un Pod au hasard et fait un DNAT vers 10.244.2.3:80, le Pod web-b de node02." />

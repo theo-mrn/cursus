@@ -1,0 +1,301 @@
+---
+title: "CNI : comment les Pods se parlent"
+description: Qui crée l'interface réseau d'un Pod et lui donne son IP, comment un paquet va d'un Pod à l'autre sur un même nœud puis entre deux nœuds, et à quoi ressemblent les plugins CNI.
+duration: 18
+---
+
+La leçon précédente a posé une règle : tout Pod joint tout Pod par son IP, sans NAT, même d'un nœud à l'autre. Mais Kubernetes lui-même ne branche aucun câble. Qui crée l'interface `eth0` d'un Pod ? Qui choisit son adresse ? Et comment un paquet parti de `node01` sait-il qu'il doit aller sur `node02` pour trouver `10.244.2.3` ? C'est le travail du **plugin CNI**. Tu n'auras presque jamais à le configurer toi-même, mais savoir comment il fonctionne t'aidera à comprendre (et dépanner) tout le reste du chapitre.
+
+## Le problème : Kubernetes ne fait pas le réseau
+
+Les réseaux d'entreprise et de cloud sont très différents les uns des autres : certains laissent les machines s'échanger n'importe quelle adresse, d'autres non ; certains ont des routeurs qu'on peut configurer, d'autres des réseaux virtuels propres au fournisseur ; certains veulent chiffrer le trafic, filtrer finement, superviser chaque paquet… Aucune solution unique ne convient à tous.
+
+Kubernetes a donc choisi de **définir les règles** (le modèle réseau) et de **déléguer leur mise en œuvre** à un plugin, que chacun choisit selon son infrastructure. Pour que n'importe quel plugin marche avec n'importe quel container runtime, il fallait une interface commune : c'est **CNI**.
+
+## CNI : un contrat très simple
+
+**CNI** (*Container Network Interface*) est une spécification, née hors de Kubernetes, qui dit comment un container runtime demande du réseau pour un conteneur. Elle tient en peu de choses :
+
+- un **plugin CNI** est un simple **programme** (un fichier exécutable), rangé sur chaque nœud dans `/opt/cni/bin/` ;
+- sa **configuration** est un fichier JSON, rangé dans `/etc/cni/net.d/` ;
+- le runtime l'appelle avec une commande : **`ADD`** (« branche ce namespace réseau et donne-lui une adresse ») à la création d'un Pod, **`DEL`** (« débranche-le et libère l'adresse ») à sa suppression ;
+- le plugin répond avec l'IP attribuée.
+
+Le plugin n'est donc pas un service qui tourne en permanence : c'est un outil appelé à la demande, une fois par Pod créé ou supprimé. Beaucoup de solutions réseau ajoutent **en plus** un agent qui tourne sur chaque nœud (un DaemonSet, un Pod par nœud) pour tout ce qui doit vivre dans la durée : les routes entre nœuds, le filtrage, la supervision.
+
+## Qui appelle le plugin, et quand
+
+Reprends le parcours d'un Pod que tu as vu au chapitre 1 et zoome sur le réseau :
+
+<Etapes>
+<Etape title="Le kubelet demande un « sandbox »">
+Le Pod est placé sur `node01`. Le kubelet de ce nœud demande au container runtime (containerd), via l'interface CRI, de créer le **sandbox** du Pod : l'environnement partagé par tous ses conteneurs, dont son namespace réseau. Concrètement, c'est le petit conteneur `pause` qui porte ce namespace.
+</Etape>
+<Etape title="containerd appelle le plugin CNI (ADD)">
+containerd lit la configuration dans `/etc/cni/net.d/`, puis lance le plugin de `/opt/cni/bin/` avec la commande `ADD` et le chemin du namespace réseau du Pod.
+</Etape>
+<Etape title="Le plugin branche le Pod">
+Il crée une paire d'interfaces virtuelles, en place un bout dans le Pod (son `eth0`), garde l'autre sur le nœud, choisit une IP libre dans le podCIDR du nœud, et pose les routes nécessaires.
+</Etape>
+<Etape title="Les conteneurs démarrent">
+L'IP est remontée au kubelet, qui l'écrit dans le statut du Pod (la colonne `IP` de `kubectl get pods -o wide`). Les conteneurs de l'application sont lancés dans ce namespace réseau déjà prêt.
+</Etape>
+</Etapes>
+
+Le choix de l'adresse est confié à une partie du plugin appelée **IPAM** (*IP Address Management*). Dans le cas le plus courant, l'IPAM `host-local`, chaque nœud tient simplement la liste des adresses de son podCIDR déjà données, dans des fichiers sur le disque du nœud.
+
+## Sur un même nœud : des paires veth
+
+Pour relier le namespace réseau d'un Pod à celui du nœud, le plugin utilise une **paire veth** (*virtual ethernet*) : deux interfaces virtuelles reliées comme les deux bouts d'un câble. Ce qui entre par un bout ressort par l'autre. Un bout devient `eth0` dans le Pod, l'autre reste sur le nœud, avec un nom du genre `veth3f9a2c1b`.
+
+Regarde la sortie de `ip addr` dans un Pod (leçon précédente) : l'interface s'appelait `eth0@if14`. Le `@if14` veut dire « mon autre bout est l'interface numéro 14 du nœud ».
+
+Ensuite, deux grandes façons de relier les Pods d'un même nœud :
+
+- **un pont** (*bridge*, une sorte de switch virtuel) : tous les bouts côté nœud y sont branchés, et les Pods se parlent comme des machines sur un même switch. C'est ce que font le plugin `bridge` et Flannel ;
+- **du routage point à point** : pas de pont, le nœud a une **route par Pod** (« pour `10.244.1.4`, passe par tel veth »). C'est ce que fait le plugin `ptp` (*point-to-point*), utilisé par kindnet.
+
+## Entre deux nœuds : trois familles de solutions
+
+Sur un nœud, c'est réglé. Mais `node01` ne sait rien des Pods de `node02`. Le réseau physique entre les nœuds, lui, ne connaît que les adresses des machines (dans tes labs, `172.19.0.x` par exemple), pas celles des Pods. Il y a trois grandes façons de faire passer le trafic :
+
+| Approche | Principe | Exemples |
+| --- | --- | --- |
+| **Routage direct** | chaque nœud a une route « podCIDR de tel nœud → IP de ce nœud ». Le paquet voyage tel quel. Il faut que les nœuds soient sur le même réseau, ou que les routeurs connaissent ces routes. | kindnet, Flannel en mode `host-gw`, Calico avec BGP |
+| **Encapsulation (overlay)** | le paquet du Pod est emballé dans un paquet entre nœuds (VXLAN, Geneve, IP-in-IP), puis déballé à l'arrivée. Marche sur presque n'importe quel réseau, au prix de quelques octets par paquet. | Flannel (VXLAN, le mode par défaut), Calico (VXLAN ou IP-in-IP), Cilium |
+| **Réseau du fournisseur** | les Pods reçoivent de vraies adresses du réseau virtuel du cloud, routées nativement. | AWS VPC CNI (EKS), Azure CNI |
+
+**BGP** est le protocole qu'utilisent les routeurs d'Internet pour s'annoncer les réseaux qu'ils savent joindre : Calico peut s'en servir pour annoncer les podCIDR de chaque nœud aux autres nœuds ou aux routeurs de l'entreprise. **eBPF** est une technologie du noyau Linux qui permet d'exécuter de petits programmes sur le chemin des paquets : Cilium s'en sert pour router, filtrer et superviser très efficacement, et peut même remplacer kube-proxy.
+
+Pour un Pod, tout ça est invisible : il envoie un paquet à une IP de Pod, et le paquet arrive. Le choix du plugin compte surtout pour l'équipe qui gère le cluster (performances, filtrage, supervision, compatibilité avec le réseau existant).
+
+## Le plugin de tes labs : kindnet
+
+Les clusters de tes labs utilisent **kindnet**, le plugin du projet kind (des clusters Kubernetes dont les nœuds sont des conteneurs Docker). Simple, il fait du **routage direct** avec le plugin `ptp`, ce qui en fait un très bon exemple pour comprendre. Il tourne comme un **DaemonSet** dans `kube-system`, avec un Pod par nœud :
+
+```bash
+$ kubectl get ds -n kube-system
+NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kindnet      3         3         3       3            3           kubernetes.io/os=linux   37s
+kube-proxy   3         3         3       3            3           kubernetes.io/os=linux   38s
+$ kubectl get pods -n kube-system -l app=kindnet -o wide
+NAME            READY   STATUS    RESTARTS   AGE   IP           NODE           NOMINATED NODE   READINESS GATES
+kindnet-m47ff   1/1     Running   0          31s   172.19.0.2   node01         <none>           <none>
+kindnet-ntnms   1/1     Running   0          31s   172.19.0.4   controlplane   <none>           <none>
+kindnet-zdj7f   1/1     Running   0          30s   172.19.0.3   node02         <none>           <none>
+```
+
+Remarque leur IP : c'est celle du **nœud**, pas une IP de Pod en `10.244`. Ces Pods tournent dans le namespace réseau du nœud (`hostNetwork: true` dans leur spec), puisque leur travail est justement de configurer le réseau du nœud. Pour chaque nœud, l'agent kindnet :
+
+- écrit la configuration CNI du nœud dans `/etc/cni/net.d/` ;
+- ajoute sur son nœud une route vers le podCIDR de chacun des **autres** nœuds ;
+- applique les **NetworkPolicies** (le filtrage entre Pods, chapitre 13). Son journal le montre au démarrage (`"Starting controller" name="kube-network-policies"`).
+
+### Voir tout ça sur un nœud
+
+Pour la suite, le cluster compte un Pod `client` sur `node02` (`10.244.2.4`) et des Pods `web` (nginx) sur les deux workers, dont `10.244.1.6` sur `node01`. Ouvre un shell sur `node01` (l'onglet « ssh node01 » d'un lab, ou `ssh node01` depuis le terminal). D'abord, les deux dossiers de CNI :
+
+```bash
+root@node01:~# ls /etc/cni/net.d /opt/cni/bin
+/etc/cni/net.d:
+10-kindnet.conflist
+
+/opt/cni/bin:
+host-local
+loopback
+portmap
+ptp
+root@node01:~# cat /etc/cni/net.d/10-kindnet.conflist
+{
+	"cniVersion": "0.3.1",
+	"name": "kindnet",
+	"plugins": [
+	{
+		"type": "ptp",
+		"ipMasq": false,
+		"ipam": {
+			"type": "host-local",
+			"dataDir": "/run/cni-ipam-state",
+			"routes": [
+				{ "dst": "0.0.0.0/0" }
+			],
+			"ranges": [
+				[ { "subnet": "10.244.1.0/24" } ]
+			]
+		}
+		,
+		"mtu": 1500
+	},
+	{
+		"type": "portmap",
+		"capabilities": {
+			"portMappings": true
+		}
+	}
+	]
+}
+```
+
+(Le vrai fichier contient aussi quelques lignes vides, retirées ici.) Tu y retrouves tout ce qui précède : le plugin `ptp` pour les paires veth et le routage point à point, l'IPAM `host-local` qui distribue les adresses du podCIDR de **ce** nœud (`10.244.1.0/24`), et `portmap`, un plugin secondaire chaîné après le premier (pour l'option `hostPort`, rarement utilisée).
+
+L'IPAM `host-local` range les adresses déjà données sous forme de fichiers, un par IP :
+
+```bash
+root@node01:~# ls /run/cni-ipam-state/kindnet
+10.244.1.2  10.244.1.3  10.244.1.4  10.244.1.5  10.244.1.6  last_reserved_ip.0  lock
+```
+
+Ensuite, les interfaces du nœud. On retrouve un bout de paire veth par Pod qui tourne sur `node01` :
+
+```bash
+root@node01:~# ip -br addr | grep -E 'eth0|veth'
+eth0@if11968     UP             172.19.0.2/16
+veth01660148@if11 UP             10.244.1.1/32 fe80::34a8:cff:fe98:9982/64
+vethe67d7acd@if11 UP             10.244.1.1/32 fe80::98bc:56ff:fead:f2f2/64
+veth3f01a677@if11 UP             10.244.1.1/32 fe80::e419:19ff:febf:b65a/64
+vethcc592024@if11 UP             10.244.1.1/32 fe80::d870:6aff:fef1:a246/64
+vethb30fd17c@if11 UP             10.244.1.1/32 fe80::b0a9:b0ff:fec5:cbc3/64
+```
+
+Chaque bout côté nœud porte la même adresse, `10.244.1.1` : c'est la **passerelle** des Pods de ce nœud. Dans un Pod, la table de routage dit simplement « tout passe par cette passerelle » :
+
+```bash
+$ kubectl exec client -- ip route
+default via 10.244.2.1 dev eth0
+10.244.2.0/24 via 10.244.2.1 dev eth0  src 10.244.2.4
+10.244.2.1 dev eth0 scope link  src 10.244.2.4
+```
+
+(`client` est sur `node02`, d'où la passerelle `10.244.2.1`.) Enfin, la table de routage du nœud :
+
+```bash
+root@node01:~# ip route
+default via 172.19.0.1 dev eth0
+10.244.0.0/24 via 172.19.0.4 dev eth0
+10.244.1.2 dev veth01660148 scope host
+10.244.1.3 dev vethe67d7acd scope host
+10.244.1.4 dev veth3f01a677 scope host
+10.244.1.5 dev vethcc592024 scope host
+10.244.1.6 dev vethb30fd17c scope host
+10.244.2.0/24 via 172.19.0.3 dev eth0
+172.19.0.0/16 dev eth0 proto kernel scope link src 172.19.0.2
+```
+
+Lis-la ligne par ligne :
+
+- `10.244.1.2 dev veth01660148` (et les quatre suivantes) : une route **par Pod local**, vers le bout de sa paire veth. C'est le routage point à point de `ptp`.
+- `10.244.0.0/24 via 172.19.0.4` : les Pods de `controlplane` se joignent en passant par l'IP de `controlplane`.
+- `10.244.2.0/24 via 172.19.0.3` : ceux de `node02`, par l'IP de `node02`. Ce sont les routes posées par kindnet.
+- `172.19.0.0/16 dev eth0` : le réseau des nœuds eux-mêmes.
+
+Le voyage d'un paquet de `client` (`10.244.2.4`, sur `node02`) vers le Pod `web` `10.244.1.6` (sur `node01`) devient limpide :
+
+1. Dans le Pod, la route par défaut mène à la passerelle `10.244.2.1` : le paquet sort par la paire veth et arrive sur `node02`.
+2. `node02` consulte sa table : `10.244.1.0/24 via 172.19.0.2`. Il envoie le paquet, **sans le modifier**, à `node01`.
+3. `node01` consulte la sienne : `10.244.1.6 dev vethb30fd17c`. Il le pousse dans la paire veth du Pod `web`.
+
+La source du paquet est toujours `10.244.2.4` à l'arrivée : pas de NAT, comme le promet le modèle réseau. Tu peux suivre ce chemin depuis le Pod avec `traceroute` :
+
+```bash
+$ kubectl exec client -- traceroute -n -m 5 10.244.1.6
+traceroute to 10.244.1.6 (10.244.1.6), 5 hops max, 46 byte packets
+ 1  10.244.2.1  0.006 ms  0.002 ms  0.005 ms
+ 2  172.19.0.2  0.004 ms  0.003 ms  0.001 ms
+ 3  10.244.1.6  0.001 ms  0.002 ms  0.002 ms
+$ kubectl exec client -- traceroute -n -m 5 10.244.2.3
+traceroute to 10.244.2.3 (10.244.2.3), 5 hops max, 46 byte packets
+ 1  10.244.2.1  0.004 ms  0.002 ms  0.003 ms
+ 2  10.244.2.3  0.002 ms  0.002 ms  0.001 ms
+```
+
+Vers l'autre nœud : trois sauts (la passerelle sur le nœud du client, le nœud de destination, le Pod). Vers un Pod du **même** nœud : deux sauts seulement.
+
+<Encadre type="info" title="Pourquoi le routage direct marche ici">
+Les nœuds de tes labs sont des conteneurs sur un même réseau Docker : ils se joignent directement, et rien entre eux ne filtre les adresses en `10.244`. Sur un réseau d'entreprise ou chez un fournisseur cloud, ce n'est pas toujours le cas : c'est pour cela que beaucoup de plugins utilisent par défaut l'encapsulation.
+</Encadre>
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Prépare des Pods sur plusieurs nœuds">
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=4
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+$ kubectl get pods -o wide
+```
+</Etape>
+<Etape title="Regarde le réseau depuis le Pod">
+
+```bash
+$ kubectl exec client -- ip addr
+$ kubectl exec client -- ip route
+$ kubectl exec client -- traceroute -n -m 5 <IP d'un Pod web sur un autre nœud>
+```
+
+Compte les sauts, puis recommence vers un Pod du même nœud que `client`.
+</Etape>
+<Etape title="Regarde le réseau depuis le nœud">
+Ouvre un shell sur le nœud de `client` (`ssh node01` ou `ssh node02`), puis : `ls /etc/cni/net.d /opt/cni/bin`, `cat /etc/cni/net.d/10-kindnet.conflist`, et `ip route`. Retrouve la route vers l'IP de `client` (avec son interface veth) et les routes vers les podCIDR des autres nœuds.
+</Etape>
+<Etape title="Regarde les agents">
+`kubectl get pods -n kube-system -l app=kindnet -o wide` : un Pod par nœud, avec l'IP du nœud. Puis fais le ménage : `kubectl delete deployment web` et `kubectl delete pod client`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+Quand le réseau des Pods est cassé, les symptômes sont toujours les mêmes, et très reconnaissables.
+
+**Aucun plugin configuré sur un nœud** (cluster neuf où l'on a oublié d'installer le CNI, ou fichier de configuration supprimé) : le nœud passe `NotReady`, et le kubelet explique pourquoi dans ses conditions :
+
+```bash
+$ kubectl get nodes
+NAME           STATUS     ROLES           AGE   VERSION
+controlplane   Ready      control-plane   93s   v1.36.4
+node01         Ready      <none>          86s   v1.36.4
+node02         NotReady   <none>          85s   v1.36.4
+$ kubectl get node node02 -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+MemoryPressure=False KubeletHasSufficientMemory: kubelet has sufficient memory available
+DiskPressure=False KubeletHasNoDiskPressure: kubelet has no disk pressure
+PIDPressure=False KubeletHasSufficientPID: kubelet has sufficient PID available
+Ready=False KubeletNotReady: container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+```
+
+Les Pods qui y sont placés restent en `ContainerCreating` (ou `Pending`, puisqu'un nœud `NotReady` n'accepte plus de nouveaux Pods).
+
+**Le programme du plugin est introuvable** (binaire manquant dans `/opt/cni/bin`) : le Pod reste en `ContainerCreating`, et ses événements le disent. Le kubelet réessaie régulièrement, d'où plusieurs lignes :
+
+```bash
+$ kubectl get pod casse
+NAME    READY   STATUS              RESTARTS   AGE
+casse   0/1     ContainerCreating   0          20s
+$ kubectl describe pod casse | sed -n '/Events:/,$p'
+Events:
+  Type     Reason                  Age   From               Message
+  ----     ------                  ----  ----               -------
+  Normal   Scheduled               20s   default-scheduler  Successfully assigned default/casse to controlplane
+  Warning  FailedCreatePodSandBox  20s   kubelet            Failed to create pod sandbox: rpc error: code = Unknown desc = failed to setup network for sandbox "594cddcf0423aa7e5c4d8d1ba880e14bac6ea8b4680e5422f35e903eef1dfc7e": plugin type="ptp" failed (add): failed to find plugin "ptp" in path [/opt/cni/bin]
+  Warning  FailedCreatePodSandBox  6s    kubelet            Failed to create pod sandbox: rpc error: code = Unknown desc = failed to setup network for sandbox "f95add161cde31c202458d25fcd80322c0f064c41735eb5355cca710e5a6c3b1": plugin type="ptp" failed (add): failed to find plugin "ptp" in path [/opt/cni/bin]
+```
+
+`failed to setup network for sandbox` est la signature d'un problème CNI : retiens-la.
+
+**Plus d'adresses disponibles** dans le podCIDR du nœud : `failed to allocate for range 0: no IP addresses available in range set`. Rare avec un `/24`, mais possible si l'état de l'IPAM a été corrompu.
+
+**Les Pods d'un même nœud se joignent, mais pas ceux de nœuds différents** : le problème est entre les nœuds. Vérifie que l'agent du plugin tourne sur chaque nœud, que les routes (ou le tunnel) existent, et qu'aucun pare-feu entre les machines ne bloque le trafic (pour VXLAN, le port UDP 8472 ou 4789).
+
+Dans tous ces cas, le premier réflexe est le même : `kubectl get nodes`, puis `kubectl get pods -n kube-system -o wide` pour vérifier que les Pods du plugin tournent partout.
+
+## À retenir
+
+- Kubernetes définit le modèle réseau, un **plugin CNI** le met en œuvre.
+- CNI est un contrat simple : un **programme** dans `/opt/cni/bin`, une **configuration** dans `/etc/cni/net.d`, appelé par le container runtime avec `ADD` à la création d'un Pod et `DEL` à sa suppression.
+- Le plugin crée une **paire veth** (un bout `eth0` dans le Pod, l'autre sur le nœud), choisit l'IP dans le **podCIDR** du nœud (IPAM) et pose les routes.
+- Entre les nœuds : **routage direct**, **encapsulation** (VXLAN…) ou **réseau du fournisseur**.
+- Tes labs utilisent **kindnet** : `ptp` + `host-local`, une route par Pod local et une route par nœud voisin, un agent par nœud qui applique aussi les NetworkPolicies.
+- `NetworkPluginNotReady`, `cni plugin not initialized` ou `failed to setup network for sandbox` : c'est le CNI.
+
+<Schema src="/schemas/kubernetes/cni-et-communication.png" alt="Deux nœuds, node01 (172.19.0.2) et node02 (172.19.0.3). Chaque Pod est relié à son nœud par un lien veth. La table de routage de node01 contient une route par Pod local et la route 10.244.2.0/24 via 172.19.0.3 : le paquet du Pod client part tel quel, sans NAT, vers le Pod web-b de node02." />

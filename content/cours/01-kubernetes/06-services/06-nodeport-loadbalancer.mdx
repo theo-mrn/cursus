@@ -1,0 +1,249 @@
+---
+title: "NodePort et LoadBalancer : sortir du cluster"
+description: Rendre un Service joignable depuis l'extérieur du cluster, par un port des nœuds ou par un load balancer, et choisir sa politique de trafic.
+duration: 15
+---
+
+Une ClusterIP ne répond qu'aux Pods du cluster. C'est parfait pour une API interne ou une base de données, mais un site web doit bien être joignable par ses utilisateurs, qui sont **hors du cluster**. Deux types de Service s'en chargent : **NodePort** et **LoadBalancer**. Ils ne remplacent pas la ClusterIP : ils **s'empilent** dessus.
+
+## Le problème : qui voit quoi ?
+
+Fais le point sur les adresses que tu connais (leçon sur le modèle réseau) :
+
+| Adresse | Exemple | Qui peut la joindre ? |
+| --- | --- | --- |
+| IP d'un Pod | `10.244.1.4` | les Pods et les nœuds du cluster |
+| ClusterIP d'un Service | `10.96.16.170` | les Pods et les nœuds du cluster |
+| IP d'un nœud | `172.19.0.2` | tout ce qui est sur le même réseau que les nœuds |
+
+Un utilisateur, ou le poste de tes labs, ne connaît que la dernière ligne : les **machines** du cluster. Pour entrer, il faut donc un point d'accès **sur les nœuds eux-mêmes**. C'est exactement ce qu'ajoute un NodePort.
+
+## NodePort : un port ouvert sur chaque nœud
+
+Un Service de type `NodePort` réserve un port, le même sur **tous les nœuds** du cluster, pris par défaut entre **30000 et 32767**. Toute connexion qui arrive sur ce port, sur n'importe quel nœud, est envoyée vers les Pods du Service.
+
+```yaml title="web-externe.yaml" {6,12}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-externe
+spec:
+  type: NodePort
+  selector:
+    app: web
+  ports:
+    - port: 80          # le port de la ClusterIP (elle existe toujours)
+      targetPort: 80    # le port du conteneur
+      nodePort: 30080   # le port ouvert sur chaque nœud (facultatif)
+```
+
+Sans `nodePort`, Kubernetes en choisit un libre dans la plage. En pratique, on le fixe surtout quand quelque chose à l'extérieur doit le connaître à l'avance (un pare-feu, un load balancer configuré à la main).
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=1
+deployment.apps/web created
+$ kubectl apply -f web-externe.yaml
+service/web-externe created
+$ kubectl get svc web-externe
+NAME          TYPE       CLUSTER-IP     EXTERNAL-IP   PORT(S)        AGE
+web-externe   NodePort   10.96.120.81   <none>        80:30080/TCP   0s
+```
+
+Lis la colonne `PORT(S)` ainsi : `80` est le port du Service sur sa ClusterIP, `30080` le port ouvert sur les nœuds. Un NodePort **garde sa ClusterIP** : les Pods du cluster peuvent toujours l'appeler par `http://web-externe`.
+
+Pour bien voir le trajet, l'appli n'a ici qu'**un seul** Pod, sur `node01`. Depuis le poste, qui est en dehors du cluster, utilise le nom (ou l'IP) d'un nœud. La ligne `RemoteAddr` de la réponse montre l'adresse d'où le Pod voit arriver la requête :
+
+```bash
+$ kubectl get pods -l app=web -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web-6fc6c4574d-k56v2   1/1     Running   0          45s   10.244.1.8   node01   <none>           <none>
+$ curl -sS -m 4 http://node01:30080 | grep -E 'Hostname|RemoteAddr'
+Hostname: web-6fc6c4574d-k56v2
+RemoteAddr: 10.244.1.1:19338
+$ curl -sS -m 4 http://node02:30080 | grep -E 'Hostname|RemoteAddr'
+Hostname: web-6fc6c4574d-k56v2
+RemoteAddr: 172.19.0.3:26251
+```
+
+Le second appel arrive sur `node02`, où aucun Pod `web` ne tourne : ça marche quand même. Le kube-proxy de `node02` envoie le trafic vers le Pod de `node01`. Le nœud d'entrée n'est donc pas forcément celui qui répond : **n'importe quel nœud** fait l'affaire, `controlplane` compris.
+
+<Encadre type="info" title="Personne n'écoute sur le port 30080">
+Sur un nœud, aucun programme n'ouvre le port 30080 : `ss -ltn` ne le montre pas. C'est encore kube-proxy qui a écrit une règle dans le noyau : « un paquet qui arrive sur le port 30080 de ce nœud ? Redirige-le vers l'un des Pods du Service ». La leçon *kube-proxy* montre cette règle (la chaîne `KUBE-NODEPORTS`).
+</Encadre>
+
+<Encadre type="astuce" title="Dans tes labs : l'onglet navigateur">
+L'onglet **navigateur** du lab est un navigateur qui tourne sur le poste. Tape `http://node01:30080` dans sa barre d'adresse pour voir la page. Comme le poste, il ne voit pas les ClusterIP ni les noms `*.svc.cluster.local` : seulement les NodePorts des nœuds et ce que tu ouvres sur `localhost`. Sa page d'accueil liste les Services NodePort qu'il détecte.
+</Encadre>
+
+`kubectl expose` sait aussi créer un NodePort, avec un port choisi au hasard (il ne permet pas de le fixer) :
+
+```bash
+$ kubectl expose deployment web --name=web-np --type=NodePort --port=80
+service/web-np exposed
+$ kubectl get svc web-np
+NAME     TYPE       CLUSTER-IP     EXTERNAL-IP   PORT(S)        AGE
+web-np   NodePort   10.96.43.179   <none>        80:32401/TCP   0s
+```
+
+Pour choisir le port sans écrire tout le manifeste, `kubectl create service nodeport web --tcp=80:80 --node-port=30080` existe aussi, avec le même piège que `create service clusterip` : il pose le sélecteur `app=<nom du Service>`.
+
+## D'où vient le client ? `externalTrafficPolicy`
+
+Reprends les deux `RemoteAddr` ci-dessus. Le poste a l'adresse `172.19.0.5`, mais le Pod ne l'a jamais vue : il a vu `172.19.0.3`, l'IP de `node02`, et `10.244.1.1`, la passerelle des Pods de `node01` (vue dans la leçon sur le CNI). Quand le trafic entre par un nœud, kube-proxy remplace l'adresse source par une adresse **du nœud d'entrée** (c'est du **SNAT**, une traduction d'adresse source). Sans ça, quand le Pod est sur un autre nœud, il répondrait directement au client, qui recevrait une réponse d'une adresse inconnue et la jetterait.
+
+C'est le comportement par défaut, `externalTrafficPolicy: Cluster` : tous les nœuds acceptent le trafic, et le transmettent à n'importe quel Pod, au prix de l'adresse du client. L'autre valeur, **`Local`**, change les deux points :
+
+```bash
+$ kubectl patch svc web-externe -p '{"spec":{"externalTrafficPolicy":"Local"}}'
+service/web-externe patched
+$ curl -sS -m 4 http://node01:30080 | grep -E 'Hostname|RemoteAddr'
+Hostname: web-6fc6c4574d-k56v2
+RemoteAddr: 172.19.0.5:50792
+$ curl -sS -m 4 http://node02:30080 | grep -E 'Hostname|RemoteAddr'
+curl: (28) Connection timed out after 4002 milliseconds
+$ curl -sS -m 4 http://controlplane:30080 | grep -E 'Hostname|RemoteAddr'
+curl: (28) Connection timed out after 4002 milliseconds
+```
+
+- Sur `node01`, qui héberge le Pod, la réponse arrive, et `RemoteAddr` montre la **vraie adresse du poste** (`172.19.0.5`).
+- Sur `node02` et `controlplane`, qui n'ont aucun Pod `web`, **rien ne répond** : avec `Local`, un nœud n'envoie le trafic qu'à ses propres Pods, et n'en a pas.
+
+On choisit `Local` quand l'application a besoin de l'adresse du client (journaux, limitation par IP…), et qu'un load balancer devant les nœuds sait n'envoyer le trafic qu'aux nœuds qui ont des Pods. Sans ça, `Cluster` est plus simple et plus tolérant.
+
+<Encadre type="attention" title="Pourquoi on ne s'arrête pas à NodePort">
+En production, NodePort seul est rarement suffisant : les ports sont peu pratiques (qui tape `:30080` ?), les utilisateurs doivent connaître l'adresse d'un nœud, et si ce nœud tombe, il faut en changer. Il manque une adresse unique devant tous les nœuds.
+</Encadre>
+
+## LoadBalancer : un load balancer devant les nœuds
+
+Un Service de type `LoadBalancer` demande au fournisseur d'infrastructure un vrai **load balancer** externe (un équipement ou un service réseau qui reçoit le trafic sur une adresse et le répartit entre plusieurs machines), avec une IP publique. Il reçoit le trafic et le répartit en général entre les nœuds, sur le NodePort du Service (certains clouds modernes savent aussi router directement vers les IP des Pods).
+
+```yaml title="web-public.yaml" {6}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-public
+spec:
+  type: LoadBalancer
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80
+```
+
+Sur un cluster managé (EKS chez AWS, GKE chez Google, AKS chez Azure…), un composant du fournisseur, le **cloud-controller-manager** (vu dans le chapitre 1, avec le control plane), voit ce Service, crée le load balancer, puis écrit son adresse dans le Service :
+
+```bash
+$ kubectl get svc web-public
+NAME         TYPE           CLUSTER-IP      EXTERNAL-IP     PORT(S)        AGE
+web-public   LoadBalancer   10.96.171.192   203.0.113.25    80:32767/TCP   2m
+```
+
+Sur un cluster sans fournisseur, comme ceux de tes labs (kubeadm sur des machines à toi), personne ne crée de load balancer. L'adresse reste en attente, indéfiniment, et aucun événement ne l'explique :
+
+```bash
+$ kubectl get svc web-public
+NAME         TYPE           CLUSTER-IP      EXTERNAL-IP   PORT(S)        AGE
+web-public   LoadBalancer   10.96.171.192   <pending>     80:32767/TCP   5s
+```
+
+Le Service fonctionne pourtant déjà comme un NodePort (`32767` ici) : `curl http://node01:32767` répond. `kubectl describe svc web-public` le confirme : il affiche une ligne `NodePort`, des `Endpoints`, et `Events: <none>`. Personne ne se plaint, personne ne crée rien. Sur ce genre de cluster, on installe un outil comme **MetalLB**, qui attribue aux Services LoadBalancer des adresses prises dans une plage que tu lui confies, et les annonce sur le réseau local.
+
+## Trois types qui s'emboîtent
+
+Chaque type ajoute une couche au précédent :
+
+| Type | Joignable depuis | Ce qu'il ajoute |
+| --- | --- | --- |
+| `ClusterIP` | les Pods du cluster | une IP virtuelle et un nom DNS stables |
+| `NodePort` | tout ce qui atteint un nœud | un port de 30000 à 32767 sur chaque nœud, **plus** une ClusterIP |
+| `LoadBalancer` | Internet (ou le réseau de l'entreprise) | un load balancer externe, **plus** un NodePort et une ClusterIP |
+
+Le chemin complet classique d'une requête vers un Service LoadBalancer : le client appelle l'IP du load balancer, qui l'envoie en général sur le NodePort d'un nœud (ou directement vers un Pod selon le fournisseur cloud), où kube-proxy la redirige vers l'un des Pods.
+
+<Encadre type="info" title="Un LoadBalancer par application ?">
+Chaque Service LoadBalancer coûte un load balancer chez le fournisseur, donc de l'argent, et une adresse IP de plus. Pour plusieurs sites web, on préfère un seul point d'entrée qui route selon le nom de domaine ou le chemin : c'est le rôle de l'**Ingress** et de **Gateway API**, au chapitre 12. Eux-mêmes sont en général exposés… par un seul Service LoadBalancer.
+</Encadre>
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Expose une appli en NodePort">
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=2
+$ kubectl expose deployment web --type=NodePort --port=80
+$ kubectl get svc web
+```
+
+Repère le port choisi dans `PORT(S)` (par exemple `80:31847/TCP`).
+</Etape>
+<Etape title="Appelle chaque nœud">
+
+```bash
+$ curl -s http://controlplane:<port> | head -1
+$ curl -s http://node01:<port> | head -1
+$ curl -s http://node02:<port> | head -1
+```
+
+Les trois nœuds répondent, même ceux qui n'hébergent aucun Pod `web` (vérifie avec `kubectl get pods -o wide`). Ouvre aussi l'une de ces adresses dans l'onglet navigateur.
+</Etape>
+<Etape title="Passe en Local">
+
+```bash
+$ kubectl scale deployment web --replicas=1
+$ kubectl patch svc web -p '{"spec":{"externalTrafficPolicy":"Local"}}'
+$ curl -sS -m 4 http://node01:<port> | grep RemoteAddr
+$ curl -sS -m 4 http://node02:<port> | grep RemoteAddr
+```
+
+Seul le nœud qui héberge le Pod répond encore, et la ligne `RemoteAddr` y montre l'adresse du poste.
+</Etape>
+<Etape title="Demande un LoadBalancer">
+
+```bash
+$ kubectl patch svc web -p '{"spec":{"type":"LoadBalancer"}}'
+$ kubectl get svc web
+```
+
+`EXTERNAL-IP` reste à `<pending>`, et le NodePort est toujours le même : le Service a juste gagné une couche, qui attend un fournisseur.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Un NodePort hors de la plage** est refusé :
+
+  ```text
+  The Service "hors-plage-np" is invalid: spec.ports[0].nodePort: Invalid value: 29999: provided port is not in the valid range. The range of valid ports is 30000-32767
+  ```
+
+- **Un NodePort déjà pris** par un autre Service aussi : chaque NodePort est unique dans tout le cluster.
+
+  ```text
+  The Service "doublon" is invalid: spec.ports[0].nodePort: Invalid value: 30080: provided port is already allocated
+  ```
+
+- **`EXTERNAL-IP` reste à `<pending>`** : ce n'est pas une panne, il n'y a simplement personne pour créer le load balancer (pas de fournisseur cloud, pas de MetalLB). Le NodePort, lui, marche.
+- **Un nœud ne répond pas sur le NodePort** alors que les autres oui : regarde `externalTrafficPolicy`. Avec `Local`, seuls les nœuds qui hébergent un Pod prêt répondent.
+- **Appeler le `port` du Service sur un nœud** (`curl http://node01:80`) ne marche pas : sur les nœuds, c'est le `nodePort` qui est ouvert, pas le `port`.
+
+Fais le ménage :
+
+```bash
+$ kubectl delete deployment web
+$ kubectl delete service web
+```
+
+## À retenir
+
+- **NodePort** ouvre le même port (30000 à 32767) sur **tous les nœuds**, même ceux qui n'ont pas de Pod de l'appli. Il garde sa ClusterIP.
+- **LoadBalancer** demande un load balancer externe au fournisseur ; sans fournisseur, `EXTERNAL-IP` reste `<pending>`, mais le NodePort fonctionne.
+- Les trois types **s'emboîtent** : LoadBalancer ⊃ NodePort ⊃ ClusterIP.
+- `externalTrafficPolicy: Cluster` (défaut) : tous les nœuds répondent, l'adresse du client est masquée. `Local` : seuls les nœuds qui ont un Pod répondent, l'adresse du client est conservée.
+- Pour exposer plusieurs sites, on passe par un Ingress ou Gateway API (chapitre 12), pas par un LoadBalancer chacun.
+
+<Schema src="/schemas/kubernetes/nodeport-loadbalancer.png" alt="Trois types de Service emboîtés : un client externe passe par le load balancer (LoadBalancer), qui envoie vers le port 30080 de chaque nœud (NodePort), qui mène à la ClusterIP et aux Pods." />
