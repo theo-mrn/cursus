@@ -1,0 +1,86 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Historique du Deployment « api », créé à partir de ~/api.yaml :
+#   révision 1 : nginx:1.27 · révision 2 : nginx:1.28 · révision 3 : ngnix:1.29 (faute de frappe, ne démarre pas).
+# La change-cause est posée après chaque changement, comme dans la leçon.
+setup: |
+  sed 's#ngnix:1.29#nginx:1.27#' /root/api.yaml | kubectl apply -f -
+  kubectl annotate deployment/api kubernetes.io/change-cause="version initiale" --overwrite
+  kubectl rollout status deployment/api --timeout=80s
+  sed 's#ngnix:1.29#nginx:1.28#' /root/api.yaml | kubectl apply -f -
+  kubectl annotate deployment/api kubernetes.io/change-cause="passage à nginx 1.28" --overwrite
+  kubectl rollout status deployment/api --timeout=80s
+  kubectl apply -f /root/api.yaml
+  kubectl annotate deployment/api kubernetes.io/change-cause="passage à nginx 1.29" --overwrite
+  # Laisse le déploiement atteindre son premier palier (2 nouveaux Pods en échec, 3 anciens prêts).
+  for i in $(seq 1 30); do
+    test "$(kubectl get rs -l app=api -o json | jq '[.items[] | select(.spec.template.spec.containers[0].image == "ngnix:1.29") | .spec.replicas] | add')" = "2" && break
+    sleep 1
+  done
+
+tasks:
+  - type: choice
+    title: Pourquoi les nouveaux Pods du Deployment « api » ne démarrent-ils pas ?
+    hint: kubectl get pods, puis kubectl describe pod sur un Pod qui n'est pas Running. Lis les Events.
+    options:
+      - L'image demandée n'existe pas
+      - Le conteneur plante juste après son démarrage
+      - Il n'y a pas assez de ressources sur le nœud
+      - Le Service de l'application est mal configuré
+    answer: L'image demandée n'existe pas
+    solution: |
+      kubectl get pods            # ErrImagePull / ImagePullBackOff
+      kubectl describe pod $(kubectl get pods -l app=api -o json | jq -r '.items[] | select(.spec.containers[0].image == "ngnix:1.29") | .metadata.name' | head -n1) | tail -n 8
+      # Failed to pull image "ngnix:1.29" : il fallait écrire nginx.
+
+  - type: choice
+    title: Pendant cette panne, combien de Pods de l'ancienne version servent encore le trafic ?
+    hint: "Le Deployment a 4 réplicas et les réglages par défaut (25 %). Vérifie avec kubectl get rs : colonne READY."
+    options: ["0", "2", "3", "4"]
+    answer: "3"
+    solution: |
+      kubectl get rs
+      # 4 réplicas, maxUnavailable 25 % → 1 : au moins 3 Pods prêts.
+      # L'ancien ReplicaSet est descendu de 4 à 3, puis le Deployment attend… des Pods qui ne seront jamais prêts.
+
+  - type: input
+    title: Quel numéro de révision correspond à l'image nginx:1.28 ?
+    hint: kubectl rollout history deployment/api, puis --revision=<n> pour voir l'image de chaque révision.
+    answer: "2"
+    solution: |
+      kubectl rollout history deployment/api
+      kubectl rollout history deployment/api --revision=2
+
+  - title: Reviens à la version nginx:1.28, et attends que les 4 Pods soient prêts.
+    hint: kubectl rollout undo revient à la révision précédente. Suis le résultat avec kubectl rollout status.
+    solution: |
+      kubectl rollout undo deployment/api
+      kubectl rollout status deployment/api
+    check: |
+      test "$(kubectl get deploy api -o jsonpath='{.spec.template.spec.containers[0].image}')" = "nginx:1.28"
+      kubectl rollout status deployment/api --timeout=5s >/dev/null
+      test "$(kubectl get deploy api -o jsonpath='{.status.readyReplicas} {.status.replicas}')" = "4 4"
+
+  - type: input
+    title: Et maintenant, quel numéro de révision porte la version nginx:1.28 ?
+    hint: Relance kubectl rollout history deployment/api. Revenir en arrière crée une révision.
+    answer: "4"
+    solution: |
+      kubectl rollout history deployment/api
+      # La révision 2 a disparu : son ReplicaSet a été réutilisé, sous le numéro 4.
+
+  - title: "~/api.yaml contient toujours l'image cassée. Corrige-le, puis applique-le : le Deployment doit rester sur nginx:1.28, sans nouvelle révision."
+    hint: Remplace ngnix:1.29 par nginx:1.28 dans le fichier. Le template sera alors identique à celui qui tourne, et kubectl apply ne déclenchera aucun déploiement.
+    solution: |
+      sed -i 's#ngnix:1.29#nginx:1.28#' ~/api.yaml
+      kubectl diff -f ~/api.yaml      # aucune différence dans le template
+      kubectl apply -f ~/api.yaml
+      kubectl rollout history deployment/api
+    check: |
+      grep -q 'image: nginx:1.28' ~/api.yaml
+      ! grep -q 'ngnix' ~/api.yaml
+      grep -q '"image":"nginx:1.28"' <<<"$(kubectl get deploy api -o jsonpath='{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}')"
+      test "$(kubectl get deploy api -o jsonpath='{.spec.template.spec.containers[0].image} {.metadata.annotations.deployment\.kubernetes\.io/revision}')" = "nginx:1.28 4"

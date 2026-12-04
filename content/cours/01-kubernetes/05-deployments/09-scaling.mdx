@@ -1,0 +1,201 @@
+---
+title: Passer à l'échelle
+description: Changer le nombre de réplicas à la main ou par fichier, ce qui se passe en plein rollout, et un premier regard sur l'autoscaling.
+duration: 12
+---
+
+Ton application reçoit trois fois plus de visiteurs le soir qu'en pleine nuit, et dix fois plus le jour des soldes. Avec un seul Pod, elle ralentit puis tombe. Avec vingt Pods en permanence, tu gaspilles des machines la nuit. Il faut pouvoir ajuster le nombre de copies à la demande.
+
+**Passer à l'échelle** (*scaling*, en anglais), c'est changer le nombre de réplicas d'une application. On parle de *scaling horizontal* : on ajoute ou retire des Pods identiques, plutôt que de donner plus de CPU ou de mémoire à un seul Pod (le *scaling vertical*). Avec un Deployment, c'est l'opération la plus simple qui soit, parce que tout le travail est déjà fait par le ReplicaSet.
+
+## kubectl scale
+
+```bash
+$ kubectl scale deployment web --replicas=6
+deployment.apps/web scaled
+$ kubectl get deploy web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    4/6     6            4           2m
+```
+
+Le Deployment passe la consigne à son ReplicaSet actuel, qui crée 2 Pods. `READY` affiche 4/6 le temps qu'ils démarrent, puis 6/6. Pour réduire, même commande avec un nombre plus petit : le ReplicaSet supprime les Pods en trop, en commençant par ceux qui ne sont pas encore prêts, puis les plus récents.
+
+Trois choses à savoir :
+
+- **Aucune nouvelle révision.** Seul `replicas` change, pas le template. Les Pods existants ne sont pas touchés, aucun rollout ne démarre (leçon « Deployment »).
+- **C'est immédiat**, sans `maxSurge` ni `maxUnavailable` : ces réglages ne servent qu'aux rollouts. Passer de 10 à 2 supprime 8 Pods d'un coup.
+- **Les Pods ajoutés ont la version en cours**, puisqu'ils viennent du template actuel.
+
+### Quelques options utiles
+
+`--current-replicas` ne fait le changement **que si** le nombre actuel est celui que tu crois. C'est un garde-fou contre un collègue (ou un script) qui aurait changé la valeur entre-temps :
+
+```bash
+$ kubectl scale deployment web --current-replicas=4 --replicas=8
+error: Expected replicas to be 4, was 6
+$ kubectl scale deployment web --current-replicas=6 --replicas=3
+deployment.apps/web scaled
+```
+
+Un sélecteur de labels permet de changer plusieurs Deployments d'un coup :
+
+```bash
+$ kubectl label deploy web api tier=front
+deployment.apps/web labeled
+deployment.apps/api labeled
+$ kubectl scale deployment -l tier=front --replicas=1
+deployment.apps/api scaled
+deployment.apps/web scaled
+```
+
+Enfin, `kubectl scale` marche aussi sur un ReplicaSet seul (`kubectl scale rs …`), et sur les StatefulSets du chapitre 11.
+
+### Tout arrêter sans rien supprimer
+
+`--replicas=0` arrête tous les Pods, mais garde le Deployment, son historique et sa configuration :
+
+```bash
+$ kubectl scale deployment web --replicas=0
+deployment.apps/web scaled
+$ kubectl get deploy web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    0/0     0            0           12m
+```
+
+Pratique pour mettre une application de test en pause le week-end, ou pour couper un service le temps d'une opération. `kubectl scale deployment web --replicas=4` la relance à l'identique.
+
+## De façon déclarative
+
+Le plus propre reste de modifier `replicas` dans le fichier, puis d'appliquer, comme au chapitre 3 :
+
+```yaml title="web.yaml" {6}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 6
+  …
+```
+
+```bash
+$ kubectl apply -f web.yaml
+deployment.apps/web configured
+```
+
+Le fichier reste la source de vérité, et le changement est tracé dans Git.
+
+<Encadre type="attention" title="scale et apply ne font pas bon ménage">
+Si tu passes à 6 avec `kubectl scale` alors que le fichier dit encore `replicas: 4`, le prochain `kubectl apply -f web.yaml` ramène le Deployment à 4. Comme pour `kubectl edit`, un changement impératif est écrasé par le fichier. Choisis une source de vérité. En urgence, `kubectl scale` est parfait… à condition de reporter la valeur dans le fichier juste après.
+</Encadre>
+
+## Et pendant une mise à jour ?
+
+Tu peux changer le nombre de réplicas en plein rollout, par exemple parce qu'un pic de trafic arrive pendant un déploiement. Le Deployment répartit alors les Pods en plus (ou en moins) entre l'ancien et le nouveau ReplicaSet, **au prorata de leur taille actuelle**. On appelle ça le *proportional scaling*.
+
+Voici un rollout bloqué (une image qui n'existe pas) sur un Deployment de 4 réplicas : 3 anciens Pods servent, 2 nouveaux ne démarrent pas.
+
+```bash
+$ kubectl get rs
+NAME             DESIRED   CURRENT   READY   AGE
+web-65b6cdccd6   3         3         3       12s
+web-6885b6d99d   2         2         0       8s
+```
+
+On passe à 8 réplicas :
+
+```bash
+$ kubectl scale deployment web --replicas=8
+deployment.apps/web scaled
+$ kubectl get rs
+NAME             DESIRED   CURRENT   READY   AGE
+web-65b6cdccd6   6         6         6       15s
+web-6885b6d99d   4         4         0       11s
+$ kubectl get deploy web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    6/8     4            6           22s
+```
+
+Le calcul : avec 8 réplicas, le plafond devient 8 + 2 (25 % de 8) = 10 Pods. On en avait 5, il y a donc 5 Pods à ajouter, répartis comme les 5 existants (3 pour 2) : +3 pour l'ancien, +2 pour le nouveau. Résultat : 6 anciens prêts, ce qui respecte le plancher (8 - 2 = 6), et 4 nouveaux toujours en panne. Le pic de trafic est absorbé par l'ancienne version, qui marche. Le rollout reprendra normalement quand tu auras réparé l'image ou annulé.
+
+## L'autoscaling : laisser Kubernetes décider
+
+Changer le nombre de Pods à la main, c'est bien. Le faire suivre la charge automatiquement, c'est mieux : personne n'a envie de se lever à 3 h du matin pour lancer un `kubectl scale`. C'est le rôle du **HorizontalPodAutoscaler** (HPA) : un contrôleur qui observe la consommation des Pods, et qui ajuste `replicas` entre un minimum et un maximum.
+
+```bash
+$ kubectl autoscale deployment web --min=2 --max=8 --cpu=70%
+horizontalpodautoscaler.autoscaling/web autoscaled
+```
+
+Ici : entre 2 et 8 Pods, pour que la consommation CPU moyenne reste autour de 70 % de ce que chaque Pod a réservé. La même chose en manifeste :
+
+```yaml title="hpa.yaml"
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web
+spec:
+  scaleTargetRef:            # ce qu'il fait grandir
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+```
+
+Note bien : le HPA ne crée pas de Pods lui-même. Il modifie `spec.replicas` du Deployment, exactement comme `kubectl scale`, puis le Deployment et son ReplicaSet font le reste. C'est encore un contrôleur qui en pilote un autre.
+
+Sur ton cluster de lab, il ne se passera rien de plus :
+
+```bash
+$ kubectl get hpa
+NAME   REFERENCE        TARGETS              MINPODS   MAXPODS   REPLICAS   AGE
+web    Deployment/web   cpu: <unknown>/70%   2         8         6          20s
+```
+
+`<unknown>` : le HPA ne trouve pas de mesures. Il lui manque deux choses :
+
+1. **metrics-server**, le composant qui mesure la consommation des Pods. Il n'est pas installé par défaut.
+2. Des **requests** CPU dans le template : « 70 % », c'est 70 % de ce que le Pod a réservé. Sans réservation, pas de pourcentage.
+
+Les requests sont au chapitre 9, metrics-server et le HPA au chapitre 14, avec un lab où l'application grossit vraiment sous la charge.
+
+<Encadre type="astuce" title="HPA et fichier">
+Quand un HPA gère un Deployment, retire `replicas` de ton manifeste. Sinon chaque `kubectl apply` remettrait ta valeur fixe, et le HPA devrait tout recorriger.
+</Encadre>
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+1. Crée un Deployment : `kubectl create deployment web --image=nginx:1.27 --replicas=2`.
+2. Dans un second terminal, lance `kubectl get pods -w`.
+3. Passe à 6, puis à 1, puis à 0, avec `kubectl scale`. Observe l'ordre dans lequel les Pods sont supprimés : en général, les plus jeunes partent en premier.
+4. Vérifie avec `kubectl rollout history deployment/web` qu'aucune révision n'a été créée.
+5. Essaie `--current-replicas` avec une mauvaise valeur, et lis le message.
+6. Remonte à 4, change l'image pour une image qui n'existe pas (`nginx:1.277`), puis passe à 8 réplicas en plein rollout bloqué. Compare les deux ReplicaSets avec `kubectl get rs`.
+
+## Erreurs fréquentes
+
+**`error: Expected replicas to be 4, was 6`** : ton `--current-replicas` ne correspond pas à la réalité. Quelqu'un a changé la valeur ; vérifie avant de recommencer.
+
+**`error: The --replicas=COUNT flag is required, and COUNT must be greater than or equal to 0`** : un nombre négatif, ou `--replicas` oublié.
+
+**« J'ai passé mon Deployment à 10, il est revenu à 4 »** : soit un `kubectl apply` a remis la valeur du fichier, soit un HPA gère ce Deployment (`kubectl get hpa`).
+
+**« J'ai augmenté les réplicas, mais les nouveaux Pods restent en `Pending` »** : le cluster n'a plus de place pour eux. `kubectl describe pod` le dit dans ses events (`Insufficient cpu`, `Insufficient memory`…). C'est le sujet du chapitre 9.
+
+## À retenir
+
+- Passer à l'échelle = changer `replicas`. `kubectl scale` en impératif, `replicas` + `kubectl apply` en déclaratif. Choisis une source de vérité.
+- Pas de nouvelle révision, pas de rollout, et c'est immédiat : `maxSurge` et `maxUnavailable` ne s'appliquent pas.
+- `--replicas=0` arrête tout sans rien supprimer. `--current-replicas` protège d'un changement concurrent.
+- En plein rollout, les Pods en plus ou en moins sont répartis entre ancien et nouveau ReplicaSet, au prorata (*proportional scaling*).
+- Le **HorizontalPodAutoscaler** ajuste `replicas` tout seul selon la charge. Il a besoin de metrics-server et de requests (chapitres 9 et 14).

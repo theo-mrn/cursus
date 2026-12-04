@@ -1,0 +1,134 @@
+# Vidéo de l'étape depannage/hpa (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/hpa
+# Fidèle au lab-autoscaling et aux relevés d'un cluster de lab (kubeadm 1.36, metrics-server v0.9.1) :
+# calc (request 100m, limit 500m) sous la charge d'un Pod générateur : 490 % → 4 Pods → 6 Pods (max) ;
+# à l'équilibre ~150m par Pod ; sans behavior, descente après 5 minutes de stabilisation.
+kicker: "<b>kubernetes</b> · observabilité et dépannage"
+
+scenes:
+  - title: Une charge qui varie
+    beats:
+      - text: "Une appli web, **calc** : un Deployment d'un seul Pod."
+        focus: [deploy, p1]
+      - text: "Son trafic varie au fil de la journée. Trop de Pods, on gaspille. Pas assez, l'appli rame."
+        focus: []
+      - text: "Le **HorizontalPodAutoscaler** (HPA) ajuste le nombre de Pods tout seul, d'après ce qu'ils consomment."
+        focus: [hpa]
+
+  - title: Ce que mesure le HPA
+    beats:
+      - text: "Le conteneur de calc demande **100m** de CPU : c'est sa **request**."
+        focus: [p1]
+      - text: "**metrics-server** mesure ce que chaque Pod consomme vraiment, toutes les 15 secondes."
+        focus: [ms, p1]
+        flow: [{ path: l-pods-ms, at: 0.6, dur: 1.0 }, { path: l-pods-ms, at: 2.4, dur: 1.0 }]
+      - text: "Le HPA lit ces mesures et les compare à sa **cible** : 50 % de la request."
+        focus: [ms, hpa]
+        flow: [{ path: l-ms-hpa, at: 0.6, dur: 0.8 }]
+      - text: "Au calme, calc consomme 0m, donc 0 %. Un seul Pod suffit : c'est le minimum."
+        focus: [hpa, term]
+
+  - title: La charge arrive
+    beats:
+      - text: "Un générateur de requêtes démarre."
+        show: [charge, l-charge]
+        focus: [charge, p1]
+        flow: [{ path: l-charge, at: 0.4, dur: 0.6 }, { path: l-charge, at: 1.2, dur: 0.6 }, { path: l-charge, at: 2.0, dur: 0.6 }]
+      - text: "Le Pod calcule sans arrêt : il consomme **490m**, freiné par sa limit de 500m."
+        set: [{ id: p1-cpu, text: "CPU <b>490m</b> / request 100m", at: 0.6 }]
+        show: [tag-limit]
+        focus: [p1, tag-limit]
+        flow: [{ path: l-charge, at: 0.3, dur: 0.6 }, { path: l-charge, at: 1.3, dur: 0.6 }]
+      - text: "Soit **490 %** de sa request, pour une cible de 50 %."
+        hide: [tag-limit]
+        set: [{ id: term-out, text: "TARGETS        MINPODS   MAXPODS   REPLICAS\n<span class='amber'>cpu: 490%/50%</span>  1         6         1", at: 1.6 }]
+        focus: [ms, hpa, term]
+        flow: [{ path: l-pods-ms, at: 0.2, dur: 0.8 }, { path: l-ms-hpa, at: 1.0, dur: 0.6 }]
+      - text: "Son calcul : 1 Pod × 490 / 50 = 9,8. Arrondi au-dessus : **10 Pods**."
+        set: [{ id: hpa-calc, text: "1 × 490 / 50 = 9,8 → 10" }]
+        focus: [hpa]
+      - text: "Mais il monte par paliers : à chaque décision, au plus le double, ou 4 Pods."
+        set: [{ id: hpa-calc, text: "10, limité à 4 pour ce palier" }]
+        focus: [hpa]
+      - text: "Le Deployment passe à **4 réplicas** : trois Pods sont créés."
+        set:
+          - { id: deploy-rep, text: "replicas: 4" }
+          - { id: term-out, text: "TARGETS        MINPODS   MAXPODS   REPLICAS\ncpu: 490%/50%  1         6         <span class='amber'>4</span>" }
+        show: [p2, p3, p4]
+        focus: [deploy, p1, p2, p3, p4, hpa]
+        flow: [{ path: l-hpa-deploy, at: 0.2, dur: 0.6 }]
+      - text: "15 secondes plus tard, nouvelle décision : **6 Pods**, le maximum."
+        set:
+          - { id: deploy-rep, text: "replicas: 6" }
+          - { id: hpa-calc, text: "réplicas voulus : 6 (max)" }
+          - { id: term-out, text: "TARGETS        MINPODS   MAXPODS   REPLICAS\ncpu: 500%/50%  1         6         <span class='amber'>6</span>" }
+          - { id: p2-st, text: "Running", at: 1.0 }
+          - { id: p3-st, text: "Running", at: 1.0 }
+          - { id: p4-st, text: "Running", at: 1.0 }
+          - { id: p5-st, text: "Running", at: 2.4 }
+          - { id: p6-st, text: "Running", at: 2.4 }
+        cls:
+          - { id: p2-st, remove: wait, add: ok, at: 1.0 }
+          - { id: p3-st, remove: wait, add: ok, at: 1.0 }
+          - { id: p4-st, remove: wait, add: ok, at: 1.0 }
+          - { id: p5-st, remove: wait, add: ok, at: 2.4 }
+          - { id: p6-st, remove: wait, add: ok, at: 2.4 }
+        show: [p5, p6]
+        focus: [deploy, p1, p2, p3, p4, p5, p6, hpa]
+        flow: [{ path: l-hpa-deploy, at: 0.2, dur: 0.6 }]
+
+  - title: "L'équilibre"
+    beats:
+      - text: "Le Service répartit les requêtes : chaque Pod consomme maintenant environ **150m**."
+        set:
+          - { id: p1-cpu, text: "CPU <b>147m</b> / request 100m" }
+          - { id: p2-cpu, text: "CPU <b>157m</b> / request 100m" }
+          - { id: p3-cpu, text: "CPU <b>155m</b> / request 100m" }
+          - { id: p4-cpu, text: "CPU <b>167m</b> / request 100m" }
+          - { id: p5-cpu, text: "CPU <b>166m</b> / request 100m" }
+          - { id: p6-cpu, text: "CPU <b>135m</b> / request 100m" }
+          - { id: term-out, text: "TARGETS        MINPODS   MAXPODS   REPLICAS\n<span class='amber'>cpu: 152%/50%</span>  1         6         6", at: 1.5 }
+        focus: [deploy, p1, p2, p3, p4, p5, p6, term]
+        flow: [{ path: l-charge, at: 0.3, dur: 0.6 }, { path: l-charge, at: 1.3, dur: 0.6 }, { path: l-charge, at: 2.3, dur: 0.6 }]
+      - text: "6 × 152 / 50 : il voudrait 19 Pods. Il reste bloqué à son maximum, 6."
+        set: [{ id: hpa-calc, text: "6 × 152 / 50 → 19, plafonné à 6" }]
+        show: [tag-max]
+        focus: [hpa, tag-max]
+      - text: "La condition **ScalingLimited** le signale : le max est trop bas pour cette charge."
+        focus: [tag-max, term]
+
+  - title: La charge s'arrête
+    beats:
+      - text: "Le générateur s'arrête. Les Pods ne consomment plus rien."
+        hide: [charge, l-charge, tag-max]
+        set:
+          - { id: p1-cpu, text: "CPU <b>0m</b> / request 100m" }
+          - { id: p2-cpu, text: "CPU <b>0m</b> / request 100m" }
+          - { id: p3-cpu, text: "CPU <b>0m</b> / request 100m" }
+          - { id: p4-cpu, text: "CPU <b>0m</b> / request 100m" }
+          - { id: p5-cpu, text: "CPU <b>0m</b> / request 100m" }
+          - { id: p6-cpu, text: "CPU <b>0m</b> / request 100m" }
+          - { id: term-out, text: "TARGETS        MINPODS   MAXPODS   REPLICAS\n<span class='amber'>cpu: 0%/50%</span>    1         6         6", at: 1.2 }
+        focus: [deploy, p1, p2, p3, p4, p5, p6, term]
+      - text: "Le HPA voudrait 1 Pod. Il garde pourtant les 6 encore **5 minutes** : c'est la fenêtre de stabilisation."
+        set: [{ id: hpa-calc, text: "6 × 0 / 50 → 1, dans 5 min" }]
+        show: [tag-wait]
+        focus: [hpa, tag-wait]
+      - text: "Une charge en dents de scie ne fait donc pas créer et supprimer des Pods sans arrêt."
+        focus: [hpa]
+      - text: "Cinq minutes plus tard, il redescend à **1 Pod**."
+        hide: [p2, p3, p4, p5, p6, tag-wait]
+        set:
+          - { id: deploy-rep, text: "replicas: 1" }
+          - { id: hpa-calc, text: "réplicas voulus : 1" }
+          - { id: term-out, text: "TARGETS        MINPODS   MAXPODS   REPLICAS\ncpu: 0%/50%    1         6         <span class='amber'>1</span>" }
+        focus: [deploy, p1, hpa]
+        flow: [{ path: l-hpa-deploy, at: 0.2, dur: 0.6 }]
+
+  - title: En résumé
+    beats:
+      - text: "Une request pour calculer, une cible en pourcentage, des bornes min et max, et une descente prudente."
+        hold: 8
+        hide: [deploy, p1, ms, hpa, term, l-pods-ms, l-ms-hpa, l-hpa-deploy]
+        show: [rc-1, rc-2, rc-3]
+        focus: []

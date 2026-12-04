@@ -1,0 +1,375 @@
+---
+title: Blue/green et canary avec des labels
+description: Basculer tout le trafic d'un coup, ou tester une nouvelle version sur une petite part des utilisateurs, avec deux Deployments, des labels et un Service.
+duration: 15
+---
+
+La mise à jour progressive est un excellent réflexe par défaut. Mais elle a deux limites. D'abord, tu ne choisis pas **qui** voit la nouvelle version, ni **pendant combien de temps** : le rollout va au bout dès que les Pods sont prêts. Ensuite, un Pod « prêt » n'est pas forcément un Pod qui **marche bien** : une version qui démarre correctement mais renvoie une erreur sur une page sur dix passera tous les tests de démarrage, et remplacera tous tes Pods en quelques secondes.
+
+Les équipes qui déploient souvent utilisent donc deux autres techniques : le **blue/green** et le **canary**. Kubernetes n'a pas d'objet dédié pour elles. Pas besoin : elles se construisent avec ce que tu connais déjà, **deux Deployments, des labels et un Service**.
+
+## Le Service choisit par labels, pas par Deployment
+
+Tout repose sur un fait que tu as vu dans la vidéo sur la mise à jour progressive. Un **Service** (chapitre 6) donne une adresse stable à un groupe de Pods et répartit les requêtes entre eux. Il choisit ses Pods **par leurs labels**, avec un sélecteur, exactement comme un ReplicaSet :
+
+```yaml title="web-svc.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:          # les Pods qui reçoivent le trafic : ceux qui ont TOUS ces labels
+    app: web
+  ports:
+    - port: 80
+```
+
+Le Service ne sait rien des Deployments. Il ne regarde que les labels des Pods prêts. Deux conséquences, qui sont tout le sujet de cette leçon :
+
+- Si deux Deployments créent des Pods qui portent `app: web`, le Service envoie du trafic **aux Pods des deux**.
+- Si tu changes le sélecteur du Service, le trafic part **instantanément** vers d'autres Pods, sans qu'aucun Pod soit créé ou supprimé.
+
+Le canary exploite la première, le blue/green la seconde.
+
+## Blue/green : deux versions, un interrupteur
+
+L'idée : faire tourner **deux environnements complets** côte à côte. Le « bleu » sert les utilisateurs avec la version actuelle ; le « vert » reçoit la nouvelle version, sans trafic. Une fois le vert testé, on bascule tout le trafic d'un coup. Les couleurs n'ont aucun sens particulier : ce sont juste deux noms.
+
+<Etapes>
+<Etape title="Deux Deployments">
+`web-blue` en `nginx:1.27` et `web-green` en `nginx:1.28`. Leurs Pods portent `app: web`, plus un label `version: blue` ou `version: green`.
+</Etape>
+<Etape title="Un Service qui vise une couleur">
+Le sélecteur du Service contient `app: web` **et** `version: blue` : seuls les Pods bleus reçoivent le trafic.
+</Etape>
+<Etape title="La bascule">
+On change `version: blue` en `version: green` dans le sélecteur du Service. Tout le trafic passe au vert.
+</Etape>
+<Etape title="Le ménage">
+Après une période d'observation, on supprime le Deployment bleu (ou on le garde, réduit à 0, pour la prochaine fois).
+</Etape>
+</Etapes>
+
+Voici le manifeste complet :
+
+```yaml title="blue-green.yaml" {10,15,30,35,47-48}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-blue
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+      version: blue
+  template:
+    metadata:
+      labels:
+        app: web
+        version: blue
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-green
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+      version: green
+  template:
+    metadata:
+      labels:
+        app: web
+        version: green
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.28
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+    version: blue
+  ports:
+    - port: 80
+```
+
+Note que **chaque Deployment a son propre sélecteur**, avec le label `version`. C'est indispensable : sans lui, les deux Deployments auraient le même sélecteur `app: web` et se disputeraient les Pods (leçon sur les ReplicaSets).
+
+### En pratique
+
+Applique le fichier, et regarde les Pods avec la colonne `version` (`-L` ajoute une colonne pour un label, chapitre 4) :
+
+```bash
+$ kubectl apply -f blue-green.yaml
+deployment.apps/web-blue created
+deployment.apps/web-green created
+service/web created
+$ kubectl get pods -L version
+NAME                         READY   STATUS    RESTARTS   AGE   VERSION
+client                       1/1     Running   0          3s
+web-blue-5d46f95dd4-7m7vr    1/1     Running   0          3s    blue
+web-blue-5d46f95dd4-9lpzj    1/1     Running   0          3s    blue
+web-blue-5d46f95dd4-kbj4v    1/1     Running   0          3s    blue
+web-green-58f8fd49d8-kcrcm   1/1     Running   0          3s    green
+web-green-58f8fd49d8-wntgr   1/1     Running   0          3s    green
+web-green-58f8fd49d8-xq957   1/1     Running   0          3s    green
+```
+
+Le Pod `client` est un simple Pod busybox (`kubectl run client --image=busybox:1.37 -- sleep 86400`), qui sert à appeler le Service depuis l'intérieur du cluster. Pour savoir quelle version répond, on lit l'en-tête HTTP `Server` que renvoie nginx. L'option `-S` de `wget` affiche les en-têtes, et `2>&1` les fait passer dans `grep` :
+
+```bash
+$ kubectl exec client -- wget -S -qO /dev/null http://web 2>&1 | grep Server
+  Server: nginx/1.27.5
+```
+
+Les adresses des Pods qui reçoivent le trafic sont listées dans les **EndpointSlices** du Service, un objet tenu à jour par Kubernetes (chapitre 6) :
+
+```bash
+$ kubectl get endpointslices -l kubernetes.io/service-name=web
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                             AGE
+web-p2dhv   IPv4          80      10.244.1.79,10.244.1.83,10.244.1.80   3s
+```
+
+Trois adresses : les trois Pods bleus. Les Pods verts tournent, mais ne reçoivent rien. C'est le moment de les tester, par exemple en appelant directement l'IP d'un Pod vert, ou avec `kubectl port-forward` (chapitre 6).
+
+### La bascule
+
+Il suffit de changer une valeur dans le sélecteur du Service. En déclaratif, modifie `version: blue` en `version: green` dans le fichier et applique-le. Pour aller vite, `kubectl patch` modifie juste ce champ :
+
+```bash
+$ kubectl patch service web -p '{"spec":{"selector":{"version":"green"}}}'
+service/web patched
+$ kubectl get endpointslices -l kubernetes.io/service-name=web
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS                             AGE
+web-p2dhv   IPv4          80      10.244.1.82,10.244.1.84,10.244.1.81   3s
+$ for i in 1 2 3 4 5; do kubectl exec client -- wget -S -qO /dev/null http://web 2>&1 | grep Server; done
+  Server: nginx/1.28.3
+  Server: nginx/1.28.3
+  Server: nginx/1.28.3
+  Server: nginx/1.28.3
+  Server: nginx/1.28.3
+```
+
+Trois nouvelles adresses, et 100 % des réponses des nouvelles connexions viennent de nginx 1.28 (les connexions TCP déjà établies vers les Pods bleus se terminent normalement). La bascule a pris une fraction de seconde, et aucun Pod n'a été créé ni supprimé. `kubectl describe svc web` le confirme :
+
+```bash
+$ kubectl describe svc web
+Name:                     web
+Namespace:                default
+Labels:                   <none>
+Annotations:              <none>
+Selector:                 app=web,version=green
+Type:                     ClusterIP
+…
+Endpoints:                10.244.1.82:80,10.244.1.84:80,10.244.1.81:80
+```
+
+Et si la version verte pose problème ? **Le retour en arrière est tout aussi instantané** : on remet `version: blue`, et les Pods bleus, qui n'ont jamais cessé de tourner, reprennent le trafic. `kubectl set selector` fait la même chose que le patch, en réécrivant tout le sélecteur :
+
+```bash
+$ kubectl set selector service web app=web,version=blue
+service/web selector updated
+```
+
+### Le prix à payer
+
+Le blue/green a un coût évident : **deux fois plus de Pods** pendant toute la période d'observation. Et la bascule est totale : si la version verte a un défaut, **tous** les utilisateurs le voient jusqu'au retour en arrière. On l'utilise quand on veut une bascule nette et un retour immédiat, par exemple quand les deux versions ne doivent pas servir en même temps.
+
+## Canary : une petite part du trafic d'abord
+
+Le nom vient des mineurs, qui descendaient un canari dans la mine : s'il se sentait mal, c'est que l'air était dangereux, et on remontait avant que les hommes ne soient touchés. Une **release canary** fait pareil : on envoie la nouvelle version à **une petite partie** des utilisateurs, on observe (erreurs, lenteurs, plaintes), et seulement si tout va bien, on la généralise.
+
+Avec des Deployments, la recette est la suivante :
+
+- un Deployment **stable**, avec beaucoup de réplicas en ancienne version ;
+- un Deployment **canary**, avec peu de réplicas en nouvelle version ;
+- leurs Pods partagent un label commun (`app: boutique`), et chacun a un label qui le distingue (`track: stable` ou `track: canary`) ;
+- le Service ne sélectionne que le label commun : il envoie du trafic **aux deux**.
+
+Le Service répartit les connexions à peu près également entre tous ses Pods. **La part de trafic de la canary est donc la part de ses Pods** : avec 3 Pods stables et 1 Pod canary, la canary reçoit environ 1 requête sur 4, soit 25 %.
+
+```yaml title="canary.yaml" {10,15,30,35,47}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: boutique
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: boutique
+      track: stable
+  template:
+    metadata:
+      labels:
+        app: boutique
+        track: stable
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: boutique-canary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: boutique
+      track: canary
+  template:
+    metadata:
+      labels:
+        app: boutique
+        track: canary
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.28
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: boutique
+spec:
+  selector:
+    app: boutique      # le label commun, et rien d'autre
+  ports:
+    - port: 80
+```
+
+Retiens bien la différence entre les deux sortes de sélecteurs :
+
+| Sélecteur | Contenu | Pourquoi |
+| --- | --- | --- |
+| Deployment `boutique` | `app: boutique`, `track: stable` | Il ne doit posséder **que** les Pods stables |
+| Deployment `boutique-canary` | `app: boutique`, `track: canary` | Il ne doit posséder **que** les Pods canary |
+| Service `boutique` | `app: boutique` | Il doit envoyer le trafic **aux deux** |
+
+### En pratique
+
+```bash
+$ kubectl apply -f canary.yaml
+deployment.apps/boutique created
+deployment.apps/boutique-canary created
+service/boutique created
+$ kubectl get pods -l app=boutique -L track
+NAME                               READY   STATUS    RESTARTS   AGE   TRACK
+boutique-64dc4bd78-4f6pg           1/1     Running   0          1s    stable
+boutique-64dc4bd78-5hdc2           1/1     Running   0          1s    stable
+boutique-64dc4bd78-9pf48           1/1     Running   0          1s    stable
+boutique-canary-7f58954c7d-xrw6b   1/1     Running   0          1s    canary
+$ kubectl get endpointslices -l kubernetes.io/service-name=boutique
+NAME             ADDRESSTYPE   PORTS   ENDPOINTS                                         AGE
+boutique-vf5zz   IPv4          80      10.244.1.86,10.244.1.87,10.244.1.88 + 1 more...   1s
+```
+
+Quatre adresses derrière le Service (« + 1 more » : la liste est tronquée). Envoyons 40 requêtes depuis le Pod client, et comptons les réponses. `sort | uniq -c` regroupe les lignes identiques et les compte :
+
+```bash
+$ kubectl exec client -- sh -c 'for i in $(seq 1 40); do wget -S -qO /dev/null http://boutique 2>&1 | grep Server; done' | sort | uniq -c
+  29   Server: nginx/1.27.5
+  11   Server: nginx/1.28.3
+```
+
+11 réponses de la canary sur 40, pour 10 attendues. Le Service choisit un Pod **au hasard** pour chaque connexion : relance la commande, et tu obtiendras 10, 7 ou 13. Sur 400 requêtes, l'écart relatif se réduit :
+
+```bash
+$ kubectl exec client -- sh -c 'for i in $(seq 1 400); do wget -S -qO /dev/null http://boutique 2>&1 | grep Server; done' | sort | uniq -c
+ 314   Server: nginx/1.27.5
+  86   Server: nginx/1.28.3
+```
+
+86 sur 400, soit 21,5 %. Retiens l'ordre de grandeur, pas le chiffre exact : sur un vrai site, avec des milliers de requêtes par minute, la part réelle colle aux 25 %.
+
+### Faire varier la part
+
+Pour changer la part de la canary, on joue sur les **réplicas** des deux Deployments :
+
+| Pods stables | Pods canary | Part de la canary |
+| --- | --- | --- |
+| 9 | 1 | 10 % |
+| 3 | 1 | 25 % |
+| 1 | 1 | 50 % |
+| 0 | 4 | 100 % |
+
+Pour descendre à 1 %, il faudrait 99 Pods stables pour 1 canary. C'est la première limite de cette méthode : la précision dépend du nombre de Pods. Il y en a trois autres quand on s'appuie uniquement sur un Service standard :
+
+- **Répartition par connexion (L4), pas par requête (L7)** : avec des connexions persistantes (HTTP keep-alive, HTTP/2, gRPC), un client reste épinglé sur le même Pod, ce qui peut fausser fortement le pourcentage réel de requêtes ;
+- **Interaction avec un HPA** (leçon 9) : si le Deployment stable change de taille automatiquement avec la charge, la part du trafic canary fluctue ;
+- **Aucun routage ciblé** : impossible d'envoyer la canary seulement à certains utilisateurs (en-tête HTTP, cookie, compte interne) ni de garantir qu'un même utilisateur reste sur la même version d'une connexion à l'autre.
+
+Pour un pourcentage fin indépendant du nombre de Pods ou un routage HTTP ciblé, on passe par des règles de routage L7 : Gateway API (chapitre 12) sait dire « 95 % vers ce Service, 5 % vers celui-là ». Les outils spécialisés comme Argo Rollouts ou Flagger automatisent même toute la progression.
+
+### Promouvoir ou abandonner
+
+Si la canary se comporte bien, on la **promeut** : la version stable passe en `nginx:1.28` (un rollout classique sur le Deployment `boutique`), puis on supprime la canary.
+
+```bash
+$ kubectl set image deployment/boutique nginx=nginx:1.28
+$ kubectl rollout status deployment/boutique
+$ kubectl delete deployment boutique-canary
+```
+
+L'ordre compte : d'abord mettre à jour la version stable, ensuite supprimer la canary. Ainsi, la capacité ne baisse jamais.
+
+Si la canary pose problème, on l'**abandonne** : `kubectl scale deployment boutique-canary --replicas=0` ou `kubectl delete deployment boutique-canary`. Seuls les utilisateurs tombés sur la canary ont vu le défaut, et seulement pendant le test.
+
+## Quelle technique choisir ?
+
+| | RollingUpdate | Recreate | Blue/green | Canary |
+| --- | --- | --- | --- | --- |
+| Coupure | non | **oui** | non | non |
+| Deux versions servent en même temps | oui, pendant la transition | non | non (bascule nette pour les nouvelles connexions) | oui, volontairement |
+| Ressources en plus | un peu (`maxSurge`) | aucune | **le double** | un peu (les Pods canary) |
+| Qui voit une version défectueuse | de plus en plus de monde, jusqu'au blocage | tout le monde | tout le monde, jusqu'au retour | une petite part |
+| Retour en arrière | progressif (`rollout undo`) | coupure à nouveau | **instantané** | supprimer la canary |
+| Objets Kubernetes | 1 Deployment | 1 Deployment | 2 Deployments + 1 Service | 2 Deployments + 1 Service |
+
+<Schema src="/schemas/kubernetes/blue-green-et-canary.png" alt="À gauche, blue/green : le Service web sélectionne version=green ; les 3 Pods verts reçoivent tout le trafic, les 3 Pods bleus tournent sans trafic. À droite, canary : le Service boutique sélectionne seulement app=boutique ; il répartit le trafic entre 3 Pods stables (75 %) et 1 Pod canary (25 %)." />
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+1. Crée un Pod client : `kubectl run client --image=busybox:1.37 -- sleep 86400`.
+2. Applique `blue-green.yaml`. Appelle le Service plusieurs fois et vérifie que seule la 1.27 répond.
+3. Bascule vers le vert avec `kubectl patch`. Rappelle le Service. Puis reviens au bleu avec `kubectl set selector`.
+4. Supprime tout (`kubectl delete -f blue-green.yaml`) et applique `canary.yaml`. Compte les réponses sur 40 appels, puis sur 200.
+5. Passe la version stable à 9 réplicas et recompte : la part de la canary baisse.
+6. Promeus la canary : `set image` sur `boutique`, attends la fin du rollout, puis supprime `boutique-canary`.
+
+Ce que tu dois observer : la bascule blue/green est immédiate et totale ; la part de la canary suit le rapport entre les nombres de Pods, avec des écarts dus au hasard.
+
+## Erreurs fréquentes
+
+**Le Service n'a plus aucune adresse après la bascule** (`Endpoints: <none>` dans `kubectl describe svc`) : la valeur du sélecteur ne correspond à aucun Pod. Une faute de frappe (`grean`), une majuscule (`Green`), ou un label différent dans le template. Compare avec `kubectl get pods --show-labels`.
+
+**La canary ne reçoit jamais de trafic** : le sélecteur du Service est trop précis, par exemple il contient encore `track: stable`. Il ne doit garder que le label commun.
+
+**« J'ai appliqué le fichier de la canary, et ma version stable est passée en 1.28 »** : le fichier canary avait gardé le nom `boutique` (copier-coller). `kubectl apply` a donc **modifié** le Deployment stable au lieu d'en créer un autre. Vérifie toujours `metadata.name` dans une copie.
+
+**`` `selector` does not match template `labels` ``** sur la canary : tu as changé `track` dans le template mais pas dans le sélecteur du Deployment (ou l'inverse). Les deux doivent dire `canary`.
+
+## À retenir
+
+- Le Service choisit ses Pods **par labels**, sans savoir quel Deployment les a créés. Blue/green et canary reposent sur ce fait.
+- **Blue/green** : deux Deployments complets, le sélecteur du Service désigne une seule version ; on bascule en changeant ce sélecteur. Instantané dans les deux sens, mais deux fois plus de ressources.
+- **Canary** : deux Deployments qui partagent un label, un Service qui ne sélectionne que ce label ; la part de trafic de la canary est la part de ses Pods (3 + 1 = 25 %).
+- Les sélecteurs des Deployments doivent rester **distincts** (`track`, `version`), celui du Service doit être **commun**.
+- Promotion d'une canary : mettre à jour la version stable, puis supprimer la canary. Abandon : supprimer la canary.
+- Pour des pourcentages fins, on passe par des poids de routage (Gateway API, chapitre 12) ou des outils dédiés.

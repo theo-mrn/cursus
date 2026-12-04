@@ -1,0 +1,322 @@
+---
+title: Le manifeste d'un Deployment, champ par champ
+description: Ce que tu écris, ce que le cluster ajoute, et à quoi sert chaque champ d'un Deployment.
+duration: 15
+---
+
+Le manifeste généré par `kubectl create deployment` tient en vingt lignes. Mais demande au cluster ce qu'il a enregistré, et tu en obtiens quatre-vingts. D'où viennent toutes ces lignes ? Lesquelles faut-il écrire, lesquelles faut-il laisser tranquilles ? Cette leçon passe un Deployment au peigne fin, pour que tu saches lire n'importe quel manifeste trouvé dans un dépôt Git ou sur un cluster.
+
+## Le manifeste que tu écris
+
+Voici un Deployment réaliste, un peu plus riche que celui de la leçon précédente. Chaque champ est commenté ; on les reprend un par un ensuite.
+
+```yaml title="web.yaml"
+apiVersion: apps/v1               # groupe apps, version v1
+kind: Deployment
+metadata:
+  name: web                       # nom du Deployment (et préfixe des ReplicaSets et des Pods)
+  labels:
+    app: web                      # labels DU DEPLOYMENT : pour toi, pour trier
+  annotations:
+    kubernetes.io/change-cause: "version initiale"
+spec:
+  replicas: 4                     # combien de Pods
+  revisionHistoryLimit: 5         # combien d'anciens ReplicaSets garder (10 par défaut)
+  minReadySeconds: 5              # un Pod doit rester prêt 5 s avant d'être compté disponible
+  progressDeadlineSeconds: 300    # au-delà, le rollout est déclaré bloqué (600 par défaut)
+  selector:
+    matchLabels:
+      app: web                    # les Pods que ce Deployment possède
+  strategy:
+    type: RollingUpdate           # ou Recreate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:                       # le modèle de Pod
+    metadata:
+      labels:
+        app: web                  # labels DES PODS : doivent correspondre au selector
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+          env:
+            - name: MODE
+              value: production
+```
+
+On peut ranger ces champs en deux étages, et c'est la clé pour s'y retrouver :
+
+- **L'étage du Deployment** (`replicas`, `selector`, `strategy`, `minReadySeconds`…) : des consignes pour le **contrôleur**. Combien de Pods, comment les remplacer, combien de temps attendre.
+- **L'étage du Pod** (tout ce qui est sous `template`) : la description d'**un Pod**, exactement comme au chapitre 2. Le contrôleur la recopie dans chaque Pod qu'il crée.
+
+Une modification de l'étage du Pod déclenche un rollout. Une modification de l'étage du Deployment, non : elle change seulement la façon dont le contrôleur travaille.
+
+## L'étage du Deployment, champ par champ
+
+| Champ | Par défaut | Rôle |
+| --- | --- | --- |
+| `replicas` | 1 | Le nombre de Pods voulus |
+| `selector` | obligatoire | Les labels des Pods possédés. **Immuable** après la création |
+| `template` | obligatoire | Le modèle de Pod |
+| `strategy.type` | `RollingUpdate` | Comment remplacer les Pods : petit à petit, ou tout d'un coup (`Recreate`) |
+| `strategy.rollingUpdate.maxSurge` | 25 % | Combien de Pods **en plus** pendant une mise à jour |
+| `strategy.rollingUpdate.maxUnavailable` | 25 % | Combien de Pods **en moins** pendant une mise à jour |
+| `minReadySeconds` | 0 | Combien de secondes un nouveau Pod doit rester prêt avant d'être compté **disponible** |
+| `progressDeadlineSeconds` | 600 | Délai sans progrès au-delà duquel le rollout est déclaré bloqué |
+| `revisionHistoryLimit` | 10 | Nombre d'anciens ReplicaSets gardés pour revenir en arrière |
+| `paused` | false | Suspend les rollouts (leçon « Piloter un rollout ») |
+
+Quelques précisions sur les moins évidents.
+
+**`minReadySeconds`.** Un Pod est **prêt** (*ready*) quand ses conteneurs ont démarré et passent leur test de disponibilité, la *readiness probe* (chapitre 10). Il est **disponible** (*available*) quand il est prêt depuis au moins `minReadySeconds` secondes. Avec la valeur par défaut, 0, les deux se confondent. Avec 5 ou 10 secondes, une version qui plante juste après son démarrage est repérée avant que le Deployment ne remplace d'autres Pods. C'est la différence entre les colonnes `READY` et `AVAILABLE` de `kubectl get deploy`. Voici une mise à jour de 4 Pods avec `minReadySeconds: 5` (et la stratégie par défaut 25 % / 25 %), observée avec `-w` (extrait) :
+
+```bash
+$ kubectl get deploy web -w
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    4/4     4            4           5s
+web    3/4     1            3           6s
+web    3/4     2            3           6s
+web    5/4     2            3           16s
+web    5/4     2            5           21s
+web    3/4     4            3           21s
+web    5/4     4            3           21s
+web    5/4     4            5           26s
+web    4/4     4            4           26s
+```
+
+À 16 s, 5 Pods sont prêts (`READY 5/4` : 3 anciens et 2 nouveaux), mais seulement 3 sont disponibles. Il faut attendre 5 secondes de plus pour que `AVAILABLE` passe à 5 et que le Deployment avance.
+
+**`progressDeadlineSeconds`.** Si un rollout n'avance plus pendant ce délai (aucun nouveau Pod ne devient disponible), le Deployment le déclare bloqué. Il ne revient **pas** en arrière tout seul : il le signale, et `kubectl rollout status` s'arrête en erreur. On le verra en action dans la leçon sur le retour en arrière.
+
+**`revisionHistoryLimit`.** Chaque version garde un ReplicaSet vide, prêt à resservir. Au-delà de cette limite, les plus anciens sont supprimés. À 0, plus aucun retour en arrière n'est possible : évite.
+
+## Trois sortes de labels
+
+Un Deployment contient des labels à **trois** endroits, et c'est la première source de confusion :
+
+```yaml {4-5,9-11,14-16}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:            # ① labels du Deployment lui-même
+    app: web
+spec:
+  replicas: 4
+  selector:          # ② les Pods que le Deployment possède
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:        # ③ les labels posés sur chaque Pod
+        app: web
+        version: "1.27"
+```
+
+| Où | À quoi ça sert | Règle |
+| --- | --- | --- |
+| ① `metadata.labels` | Trier les Deployments (`kubectl get deploy -l app=web`) | Libre, ne touche pas les Pods |
+| ② `spec.selector` | Dire au contrôleur quels Pods sont à lui | Immuable, doit correspondre à ③ |
+| ③ `spec.template.metadata.labels` | Les labels de chaque Pod, que voient aussi les Services | Doit contenir tout ②, peut en avoir plus |
+
+Ici, le template ajoute `version: "1.27"`, que le sélecteur ne demande pas. C'est permis, et même utile : tu pourras filtrer les Pods par version. Changer ce label plus tard déclenchera un rollout (c'est le template), mais le sélecteur, lui, reste `app: web`. Note les guillemets autour de `"1.27"` : sans eux, YAML lirait un nombre, et un label doit être une chaîne (chapitre 3).
+
+<Encadre type="astuce" title="Une règle simple">
+Mets dans le sélecteur le **minimum stable** qui identifie l'application (`app: web`), jamais quelque chose qui changera d'une version à l'autre (`version`, `image`…). Le sélecteur est gravé dans le marbre à la création.
+</Encadre>
+
+## Ce que le cluster ajoute
+
+Applique le manifeste minimal de la leçon précédente (avec un port en plus), puis demande au cluster ce qu'il a enregistré :
+
+```bash
+$ kubectl get deploy web -o yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    deployment.kubernetes.io/revision: "1"
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"apps/v1","kind":"Deployment",…}
+  creationTimestamp: "2026-11-24T21:16:09Z"
+  generation: 1
+  labels:
+    app: web
+  name: web
+  namespace: default
+  resourceVersion: "777"
+  uid: 5c19b291-6a92-4ac2-9beb-3cda1146d0b8
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 4
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: web
+  strategy:
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - image: nginx:1.27
+        imagePullPolicy: IfNotPresent
+        name: nginx
+        ports:
+        - containerPort: 80
+          protocol: TCP
+        resources: {}
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 30
+status:
+  availableReplicas: 4
+  conditions:
+  - lastTransitionTime: "2026-11-24T21:16:09Z"
+    lastUpdateTime: "2026-11-24T21:16:09Z"
+    message: Deployment has minimum availability.
+    reason: MinimumReplicasAvailable
+    status: "True"
+    type: Available
+  - lastTransitionTime: "2026-11-24T21:16:09Z"
+    lastUpdateTime: "2026-11-24T21:16:09Z"
+    message: ReplicaSet "web-cc544bdcc" has successfully progressed.
+    reason: NewReplicaSetAvailable
+    status: "True"
+    type: Progressing
+  observedGeneration: 1
+  readyReplicas: 4
+  replicas: 4
+  terminatingReplicas: 0
+  updatedReplicas: 4
+```
+
+Trois sortes d'ajouts :
+
+**1. Des valeurs par défaut**, que l'API server remplit quand tu ne dis rien : `progressDeadlineSeconds: 600`, `revisionHistoryLimit: 10`, la stratégie à 25 %, et côté Pod `imagePullPolicy: IfNotPresent` (chapitre 2), `restartPolicy: Always`, `terminationGracePeriodSeconds: 30` (le délai laissé à un conteneur pour s'arrêter proprement, chapitre 10)… Tu n'as pas à les écrire : ne les recopie pas dans ton fichier, il deviendrait illisible.
+
+**2. Des métadonnées gérées par le système** (chapitre 3) : `uid`, `resourceVersion`, `creationTimestamp`, l'annotation `last-applied-configuration` posée par `kubectl apply`, et deux nouveautés propres aux Deployments :
+
+- `deployment.kubernetes.io/revision` : le numéro de la version en cours. Il augmente à chaque rollout.
+- `generation` : un compteur qui augmente à **chaque modification de la spec**, rollout ou non.
+
+**3. Le `status`**, écrit par le contrôleur : combien de Pods existent, sont prêts, disponibles, à jour, et deux **conditions** (`Available`, `Progressing`) que l'on retrouve dans `kubectl describe`.
+
+### generation et observedGeneration
+
+Ces deux nombres répondent à une question précise : **le contrôleur a-t-il vu ma dernière modification ?** Quand tu modifies la spec, `metadata.generation` augmente aussitôt. Quand le contrôleur a pris le changement en compte, il recopie ce numéro dans `status.observedGeneration`. Tant que les deux diffèrent, le status décrit encore l'ancienne situation. `kubectl rollout status` attend justement cette égalité avant de dire quoi que ce soit (« Waiting for deployment spec update to be observed... »).
+
+### Le template doit redémarrer ses conteneurs
+
+Dernière règle cachée : un Deployment veut des Pods qui tournent **en permanence**. La seule `restartPolicy` acceptée dans son template est donc `Always`, la valeur par défaut. `kubectl explain` le dit :
+
+```bash
+$ kubectl explain deployment.spec | grep -A2 "template.*required"
+  template	<PodTemplateSpec> -required-
+    Template describes the pods that will be created. The only allowed
+    template.spec.restartPolicy value is "Always".
+```
+
+Pour un traitement qui doit s'arrêter une fois fini, on utilise un **Job** (chapitre 11), pas un Deployment.
+
+## Trouver un champ sans quitter le terminal
+
+Tu as vu `kubectl explain` au chapitre 3. Sur un Deployment, il liste tous les champs de la spec avec leur valeur par défaut :
+
+```bash
+$ kubectl explain deployment.spec
+GROUP:      apps
+KIND:       Deployment
+VERSION:    v1
+
+FIELD: spec <DeploymentSpec>
+
+DESCRIPTION:
+    Specification of the desired behavior of the Deployment.
+    DeploymentSpec is the specification of the desired behavior of the
+    Deployment.
+
+FIELDS:
+  minReadySeconds	<integer>
+    Minimum number of seconds for which a newly created pod should be ready
+    without any of its container crashing, for it to be considered available.
+    Defaults to 0 (pod will be considered available as soon as it is ready)
+
+  paused	<boolean>
+    Indicates that the deployment is paused.
+
+  progressDeadlineSeconds	<integer>
+    The maximum time in seconds for a deployment to make progress before it is
+    considered to be failed. The deployment controller will continue to process
+    failed deployments and a condition with a ProgressDeadlineExceeded reason
+    will be surfaced in the deployment status. Note that progress will not be
+    estimated during the time a deployment is paused. Defaults to 600s.
+
+  replicas	<integer>
+    Number of desired pods. This is a pointer to distinguish between explicit
+    zero and not specified. Defaults to 1.
+
+  revisionHistoryLimit	<integer>
+    The number of old ReplicaSets to retain to allow rollback. This is a pointer
+    to distinguish between explicit zero and not specified. Defaults to 10.
+
+  selector	<LabelSelector> -required-
+    Label selector for pods. Existing ReplicaSets whose pods are selected by
+    this will be the ones affected by this deployment. It must match the pod
+    template's labels.
+
+  strategy	<DeploymentStrategy>
+    The deployment strategy to use to replace existing pods with new ones.
+
+  template	<PodTemplateSpec> -required-
+    Template describes the pods that will be created. The only allowed
+    template.spec.restartPolicy value is "Always".
+```
+
+Descends d'un niveau avec un point : `kubectl explain deployment.spec.strategy.rollingUpdate`, `kubectl explain deployment.spec.template.spec.containers.env`… Ajoute `--recursive` pour voir toute l'arborescence d'un coup.
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+1. Génère un manifeste : `kubectl create deployment web --image=nginx:1.27 --replicas=3 --dry-run=client -o yaml > web.yaml`, puis nettoie-le (retire `status`, `strategy: {}`, `resources: {}`).
+2. Ajoute `minReadySeconds: 5`, un label `version: "1.27"` dans le template, et applique.
+3. Compare ton fichier et ce que le cluster a enregistré : `kubectl get deploy web -o yaml`. Repère les valeurs par défaut ajoutées.
+4. Note `metadata.generation` et `deployment.kubernetes.io/revision` avec `kubectl get deploy web -o jsonpath='{.metadata.generation} {.metadata.annotations.deployment\.kubernetes\.io/revision}'`. Passe `replicas` à 5 dans le fichier et applique : `generation` augmente, pas `revision`. Change maintenant le label `version` du template : les deux augmentent.
+5. Lance `kubectl get deploy web -w` pendant un changement d'image : avec `minReadySeconds: 5`, tu vois `READY` monter avant `AVAILABLE`.
+
+## Erreurs fréquentes
+
+**`strict decoding error: unknown field "spec.replica"`** : une faute de frappe dans un nom de champ (ici `replica` au lieu de `replicas`). Le message, noyé dans une longue ligne, finit toujours par le champ inconnu : lis la fin.
+
+**`unrecognized type: int32`** : tu as écrit `replicas: "4"`, entre guillemets. C'est une chaîne, et l'API attend un nombre entier. L'inverse du piège des labels.
+
+**`no matches for kind "Deployment" in version "extensions/v1beta1"`** : un vieux manifeste trouvé sur Internet. Les Deployments sont en `apps/v1` depuis des années, les anciennes versions ont été retirées.
+
+**`The Deployment "web" is invalid: spec.selector: Invalid value: {"matchLabels":{"app":"site"}}: field is immutable`** : le sélecteur a changé dans ton fichier. Remets l'ancien, ou supprime et recrée le Deployment (avec une coupure, donc).
+
+**`` `selector` does not match template `labels` ``** : les labels du template ne contiennent pas ceux du sélecteur, comme pour un ReplicaSet.
+
+**`spec.template.spec.restartPolicy: Unsupported value: "Never": supported values: "Always"`** : un Deployment garde ses Pods en vie en permanence. Pour un traitement qui s'arrête, utilise un Job (chapitre 11).
+
+**`spec.template.spec.containers[0].name: Required value`** : chaque conteneur du template doit avoir un nom (c'est lui que demande `kubectl set image`).
+
+## À retenir
+
+- Deux étages : les consignes au contrôleur (`replicas`, `selector`, `strategy`, `minReadySeconds`, `progressDeadlineSeconds`, `revisionHistoryLimit`) et le modèle de Pod (`template`). Seul le second déclenche un rollout.
+- Trois sortes de labels : ceux du Deployment (libres), le sélecteur (immuable, minimal) et ceux du template (doivent contenir le sélecteur).
+- Le cluster ajoute des **valeurs par défaut**, des **métadonnées système** et un **status**. N'écris dans ton fichier que ce que tu choisis vraiment.
+- `revision` compte les versions du template, `generation` compte toutes les modifications de la spec, `observedGeneration` dit si le contrôleur les a vues.
+- Prêt (*ready*) n'est pas disponible (*available*) : `minReadySeconds` fait la différence.
+- `kubectl explain deployment.spec…` est ta documentation hors ligne.

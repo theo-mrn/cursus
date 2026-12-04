@@ -1,0 +1,192 @@
+---
+title: "Pourquoi ne jamais lancer de Pods nus"
+description: Ce qui arrive à un Pod créé à la main quand il disparaît, et comment les contrôleurs règlent le problème.
+duration: 12
+---
+
+Depuis le chapitre 2, tu crées des Pods directement : `kubectl run`, ou un manifeste `kind: Pod`. C'est parfait pour apprendre. Mais en production, presque personne ne fait ça. Cette leçon explique pourquoi, et présente la pièce qui manque : le **contrôleur**.
+
+## Le problème : un Pod ne revient jamais
+
+Un Pod créé directement, sans rien au-dessus de lui pour le surveiller, s'appelle un **Pod nu** (*bare Pod*, ou *naked Pod*, en anglais). Fais l'expérience : crée-en un, puis supprime-le.
+
+```bash
+$ kubectl run nu --image=nginx:1.27
+pod/nu created
+$ kubectl get pod nu -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+nu     1/1     Running   0          17s   10.244.1.2   node01   <none>           <none>
+$ kubectl delete pod nu
+pod "nu" deleted from default namespace
+$ kubectl get pod nu
+Error from server (NotFound): pods "nu" not found
+```
+
+Le Pod a disparu, et **personne ne le recrée**. Ici, c'est toi qui l'as supprimé, mais en vrai, un Pod peut disparaître pour bien d'autres raisons :
+
+| Ce qui arrive | Ce que devient le Pod nu |
+| --- | --- |
+| Quelqu'un le supprime par erreur | Disparu |
+| Son nœud tombe en panne ou redémarre | Indisponible pendant la panne, perdu si le nœud ne revient pas (jamais déplacé ailleurs) |
+| Le nœud manque de mémoire ou de disque, et le kubelet **expulse** des Pods (*eviction*) | Disparu |
+| Un administrateur **vide** le nœud pour une maintenance (`kubectl drain`, chapitre 15) | Supprimé (`drain` refuse même de continuer sans l'option `--force`) |
+| Tu veux changer une variable d'environnement ou un port | Presque toute la spec d'un Pod est figée : il faut le supprimer et le recréer toi-même |
+
+<Encadre type="info" title="Et le redémarrage automatique, alors ?">
+Au chapitre 2, tu as vu que le kubelet **redémarre les conteneurs** qui s'arrêtent, selon la `restartPolicy` du Pod (c'est le compteur `RESTARTS`, et le fameux `CrashLoopBackOff`). Mais il redémarre un conteneur **dans le même Pod, sur le même nœud**. Si le Pod lui-même est supprimé ou si le nœud disparaît, le kubelet ne peut plus rien faire : il n'y a plus de Pod à soigner.
+</Encadre>
+
+Un point est important à comprendre : **un Pod est attaché à son nœud pour toute sa vie**. Une fois que le scheduler l'a placé, le Pod n'est jamais déplacé. Si on veut qu'il tourne ailleurs, il faut un **nouveau** Pod, avec un nouveau nom et une nouvelle IP. Quelqu'un doit donc le créer. Ce quelqu'un, c'est un contrôleur.
+
+## La solution : un contrôleur qui surveille
+
+Au premier chapitre, tu as découvert la **boucle de réconciliation** : Kubernetes compare sans arrêt ce que tu veux (l'état désiré) à ce qui existe (l'état réel), et il corrige l'écart. Les programmes qui font ce travail s'appellent des **contrôleurs**. La plupart tournent dans le `kube-controller-manager`, un composant du control plane.
+
+Pense à un thermostat. Tu ne lui dis pas « allume le chauffage » : tu lui dis « je veux 20 °C ». Il mesure la température, la compare à 20 °C, et allume ou coupe le chauffage. Si quelqu'un ouvre la fenêtre, il réagit tout seul. Tu as décrit **un objectif**, pas une action.
+
+Un contrôleur de Pods fonctionne pareil. Tu ne lui dis pas « crée le Pod nu » : tu lui dis « je veux **3 Pods** comme celui-ci ». Ensuite, il tourne en boucle :
+
+<Etapes>
+<Etape title="Observer">
+Il demande à l'API server combien de Pods correspondent à sa description.
+</Etape>
+<Etape title="Comparer">
+Il compare ce nombre à celui que tu as demandé.
+</Etape>
+<Etape title="Agir">
+S'il en manque, il en crée. S'il y en a trop, il en supprime. Puis il recommence.
+</Etape>
+</Etapes>
+
+Pour savoir **comment** créer un Pod, le contrôleur garde un modèle : le **template** (*gabarit*, en français), qui contient la `metadata` et la `spec` d'un Pod, comme celles que tu écris depuis le chapitre 2. On le détaille dans la leçon suivante.
+
+Avec un contrôleur, les cinq situations du tableau se règlent toutes seules : un Pod disparaît, le contrôleur voit qu'il en manque un, il en crée un autre, et le scheduler le place sur un nœud en bonne santé.
+
+## Voir la différence en direct
+
+Crée maintenant la même application avec un **Deployment**, le contrôleur que tu utiliseras pour presque toutes tes applications. On le détaille plus loin dans le chapitre ; pour l'instant, une seule commande suffit :
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=3
+deployment.apps/web created
+$ kubectl get pods
+NAME                   READY   STATUS    RESTARTS   AGE
+web-7d876db474-qz52p   1/1     Running   0          12s
+web-7d876db474-s2d7b   1/1     Running   0          12s
+web-7d876db474-t4bnb   1/1     Running   0          12s
+```
+
+Supprime un Pod, et regarde aussitôt :
+
+```bash
+$ kubectl delete pod web-7d876db474-qz52p
+pod "web-7d876db474-qz52p" deleted from default namespace
+$ kubectl get pods
+NAME                   READY   STATUS    RESTARTS   AGE
+web-7d876db474-s2d7b   1/1     Running   0          40s
+web-7d876db474-t4bnb   1/1     Running   0          40s
+web-7d876db474-x8kdn   1/1     Running   0          3s
+```
+
+Un nouveau Pod, `web-7d876db474-x8kdn`, âgé de 3 secondes, a pris la place de celui que tu as supprimé. C'est l'**auto-réparation** (*self-healing*) : tu n'as rien fait, le contrôleur a corrigé l'écart entre 3 voulus et 2 réels.
+
+Remarque aussi les noms : un Pod nu porte exactement le nom que tu lui as donné (`nu`), alors qu'un Pod créé par un contrôleur porte le nom de son propriétaire suivi d'un suffixe au hasard. Ce n'est pas un hasard : les Pods d'un contrôleur sont **interchangeables**. Tu ne t'attaches pas à `web-7d876db474-qz52p`, tu t'attaches à « 3 copies de web ».
+
+## Qui est le propriétaire d'un Pod ?
+
+Comment savoir si un Pod est nu ? Chaque Pod créé par un contrôleur garde la trace de son propriétaire dans le champ `metadata.ownerReferences`. Un Pod nu n'en a pas. Regarde les Pods système du cluster, dans le namespace `kube-system` (chapitre 4) :
+
+```bash
+$ kubectl get pods -n kube-system -o custom-columns=NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].kind
+NAME                                   OWNER
+coredns-589f44dc88-2g8dr               ReplicaSet
+coredns-589f44dc88-f5q29               ReplicaSet
+etcd-controlplane                      Node
+kube-apiserver-controlplane            Node
+kube-controller-manager-controlplane   Node
+kube-proxy-m6q5j                       DaemonSet
+kube-proxy-mxhxv                       DaemonSet
+kube-scheduler-controlplane            Node
+```
+
+Tu y lis trois familles :
+
+- **CoreDNS**, le DNS du cluster, appartient à un **ReplicaSet** (lui-même géré par un Deployment) : il doit toujours avoir 2 copies.
+- **kube-proxy** appartient à un **DaemonSet** : un Pod par nœud, ni plus ni moins.
+- Les composants du control plane (`etcd`, `kube-apiserver`…) appartiennent au **Node** : ce sont des **Pods statiques**, lancés directement par le kubelet à partir de fichiers sur le disque du nœud. Tu les étudieras au chapitre 11.
+
+Même les composants vitaux du cluster ne sont jamais des Pods nus : chacun a quelqu'un pour le relancer.
+
+## Les contrôleurs de Pods
+
+Kubernetes fournit plusieurs contrôleurs, chacun pour un type d'application. Ils sont tous dans le groupe d'API `apps` (ou `batch` pour les Jobs) :
+
+```bash
+$ kubectl api-resources --api-group=apps
+NAME                  SHORTNAMES   APIVERSION   NAMESPACED   KIND
+controllerrevisions                apps/v1      true         ControllerRevision
+daemonsets            ds           apps/v1      true         DaemonSet
+deployments           deploy       apps/v1      true         Deployment
+replicasets           rs           apps/v1      true         ReplicaSet
+statefulsets          sts          apps/v1      true         StatefulSet
+```
+
+| Contrôleur | Ce qu'il garantit | Exemple | Chapitre |
+| --- | --- | --- | --- |
+| **ReplicaSet** | N copies identiques en vie | (rarement utilisé seul) | 5 |
+| **Deployment** | N copies, plus les mises à jour et les retours en arrière | un site web, une API | 5 |
+| **StatefulSet** | N copies avec une identité et un stockage stables | une base de données | 11 |
+| **DaemonSet** | Un Pod sur chaque nœud | un agent de logs, kube-proxy | 11 |
+| **Job** / **CronJob** | Un traitement qui va jusqu'au bout, une fois ou à heure fixe | une sauvegarde nocturne | 11 |
+
+Ce chapitre se concentre sur les deux premiers. Le ReplicaSet est la brique de base : c'est lui qui garde N copies en vie. Le Deployment se place au-dessus et ajoute ce qui manque pour la vie réelle d'une application, c'est-à-dire changer de version sans coupure.
+
+## Essaie
+
+Ouvre le playground **Kubernetes · 1 nœud**, puis :
+
+1. Crée un Pod nu `kubectl run solo --image=nginx:1.27`, puis supprime-le. Vérifie avec `kubectl get pods` qu'il ne revient pas.
+2. Crée un Deployment `kubectl create deployment web --image=nginx:1.27 --replicas=3`.
+3. Dans un second terminal, lance `kubectl get pods -w`. L'option `-w` (*watch*) affiche chaque changement en direct, jusqu'à ce que tu l'arrêtes avec Ctrl+C.
+4. Dans le premier terminal, supprime un Pod de `web`. Dans le second, tu vois le Pod supprimé passer en `Terminating`, et un nouveau apparaître presque en même temps (`Pending`, puis `ContainerCreating`, puis `Running`).
+5. Compare les `ownerReferences` des deux sortes de Pods : `kubectl get pod <nom> -o jsonpath='{.metadata.ownerReferences}'`. La commande n'affiche rien pour un Pod nu.
+
+Ce que tu dois observer : le Pod nu ne revient jamais, alors que le nombre de Pods `web` remonte à 3 en quelques secondes.
+
+## Erreurs fréquentes
+
+**« Je supprime le Pod, mais il revient ! »** C'est le contrôleur qui fait son travail : il voit qu'il en manque un, et il le remplace. Pour arrêter vraiment une application, supprime son contrôleur (`kubectl delete deployment web`), ou réduis son nombre de copies à 0 (leçon « Passer à l'échelle »). Supprimer les Pods un par un ne sert à rien.
+
+**`Error from server (NotFound): pods "api" not found`** après une panne de nœud ou une maintenance : le Pod était nu, et il est parti avec son nœud. Recrée-le, et cette fois sous un Deployment.
+
+**`cannot delete Pods that declare no controller (use --force to override): default/nu`** : c'est `kubectl drain` qui refuse de vider un nœud parce qu'il porte un Pod nu. Il te prévient que ce Pod serait perdu pour de bon. Tu le reverras au chapitre 15 :
+
+```bash
+$ kubectl drain node01 --ignore-daemonsets
+node/node01 cordoned
+error: unable to drain node "node01" due to error: cannot delete Pods that declare no controller (use --force to override): default/nu, continuing command...
+There are pending nodes to be drained:
+ node01
+cannot delete Pods that declare no controller (use --force to override): default/nu
+```
+
+**Croire que `kubectl run` crée un Deployment.** C'était vrai il y a longtemps, et de vieux tutoriels le disent encore. Aujourd'hui, `kubectl run` crée **seulement un Pod**, nu. Pour un Deployment, c'est `kubectl create deployment`.
+
+## Quand un Pod nu reste acceptable
+
+Il ne faut pas les bannir pour autant. Un Pod nu convient quand tu te moques qu'il disparaisse :
+
+- un test rapide, pour essayer une image ou une commande ;
+- un Pod « client » pour faire des requêtes depuis l'intérieur du cluster, comme dans les labs du chapitre 6 ;
+- un Pod de dépannage que tu supprimes juste après.
+
+Pour tout ce qui doit **rester en vie**, utilise un contrôleur.
+
+## À retenir
+
+- Un **Pod nu** n'a pas de propriétaire : s'il est supprimé, expulsé, ou si son nœud tombe, personne ne le recrée.
+- Le kubelet redémarre les **conteneurs** d'un Pod, jamais le Pod lui-même. Un Pod n'est jamais déplacé d'un nœud à l'autre.
+- Un **contrôleur** compare en boucle l'état désiré (« 3 Pods comme ce template ») à l'état réel, et crée ou supprime des Pods pour corriger l'écart : c'est l'**auto-réparation**.
+- Le propriétaire d'un Pod est inscrit dans ses `ownerReferences`.
+- ReplicaSet et Deployment pour les applications sans état, StatefulSet, DaemonSet et Job pour les autres cas.
+- En pratique : `kubectl create deployment`, pas `kubectl run`, pour tout ce qui doit durer.

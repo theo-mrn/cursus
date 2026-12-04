@@ -1,0 +1,379 @@
+---
+title: "ReplicaSet : garder N copies en vie"
+description: Le contrôleur qui compte les Pods par leurs labels et en recrée dès qu'il en manque. Selector, template, propriétaire.
+duration: 18
+---
+
+La leçon précédente t'a montré le problème : un Pod nu disparaît pour de bon. En production, on veut l'inverse : « je veux **3 copies** de mon serveur web, tout le temps, quoi qu'il arrive ». C'est exactement le travail du **ReplicaSet**, le contrôleur le plus simple de Kubernetes. Tu en écriras rarement toi-même, mais tous tes Deployments en créent : comprendre sa boucle, c'est comprendre la moitié du chapitre.
+
+## Un ReplicaSet, c'est trois choses
+
+Un ReplicaSet répond à trois questions : **combien** de Pods, **lesquels** compter, et **comment** en fabriquer de nouveaux.
+
+```yaml title="rs.yaml" {6,7-9,10-17}
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: web
+spec:
+  replicas: 3              # combien de Pods je veux
+  selector:                # comment je reconnais « mes » Pods
+    matchLabels:
+      app: web
+  template:                # le modèle pour en fabriquer de nouveaux
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `replicas` | Le nombre de Pods voulu : l'**état désiré**. 1 si tu ne l'écris pas. |
+| `selector` | Un **sélecteur de labels** (chapitre 4) : les Pods qui portent ces labels sont comptés comme « à moi ». |
+| `template` | Un **modèle de Pod** (sa `metadata` et sa `spec`), utilisé pour créer les Pods manquants. |
+
+Quelques remarques sur ce manifeste :
+
+- `apiVersion: apps/v1` : le ReplicaSet appartient au **groupe d'API** `apps`, pas au groupe de base comme les Pods (`v1`). Tu as vu les groupes au chapitre 1.
+- Le `template`, c'est un Pod entier **sans `apiVersion` ni `kind`**, rangé dans le ReplicaSet. Sa `spec` est exactement celle que tu écris depuis le chapitre 2 : conteneurs, image, ports, variables d'environnement…
+- Le template n'a pas de `name` : le ReplicaSet invente le nom de chaque Pod à partir du sien.
+
+`kubectl explain` confirme que ces trois champs (plus `minReadySeconds`) sont tout ce qu'il y a dans la spec :
+
+```bash
+$ kubectl explain rs.spec
+GROUP:      apps
+KIND:       ReplicaSet
+VERSION:    v1
+
+FIELD: spec <ReplicaSetSpec>
+
+DESCRIPTION:
+    Spec defines the specification of the desired behavior of the ReplicaSet.
+    More info:
+    https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#spec-and-status
+    ReplicaSetSpec is the specification of a ReplicaSet.
+
+FIELDS:
+  minReadySeconds	<integer>
+    Minimum number of seconds for which a newly created pod should be ready
+    without any of its container crashing, for it to be considered available.
+    Defaults to 0 (pod will be considered available as soon as it is ready)
+
+  replicas	<integer>
+    Replicas is the number of desired pods. This is a pointer to distinguish
+    between explicit zero and unspecified. Defaults to 1. More info:
+    https://kubernetes.io/docs/concepts/workloads/controllers/replicaset
+
+  selector	<LabelSelector> -required-
+    Selector is a label query over pods that should match the replica count.
+    Label keys and values that must match in order to be controlled by this
+    replica set. It must match the pod template's labels. More info:
+    https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors
+
+  template	<PodTemplateSpec>
+    Template is the object that describes the pod that will be created if
+    insufficient replicas are detected. More info:
+    https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/#pod-template
+```
+
+`selector` est marqué `-required-` : obligatoire. On reviendra sur `minReadySeconds` avec les mises à jour.
+
+## Le créer et le regarder
+
+```bash
+$ kubectl apply -f rs.yaml
+replicaset.apps/web created
+$ kubectl get rs
+NAME   DESIRED   CURRENT   READY   AGE
+web    3         3         3       12s
+$ kubectl get pods --show-labels
+NAME        READY   STATUS    RESTARTS   AGE   LABELS
+web-2m27f   1/1     Running   0          12s   app=web
+web-98qtk   1/1     Running   0          12s   app=web
+web-crjtk   1/1     Running   0          12s   app=web
+```
+
+- `DESIRED` : ce que tu demandes (`replicas`). `CURRENT` : les Pods qui existent. `READY` : ceux dont tous les conteneurs sont prêts.
+- Chaque Pod porte le nom du ReplicaSet, suivi d'un tiret et de 5 caractères au hasard. Les Pods ont les labels du template : `app=web`.
+
+Juste après la création, tu peux voir `READY` à 0 pendant quelques secondes, le temps que les images soient téléchargées. C'est normal.
+
+`-o wide` ajoute le sélecteur et les images, pratique pour vérifier d'un coup d'œil :
+
+```bash
+$ kubectl get rs -o wide
+NAME   DESIRED   CURRENT   READY   AGE   CONTAINERS   IMAGES       SELECTOR
+web    3         3         3       15s   nginx        nginx:1.27   app=web
+```
+
+## L'auto-réparation
+
+Supprime un Pod, et regarde aussitôt :
+
+```bash
+$ kubectl delete pod web-2m27f
+pod "web-2m27f" deleted from default namespace
+$ kubectl get pods
+NAME        READY   STATUS    RESTARTS   AGE
+web-98qtk   1/1     Running   0          13s
+web-crjtk   1/1     Running   0          13s
+web-lm7wl   1/1     Running   0          2s
+```
+
+Un nouveau Pod, `web-lm7wl`, a pris la place de l'ancien en deux secondes. Le **contrôleur ReplicaSet** tourne dans le `kube-controller-manager`. Il compare sans arrêt le nombre de Pods voulus au nombre de Pods réels, et il corrige l'écart : c'est la boucle de la leçon précédente.
+
+Attention à ce qu'il fait **vraiment** : il ne « répare » pas le Pod supprimé, il en crée **un autre**, avec un autre nom, une autre IP, et peut-être sur un autre nœud. Pour le ReplicaSet, tous ses Pods se valent.
+
+## Il compte avec les labels
+
+Voici le point le plus important de la leçon : le ReplicaSet ne retient **pas** une liste de noms de Pods. À chaque tour de boucle, il **compte les Pods qui correspondent à son sélecteur**, dans son namespace. Fais l'essai : crée à la main un Pod qui porte le label `app=web`.
+
+```bash
+$ kubectl run intrus --image=nginx:1.27 --labels=app=web
+pod/intrus created
+$ kubectl get pods
+NAME        READY   STATUS    RESTARTS   AGE
+web-98qtk   1/1     Running   0          17s
+web-crjtk   1/1     Running   0          17s
+web-lm7wl   1/1     Running   0          6s
+```
+
+L'intrus a disparu ! Le ReplicaSet voyait 4 Pods `app=web` pour 3 voulus. Il a d'abord **adopté** ce Pod sans propriétaire (un Pod nu), puis il a supprimé un Pod en trop. Les events de `kubectl describe rs web` racontent toute l'histoire :
+
+```bash
+$ kubectl describe rs web
+Name:         web
+Namespace:    default
+Selector:     app=web
+Labels:       <none>
+Annotations:  <none>
+Replicas:     3 current / 3 desired
+Pods Status:  3 Running / 0 Waiting / 0 Succeeded / 0 Failed
+Pod Template:
+  Labels:  app=web
+  Containers:
+   nginx:
+    Image:         nginx:1.27
+    Port:          <none>
+    Host Port:     <none>
+    Environment:   <none>
+    Mounts:        <none>
+  Volumes:         <none>
+  Node-Selectors:  <none>
+  Tolerations:     <none>
+Events:
+  Type    Reason            Age   From                   Message
+  ----    ------            ----  ----                   -------
+  Normal  SuccessfulCreate  17s   replicaset-controller  Created pod: web-98qtk
+  Normal  SuccessfulCreate  17s   replicaset-controller  Created pod: web-crjtk
+  Normal  SuccessfulCreate  17s   replicaset-controller  Created pod: web-2m27f
+  Normal  SuccessfulCreate  6s    replicaset-controller  Created pod: web-lm7wl
+  Normal  SuccessfulDelete  3s    replicaset-controller  Deleted pod: intrus
+```
+
+Quand il y a trop de Pods, le ReplicaSet choisit qui supprimer : d'abord les Pods pas encore prêts ou pas encore placés, puis, à égalité, les plus récents. Ici l'intrus venait de naître : c'est lui qui est parti.
+
+<Encadre type="attention" title="Choisis des labels uniques">
+Deux contrôleurs ne peuvent pas se « voler » un Pod qui a déjà un propriétaire (comme on le voit juste en dessous), mais si leurs sélecteurs se recouvrent, ils se disputent les Pods orphelins créés à la main et ne s'isolent plus proprement (un Service ou un rollout risque de toucher les mauvais Pods). Choisis des labels qui désignent **une seule** application, par exemple `app: web` et `app: api`, et pas un label vague comme `tier: front` partagé par plusieurs applications.
+</Encadre>
+
+### L'inverse : sortir un Pod du lot
+
+Puisque tout passe par les labels, tu peux aussi **retirer** un Pod d'un ReplicaSet sans le supprimer : change son label.
+
+```bash
+$ kubectl label pod web-98qtk app=debug --overwrite
+pod/web-98qtk labeled
+$ kubectl get pods --show-labels
+NAME        READY   STATUS    RESTARTS   AGE   LABELS
+web-98qtk   1/1     Running   0          40s   app=debug
+web-crjtk   1/1     Running   0          40s   app=web
+web-lm7wl   1/1     Running   0          29s   app=web
+web-qx7vb   1/1     Running   0          3s    app=web
+```
+
+Le ReplicaSet ne voit plus que 2 Pods `app=web` : il en crée un troisième (`web-qx7vb`). Le Pod `web-98qtk` continue de tourner, mais il est **orphelin** : plus personne ne le surveille. C'est une technique de dépannage réelle : on isole un Pod malade pour l'examiner tranquillement (logs, `exec`…), pendant que le ReplicaSet le remplace pour les utilisateurs. Pense à le supprimer ensuite.
+
+## Le lien de propriété
+
+Chaque Pod garde la trace de son propriétaire, dans ses `ownerReferences` :
+
+```bash
+$ kubectl get pod web-crjtk -o yaml | grep -A6 ownerReferences
+  ownerReferences:
+  - apiVersion: apps/v1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ReplicaSet
+    name: web
+    uid: ef7c7d05-afec-4e2e-9b9b-28917b952f19
+```
+
+- `controller: true` : ce ReplicaSet est **le** contrôleur du Pod. Un Pod n'a qu'un seul contrôleur à la fois : un autre ReplicaSet dont le sélecteur correspondrait ne pourrait pas le lui voler.
+- `uid` : l'identifiant unique du propriétaire. Même si tu recrées un ReplicaSet du même nom, il aura un autre uid.
+
+C'est grâce à ce lien que **supprimer le ReplicaSet supprime aussi ses Pods**. Un composant du control plane, le **garbage collector** (le ramasse-miettes), supprime tous les objets dont le propriétaire a disparu. On appelle ça la **suppression en cascade**.
+
+Tu peux l'éviter avec `--cascade=orphan` : le ReplicaSet disparaît, ses Pods restent, orphelins.
+
+```bash
+$ kubectl delete rs web --cascade=orphan
+replicaset.apps "web" deleted from default namespace
+$ kubectl get rs
+No resources found in default namespace.
+$ kubectl get pods -l app=web
+NAME        READY   STATUS    RESTARTS   AGE
+web-crjtk   1/1     Running   0          1m
+web-lm7wl   1/1     Running   0          1m
+web-qx7vb   1/1     Running   0          40s
+```
+
+Recrée le ReplicaSet : il **adopte** les trois Pods existants au lieu d'en créer de nouveaux, puisqu'ils portent les bons labels et n'ont plus de propriétaire. Le compte est bon, il n'a rien à faire, et ses events le confirment :
+
+```bash
+$ kubectl apply -f rs.yaml
+replicaset.apps/web created
+$ kubectl get pods -l app=web
+NAME        READY   STATUS    RESTARTS   AGE
+web-crjtk   1/1     Running   0          1m
+web-lm7wl   1/1     Running   0          1m
+web-qx7vb   1/1     Running   0          42s
+$ kubectl describe rs web | tail -n 1
+Events:            <none>
+```
+
+Aucun `SuccessfulCreate` : les Pods ont gardé leur nom et leur âge, seul leur propriétaire a changé.
+
+## Le sélecteur doit correspondre au template
+
+Les Pods créés à partir du `template` doivent être reconnus par le `selector`. Sinon, le ReplicaSet créerait un Pod, ne le verrait pas, en créerait un autre… à l'infini. L'API refuse donc un manifeste incohérent :
+
+```bash
+$ kubectl apply -f rs-bad.yaml
+The ReplicaSet "web" is invalid: spec.template.metadata.labels: Invalid value: {"app":"autre"}: `selector` does not match template `labels`
+```
+
+Ici, le template portait `app: autre` au lieu de `app: web`. Le message est long, mais il se lit bien : le champ fautif (`spec.template.metadata.labels`), la valeur refusée, et la raison.
+
+Le template peut avoir **plus** de labels que le sélecteur, pas moins. Un template avec `app: web` et `env: prod` convient à un sélecteur `app: web`.
+
+Deux autres règles à connaître :
+
+- Le `selector` est **obligatoire** dans `apps/v1`. Sans lui, l'API te donne deux erreurs d'un coup (le sélecteur manque, donc il ne peut pas non plus correspondre au template) :
+
+  ```bash
+  $ kubectl apply -f rs-nosel.yaml
+  The ReplicaSet "sanssel" is invalid:
+  * spec.selector: Required value
+  * spec.template.metadata.labels: Invalid value: {"app":"sanssel"}: `selector` does not match template `labels`
+  ```
+
+- Le `selector` ne peut **plus changer** une fois le ReplicaSet créé. Pour changer de sélecteur, il faut supprimer et recréer le ReplicaSet :
+
+  ```bash
+  $ kubectl apply -f rs-sel.yaml
+  The ReplicaSet "web" is invalid: spec.selector: Invalid value: {"matchLabels":{"app":"web2"}}: field is immutable
+  ```
+
+### Des sélecteurs plus riches
+
+`matchLabels` exige des égalités. Pour des conditions plus souples, il existe `matchExpressions`, avec les opérateurs `In`, `NotIn`, `Exists` et `DoesNotExist` vus au chapitre 4 :
+
+```yaml title="rs-expr.yaml"
+  selector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [front]
+      - key: env
+        operator: NotIn
+        values: [test]
+```
+
+```bash
+$ kubectl get rs front -o wide
+NAME    DESIRED   CURRENT   READY   AGE   CONTAINERS   IMAGES       SELECTOR
+front   2         2         2       5s    nginx        nginx:1.27   app in (front),env notin (test)
+```
+
+Tu en verras rarement en pratique : `matchLabels` suffit presque toujours.
+
+## Changer le nombre de copies
+
+```bash
+$ kubectl scale rs web --replicas=5
+replicaset.apps/web scaled
+$ kubectl get rs web
+NAME   DESIRED   CURRENT   READY   AGE
+web    5         5         3       17s
+```
+
+Deux Pods sont en cours de création (`READY` à 3 sur 5). Quelques secondes plus tard, les 5 sont prêts. Tu peux aussi modifier `replicas` dans le fichier et refaire `kubectl apply` : c'est la méthode déclarative, celle du chapitre 3.
+
+## Ce qu'un ReplicaSet ne sait pas faire
+
+Ramène d'abord le ReplicaSet à 3 Pods (`kubectl scale rs web --replicas=3`). Puis modifie l'image du template dans `rs.yaml` (`nginx:1.28`) et applique. Le ReplicaSet accepte le changement… mais regarde les Pods :
+
+```bash
+$ kubectl apply -f rs.yaml
+replicaset.apps/web configured
+$ kubectl get pods -l app=web -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+NAME        IMAGE
+web-crjtk   nginx:1.27
+web-lm7wl   nginx:1.27
+web-qx7vb   nginx:1.27
+```
+
+**Les Pods existants gardent `nginx:1.27`.** Le template ne sert qu'à créer les **prochains** Pods. Supprime-en un, et seul son remplaçant aura la nouvelle image :
+
+```bash
+$ kubectl delete pod web-crjtk
+pod "web-crjtk" deleted from default namespace
+$ kubectl get pods -l app=web -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+NAME        IMAGE
+web-djspd   nginx:1.28
+web-lm7wl   nginx:1.27
+web-qx7vb   nginx:1.27
+```
+
+Tu te retrouves avec un mélange de versions. Le ReplicaSet compte ses Pods, il ne regarde **pas** leur version. Pour mettre à jour proprement, il faudrait supprimer les Pods un par un, attendre que chaque remplaçant soit prêt, garder l'ancien template sous la main en cas de problème… C'est exactement ce que fait un **Deployment**, et c'est l'objet de la leçon suivante.
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+1. Crée le ReplicaSet `rs.yaml` ci-dessus et attends que `READY` vaille 3.
+2. Dans un second terminal, lance `kubectl get pods -w --show-labels`.
+3. Crée un intrus : `kubectl run intrus --image=nginx:1.27 --labels=app=web`. Observe-le apparaître, puis disparaître presque aussitôt.
+4. Sors un Pod du lot avec `kubectl label pod <nom> app=debug --overwrite`. Observe la création d'un remplaçant.
+5. Supprime le ReplicaSet avec `kubectl delete rs web`. Les trois Pods `app=web` disparaissent, mais pas le Pod `app=debug` : il n'avait plus de propriétaire.
+
+Ce que tu dois retenir de l'expérience : le nombre de Pods qui portent `app=web` revient toujours à 3, quoi que tu fasses.
+
+## Erreurs fréquentes
+
+**`` `selector` does not match template `labels` ``** : les labels de `spec.template.metadata.labels` ne contiennent pas tous ceux du sélecteur. Souvent une faute de frappe, ou un copier-coller depuis une autre application.
+
+**`spec.selector: Required value`** : le sélecteur manque. Il était facultatif dans de très vieilles versions de l'API, plus aujourd'hui.
+
+**`field is immutable`** sur `spec.selector` : tu as changé le sélecteur d'un ReplicaSet existant. Supprime-le et recrée-le.
+
+**« Mon Pod créé à la main a disparu tout seul »** : il portait les labels d'un ReplicaSet qui avait déjà son compte. Vérifie avec `kubectl get rs -o wide` (colonne `SELECTOR`) et les events de `kubectl describe rs`.
+
+**« J'ai changé l'image, mais rien ne bouge »** : normal pour un ReplicaSet. Il faut un Deployment.
+
+## À retenir
+
+- Un ReplicaSet a trois champs : `replicas` (combien), `selector` (lesquels compter), `template` (comment en créer).
+- Il **compte les Pods par leurs labels**, pas par leurs noms : il adopte les Pods orphelins qui correspondent, et il oublie un Pod dont on change le label.
+- Les labels du template doivent correspondre au sélecteur, et le sélecteur ne change plus après la création.
+- Le lien de propriété (`ownerReferences`) permet la suppression en cascade ; `--cascade=orphan` garde les Pods.
+- Modifier le template ne touche pas les Pods existants : un ReplicaSet ne sait pas mettre à jour une application.
+- En pratique, tu ne crées presque jamais de ReplicaSet toi-même : tu crées un Deployment, qui les crée et les pilote pour toi.
+
+<Schema src="/schemas/kubernetes/replicasets.png" alt="Le ReplicaSet web (replicas: 3, selector app=web, template) compte les Pods qui portent le label app=web : il en voit 2 pour 3 voulus, et en crée un troisième à partir du template." />

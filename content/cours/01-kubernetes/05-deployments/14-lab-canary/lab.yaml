@@ -1,0 +1,127 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# boutique : 4 Pods nginx:1.27 (app=boutique, track=stable) derrière le Service boutique,
+# dont le sélecteur exige track=stable. client : busybox pour appeler le Service de l'intérieur.
+setup: |
+  kubectl apply -f /root/boutique.yaml -f /root/boutique-svc.yaml
+  kubectl run client --image=busybox:1.37 -- sleep 86400
+  kubectl rollout status deployment/boutique --timeout=120s
+  kubectl wait --for=condition=Ready pod/client --timeout=120s
+
+tasks:
+  - type: choice
+    title: À quels Pods le Service « boutique » envoie-t-il le trafic ?
+    hint: kubectl describe svc boutique, ligne Selector. Un Pod doit porter TOUS les labels du sélecteur.
+    options:
+      - Aux Pods qui portent app=boutique et track=stable
+      - À tous les Pods qui portent app=boutique
+      - Aux Pods du Deployment boutique, quels que soient leurs labels
+      - Aux Pods qui portent track=stable, quelle que soit l'appli
+    answer: Aux Pods qui portent app=boutique et track=stable
+    solution: |
+      kubectl describe svc boutique | grep Selector
+      # Selector: app=boutique,track=stable : un Pod doit porter les deux labels.
+
+  - title: Adapte ~/boutique-canary.yaml, puis crée le Deployment « boutique-canary » avec 1 Pod nginx:1.28 portant les labels app=boutique et track=canary.
+    hint: "Quatre changements : le nom (boutique-canary), replicas: 1, track: canary (dans le selector ET dans le template), et l'image nginx:1.28. Puis kubectl apply -f ~/boutique-canary.yaml."
+    solution: |
+      # dans ~/boutique-canary.yaml :
+      #   metadata.name: boutique-canary
+      #   replicas: 1
+      #   track: canary   (deux fois : selector.matchLabels et template.metadata.labels)
+      #   image: nginx:1.28
+      kubectl apply -f ~/boutique-canary.yaml
+      kubectl rollout status deployment/boutique-canary
+      kubectl get pods -l app=boutique -L track
+    solve: |
+      sed -i 's/^  name: boutique$/  name: boutique-canary/; s/replicas: 4/replicas: 1/; s/track: stable/track: canary/; s/nginx:1.27/nginx:1.28/' ~/boutique-canary.yaml
+      kubectl apply -f ~/boutique-canary.yaml
+      kubectl rollout status deployment/boutique-canary --timeout=90s
+    check: |
+      test "$(kubectl get deploy boutique-canary -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image} {.spec.template.metadata.labels.app} {.spec.template.metadata.labels.track} {.status.readyReplicas}')" = "1 nginx:1.28 boutique canary 1"
+      # Le sélecteur de la canary ne doit pas recouvrir celui de la version stable.
+      test "$(kubectl get deploy boutique-canary -o jsonpath='{.spec.selector.matchLabels.track}')" = "canary"
+      # La version stable n'a pas été touchée.
+      test "$(kubectl get deploy boutique -o jsonpath='{.spec.template.spec.containers[0].image} {.spec.template.metadata.labels.track}')" = "nginx:1.27 stable"
+
+  - type: choice
+    title: Appelle le Service une dizaine de fois depuis le Pod « client ». Le Pod canary reçoit-il des requêtes ?
+    hint: "Regarde l'en-tête Server des réponses (voir les consignes), puis compare les adresses de kubectl get endpointslices -l kubernetes.io/service-name=boutique à celles de kubectl get pods -o wide."
+    options:
+      - Non, car le sélecteur du Service exige track=stable, que le Pod canary ne porte pas
+      - Oui, environ une requête sur cinq
+      - Non, car un nouveau Pod attend 10 minutes avant de recevoir du trafic
+      - Oui, toutes les requêtes, car c'est le Pod le plus récent
+    answer: Non, car le sélecteur du Service exige track=stable, que le Pod canary ne porte pas
+    solution: |
+      kubectl exec client -- sh -c 'for i in $(seq 1 10); do wget -S -qO /dev/null http://boutique 2>&1 | grep Server; done'
+      # Toujours nginx/1.27 : le Pod canary porte track=canary, le Service ne le voit pas.
+      kubectl get endpointslices -l kubernetes.io/service-name=boutique
+      kubectl get pods -l app=boutique -L track -o wide
+
+  - title: Modifie le Service « boutique » pour qu'il envoie le trafic aux Pods stable ET au Pod canary.
+    hint: Le sélecteur du Service ne doit garder que le label commun aux deux versions. Modifie ~/boutique-svc.yaml, puis applique-le.
+    solution: |
+      # dans ~/boutique-svc.yaml, retire la ligne « track: stable » du selector :
+      #   selector:
+      #     app: boutique
+      kubectl apply -f ~/boutique-svc.yaml
+      kubectl get endpointslices -l kubernetes.io/service-name=boutique   # 5 adresses
+    solve: |
+      sed -i '/track: stable/d' ~/boutique-svc.yaml
+      kubectl apply -f ~/boutique-svc.yaml
+    check: |
+      test "$(kubectl get svc boutique -o jsonpath='{.spec.selector}')" = '{"app":"boutique"}'
+      ip=$(kubectl get pods -l app=boutique,track=canary -o jsonpath='{.items[0].status.podIP}')
+      test -n "$ip"
+      grep -qx "$ip" <<<"$(kubectl get endpointslices -l kubernetes.io/service-name=boutique -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\n"}{end}')"
+
+  - title: "Le Pod canary doit recevoir 25 % du trafic, avec 4 Pods en tout derrière le Service. Ajuste les réplicas."
+    hint: "Le Service répartit le trafic entre ses Pods à parts égales. Avec 1 Pod canary, combien de Pods stables faut-il pour que la canary pèse 1 sur 4 ? Change replicas dans ~/boutique.yaml, puis applique."
+    solution: |
+      # 1 canary sur 4 Pods = 25 % : il faut 3 Pods stables.
+      # dans ~/boutique.yaml : replicas: 3
+      kubectl apply -f ~/boutique.yaml
+      kubectl get pods -l app=boutique -L track
+    solve: |
+      sed -i 's/replicas: 4/replicas: 3/' ~/boutique.yaml
+      kubectl apply -f ~/boutique.yaml
+      kubectl rollout status deployment/boutique --timeout=60s
+    check: |
+      test "$(kubectl get deploy boutique -o jsonpath='{.spec.replicas} {.status.readyReplicas}')" = "3 3"
+      test "$(kubectl get deploy boutique-canary -o jsonpath='{.spec.replicas} {.status.readyReplicas}')" = "1 1"
+      n=$(kubectl get endpointslices -l kubernetes.io/service-name=boutique -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready}{"\n"}{end}' | grep -c true)
+      test "$n" -eq 4
+
+  - type: choice
+    title: Envoie 40 requêtes au Service depuis le Pod « client ». Combien de réponses viennent de nginx 1.28, à peu près ?
+    hint: Utilise la boucle des consignes (sort | uniq -c compte les réponses identiques). Le Service choisit un Pod au hasard à chaque connexion.
+    options: ["Aucune", "Environ un quart, autour de 10", "Environ la moitié, autour de 20", "Toutes les 40"]
+    answer: Environ un quart, autour de 10
+    solution: |
+      kubectl exec client -- sh -c 'for i in $(seq 1 40); do wget -S -qO /dev/null http://boutique 2>&1 | grep Server; done' | sort | uniq -c
+      # Environ 30 réponses nginx/1.27 et 10 nginx/1.28 : 1 Pod sur 4, soit 25 %.
+      # Le compte exact varie d'un essai à l'autre (5, 8, 12…) : le Service tire un Pod au hasard.
+
+  - title: "La canary est validée. Passe la version stable en nginx:1.28 avec 4 réplicas, puis supprime la canary : le Service doit garder 4 Pods prêts, tous en 1.28."
+    hint: "Commence par la version stable (image et replicas dans ~/boutique.yaml, apply, rollout status), et supprime la canary seulement ensuite : ainsi la capacité ne baisse jamais."
+    solution: |
+      # dans ~/boutique.yaml : replicas: 4 et image: nginx:1.28
+      kubectl apply -f ~/boutique.yaml
+      kubectl rollout status deployment/boutique
+      kubectl delete -f ~/boutique-canary.yaml
+      kubectl get pods -l app=boutique -L track
+    solve: |
+      sed -i 's/replicas: 3/replicas: 4/; s/nginx:1.27/nginx:1.28/' ~/boutique.yaml
+      kubectl apply -f ~/boutique.yaml
+      kubectl rollout status deployment/boutique --timeout=120s
+      kubectl delete -f ~/boutique-canary.yaml
+    check: |
+      test "$(kubectl get deploy boutique -o jsonpath='{.spec.template.spec.containers[0].image} {.spec.replicas}')" = "nginx:1.28 4"
+      kubectl rollout status deployment/boutique --timeout=5s >/dev/null
+      ! kubectl get deploy boutique-canary >/dev/null 2>&1
+      n=$(kubectl get endpointslices -l kubernetes.io/service-name=boutique -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready}{"\n"}{end}' | grep -c true)
+      test "$n" -eq 4
