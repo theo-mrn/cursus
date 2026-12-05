@@ -1,0 +1,165 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Quatre applis, chacune avec sa ConfigMap (manifestes dans /root) :
+# - vitrine  : nginx, page montée en volume (mise à jour à chaud possible) ;
+# - api      : variables d'environnement (envFrom) ;
+# - rapport  : fichier déposé avec subPath ;
+# - boutique : ConfigMap immuable tarifs-v1.
+# Puis la ConfigMap du rapport passe de csv à pdf, une fois le Pod lancé.
+setup: |
+  kubectl apply -f /root/vitrine.yaml -f /root/api.yaml -f /root/rapport.yaml -f /root/boutique.yaml
+  kubectl annotate deployment/boutique kubernetes.io/change-cause="TVA à 19,6 % (tarifs-v1)"
+  for d in vitrine api rapport boutique; do kubectl rollout status deployment/$d --timeout=150s; done
+  sed -i 's/FORMAT=csv/FORMAT=pdf/' /root/rapport.yaml
+  kubectl apply -f /root/rapport.yaml
+
+tasks:
+  - type: choice
+    title: "Quatre Deployments tournent : vitrine, api, rapport et boutique. Regarde comment chacun reçoit sa ConfigMap. Si on modifie la ConfigMap de vitrine, d'api et de rapport, lequel de ces trois verra le changement sans redémarrer ?"
+    hint: "Ouvre les manifestes dans l'éditeur (~/vitrine.yaml, ~/api.yaml, ~/rapport.yaml), ou kubectl get deployment <nom> -o yaml. Variables d'environnement, volume ou volume avec subPath : lequel est rafraîchi par le kubelet ?"
+    options:
+      - vitrine
+      - api
+      - rapport
+      - Aucun des trois, il faut toujours redémarrer
+    answer: vitrine
+    solution: |
+      kubectl get deployment vitrine api rapport -o yaml | grep -E -A4 'envFrom:|volumeMounts:'
+      # vitrine : un volume configMap sans subPath → fichiers rafraîchis par le kubelet (≈ 1 min).
+      # api     : envFrom → variables lues une seule fois, au démarrage du conteneur.
+      # rapport : volume avec subPath → montage figé, jamais mis à jour.
+
+  - title: "Sans redémarrer ni modifier le Deployment « vitrine », change la page affichée : dans la ConfigMap vitrine-page, la clé index.html doit contenir <h1>Soldes</h1>. Attends ensuite qu'elle arrive dans le Pod."
+    hint: "kubectl edit configmap vitrine-page, ou régénère la ConfigMap avec kubectl create … --dry-run=client -o yaml | kubectl apply -f -. Puis relis le fichier toutes les 15 secondes avec kubectl exec deploy/vitrine -- cat /usr/share/nginx/html/index.html : compte jusqu'à une minute environ."
+    solution: |
+      kubectl create configmap vitrine-page --from-literal=index.html='<h1>Soldes</h1>' \
+        --dry-run=client -o yaml | kubectl apply -f -
+      # Le kubelet rafraîchit le fichier lors de sa prochaine synchronisation (jusqu'à ~1 min) :
+      kubectl exec deploy/vitrine -- cat /usr/share/nginx/html/index.html
+      kubectl exec deploy/vitrine -- curl -s localhost
+      # nginx relit le fichier à chaque requête : la nouvelle page est servie sans redémarrage.
+    solve: |
+      kubectl create configmap vitrine-page --from-literal=index.html='<h1>Soldes</h1>' --dry-run=client -o yaml | kubectl apply -f -
+      for _ in $(seq 1 45); do
+        if grep -q '<h1>Soldes</h1>' <<<"$(kubectl exec deploy/vitrine -- cat /usr/share/nginx/html/index.html 2>/dev/null)"; then break; fi
+        sleep 2
+      done
+    check: |
+      grep -q '<h1>Soldes</h1>' <<<"$(kubectl get configmap vitrine-page -o jsonpath='{.data.index\.html}')"
+      grep -q '<h1>Soldes</h1>' <<<"$(kubectl exec deploy/vitrine -- cat /usr/share/nginx/html/index.html)"
+
+  - title: "Passe le niveau de logs de l'API en debug : LOG_LEVEL=debug dans la ConfigMap api-config, et les Pods de « api » qui tournent doivent l'utiliser (kubectl logs deploy/api affiche « niveau de logs : debug »)."
+    hint: "Modifier la ConfigMap ne suffit pas : une variable d'environnement n'est lue qu'au démarrage du conteneur. Il faut remplacer les Pods proprement, sans coupure : kubectl rollout restart."
+    solution: |
+      kubectl patch configmap api-config -p '{"data":{"LOG_LEVEL":"debug"}}'
+      kubectl exec deploy/api -- printenv LOG_LEVEL     # encore info
+      kubectl rollout restart deployment/api
+      kubectl rollout status deployment/api
+      kubectl logs deploy/api
+    solve: |
+      kubectl patch configmap api-config -p '{"data":{"LOG_LEVEL":"debug"}}'
+      kubectl rollout restart deployment/api
+      kubectl rollout status deployment/api --timeout=90s
+    check: |
+      test "$(kubectl get configmap api-config -o jsonpath='{.data.LOG_LEVEL}')" = "debug"
+      kubectl rollout status deployment/api --timeout=5s >/dev/null
+      for p in $(kubectl get pods -l app=api --field-selector=status.phase=Running -o name); do
+        if grep -q . <<<"$(kubectl get "$p" -o jsonpath='{.metadata.deletionTimestamp}')"; then continue; fi
+        test "$(kubectl exec "$p" -- printenv LOG_LEVEL)" = "debug"
+      done
+
+  - title: "La ConfigMap rapport-config dit maintenant FORMAT=pdf, mais kubectl logs deploy/rapport affiche toujours FORMAT=csv. Corrige le Deployment « rapport » : il doit lire pdf, et les prochains changements de rapport-config doivent arriver à chaud. Garde le chemin /etc/rapport/rapport.conf."
+    hint: "Un fichier déposé avec subPath est un montage figé : le kubelet ne le met jamais à jour. Monte plutôt tout le volume sur le dossier /etc/rapport, sans subPath : la clé rapport.conf y deviendra le fichier /etc/rapport/rapport.conf."
+    solution: |
+      # dans ~/rapport.yaml, remplace le volumeMounts du conteneur par :
+      #           volumeMounts:
+      #             - name: config
+      #               mountPath: /etc/rapport
+      # (plus de subPath), puis :
+      kubectl apply -f ~/rapport.yaml
+      kubectl rollout status deployment/rapport
+      kubectl logs deploy/rapport
+    solve: |
+      kubectl patch deployment rapport --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/volumeMounts/0","value":{"name":"config","mountPath":"/etc/rapport"}}]'
+      kubectl rollout status deployment/rapport --timeout=90s
+    check: |
+      test -z "$(kubectl get deployment rapport -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[*].subPath}')"
+      grep -qw rapport-config <<<"$(kubectl get deployment rapport -o jsonpath='{.spec.template.spec.volumes[*].configMap.name}')"
+      kubectl rollout status deployment/rapport --timeout=5s >/dev/null
+      grep -q 'FORMAT=pdf' <<<"$(kubectl exec deploy/rapport -- cat /etc/rapport/rapport.conf)"
+
+  - type: choice
+    title: "La TVA change : essaie de passer TVA à 20 dans la ConfigMap tarifs-v1 (kubectl edit ou kubectl patch). Que répond l'API server ?"
+    hint: "Essaie : kubectl patch configmap tarifs-v1 -p '{\"data\":{\"TVA\":\"20\"}}'. Regarde aussi le champ immutable de la ConfigMap."
+    options:
+      - "Un refus : data: Forbidden: field is immutable when `immutable` is set"
+      - "configmap/tarifs-v1 patched, mais les Pods ne voient rien"
+      - "configmap/tarifs-v1 patched, et les Pods de boutique redémarrent"
+      - "Une demande de confirmation, car la ConfigMap est utilisée"
+    answer: "Un refus : data: Forbidden: field is immutable when `immutable` is set"
+    solve: "true"
+    solution: |
+      kubectl patch configmap tarifs-v1 -p '{"data":{"TVA":"20"}}'
+      # The ConfigMap "tarifs-v1" is invalid: data: Forbidden: field is immutable when `immutable` is set
+      # Une ConfigMap immuable ne change plus jamais : on en crée une nouvelle version.
+
+  - title: "Crée une ConfigMap immuable « tarifs-v2 » avec TVA=20, puis fais utiliser cette nouvelle version au Deployment « boutique ». Ne supprime pas tarifs-v1."
+    hint: "kubectl create configmap n'a pas d'option pour immutable : écris un petit manifeste (immutable: true au même niveau que data, la valeur \"20\" entre guillemets). Puis change le nom de la ConfigMap dans le Deployment (~/boutique.yaml ou kubectl edit) : modifier le template déclenche tout seul une mise à jour progressive."
+    solution: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: tarifs-v2
+      immutable: true
+      data:
+        TVA: "20"
+      YAML
+      # dans le Deployment, sous envFrom : configMapRef: name: tarifs-v2
+      kubectl edit deployment boutique
+      kubectl rollout status deployment/boutique
+      kubectl logs deploy/boutique
+    solve: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: tarifs-v2
+      immutable: true
+      data:
+        TVA: "20"
+      YAML
+      kubectl patch deployment boutique --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/envFrom/0/configMapRef/name","value":"tarifs-v2"}]'
+      kubectl annotate deployment/boutique kubernetes.io/change-cause="TVA à 20 % (tarifs-v2)" --overwrite
+      kubectl rollout status deployment/boutique --timeout=90s
+    check: |
+      test "$(kubectl get configmap tarifs-v2 -o jsonpath='{.immutable}')" = "true"
+      test "$(kubectl get configmap tarifs-v2 -o jsonpath='{.data.TVA}')" = "20"
+      kubectl get configmap tarifs-v1 >/dev/null
+      grep -qw tarifs-v2 <<<"$(kubectl get rs -l app=boutique -o jsonpath='{.items[*].spec.template}')"
+      kubectl rollout status deployment/boutique --timeout=5s >/dev/null
+      if grep -qw tarifs-v2 <<<"$(kubectl get deployment boutique -o jsonpath='{.spec.template}')"; then
+        test "$(kubectl exec deploy/boutique -- printenv TVA)" = "20"
+      fi
+
+  - title: "Fausse alerte, la TVA reste à 19,6 % ! Fais revenir « boutique » à la configuration précédente en une seule commande, sans créer ni modifier de ConfigMap."
+    hint: "Le template de la révision précédente pointe vers tarifs-v1, qui existe toujours. kubectl rollout history deployment/boutique, puis kubectl rollout undo."
+    solution: |
+      kubectl rollout history deployment/boutique
+      kubectl rollout undo deployment/boutique
+      kubectl rollout status deployment/boutique
+      kubectl logs deploy/boutique
+      # TVA : 19.6 % — l'image ET la configuration reviennent ensemble, car le nom
+      # de la ConfigMap fait partie du template.
+    solve: |
+      kubectl rollout undo deployment/boutique
+      kubectl rollout status deployment/boutique --timeout=90s
+    check: |
+      template="$(kubectl get deployment boutique -o jsonpath='{.spec.template}')"
+      grep -qw tarifs-v1 <<<"$template"
+      if grep -qw tarifs-v2 <<<"$template"; then exit 1; fi
+      kubectl rollout status deployment/boutique --timeout=5s >/dev/null
+      test "$(kubectl exec deploy/boutique -- printenv TVA)" = "19.6"

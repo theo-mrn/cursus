@@ -1,0 +1,322 @@
+---
+title: Mettre à jour la configuration
+description: Ce qui se passe quand une ConfigMap ou un Secret change alors que des Pods l'utilisent, comment faire prendre en compte la nouvelle config, et pourquoi la rendre immuable.
+duration: 15
+video: /videos/kubernetes/config-dans-le-pod.mp4
+---
+
+Tu sais maintenant créer une ConfigMap et la donner à un conteneur de deux façons : en **variables d'environnement** (leçon « Variables d'environnement ») ou en **fichiers montés** (leçon « Fichiers de configuration montés »). Tout marche au premier démarrage.
+
+Puis vient le jour où il faut **changer un réglage** : passer les logs en `debug` pour comprendre un incident, changer l'adresse d'un service, faire tourner un mot de passe. Tu modifies la ConfigMap… et rien ne se passe. Ou alors un Pod voit le changement, et l'autre non. Ou encore le fichier change, mais l'appli continue d'utiliser l'ancienne valeur.
+
+Ce n'est pas un bug : Kubernetes suit des règles précises, qui dépendent du chemin choisi. Cette leçon les détaille, puis montre les trois façons propres de faire prendre en compte une nouvelle configuration. La vidéo ci-dessus résume les deux chemins et leur comportement ; le texte entre dans le détail.
+
+## L'expérience
+
+Prenons deux Pods qui lisent la même ConfigMap `app-config` (`APP_COLOR=blue`), chacun par un chemin différent :
+
+```yaml title="app-env.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app-env
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      envFrom:                        # chemin 1 : des variables
+        - configMapRef:
+            name: app-config
+```
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+      volumeMounts:                   # chemin 2 : des fichiers
+        - name: config
+          mountPath: /etc/config
+          readOnly: true
+  volumes:
+    - name: config
+      configMap:
+        name: app-config
+```
+
+Au départ, les deux voient `blue` :
+
+```bash
+$ kubectl exec app-env -- printenv APP_COLOR
+blue
+$ kubectl exec web -- cat /etc/config/APP_COLOR
+blue
+```
+
+Changeons la couleur dans la ConfigMap :
+
+```bash
+$ kubectl patch configmap app-config -p '{"data":{"APP_COLOR":"green"}}'
+configmap/app-config patched
+```
+
+Et relisons tout de suite :
+
+```bash
+$ kubectl exec app-env -- printenv APP_COLOR
+blue
+$ kubectl exec web -- cat /etc/config/APP_COLOR
+blue
+```
+
+Aucun des deux n'a bougé. Attends un peu, et relis :
+
+```bash
+$ kubectl exec app-env -- printenv APP_COLOR
+blue
+$ kubectl exec web -- cat /etc/config/APP_COLOR
+green
+```
+
+Le fichier est passé à `green` (ici au bout d'une trentaine de secondes). La variable, elle, restera `blue` **pour toujours**, tant que le conteneur tourne.
+
+## Pourquoi les variables ne bougent jamais
+
+Les variables d'environnement d'un processus sont fixées **au moment où il démarre**, par le système d'exploitation. Le kubelet lit la ConfigMap, construit la liste des variables, et lance le conteneur avec. Ensuite, plus personne ne peut modifier l'environnement d'un processus qui tourne : ni Kubernetes, ni le noyau Linux. C'est une règle d'Unix, pas une limite de Kubernetes.
+
+Conséquence : pour qu'une variable change, il faut un **nouveau conteneur**. Le simple redémarrage du conteneur par le kubelet (après un crash) suffit en théorie, puisque l'environnement est reconstruit à chaque démarrage, mais on ne provoque pas un crash pour changer un réglage. En pratique, on **remplace le Pod**.
+
+## Comment les fichiers se mettent à jour
+
+Pour un volume `configMap` ou `secret`, c'est le **kubelet** du nœud qui écrit les fichiers. Il surveille les ConfigMaps et Secrets utilisés par ses Pods, et à chaque **synchronisation périodique** d'un Pod (par défaut toutes les minutes environ, avec un peu d'aléa), il vérifie si le contenu a changé et réécrit les fichiers si besoin. D'où le délai : de quelques secondes à un peu plus d'une minute, selon le moment où tombe la modification.
+
+La mise à jour est **atomique** : tous les fichiers changent ensemble, jamais un à moitié. Pour y arriver, le kubelet utilise une astuce à base de liens symboliques (des raccourcis vers un autre fichier). Regarde le contenu complet du dossier :
+
+```bash
+$ kubectl exec web -- ls -la /etc/config
+total 16
+drwxrwxrwx 3 root root 4096 Nov 24 22:05 .
+drwxr-xr-x 1 root root 4096 Nov 24 22:04 ..
+drwxr-xr-x 2 root root 4096 Nov 24 22:05 ..2026_11_24_22_05_31.2261045796
+lrwxrwxrwx 1 root root   32 Nov 24 22:05 ..data -> ..2026_11_24_22_05_31.2261045796
+lrwxrwxrwx 1 root root   16 Nov 24 22:04 APP_COLOR -> ..data/APP_COLOR
+lrwxrwxrwx 1 root root   15 Nov 24 22:04 APP_MODE -> ..data/APP_MODE
+```
+
+- les vrais fichiers sont dans un dossier caché, horodaté (`..2026_11_24_22_05_31…`, l'heure de la dernière mise à jour : 22:05:31, alors que les liens datent de 22:04, la création du Pod) ;
+- `..data` est un lien vers ce dossier ;
+- `APP_COLOR` et `APP_MODE` sont des liens vers `..data/APP_COLOR` et `..data/APP_MODE`.
+
+Pour mettre à jour, le kubelet écrit la nouvelle version dans un **nouveau** dossier horodaté, puis fait pointer `..data` dessus, en une seule opération. Une appli qui lit `APP_COLOR` voit soit toute l'ancienne version, soit toute la nouvelle. Enfin, il supprime l'ancien dossier.
+
+### Le cas subPath : jamais mis à jour
+
+Avec `subPath` (leçon « Fichiers de configuration montés »), on dépose **un seul fichier** dans un dossier existant. Kubernetes monte alors directement ce fichier, pas le dossier avec ses liens `..data`. Quand le kubelet bascule `..data` vers la nouvelle version, le fichier monté continue de pointer vers l'ancienne. Il ne sera **jamais** mis à jour (ici sur un Pod `web-sub` qui monte la clé `APP_COLOR` en `subPath` sur `/etc/app/color`) :
+
+```bash
+$ kubectl exec web-sub -- cat /etc/app/color
+blue
+```
+
+Même plusieurs minutes après le changement, `web-sub`, qui monte la clé `APP_COLOR` avec `subPath`, lit toujours `blue`.
+
+<Encadre type="attention" title="Le fichier change… l'appli le relit-elle ?">
+Que le fichier change dans le conteneur ne veut pas dire que **l'application** utilise la nouvelle valeur. Beaucoup de programmes lisent leur configuration une fois, au démarrage, et la gardent en mémoire. nginx, par exemple, ne relit sa configuration que si on le lui demande (`nginx -s reload`). D'autres applis surveillent leurs fichiers et se rechargent seules, ou se rechargent quand elles reçoivent un signal. Lis la documentation de ton appli : c'est elle qui décide si la mise à jour « à chaud » sert à quelque chose.
+</Encadre>
+
+Il existe une exception utile : les **contenus servis tels quels**. nginx relit les fichiers d'un site web à chaque requête : une page HTML rangée dans une ConfigMap montée en volume change donc vraiment à chaud, sans rien redémarrer. Tu le vérifieras dans le lab « Changer la config sans redéployer ».
+
+## Le tableau à retenir
+
+| Comment la config entre | Si la ConfigMap ou le Secret change | Pour appliquer le changement |
+| --- | --- | --- |
+| `env` ou `envFrom` | Rien ne change | Remplacer les Pods |
+| Volume (sans `subPath`) | Fichiers mis à jour **automatiquement**, en une minute environ | Rien, si l'appli relit ses fichiers ; sinon la recharger ou remplacer les Pods |
+| Volume avec `subPath` | Rien ne change, jamais | Remplacer les Pods (ou monter le dossier entier sans `subPath`) |
+
+<Schema src="/schemas/kubernetes/injecter-la-config.png" alt="Trois façons de donner app-config à un conteneur : variables d'environnement (lues une fois au démarrage, jamais mises à jour), volume (fichiers mis à jour à chaud, avec un délai d'environ une minute), volume avec subPath (jamais mis à jour)." />
+
+## Faire prendre en compte une nouvelle configuration
+
+Dans la plupart des cas, la méthode la plus sûre reste la même : **remplacer les Pods**. Les nouveaux conteneurs démarrent avec la nouvelle configuration, quel que soit le chemin. Trois façons de le faire, selon la situation.
+
+### 1. Un Pod seul : le recréer
+
+Un Pod nu (sans contrôleur, ce qu'on évite en vrai, chapitre 5) ne peut pas être redémarré : on le supprime et on le recrée. `kubectl replace --force` fait les deux d'un coup à partir du manifeste :
+
+```bash
+$ kubectl replace --force -f app-env.yaml
+pod "app-env" deleted from default namespace
+pod/app-env replaced
+$ kubectl exec app-env -- printenv APP_COLOR
+green
+```
+
+### 2. Un Deployment : rollout restart
+
+Pour un Deployment, surtout ne supprime pas les Pods à la main : tu provoquerais une coupure. Demande-lui plutôt de **remplacer ses Pods progressivement**, comme pour une nouvelle image (chapitre 5, leçon « Mise à jour progressive ») :
+
+```bash
+$ kubectl patch configmap app-config -p '{"data":{"APP_COLOR":"orange"}}'
+configmap/app-config patched
+$ kubectl rollout restart deployment/shop
+deployment.apps/shop restarted
+$ kubectl rollout status deployment/shop
+Waiting for deployment "shop" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 old replicas are pending termination...
+deployment "shop" successfully rolled out
+$ kubectl get pods -l app=shop
+NAME                   READY   STATUS    RESTARTS   AGE
+shop-c6fc4c658-v87xn   1/1     Running   0          40s
+shop-c6fc4c658-z6s89   1/1     Running   0          40s
+$ kubectl logs deployment/shop
+Found 2 pods, using pod/shop-c6fc4c658-v87xn
+couleur=orange
+```
+
+(`kubectl logs deployment/shop` choisit un des Pods du Deployment et le signale par la ligne `Found 2 pods`. Juste après un rollout, attends que les anciens Pods aient fini de s'arrêter : sinon, il peut tomber sur un ancien Pod en `Terminating`, qui affiche encore l'ancienne couleur.)
+
+Comment ça marche ? `rollout restart` ne fait rien de magique : il ajoute (ou met à jour) une **annotation** dans le template des Pods, avec l'heure du redémarrage :
+
+```bash
+$ kubectl get deployment shop -o jsonpath='{.spec.template.metadata.annotations}'
+{"kubectl.kubernetes.io/restartedAt":"2026-11-24T22:06:06Z"}
+```
+
+Le template a changé, donc le Deployment crée un nouveau ReplicaSet et remplace les Pods un par un, en respectant `maxSurge` et `maxUnavailable`. Pas de coupure, et chaque nouveau Pod lit la configuration du moment.
+
+### 3. Une nouvelle ConfigMap, avec un nouveau nom
+
+`rollout restart` a un défaut : l'historique du Deployment ne garde pas trace de la configuration. Si la nouvelle valeur casse l'appli, `kubectl rollout undo` revient à l'ancien template… qui pointe vers la **même** ConfigMap, déjà modifiée. Le retour en arrière ne sert à rien.
+
+La solution la plus propre est de **ne jamais modifier une ConfigMap en place**, mais d'en créer une nouvelle, avec un nouveau nom, puis de faire pointer le Deployment dessus :
+
+```bash
+$ kubectl create configmap shop-config-v2 --from-literal=APP_COLOR=purple
+configmap/shop-config-v2 created
+$ kubectl patch deployment shop --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/envFrom/0/configMapRef/name","value":"shop-config-v2"}]'
+deployment.apps/shop patched
+$ kubectl rollout status deployment/shop
+Waiting for deployment "shop" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 old replicas are pending termination...
+deployment "shop" successfully rolled out
+$ kubectl logs deployment/shop
+Found 2 pods, using pod/shop-6d9f7c5b48-k2l7q
+couleur=purple
+```
+
+En pratique, tu modifies plutôt le nom dans le fichier du Deployment, puis `kubectl apply -f`. Trois avantages :
+
+- **pas besoin de `restart`** : le nom de la ConfigMap fait partie du template, donc le changer déclenche tout seul une mise à jour progressive ;
+- **le retour en arrière marche** : l'ancienne ConfigMap existe toujours, et `rollout undo` remet le template qui pointe vers elle. L'image et la configuration reviennent ensemble ;
+- **pas de mélange** : pendant la mise à jour, les anciens Pods gardent l'ancienne configuration et les nouveaux ont la nouvelle. Avec une ConfigMap modifiée en place, un ancien Pod qui redémarre après un crash prendrait la nouvelle config sans prévenir.
+
+```bash
+$ kubectl rollout undo deployment/shop
+Warning: resource deployments/shop was previously managed with 'kubectl apply'. Rolling back will not update the kubectl.kubernetes.io/last-applied-configuration annotation, which may cause unexpected behavior on future 'kubectl apply' operations. Consider using 'kubectl apply' with your previous configuration file instead.
+deployment.apps/shop rolled back
+$ kubectl logs deployment/shop
+Found 2 pods, using pod/shop-c6fc4c658-q4wzt
+couleur=orange
+```
+
+L'avertissement rappelle une règle du chapitre 3 : le fichier YAML reste la référence. Après un `rollout undo` fait en urgence, remets aussi l'ancien nom de ConfigMap dans le fichier, pour que le prochain `kubectl apply` ne refasse pas l'erreur.
+
+On retrouve le facteur V de la leçon « Séparer la configuration du code » : une release, c'est une image **plus** une configuration. En versionnant le nom de la ConfigMap, chaque révision du Deployment correspond à une release complète. Il faudra simplement supprimer les vieilles ConfigMaps de temps en temps.
+
+<Encadre type="info" title="Les outils le font pour toi">
+Changer le nom à la main devient vite pénible. **Kustomize** (chapitre 16) génère les ConfigMaps avec un suffixe calculé à partir de leur contenu (`app-config-7h2m9k5d4f`) et met à jour les références tout seul : chaque changement de configuration produit un nouveau nom, donc un rollout. **Helm** utilise une autre astuce : une annotation dans le template qui contient l'empreinte (le hash) de la configuration. Quand la config change, l'annotation change, et le Deployment se met à jour.
+</Encadre>
+
+## immutable : interdire toute modification
+
+Si on ne modifie plus jamais une ConfigMap en place, autant l'interdire. C'est le rôle du champ `immutable: true`, au même niveau que `data` :
+
+```yaml title="app-config-v2.yaml" {5}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config-v2
+immutable: true
+data:
+  APP_COLOR: green
+  APP_MODE: prod
+```
+
+Toute modification de `data` est alors refusée par l'API server :
+
+```bash
+$ kubectl apply -f app-config-v2.yaml
+The ConfigMap "app-config-v2" is invalid: data: Forbidden: field is immutable when `immutable` is set
+```
+
+Et on ne peut pas revenir en arrière en remettant `immutable` à `false` :
+
+```bash
+$ kubectl patch configmap app-config-v2 -p '{"immutable":false}'
+The ConfigMap "app-config-v2" is invalid: immutable: Forbidden: field is immutable when `immutable` is set
+```
+
+Les métadonnées (labels, annotations) restent modifiables, et on peut toujours **supprimer** la ConfigMap pour la recréer. Mais les Pods qui l'utilisent ne verront pas le changement, puisque le kubelet a cessé de la surveiller : il faudra de toute façon les remplacer.
+
+Pourquoi s'imposer cette contrainte ?
+
+- **Protection** : personne ne casse la production en modifiant par erreur une ConfigMap utilisée par cinquante Pods. Les changements passent forcément par une nouvelle version et un rollout, qu'on peut suivre et annuler.
+- **Performance** : le kubelet n'a plus besoin de surveiller une ConfigMap immuable. Dans un gros cluster, avec des milliers de Pods et de ConfigMaps, ça soulage beaucoup l'API server.
+
+`immutable: true` marche exactement pareil pour les Secrets. Avec des noms versionnés (`-v1`, `-v2`), c'est le duo recommandé pour la configuration de production.
+
+## Essaie
+
+Dans un playground (« Kubernetes · 1 nœud »), refais l'expérience du début de la leçon.
+
+<Etapes>
+<Etape title="Préparer">
+Crée la ConfigMap, puis les deux Pods à partir des manifestes `app-env.yaml` et `web.yaml` ci-dessus :
+```bash
+$ kubectl create configmap app-config --from-literal=APP_COLOR=blue --from-literal=APP_MODE=prod
+$ kubectl apply -f app-env.yaml -f web.yaml
+```
+Vérifie que `printenv APP_COLOR` dans `app-env` et `cat /etc/config/APP_COLOR` dans `web` affichent `blue`.
+</Etape>
+<Etape title="Changer la config et chronométrer">
+```bash
+$ kubectl patch configmap app-config -p '{"data":{"APP_COLOR":"green"}}'
+```
+Relis la couleur dans les deux Pods toutes les 15 secondes. Note au bout de combien de temps le fichier de `web` passe à `green`.
+</Etape>
+<Etape title="Regarder la mécanique">
+Lance `kubectl exec web -- ls -la /etc/config` avant et après la mise à jour : le dossier caché horodaté change de nom, et `..data` pointe vers le nouveau.
+</Etape>
+<Etape title="Faire suivre la variable">
+La variable de `app-env` est restée `blue`. Recrée le Pod avec `kubectl replace --force -f app-env.yaml`, puis relis-la.
+</Etape>
+<Etape title="Essayer immutable">
+Crée `app-config-v2` avec le manifeste ci-dessus, change `green` en `red` dans le fichier et réapplique-le : lis bien le message de refus.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+| Symptôme ou message | Explication |
+| --- | --- |
+| La ConfigMap a changé, mais `printenv` montre l'ancienne valeur | Normal : les variables sont lues au démarrage. `kubectl rollout restart deployment/<nom>` |
+| Le fichier n'a toujours pas changé après 10 secondes | Normal aussi : compte jusqu'à une minute environ. Au-delà, vérifie que le volume n'utilise pas `subPath` |
+| Le fichier a changé, mais l'appli utilise l'ancienne valeur | L'appli ne relit pas son fichier. Recharge-la (signal, commande de rechargement) ou remplace les Pods |
+| `rollout undo` ne remet pas l'ancienne configuration | La ConfigMap a été modifiée en place : l'ancien template pointe vers la même ConfigMap. Versionne le nom des ConfigMaps |
+| ``data: Forbidden: field is immutable when `immutable` is set`` | La ConfigMap (ou le Secret) est immuable. Crée une nouvelle version et fais pointer les Pods dessus |
+| Après un crash, un seul Pod du Deployment a une config différente | Il a redémarré après la modification en place de la ConfigMap, et lu la nouvelle valeur. Encore une raison de versionner |
+
+## À retenir
+
+- Modifier une ConfigMap ou un Secret **ne redémarre aucun Pod**.
+- **Variables d'environnement** : lues une fois, au démarrage du conteneur, jamais mises à jour.
+- **Volume** : fichiers mis à jour automatiquement par le kubelet, en une minute environ, de façon atomique (lien `..data`). Avec **`subPath`** : jamais mis à jour. Et l'appli doit encore relire son fichier.
+- Pour appliquer une nouvelle config : recréer un Pod seul (`kubectl replace --force`), ou `kubectl rollout restart deployment/<nom>` pour un Deployment, sans coupure.
+- Le plus propre : une **nouvelle ConfigMap avec un nouveau nom** (`-v2`), référencée par le Deployment. Le changement de template déclenche le rollout, et `rollout undo` ramène aussi l'ancienne config.
+- **`immutable: true`** interdit toute modification (et ne se retire pas) : protection contre les erreurs, et moins de travail pour l'API server.

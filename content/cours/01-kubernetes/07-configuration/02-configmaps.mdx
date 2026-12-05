@@ -1,0 +1,413 @@
+---
+title: "ConfigMap : créer et lire"
+description: Ranger la configuration d'une appli dans un objet Kubernetes, avec --from-literal, --from-file, --from-env-file ou un manifeste YAML, puis la relire et la modifier.
+duration: 18
+---
+
+Dans la leçon précédente, tu as lancé deux Pods à partir de la même image, avec une variable `APP_ENV` différente pour chacun. La valeur était écrite **dans la spec du Pod**. Ça marche pour un essai, mais imagine une vraie appli :
+
+- dix Deployments ont besoin de l'adresse de la base de données : il faut la recopier dix fois ;
+- le fichier de configuration de nginx fait quarante lignes : il faudrait le coller au milieu d'un manifeste de Pod ;
+- l'équipe qui gère la configuration n'est pas forcément celle qui écrit les manifestes des applis.
+
+Il manque un endroit **à part** où ranger la configuration, que plusieurs Pods peuvent venir lire. Cet endroit, c'est la **ConfigMap**. Cette leçon montre comment en créer une, de quatre façons, comment la relire et comment la modifier. Les deux leçons suivantes montrent comment un Pod s'en sert.
+
+## Une ConfigMap, c'est quoi ?
+
+Une ConfigMap (« carte de configuration ») est un objet de l'API Kubernetes, comme un Pod ou un Service, qui contient des paires **clé → valeur**, en texte. Elle est rangée dans etcd, la base de données du cluster (chapitre 1), et elle appartient à un namespace (chapitre 4).
+
+Elle ne fait **rien toute seule** : aucun conteneur ne tourne, aucun contrôleur ne la surveille pour atteindre un état. C'est un simple classeur de réglages. Ce sont les Pods qui viennent y lire leur configuration.
+
+Voici une ConfigMap complète, écrite en YAML :
+
+```yaml title="app-config.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+data:
+  APP_COLOR: blue           # une valeur simple
+  APP_MODE: prod
+  LOG_LEVEL: "2"            # toujours du texte : les nombres entre guillemets
+  app.properties: |         # ou le contenu complet d'un fichier
+    cache.size=512
+    cache.ttl=60s
+```
+
+Remarque plusieurs choses par rapport aux manifestes que tu connais (chapitre 3) :
+
+- **Pas de `spec` ni de `status`.** Une ConfigMap n'a pas d'« état désiré » à atteindre : juste des données, rangées sous `data`.
+- **Deux sortes de valeurs cohabitent.** `APP_COLOR` contient un mot ; `app.properties` contient un fichier entier, écrit avec le bloc littéral `|` du YAML (chapitre 3, leçon « Le YAML qu'il faut connaître ») qui garde les retours à la ligne. Les deux sont des chaînes de caractères, la seule différence est leur longueur.
+- **Le nom de la clé annonce l'usage.** `APP_COLOR`, en majuscules avec des `_`, fera une bonne variable d'environnement. `app.properties`, avec son point et son extension, fera un bon nom de fichier quand la ConfigMap sera montée comme un dossier.
+
+### Les valeurs sont toujours du texte
+
+C'est la règle qui piège tout le monde au début. YAML devine le type des valeurs : `2` est un nombre, `true` un booléen. Or une ConfigMap n'accepte que du texte. Sans guillemets, l'API refuse l'objet :
+
+```yaml title="bad-num.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bad-num
+data:
+  LOG_LEVEL: 2
+```
+
+```bash
+$ kubectl apply -f bad-num.yaml
+Error from server (BadRequest): error when creating "bad-num.yaml": ConfigMap in version "v1" cannot be handled as a ConfigMap: json: cannot unmarshal number into Go struct field ConfigMap.data of type string
+```
+
+Le message est long, mais la fin dit tout : on lui a donné un `number` là où il attend une `string`. Même chose pour `DEBUG: true` (`cannot unmarshal bool`). La correction : des guillemets, `LOG_LEVEL: "2"` et `DEBUG: "true"`. Prends l'habitude de mettre entre guillemets tout ce qui ressemble à un nombre, un booléen (`true`, `false`, `yes`, `no`, `on`, `off`) ou une date.
+
+### Les règles pour les clés
+
+Une clé ne peut contenir que des lettres, des chiffres, `-`, `_` et `.`. Pas d'espace, pas de `/` : comme une clé peut devenir un nom de fichier, Kubernetes refuse tout ce qui ressemblerait à un chemin.
+
+```bash
+$ kubectl create configmap bad-key --from-literal='app color=blue'
+error: "app color" is not a valid key name for a ConfigMap: a valid config key must consist of alphanumeric characters, '-', '_' or '.' (e.g. 'key.name',  or 'KEY_NAME',  or 'key-name', regex used for validation is '[-._a-zA-Z0-9]+')
+```
+
+## Créer une ConfigMap en une commande
+
+Écrire un manifeste n'est pas la seule façon de faire. Comme pour les Pods (`kubectl run`) et les Deployments (`kubectl create deployment`), il existe une commande impérative, `kubectl create configmap`, avec quatre sources possibles. On les essaie une par une.
+
+### 1. Des valeurs tapées : --from-literal
+
+Une option `--from-literal=CLÉ=valeur` par clé :
+
+```bash
+$ kubectl create configmap app-config --from-literal=APP_COLOR=blue --from-literal=APP_MODE=prod
+configmap/app-config created
+```
+
+C'est la façon la plus rapide pour quelques réglages courts. Pas besoin de guillemets pour les nombres ici : tout ce qui est tapé en ligne de commande est déjà du texte.
+
+### 2. Le contenu d'un fichier : --from-file
+
+Prenons un vrai fichier de configuration nginx :
+
+```nginx title="default.conf"
+server {
+    listen 80;
+    location / {
+        root /usr/share/nginx/html;
+    }
+}
+```
+
+`--from-file` crée **une clé nommée comme le fichier**, dont la valeur est **tout son contenu** :
+
+```bash
+$ kubectl create configmap nginx-conf --from-file=default.conf
+configmap/nginx-conf created
+$ kubectl get configmap nginx-conf -o yaml
+apiVersion: v1
+data:
+  default.conf: |
+    server {
+        listen 80;
+        location / {
+            root /usr/share/nginx/html;
+        }
+    }
+kind: ConfigMap
+metadata:
+  creationTimestamp: "2026-11-24T21:31:12Z"
+  name: nginx-conf
+  namespace: default
+  resourceVersion: "612"
+  uid: 5b7e2c1a-93d4-4f0e-b8a6-2d17c9e40f58
+```
+
+Kubernetes a lui-même écrit le contenu avec le bloc `|`. Deux variantes utiles :
+
+| Commande | Résultat |
+| --- | --- |
+| `--from-file=site.conf=default.conf` | la clé s'appelle `site.conf`, le contenu vient de `default.conf` |
+| `--from-file=conf/` | un **dossier** : une clé par fichier du dossier (les sous-dossiers sont ignorés) |
+
+Avec un dossier :
+
+```bash
+$ ls conf
+app.properties  logging.properties
+$ kubectl create configmap app-files --from-file=conf/
+configmap/app-files created
+$ kubectl describe configmap app-files
+Name:         app-files
+Namespace:    default
+Labels:       <none>
+Annotations:  <none>
+
+Data
+====
+app.properties:
+----
+cache.size=512
+cache.ttl=60s
+
+
+logging.properties:
+----
+level=info
+
+
+
+BinaryData
+====
+
+Events:  <none>
+```
+
+### 3. Un fichier de variables : --from-env-file
+
+Beaucoup de projets ont un fichier `.env`, avec une ligne `CLÉ=valeur` par réglage. `--from-env-file` le lit **ligne par ligne** et crée une clé par ligne :
+
+```bash
+$ cat app.env
+# Configuration de l'appli
+APP_COLOR=blue
+APP_MODE=prod
+LOG_LEVEL=2
+GREETING="Bonjour tout le monde"
+$ kubectl create configmap app-env --from-env-file=app.env
+configmap/app-env created
+$ kubectl get configmap app-env -o yaml
+apiVersion: v1
+data:
+  APP_COLOR: blue
+  APP_MODE: prod
+  GREETING: '"Bonjour tout le monde"'
+  LOG_LEVEL: "2"
+kind: ConfigMap
+metadata:
+  ...
+```
+
+Trois détails à observer :
+
+- les lignes qui commencent par `#` et les lignes vides sont ignorées ;
+- `LOG_LEVEL` est bien rangé en texte (`"2"`), kubectl s'en occupe ;
+- **les guillemets sont gardés tels quels** : la valeur de `GREETING` contient les caractères `"`. Contrairement au shell, `--from-env-file` ne les retire pas. Dans un fichier `.env` destiné à Kubernetes, n'en mets pas.
+
+<Encadre type="attention" title="--from-file ou --from-env-file ?">
+Les deux lisent un fichier, mais pas du tout de la même façon. Sur le même `app.env` :
+
+- `--from-env-file=app.env` donne **quatre clés** : `APP_COLOR`, `APP_MODE`, `LOG_LEVEL`, `GREETING` ;
+- `--from-file=app.env` donne **une seule clé**, `app.env`, qui contient les cinq lignes du fichier, commentaire compris.
+
+Le premier sert à fabriquer des variables d'environnement, le second à déposer un fichier dans le conteneur.
+</Encadre>
+
+On peut combiner plusieurs `--from-literal` et `--from-file` dans une même commande : `kubectl create configmap web --from-file=default.conf --from-literal=MODE=prod` donne deux clés, `default.conf` et `MODE` (en revanche, `--from-env-file` ne peut pas être combiné avec `--from-literal` ou `--from-file`).
+
+### 4. Générer le manifeste plutôt que créer l'objet
+
+La commande impérative est pratique, mais tu sais depuis le chapitre 3 que **le fichier YAML doit rester la référence** : c'est lui qu'on versionne dans Git et qu'on réapplique. L'astuce `--dry-run=client -o yaml` (« fais semblant, et montre-moi le YAML ») marche aussi ici :
+
+```bash
+$ kubectl create configmap nginx-conf --from-file=default.conf --dry-run=client -o yaml > nginx-conf.yaml
+```
+
+Tu obtiens un manifeste propre, avec le contenu du fichier déjà indenté sous `data`. C'est beaucoup plus sûr que de recopier quarante lignes de configuration à la main en respectant l'indentation.
+
+## Relire une ConfigMap
+
+```bash
+$ kubectl get configmaps
+NAME               DATA   AGE
+app-config         2      2m
+app-env            4      40s
+app-files          2      1m
+kube-root-ca.crt   1      12m
+nginx-conf         1      1m
+```
+
+`configmap` s'abrège en `cm` : `kubectl get cm` marche aussi. La colonne `DATA` compte les clés.
+
+Tu n'as pas créé `kube-root-ca.crt` : Kubernetes en crée une **dans chaque namespace**. Elle contient le certificat de l'autorité de certification du cluster, pour que les Pods puissent vérifier qu'ils parlent bien au vrai API server. N'y touche pas.
+
+Pour voir le contenu, deux commandes. `describe` affiche les clés et leurs valeurs de façon lisible :
+
+```bash
+$ kubectl describe configmap app-config
+Name:         app-config
+Namespace:    default
+Labels:       <none>
+Annotations:  <none>
+
+Data
+====
+APP_COLOR:
+----
+blue
+
+APP_MODE:
+----
+prod
+
+
+BinaryData
+====
+
+Events:  <none>
+```
+
+`get -o yaml` affiche l'objet complet, prêt à être enregistré dans un fichier :
+
+```bash
+$ kubectl get configmap app-config -o yaml
+apiVersion: v1
+data:
+  APP_COLOR: blue
+  APP_MODE: prod
+kind: ConfigMap
+metadata:
+  creationTimestamp: "2026-11-24T21:30:41Z"
+  name: app-config
+  namespace: default
+  resourceVersion: "587"
+  uid: 0d6c3f8e-2a71-4b59-9e3c-8f41a7d2b6e0
+```
+
+Pour lire **une seule valeur**, par exemple dans un script, utilise `jsonpath` :
+
+```bash
+$ kubectl get configmap app-config -o jsonpath='{.data.APP_COLOR}'
+blue
+```
+
+Si la clé contient un point, il faut l'échapper avec `\`, sinon jsonpath croit que tu descends d'un niveau : `-o jsonpath='{.data.app\.properties}'`.
+
+<Encadre type="info" title="Et BinaryData ?">
+`describe` affiche aussi une section `BinaryData`, presque toujours vide. Elle sert aux rares contenus qui ne sont pas du texte (une image, un fichier compressé), rangés encodés en base64 sous la clé `binaryData` au lieu de `data`. `kubectl create configmap --from-file` s'en charge tout seul si le fichier n'est pas du texte. Tu n'en auras presque jamais besoin.
+</Encadre>
+
+### Kubernetes lui-même utilise des ConfigMaps
+
+Jette un œil au namespace `kube-system`, où tournent les composants du cluster :
+
+```bash
+$ kubectl get configmap -n kube-system
+NAME                                                   DATA   AGE
+coredns                                                1      12m
+extension-apiserver-authentication                     6      12m
+kube-apiserver-legacy-service-account-token-tracking   1      12m
+kube-proxy                                             2      12m
+kube-root-ca.crt                                       1      12m
+kubeadm-config                                         1      12m
+kubelet-config                                         1      12m
+```
+
+La configuration de CoreDNS, le DNS du cluster (chapitre 6), est dans la ConfigMap `coredns` ; celle de kube-proxy dans `kube-proxy` ; les réglages communs des kubelets dans `kubelet-config`. Les composants de Kubernetes appliquent la même règle que tes applis : un programme générique, une configuration à côté. Tu peux les regarder (`kubectl describe cm coredns -n kube-system`), mais ne les modifie pas sans savoir exactement ce que tu fais.
+
+## Modifier une ConfigMap
+
+Une ConfigMap se modifie comme n'importe quel objet (chapitre 3, leçon « Modifier une ressource »). Trois façons, de la plus propre à la plus rapide :
+
+**1. Modifier le fichier, puis `kubectl apply -f`.** C'est la méthode de référence : le fichier reste à jour, et `kubectl diff -f` te montre le changement avant de l'appliquer.
+
+**2. Régénérer avec `create … --dry-run=client -o yaml | kubectl apply -f -`.** Si ta ConfigMap vient d'un fichier de configuration (`--from-file`), tu modifies le fichier d'origine, puis tu régénères la ConfigMap et l'appliques d'un coup. Le `-` final veut dire « lis le manifeste sur l'entrée standard » :
+
+```bash
+$ kubectl create configmap app-config --from-literal=APP_COLOR=blue --from-literal=APP_MODE=prod --from-literal=LOG_LEVEL=debug --dry-run=client -o yaml | kubectl apply -f -
+Warning: resource configmaps/app-config is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.
+configmap/app-config configured
+```
+
+L'avertissement est sans gravité : `app-config` avait été créée avec `kubectl create`, donc sans l'annotation que `apply` utilise pour calculer ses modifications (chapitre 3, leçon « Comment marche `apply` »). kubectl l'ajoute tout seul, et l'avertissement ne reviendra plus. Pour l'éviter dès le départ, crée tes objets avec `apply`.
+
+Pourquoi ne pas relancer simplement `kubectl create configmap` ? Parce que `create` refuse un objet qui existe déjà :
+
+```bash
+$ kubectl create configmap app-config --from-literal=APP_COLOR=red
+error: failed to create configmap: configmaps "app-config" already exists
+```
+
+**3. `kubectl edit` ou `kubectl patch`, directement dans le cluster.** Rapide pour un essai, mais le fichier n'est plus à jour :
+
+```bash
+$ kubectl patch configmap app-config -p '{"data":{"APP_COLOR":"green"}}'
+configmap/app-config patched
+```
+
+<Encadre type="attention" title="Modifier la ConfigMap ne modifie pas les Pods">
+Changer une ConfigMap ne redémarre aucun Pod. Selon la façon dont un Pod la lit, il verra le changement au bout d'une minute environ, ou **jamais** tant qu'on ne le recrée pas. C'est le sujet de la leçon « Mettre à jour la configuration ». On peut même interdire toute modification d'une ConfigMap avec `immutable: true` ; on verra là aussi pourquoi c'est souvent une bonne idée.
+</Encadre>
+
+## Les limites à connaître
+
+| Règle | Ce que ça implique |
+| --- | --- |
+| Une ConfigMap appartient à **un namespace** | Un Pod ne peut lire que les ConfigMaps de son propre namespace. Deux namespaces peuvent avoir chacun leur `app-config`, avec des valeurs différentes : pratique pour `dev` et `prod` dans le même cluster |
+| **1 Mio maximum** par ConfigMap | Elle est stockée dans etcd, qui n'est pas fait pour les gros fichiers. Ce n'est pas un espace de stockage : pour des données volumineuses, on utilise un volume (chapitre 8) |
+| **Rien de secret** dedans | Quiconque a le droit de lire les ConfigMaps du namespace lit tout en clair. Les mots de passe vont dans un Secret (leçon « Secret : ce qu'il protège… ») |
+
+Voici ce qui arrive si tu dépasses la taille maximale :
+
+```bash
+$ ls -l big.txt
+-rw-r--r--  1 root  root  1100000 Nov 24 21:34 big.txt
+$ kubectl create configmap big --from-file=big.txt
+error: failed to create configmap: ConfigMap "big" is invalid: []: Too long: may not be more than 1048576 bytes
+```
+
+1 048 576 octets, c'est exactement 1 Mio (1 024 × 1 024).
+
+## Essaie
+
+Dans un playground (« Kubernetes · 1 nœud »), fabrique la même configuration de quatre façons et compare.
+
+<Etapes>
+<Etape title="Des valeurs tapées">
+```bash
+$ kubectl create configmap essai-1 --from-literal=APP_COLOR=blue --from-literal=APP_MODE=prod
+```
+Relis-la avec `kubectl describe cm essai-1`, puis avec `kubectl get cm essai-1 -o yaml`.
+</Etape>
+<Etape title="Un fichier .env">
+Crée le fichier, puis la ConfigMap :
+```bash
+$ printf 'APP_COLOR=blue\nAPP_MODE=prod\n' > app.env
+$ kubectl create configmap essai-2 --from-env-file=app.env
+```
+Observe que `essai-2` a exactement les mêmes clés que `essai-1`.
+</Etape>
+<Etape title="Le même fichier, avec --from-file">
+```bash
+$ kubectl create configmap essai-3 --from-file=app.env
+$ kubectl get cm essai-3 -o yaml
+```
+Cette fois, une seule clé : `app.env`, qui contient les deux lignes. La colonne `DATA` de `kubectl get cm` affiche `1` pour `essai-3` et `2` pour les deux autres.
+</Etape>
+<Etape title="Un manifeste">
+```bash
+$ kubectl create configmap essai-4 --from-literal=LOG_LEVEL=2 --dry-run=client -o yaml
+```
+Regarde comment kubectl écrit la valeur : `"2"`, entre guillemets. Enregistre le résultat dans un fichier, retire les guillemets autour du `2`, et essaie de l'appliquer : tu dois obtenir l'erreur `cannot unmarshal number`.
+</Etape>
+</Etapes>
+
+Fais le ménage avec `kubectl delete cm essai-1 essai-2 essai-3`.
+
+## Erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `cannot unmarshal number into Go struct field ConfigMap.data of type string` | Une valeur ressemble à un nombre (ou à un booléen : `unmarshal bool`). Mets-la entre guillemets |
+| `configmaps "app-config" already exists` | `kubectl create` ne remplace pas un objet existant. Utilise `apply`, ou `create … --dry-run=client -o yaml \| kubectl apply -f -` |
+| `"app color" is not a valid key name for a ConfigMap` | Une clé ne peut contenir que des lettres, des chiffres, `-`, `_` et `.` |
+| `Too long: may not be more than 1048576 bytes` | La ConfigMap dépasse 1 Mio. Ce n'est pas un espace de stockage |
+| `Error from server (NotFound): configmaps "app-config" not found` | Elle n'existe pas… ou pas dans ce namespace. Vérifie avec `-n <namespace>` ou `kubectl get cm -A` |
+| Des guillemets en trop dans une valeur | Le fichier passé à `--from-env-file` contenait `CLÉ="valeur"` : les guillemets sont gardés |
+
+## À retenir
+
+- Une **ConfigMap** est un objet qui range des paires **clé → valeur** en texte, dans un namespace. Pas de `spec` : juste `data`.
+- Une valeur peut être un mot (`APP_COLOR: blue`) ou un fichier entier (`default.conf: |`). **Toujours du texte** : les nombres et booléens entre guillemets.
+- Quatre façons de la créer : `--from-literal` (une clé tapée), `--from-file` (une clé = un fichier entier), `--from-env-file` (une clé par ligne `CLÉ=valeur`), ou un manifeste YAML, qu'on génère avec `--dry-run=client -o yaml`.
+- Pour relire : `kubectl get cm`, `describe cm`, `get cm -o yaml`, et `-o jsonpath='{.data.CLÉ}'` pour une seule valeur.
+- Limites : un seul namespace, 1 Mio maximum, rien de secret.
+- Modifier une ConfigMap ne redémarre aucun Pod : la suite du chapitre explique comment la configuration arrive dans le conteneur, et quand elle se met à jour.

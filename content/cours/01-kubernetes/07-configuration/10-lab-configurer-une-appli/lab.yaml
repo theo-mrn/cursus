@@ -1,0 +1,140 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Un Secret existe déjà : api-token (clé token).
+setup: |
+  kubectl create secret generic api-token --from-literal=token=k8s-rocks-42
+
+tasks:
+  - title: Crée une ConfigMap « app-config » avec deux clés, APP_COLOR=blue et APP_MODE=prod.
+    hint: kubectl create configmap … avec une option --from-literal par clé.
+    solution: kubectl create configmap app-config --from-literal=APP_COLOR=blue --from-literal=APP_MODE=prod
+    check: |
+      test "$(kubectl get configmap app-config -o jsonpath='{.data.APP_MODE}')" = "prod"
+      color="$(kubectl get configmap app-config -o jsonpath='{.data.APP_COLOR}')"
+      [[ "$color" == "blue" || "$color" == "green" ]]
+
+  - type: input
+    title: Le Secret « api-token » existe déjà. Que vaut sa clé token, une fois décodée ?
+    hint: kubectl get secret api-token -o yaml montre la valeur en base64. Décode-la avec base64 -d.
+    answer: k8s-rocks-42
+    solution: |
+      kubectl get secret api-token -o jsonpath='{.data.token}' | base64 -d
+      # k8s-rocks-42 : base64 n'est qu'un encodage, pas un chiffrement.
+
+  - title: Crée un Secret « db-secret » (type Opaque) avec une clé DB_PASSWORD qui vaut Sup3r-Secret.
+    hint: kubectl create secret generic … --from-literal=… (dans un manifeste, utilise stringData, ou echo -n pour encoder sans retour à la ligne).
+    solution: kubectl create secret generic db-secret --from-literal=DB_PASSWORD=Sup3r-Secret
+    check: |
+      test "$(kubectl get secret db-secret -o jsonpath='{.data.DB_PASSWORD}' | base64 -d)" = "Sup3r-Secret"
+
+  - title: "Complète ~/app.yaml puis crée le Pod « app » : toutes les clés de app-config en variables (envFrom), et DB_PASSWORD lue dans le Secret db-secret."
+    hint: "Sous le conteneur : envFrom avec configMapRef (name: app-config), et env avec une variable DB_PASSWORD dont valueFrom.secretKeyRef pointe name: db-secret, key: DB_PASSWORD. Vérifie avec kubectl exec app -- printenv."
+    solution: |
+      # dans ~/app.yaml, sous le conteneur (même niveau que command) :
+      #       envFrom:
+      #         - configMapRef:
+      #             name: app-config
+      #       env:
+      #         - name: DB_PASSWORD
+      #           valueFrom:
+      #             secretKeyRef:
+      #               name: db-secret
+      #               key: DB_PASSWORD
+      kubectl apply -f ~/app.yaml
+      kubectl wait --for=condition=Ready pod/app --timeout=60s
+      kubectl exec app -- printenv APP_COLOR APP_MODE DB_PASSWORD
+    solve: |
+      cat > ~/app.yaml <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: app
+      spec:
+        containers:
+          - name: app
+            image: busybox:1.37
+            command: ["sh", "-c", "echo \"couleur=$APP_COLOR mode=$APP_MODE\"; sleep 3600"]
+            envFrom:
+              - configMapRef:
+                  name: app-config
+            env:
+              - name: DB_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: db-secret
+                    key: DB_PASSWORD
+      YAML
+      kubectl apply -f ~/app.yaml
+      kubectl wait --for=condition=Ready pod/app --timeout=60s
+    check: |
+      grep -qw app-config <<<"$(kubectl get pod app -o jsonpath='{.spec.containers[0].envFrom[*].configMapRef.name}')"
+      test "$(kubectl get pod app -o jsonpath='{.spec.containers[0].env[?(@.name=="DB_PASSWORD")].valueFrom.secretKeyRef.name}')" = "db-secret"
+      test "$(kubectl exec app -- printenv APP_MODE)" = "prod"
+      test "$(kubectl exec app -- printenv DB_PASSWORD)" = "Sup3r-Secret"
+
+  - title: "Crée la ConfigMap « site » à partir du fichier ~/site/index.html, puis complète ~/web.yaml pour la monter sur /usr/share/nginx/html, et crée le Pod « web »."
+    hint: "kubectl create configmap site --from-file=… : le nom du fichier devient la clé. Dans le Pod : un volume (configMap, name: site) dans spec.volumes, et un volumeMounts (name, mountPath) dans le conteneur."
+    solution: |
+      kubectl create configmap site --from-file=$HOME/site/index.html
+      # dans ~/web.yaml :
+      #       volumeMounts:
+      #         - name: site
+      #           mountPath: /usr/share/nginx/html
+      #   volumes:
+      #     - name: site
+      #       configMap:
+      #         name: site
+      kubectl apply -f ~/web.yaml
+      kubectl wait --for=condition=Ready pod/web --timeout=60s
+      kubectl exec web -- cat /usr/share/nginx/html/index.html
+    solve: |
+      kubectl create configmap site --from-file=$HOME/site/index.html
+      cat > ~/web.yaml <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: web
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.27
+            volumeMounts:
+              - name: site
+                mountPath: /usr/share/nginx/html
+        volumes:
+          - name: site
+            configMap:
+              name: site
+      YAML
+      kubectl apply -f ~/web.yaml
+      kubectl wait --for=condition=Ready pod/web --timeout=60s
+    check: |
+      grep -q "Bonjour depuis une ConfigMap" <<<"$(kubectl get configmap site -o jsonpath='{.data.index\.html}')"
+      grep -qw site <<<"$(kubectl get pod web -o jsonpath='{.spec.volumes[*].configMap.name}')"
+      grep -q "Bonjour depuis une ConfigMap" <<<"$(kubectl exec web -- cat /usr/share/nginx/html/index.html)"
+
+  - title: "Change la configuration de l'appli, sans toucher au Pod « app » : APP_COLOR doit maintenant valoir green dans la ConfigMap app-config."
+    hint: kubectl edit configmap app-config, ou kubectl patch configmap app-config -p '{"data":{"APP_COLOR":"green"}}'.
+    solution: kubectl patch configmap app-config -p '{"data":{"APP_COLOR":"green"}}'
+    check: |
+      test "$(kubectl get configmap app-config -o jsonpath='{.data.APP_COLOR}')" = "green"
+
+  - type: choice
+    title: Sans recréer le Pod « app », que renvoie maintenant « kubectl exec app -- printenv APP_COLOR » ?
+    hint: Essaie-la. Quand une variable d'environnement est-elle lue ?
+    options:
+      - blue
+      - green
+      - Une ligne vide
+      - Une erreur, la ConfigMap a changé
+    answer: blue
+    solve: "true"
+    solution: |
+      kubectl exec app -- printenv APP_COLOR
+      # blue : les variables d'environnement sont lues une seule fois, au démarrage du conteneur.
+      # Pour voir green, il faut recréer le Pod :
+      kubectl replace --force -f ~/app.yaml
+      kubectl exec app -- printenv APP_COLOR
