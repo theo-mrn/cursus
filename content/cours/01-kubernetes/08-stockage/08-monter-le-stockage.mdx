@@ -1,0 +1,296 @@
+---
+title: Monter le stockage dans un Pod
+description: Les options d'un volumeMount (mountPath, subPath, readOnly), les pièges du montage par-dessus un dossier de l'image, et les droits d'accès aux fichiers avec runAsUser et fsGroup.
+duration: 15
+---
+
+Tu sais maintenant obtenir un volume : un PVC, une StorageClass, un PV créé à la demande. Reste la dernière étape, celle où les problèmes concrets apparaissent : le **monter** dans le conteneur, au bon endroit, avec les bons droits. Une base de données qui refuse de démarrer, un site qui affiche « 403 Forbidden », une appli qui écrit `Permission denied` : la plupart du temps, le volume est bien là, c'est le montage qui coince.
+
+Cette leçon passe en revue les options d'un `volumeMount` et les droits d'accès aux fichiers. Les exemples utilisent un PVC `data` de la classe `standard` (leçon « StorageClass et provisionnement dynamique »), mais tout s'applique aussi à `emptyDir` et aux autres volumes.
+
+## Les champs d'un volumeMount
+
+```yaml
+      volumeMounts:
+        - name: data              # le volume (spec.volumes[].name)
+          mountPath: /var/lib/db  # où il apparaît dans le conteneur
+          subPath: db             # facultatif : un sous-dossier du volume
+          readOnly: true          # facultatif : lecture seule pour ce conteneur
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `name` | le volume à monter, déclaré dans `spec.volumes` |
+| `mountPath` | le chemin absolu dans le conteneur |
+| `subPath` | monter seulement un sous-dossier (ou un fichier) du volume, au lieu de sa racine |
+| `subPathExpr` | comme `subPath`, mais avec des variables d'environnement (`$(POD_NAME)`) |
+| `readOnly` | `true` : le conteneur ne peut pas écrire |
+| `mountPropagation` | cas avancé (outils système qui montent eux-mêmes des disques) : ne t'en occupe pas |
+
+## Piège n°1 : le volume cache le dossier de l'image
+
+Quand on monte un volume sur un dossier qui **existe** dans l'image, le volume se pose par-dessus. Le contenu d'origine n'est pas effacé de l'image, mais il devient **invisible** tant que le volume est monté. Exemple classique : un nginx dont on veut garder le site dans un PVC.
+
+```yaml title="masque.yaml (extrait)"
+      volumeMounts:
+        - name: data
+          mountPath: /usr/share/nginx/html    # là où l'image range index.html
+```
+
+```bash
+$ kubectl exec masque -- ls -la /usr/share/nginx/html
+total 16
+drwxrwxrwx 4 root root 4096 Nov 24 21:57 .
+drwxr-xr-x 3 root root 4096 Jun 11  2025 ..
+drwxrwxrwx 2 root root 4096 Nov 24 21:57 db
+-rw-r--r-- 1 1000 3000    0 Nov 24 21:57 de-1000
+drwxrwxrwx 2 root root 4096 Nov 24 21:57 logs
+$ kubectl exec masque -- curl -s localhost
+<html>
+<head><title>403 Forbidden</title></head>
+<body>
+<center><h1>403 Forbidden</h1></center>
+<hr><center>nginx/1.27.5</center>
+…
+```
+
+Ce PVC a déjà servi aux exemples plus bas dans cette leçon (`db`, `logs`, `de-1000`), mais il n'a pas de `index.html`. Et il **cache** celui de l'image : nginx n'a plus de page d'accueil à servir et répond **403 Forbidden**. Avec un PVC neuf, ce serait pareil, le dossier serait simplement vide. Rien n'est cassé dans Kubernetes. Il faut soit remplir le volume (une copie au démarrage, par un init container, chapitre 10), soit le monter ailleurs, soit utiliser `subPath` pour ne déposer qu'un fichier (chapitre 7, leçon « Fichiers de configuration montés »).
+
+Une base de données a le problème inverse, et c'est voulu : l'image de PostgreSQL attend un dossier de données **vide** au premier démarrage, l'initialise, puis le retrouve plein aux démarrages suivants. C'est exactement ce que donne un PVC.
+
+## subPath : un sous-dossier du volume
+
+Par défaut, c'est la **racine** du volume qui est montée. `subPath` monte un **sous-dossier** à la place. Deux usages courants.
+
+### Ranger plusieurs choses dans un seul PVC
+
+Un seul volume, deux sous-dossiers, deux chemins dans le conteneur :
+
+```yaml title="sub.yaml" {10-16,20-23}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sub
+spec:
+  containers:
+    - name: db
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /var/lib/db
+          subPath: db               # le sous-dossier « db » du volume
+        - name: data
+          mountPath: /var/log/db
+          subPath: logs             # le sous-dossier « logs » du même volume
+    - name: sauvegarde
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /sauvegarde    # tout le volume…
+          readOnly: true            # …en lecture seule
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: data
+```
+
+```bash
+$ kubectl exec sub -c db -- sh -c 'echo table > /var/lib/db/t1; echo log > /var/log/db/l1'
+$ kubectl exec sub -c sauvegarde -- ls -R /sauvegarde
+/sauvegarde:
+db
+logs
+
+/sauvegarde/db:
+t1
+
+/sauvegarde/logs:
+l1
+```
+
+Les sous-dossiers `db` et `logs` ont été **créés automatiquement** par le kubelet au premier montage. Le conteneur `sauvegarde`, lui, voit tout le volume. Sur le nœud, dans le dossier du PV local-path, on retrouve les deux sous-dossiers :
+
+```bash title="sur le nœud du Pod"
+$ ls -la /var/local-path-provisioner/*
+total 16
+drwxrwxrwx 4 root root 4096 Nov 24 21:57 .
+drwxr-xr-x 3 root root 4096 Nov 24 21:57 ..
+drwxrwxrwx 2 root root 4096 Nov 24 21:57 db
+drwxrwxrwx 2 root root 4096 Nov 24 21:57 logs
+```
+
+### Éviter le dossier lost+found
+
+Un disque fraîchement formaté (ext4, sur un disque cloud) contient un dossier `lost+found` à sa racine. Certaines bases de données refusent de s'initialiser dans un dossier qui n'est pas vide. Monter un `subPath` (par exemple `subPath: pgdata`) leur donne un sous-dossier vraiment vide. Tu verras souvent ce motif dans les manifestes de PostgreSQL ou MySQL.
+
+<Encadre type="attention" title="subPath et mises à jour">
+Avec un volume `configMap` ou `secret`, un fichier monté par `subPath` n'est **jamais** mis à jour quand l'objet change (chapitre 7, leçon « Mettre à jour la configuration »). Pour un PVC, pas de souci : c'est un vrai dossier, les écritures sont immédiates.
+</Encadre>
+
+### subPathExpr : un dossier par Pod
+
+`subPathExpr` construit le sous-dossier à partir d'une variable d'environnement, souvent alimentée par la Downward API (chapitre 7). Plusieurs Pods qui partagent un volume y écrivent alors chacun dans leur dossier :
+
+```yaml
+      env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+      volumeMounts:
+        - name: logs
+          mountPath: /logs
+          subPathExpr: $(POD_NAME)     # web-7c9d…-x2kq4, web-7c9d…-p8nfz…
+```
+
+## readOnly : à deux endroits
+
+On peut demander la lecture seule à deux niveaux :
+
+- sur le **`volumeMount`** d'un conteneur : seul ce conteneur est en lecture seule (le conteneur `sauvegarde` ci-dessus) ;
+- sur la **source** `persistentVolumeClaim` du volume : tout le Pod monte le volume en lecture seule.
+
+```yaml
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: data
+        readOnly: true
+```
+
+```bash
+$ kubectl exec subro -- touch /data/x
+touch: /data/x: Read-only file system
+command terminated with exit code 1
+```
+
+C'est une bonne pratique pour un conteneur qui n'a besoin que de lire (une sauvegarde, un export) : une erreur de programme ne pourra pas abîmer les données. Rappel de la leçon précédente : ce n'est **pas** un mode d'accès ; un PVC RWO monté en lecture seule reste limité à un nœud.
+
+## Les droits d'accès aux fichiers
+
+Un volume est un dossier Linux, avec un propriétaire, un groupe et des permissions (`rwx`). Le conteneur, lui, tourne sous un **utilisateur** Linux, identifié par un numéro (UID) et un groupe (GID). Si cet utilisateur n'a pas le droit d'écrire dans le dossier, l'écriture échoue, volume ou pas.
+
+Par défaut, beaucoup d'images tournent en `root` (UID 0), qui a tous les droits : on ne voit pas le problème. Mais les bonnes pratiques de sécurité (chapitre 13) demandent de faire tourner les conteneurs avec un utilisateur **non root**. C'est là que les volumes posent problème.
+
+### Le securityContext du Pod
+
+Trois champs de `spec.securityContext`, au niveau du Pod, règlent les identités :
+
+| Champ | Effet |
+| --- | --- |
+| `runAsUser` | l'UID des processus des conteneurs |
+| `runAsGroup` | leur GID principal |
+| `fsGroup` | un groupe **supplémentaire** donné aux processus, **et** appliqué aux fichiers des volumes qui le supportent |
+
+```yaml title="nonroot.yaml (extrait)"
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 3000
+    fsGroup: 2000
+```
+
+```bash
+$ kubectl exec nonroot -- id
+uid=1000 gid=3000 groups=2000,3000
+```
+
+Le processus tourne en UID 1000, groupe 3000, et appartient aussi au groupe 2000 grâce à `fsGroup`.
+
+### fsGroup sur un volume
+
+Pour les volumes qui le supportent, le kubelet, avant de démarrer le conteneur, **change le groupe** des fichiers du volume en `fsGroup`, ajoute le droit d'écriture au groupe et le bit `setgid` (les nouveaux fichiers héritent du groupe). Avec un `emptyDir` :
+
+```bash
+$ kubectl exec nonroot -- ls -ld /ed
+drwxrwsrwx    2 root     2000          4096 Nov 24 21:53 /ed
+$ kubectl exec nonroot -- touch /ed/x
+$ kubectl exec nonroot -- ls -l /ed
+total 0
+-rw-r--r--    1 1000     2000             0 Nov 24 21:53 x
+```
+
+Le dossier appartient au groupe `2000`, avec le `s` du setgid, et le fichier créé par l'UID 1000 hérite du groupe `2000`. C'est le comportement de `emptyDir` et de la plupart des volumes CSI (disques cloud).
+
+### Mais pas sur hostPath
+
+`fsGroup` n'est **pas** appliqué aux volumes `hostPath`. Un dossier du nœud créé par `DirectoryOrCreate` appartient à root, avec les droits `0755` : un utilisateur non root ne peut pas y écrire.
+
+```bash
+$ kubectl exec nonroot -- ls -ld /hp
+drwxr-xr-x    2 root     root          4096 Nov 24 21:53 /hp
+$ kubectl exec nonroot -- touch /hp/x
+touch: /hp/x: Permission denied
+command terminated with exit code 1
+```
+
+Et les PV de local-path, qui sont des `hostPath` ? local-path-provisioner crée ses dossiers avec les droits `0777` (tout le monde peut écrire). Un conteneur non root peut donc y écrire, même si `fsGroup` n'a rien changé :
+
+```bash
+$ kubectl exec fsg -- id
+uid=1000 gid=3000 groups=2000,3000
+$ kubectl exec fsg -- ls -ld /data
+drwxrwxrwx    4 root     root          4096 Nov 24 21:57 /data
+$ kubectl exec fsg -- touch /data/de-1000
+$ kubectl exec fsg -- ls -l /data
+total 8
+drwxrwxrwx    2 root     root          4096 Nov 24 21:57 db
+-rw-r--r--    1 1000     3000             0 Nov 24 21:57 de-1000
+drwxrwxrwx    2 root     root          4096 Nov 24 21:57 logs
+```
+
+(Les dossiers `db` et `logs` viennent de l'exemple `subPath` : c'est le même PVC.) Le dossier est resté à `root:root`, sans le groupe 2000 : `fsGroup` n'a rien changé. Mais l'écriture marche quand même, grâce aux droits `rwxrwxrwx`, et le fichier appartient à l'UID 1000 et au groupe principal 3000.
+
+Le comportement des droits dépend donc du **type de volume**. Sur un vrai cluster avec des disques cloud, `fsGroup` est la façon normale de donner à un conteneur non root le droit d'écrire dans son volume.
+
+<Encadre type="info" title="fsGroupChangePolicy">
+Sur un très gros volume (des millions de fichiers), changer le groupe de chaque fichier à chaque démarrage prend du temps. `fsGroupChangePolicy: OnRootMismatch` (dans le `securityContext` du Pod) demande au kubelet de ne le faire que si la racine du volume n'a pas déjà le bon groupe. Le démarrage reste rapide.
+</Encadre>
+
+### Les images qui tournent déjà en non root
+
+Certaines images officielles définissent elles-mêmes leur utilisateur. Par exemple, l'image de PostgreSQL démarre en root puis passe à l'utilisateur `postgres` (UID 999), et elle s'occupe des droits de son dossier de données. D'autres images, conçues pour tourner sans root dès le départ, demandent un `fsGroup` pour pouvoir écrire. La documentation de l'image le précise en général : cherche « runAsUser » ou « fsGroup » dans sa page.
+
+## Essaie
+
+Dans un playground, avec un PVC `data` (classe `standard`).
+
+<Etapes>
+<Etape title="Le dossier masqué">
+Crée un Pod nginx qui monte `data` sur `/usr/share/nginx/html`. Lance `kubectl exec <pod> -- curl -s localhost`.
+
+**À observer :** `403 Forbidden`. Écris un `index.html` dans le volume (`kubectl exec <pod> -- sh -c 'echo bonjour > /usr/share/nginx/html/index.html'`) et relance `curl` : la page s'affiche.
+</Etape>
+<Etape title="Deux sous-dossiers">
+Applique `sub.yaml` (en supprimant d'abord le Pod nginx). Écris dans `/var/lib/db` et `/var/log/db`, puis liste `/sauvegarde` depuis le second conteneur et essaie d'y écrire.
+
+**À observer :** deux sous-dossiers créés automatiquement, et `Read-only file system`.
+</Etape>
+<Etape title="Non root">
+Crée un Pod avec `runAsUser: 1000`, `fsGroup: 2000`, un `emptyDir` et un `hostPath` (`DirectoryOrCreate`). Compare `ls -ld` des deux dossiers et essaie d'écrire dans chacun.
+
+**À observer :** `emptyDir` appartient au groupe 2000 et accepte l'écriture, `hostPath` reste à root et répond `Permission denied`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `403 Forbidden`, un dossier « vide » qui devrait contenir des fichiers | un volume vide est monté par-dessus un dossier de l'image |
+| `Permission denied` en écrivant dans un volume | le conteneur ne tourne pas en root et n'a pas les droits : `fsGroup`, ou un volume qui le supporte |
+| `Read-only file system` | `readOnly: true` sur le montage ou sur la source, ou un volume en lecture seule par nature (ConfigMap, Secret) |
+| `initdb: error: directory "/var/lib/postgresql/data" exists but is not empty` | le dossier contient `lost+found` : monte un `subPath` |
+| un fichier de configuration monté par `subPath` qui ne se met jamais à jour | normal avec `subPath` : recrée le Pod |
+| `The Pod "…" is invalid: … mountPath: Invalid value: "…": must be unique` | deux montages au même chemin dans un conteneur |
+
+## À retenir
+
+- Un `volumeMount` dit **quel** volume, **où** (`mountPath`), et éventuellement **quelle partie** (`subPath`) et **comment** (`readOnly`).
+- Un volume monté sur un dossier existant de l'image **cache** son contenu : un nginx sur un PVC vide répond 403.
+- `subPath` monte un sous-dossier, créé automatiquement : plusieurs usages dans un seul PVC, ou un dossier vraiment vide pour une base.
+- `readOnly: true` se met sur un `volumeMount` (un conteneur) ou sur la source `persistentVolumeClaim` (tout le Pod).
+- `runAsUser`, `runAsGroup` et `fsGroup` règlent les identités. `fsGroup` change le groupe des fichiers des volumes qui le supportent (`emptyDir`, la plupart des volumes CSI), mais **pas** de `hostPath`.
+- Les PV local-path des labs sont des dossiers `0777` : tout le monde peut y écrire.

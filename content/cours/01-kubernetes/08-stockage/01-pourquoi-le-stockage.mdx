@@ -1,0 +1,161 @@
+---
+title: "Le problème : un conteneur oublie tout"
+description: Pourquoi les fichiers écrits dans un conteneur disparaissent, la différence entre un conteneur qui redémarre et un Pod recréé, et les trois durées de vie possibles pour des données.
+duration: 12
+---
+
+Jusqu'ici, toutes les applis du cours étaient **sans état** (*stateless*, en anglais) : un serveur nginx, une petite API, un script qui affiche la date. Si on les arrête et qu'on les relance, rien n'est perdu, parce qu'elles ne gardent rien d'important. Leur image contient tout ce qu'il leur faut, et leur configuration vient d'une ConfigMap ou d'un Secret (chapitre 7).
+
+Mais beaucoup d'applis ont un **état** (*stateful*) : des données qu'elles écrivent et qu'il faut retrouver plus tard.
+
+- une base de données (PostgreSQL, MySQL, Redis…) écrit ses tables sur le disque ;
+- un site laisse ses utilisateurs envoyer des photos ;
+- une appli garde un cache qu'il serait dommage de reconstruire à chaque démarrage ;
+- deux conteneurs d'un même Pod veulent s'échanger des fichiers.
+
+Ce chapitre répond à une seule question : **où ranger ces données pour qu'elles survivent ?** Avant de voir les solutions, il faut bien comprendre le problème, parce qu'il surprend presque tout le monde au début.
+
+## Le système de fichiers d'un conteneur
+
+Quand un conteneur démarre, il voit un système de fichiers complet : `/etc`, `/usr`, `/var`… D'où vient-il ? De deux couches empilées.
+
+1. **Les couches de l'image**, en lecture seule. C'est le contenu de l'image (`nginx:1.27`, `busybox:1.37`…), téléchargé une fois sur le nœud et partagé par tous les conteneurs qui utilisent cette image. Personne ne peut les modifier.
+2. **Une couche inscriptible**, propre à ce conteneur. Tout ce que le conteneur écrit, modifie ou supprime va dans cette couche, posée par-dessus l'image. Le runtime de conteneurs (containerd, chapitre 1) la crée au démarrage du conteneur… et la jette quand le conteneur disparaît.
+
+Le conteneur voit la superposition des deux, comme une seule arborescence. On parle de système de fichiers **en couches** (`overlay`, sous Linux). Tu peux le constater toi-même :
+
+```bash
+$ kubectl run racine --image=busybox:1.37 -- sleep 3600
+pod/racine created
+$ kubectl exec racine -- df -h /
+Filesystem                Size      Used Available Use% Mounted on
+overlay                 452.1G     76.6G    352.5G  18% /
+```
+
+`overlay` : la racine du conteneur est bien cette superposition. Le point important est le suivant : **la couche inscriptible vit exactement aussi longtemps que le conteneur**. Un nouveau conteneur, même lancé depuis la même image, reçoit une couche neuve et vide.
+
+On peut comparer à une feuille de calque posée sur un plan imprimé. Tu dessines sur le calque, le plan ne bouge pas. Quand on retire le calque pour en poser un neuf, tes dessins sont partis, et le plan est intact.
+
+## Voir le problème
+
+Fais l'essai avec un Pod nginx. Écris un fichier, puis arrête le processus principal du conteneur. Comme le Pod a la `restartPolicy` par défaut, `Always` (chapitre 2, leçon « Redémarrages : restartPolicy, codes de sortie, CrashLoopBackOff »), le kubelet relance **un nouveau conteneur** dans **le même Pod**.
+
+```bash
+$ kubectl run web --image=nginx:1.27
+pod/web created
+$ kubectl exec web -- sh -c 'echo coucou > /usr/share/nginx/html/test.txt'
+$ kubectl exec web -- cat /usr/share/nginx/html/test.txt
+coucou
+$ kubectl exec web -- nginx -s stop
+2026/11/24 21:51:48 [notice] 55#55: signal process started
+$ kubectl get pod web
+NAME   READY   STATUS    RESTARTS     AGE
+web    1/1     Running   1 (4s ago)   16s
+$ kubectl exec web -- cat /usr/share/nginx/html/test.txt
+cat: /usr/share/nginx/html/test.txt: No such file or directory
+command terminated with exit code 1
+```
+
+La ligne `[notice]` est le message de nginx qui confirme l'arrêt : son processus principal se termine, donc le conteneur aussi.
+
+Le Pod s'appelle toujours `web`, il a toujours la même adresse IP, il tourne sur le même nœud. Mais la colonne `RESTARTS` est passée à 1 : le conteneur est **nouveau**, avec une couche inscriptible neuve. Le fichier a disparu.
+
+Ce n'est pas un bug. C'est même une qualité : chaque démarrage repart d'un état propre, connu, identique à l'image. Un conteneur qui plante à cause d'un fichier corrompu redémarre sans ce fichier. Mais pour une base de données, c'est une catastrophe.
+
+## Redémarrer ou recréer : deux événements différents
+
+Il faut bien distinguer deux situations, parce que les solutions de ce chapitre ne protègent pas contre les mêmes.
+
+| | Le conteneur **redémarre** | Le Pod est **recréé** |
+| --- | --- | --- |
+| Ce qui se passe | le kubelet relance un conteneur dans le même Pod | l'ancien Pod est supprimé, un **nouveau** Pod le remplace |
+| Le nom du Pod | le même | souvent un autre (`web-7c9d…-x2kq4` devient `web-7c9d…-p8nfz`) |
+| Le nœud | le même | peut-être un autre |
+| On le voit à | `RESTARTS` qui augmente | un nouveau nom, `AGE` qui repart de zéro |
+| Exemples | le processus plante, une liveness probe échoue (chapitre 10), un `OOMKilled` | `kubectl delete pod`, mise à jour d'un Deployment (chapitre 5), nœud en panne ou vidé pour maintenance, Pod expulsé |
+
+Le second cas est **le cas normal** dans Kubernetes. Un Pod n'est pas fait pour vivre longtemps. Chaque `kubectl set image`, chaque `kubectl rollout restart`, chaque maintenance de nœud remplace des Pods par d'autres. Si tes données vivent dans le Pod, elles ne survivront pas à la prochaine mise à jour.
+
+<Encadre type="attention" title="Le piège classique">
+On lance une base de données dans un Deployment, sans volume. Tout marche pendant des semaines. Puis un jour on change une variable d'environnement : le Deployment recrée le Pod, et la base repart **vide**. Rien n'a planté, aucune erreur ne s'affiche. Les données ont juste disparu avec l'ancien Pod.
+</Encadre>
+
+## Trois durées de vie pour des données
+
+Il n'y a donc pas un seul besoin, mais plusieurs. Pour chaque donnée, pose-toi la question : **combien de temps doit-elle vivre ?**
+
+1. **Le temps du conteneur.** Les fichiers temporaires d'un processus, qu'on peut perdre sans problème. La couche inscriptible suffit, il n'y a rien à faire.
+2. **Le temps du Pod.** Un cache, des fichiers passés d'un conteneur à un autre dans le même Pod, un dossier de travail. Ils doivent survivre au redémarrage d'un conteneur, mais on peut les perdre quand le Pod est remplacé. C'est le rôle des **volumes** simples comme `emptyDir` (leçon suivante).
+3. **Au-delà du Pod.** Une base de données, des fichiers envoyés par les utilisateurs. Ils doivent survivre à tout : au Pod recréé, au nœud qui change, à la mise à jour. Il faut un stockage qui vit **en dehors** du Pod et, le plus souvent, en dehors du nœud : un disque réseau, un disque cloud. Ce sont les **PersistentVolumes**, à partir de la leçon « PersistentVolume et PersistentVolumeClaim ».
+
+| Donnée | Durée de vie voulue | Solution dans Kubernetes |
+| --- | --- | --- |
+| fichiers temporaires d'un processus | le conteneur | rien (couche inscriptible) |
+| cache, fichiers partagés entre conteneurs | le Pod | volume `emptyDir` |
+| configuration, mots de passe | l'objet Kubernetes | volume `configMap`, `secret` (chapitre 7) |
+| tables d'une base, fichiers des utilisateurs | au-delà du Pod | PersistentVolumeClaim et PersistentVolume |
+
+Il existe un quatrième cas, plus rare : les outils qui doivent lire les fichiers **du nœud** lui-même (un agent qui lit les logs du système, par exemple). On les verra avec `hostPath`, et on verra surtout pourquoi ce n'est pas une solution pour stocker des données d'appli.
+
+## Pourquoi pas simplement « un disque » ?
+
+Sur une seule machine, avec Docker, on monte un dossier de la machine dans le conteneur (`docker run -v /srv/data:/data …`) et c'est réglé. Pourquoi Kubernetes a-t-il besoin de tout un chapitre ?
+
+Parce qu'un cluster a **plusieurs nœuds**, et que les Pods se déplacent (chapitre 1, leçon « Des conteneurs à l'orchestration »). Un dossier sur `node01` n'existe pas sur `node02`. Si le Pod de ta base est recréé sur `node02`, il doit retrouver ses données, ou au moins être replacé là où elles sont. Il faut donc :
+
+- un stockage joignable depuis le bon nœud (un disque réseau, un disque cloud qu'on peut attacher à une autre machine) ;
+- un moyen de **demander** ce stockage sans connaître l'infrastructure (le développeur ne sait pas si le cluster tourne sur AWS, Google Cloud ou dans une salle serveur) ;
+- quelqu'un qui **crée** ce stockage à la demande, et qui le supprime quand on n'en veut plus.
+
+C'est exactement ce que construit ce chapitre, brique par brique :
+
+| Leçon | Ce qu'elle apporte |
+| --- | --- |
+| Les volumes | déclarer un volume dans un Pod et le monter dans un conteneur, avec `emptyDir` |
+| hostPath, configMap, secret, projected | les autres sources simples, et leurs limites |
+| PersistentVolume et PersistentVolumeClaim | séparer la demande de stockage du stockage réel |
+| Liaison et cycle de vie | ce que deviennent les données quand on supprime la demande |
+| StorageClass | créer les volumes automatiquement, à la demande |
+| Les modes d'accès | qui peut monter un volume, et depuis combien de nœuds |
+| Monter le stockage dans un Pod | sous-dossiers, lecture seule, droits d'accès |
+| Agrandir et sauvegarder | agrandir un volume, les pilotes CSI, les snapshots |
+
+## Essaie
+
+Dans un playground Kubernetes, refais l'expérience, puis compare avec une recréation complète.
+
+<Etapes>
+<Etape title="Le conteneur redémarre">
+Lance `kubectl run web --image=nginx:1.27`, écris un fichier dans `/usr/share/nginx/html/`, puis `kubectl exec web -- nginx -s stop`. Attends que `kubectl get pod web` affiche `RESTARTS 1`, puis cherche ton fichier.
+
+**À observer :** le Pod a le même nom et le même `AGE`, mais le fichier a disparu.
+</Etape>
+<Etape title="Le Pod est recréé">
+Crée un Deployment : `kubectl create deployment app --image=nginx:1.27`. Écris un fichier dans son Pod avec `kubectl exec deploy/app -- sh -c 'echo test > /tmp/x'`, puis `kubectl rollout restart deployment/app`.
+
+**À observer :** `kubectl get pods` montre un Pod au nom différent, avec un `AGE` de quelques secondes. `kubectl exec deploy/app -- cat /tmp/x` échoue : nouveau Pod, nouveau conteneur, nouveau système de fichiers.
+</Etape>
+<Etape title="Faire le ménage">
+`kubectl delete pod web --now` et `kubectl delete deployment app`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `No such file or directory` sur un fichier écrit plus tôt, avec `RESTARTS` à 1 ou plus | le conteneur a redémarré : sa couche inscriptible est neuve |
+| une base de données « vide » après une mise à jour du Deployment | ses fichiers étaient dans le Pod, pas dans un volume persistant |
+| une appli qui « perd » ses fichiers envoyés au bout de quelques jours | un Pod a été recréé (maintenance, expulsion, rollout) : les fichiers étaient dans la couche du conteneur |
+| des données différentes selon le réplica qui répond | chaque Pod d'un Deployment a **son propre** système de fichiers : rien n'est partagé entre eux par défaut |
+
+Le dernier cas mérite une précision : trois réplicas d'un Deployment, ce sont trois conteneurs, donc trois couches inscriptibles distinctes. Un fichier écrit par l'un n'existe pas chez les deux autres. Partager des données entre plusieurs Pods demande un stockage partagé, et ce n'est pas si simple (leçon « Les modes d'accès »).
+
+<Schema src="/schemas/kubernetes/pourquoi-le-stockage.png" alt="Durée de vie des données : la couche inscriptible du conteneur est perdue à chaque redémarrage, un emptyDir est perdu avec le Pod, un hostPath reste sur un seul nœud, et seul un PersistentVolume survit au Pod et le suit partout." />
+
+## À retenir
+
+- Le système de fichiers d'un conteneur = les couches de l'image (lecture seule) + une **couche inscriptible** qui naît et meurt avec le conteneur.
+- Un conteneur qui **redémarre** (RESTARTS augmente) perd tout ce qu'il avait écrit. Un Pod **recréé** aussi, et c'est le cas normal à chaque mise à jour.
+- Pose-toi la question de la durée de vie : le conteneur (rien à faire), le Pod (`emptyDir`), au-delà du Pod (PersistentVolume).
+- Dans un cluster, les Pods changent de nœud : un stockage durable doit pouvoir suivre le Pod, ou le Pod doit revenir là où sont les données.

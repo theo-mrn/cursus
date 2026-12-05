@@ -1,0 +1,310 @@
+---
+title: "Les volumes : déclarer, monter, et emptyDir"
+description: Déclarer un volume au niveau du Pod, le monter dans un ou plusieurs conteneurs, et utiliser emptyDir pour garder un cache ou partager des fichiers entre conteneurs.
+duration: 18
+---
+
+Dans la leçon précédente, tu as vu que tout ce qu'un conteneur écrit disparaît quand il redémarre. Pour garder des données plus longtemps, Kubernetes propose un objet de base : le **volume**.
+
+Un volume, c'est **un dossier que Kubernetes prépare pour un Pod et rend visible dans ses conteneurs**, à l'endroit de ton choix. D'où viennent les fichiers de ce dossier, et combien de temps ils vivent, dépend de la **source** du volume : un dossier vide créé pour l'occasion, une ConfigMap, un disque réseau… Cette leçon montre la mécanique commune à tous les volumes, avec la source la plus simple : `emptyDir`.
+
+## Un volume, en deux morceaux
+
+Un volume se déclare toujours en **deux endroits** du manifeste d'un Pod. Tu l'as déjà fait au chapitre 7 pour monter une ConfigMap ; voici la règle générale.
+
+1. **`spec.volumes`**, au niveau du Pod : la liste des volumes. Chacun a un **nom** et une **source**.
+2. **`spec.containers[].volumeMounts`**, dans chaque conteneur qui en a besoin : **quel** volume (par son nom) et **où** le monter (`mountPath`).
+
+```yaml title="cache.yaml" {9-11,12-14}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cache
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+      volumeMounts:
+        - name: cache          # le nom d'un volume déclaré plus bas…
+          mountPath: /cache    # …et le dossier où il apparaît dans CE conteneur
+  volumes:
+    - name: cache              # le nom, choisi librement
+      emptyDir: {}             # la source : ici, un dossier vide
+```
+
+Pourquoi deux morceaux, et pas un seul ? Parce que le volume **appartient au Pod**, pas au conteneur. On le déclare une fois, puis chaque conteneur décide s'il le monte, et à quel endroit. Deux conteneurs peuvent monter le même volume à deux chemins différents ; un troisième peut l'ignorer.
+
+On peut comparer le Pod à un appartement en colocation. `volumes`, c'est la liste des placards de l'appartement. `volumeMounts`, c'est la clé que chaque colocataire reçoit, et l'endroit où il range ce placard dans sa chambre. Le placard reste dans l'appartement même quand un colocataire change.
+
+Quelques règles à connaître :
+
+- le `name` d'un `volumeMount` doit correspondre **exactement** au `name` d'un volume de `spec.volumes` ;
+- `mountPath` est un **chemin absolu** dans le conteneur. Si le dossier n'existe pas dans l'image, il est créé ;
+- si le dossier **existe** déjà dans l'image, le volume se pose **par-dessus** : le contenu d'origine est masqué tant que le volume est monté (on y revient dans la leçon « Monter le stockage dans un Pod ») ;
+- un même conteneur ne peut pas monter deux volumes au même `mountPath`.
+
+## Les sources de volumes
+
+`emptyDir` n'est qu'une source parmi d'autres. `kubectl explain pod.spec.volumes` en liste une trentaine, mais tu n'en utiliseras qu'une poignée :
+
+| Source | Les données viennent de… | Vue dans |
+| --- | --- | --- |
+| `emptyDir` | un dossier vide, créé pour le Pod | cette leçon |
+| `hostPath` | un dossier du nœud | leçon suivante |
+| `configMap`, `secret` | un objet ConfigMap ou Secret | chapitre 7, et leçon suivante |
+| `projected` | plusieurs sources réunies dans un seul dossier | leçon suivante |
+| `downwardAPI` | des informations sur le Pod lui-même (labels, nom…) | leçon suivante |
+| `persistentVolumeClaim` | un stockage durable, demandé par un PVC | à partir de la leçon « PersistentVolume et PersistentVolumeClaim » |
+| `ephemeral` | un volume provisionné pour la durée du Pod | mentionné en fin de chapitre |
+| `image` | le contenu d'une image de conteneur, en lecture seule | cité ici seulement |
+
+Tu croiseras aussi dans de vieux manifestes des sources comme `awsElasticBlockStore`, `gcePersistentDisk` ou `azureDisk`. Elles décrivaient un disque cloud directement dans le Pod. Leurs pilotes intégrés (*in-tree*) ont été retirés de Kubernetes au profit des pilotes **CSI** (dernière leçon du chapitre), qu'on utilise à travers les PersistentVolumes.
+
+## emptyDir : un dossier vide, le temps du Pod
+
+`emptyDir` est la source la plus simple : un dossier **vide**, créé par le kubelet sur le disque du nœud au moment où le Pod y démarre, et **effacé** quand le Pod quitte le nœud.
+
+Sa durée de vie est celle du Pod, pas celle du conteneur. C'est toute la différence avec la couche inscriptible. Vérifions-le avec `cache.yaml` :
+
+```bash
+$ kubectl apply -f cache.yaml
+pod/cache created
+$ kubectl exec cache -- sh -c 'echo garde-moi > /cache/note.txt; echo perdu > /tmp/note.txt'
+$ kubectl exec cache -- nginx -s stop
+2026/11/24 21:52:08 [notice] 49#49: signal process started
+$ kubectl get pod cache
+NAME    READY   STATUS    RESTARTS     AGE
+cache   1/1     Running   1 (5s ago)   20s
+$ kubectl exec cache -- cat /cache/note.txt
+garde-moi
+$ kubectl exec cache -- cat /tmp/note.txt
+cat: /tmp/note.txt: No such file or directory
+command terminated with exit code 1
+```
+
+Le conteneur a redémarré (`RESTARTS 1`). Le fichier écrit dans `/tmp`, dans la couche du conteneur, est perdu. Celui écrit dans `/cache`, le volume, est toujours là.
+
+### Où vit ce dossier ?
+
+Sur le nœud, dans le dossier du kubelet, rangé par identifiant de Pod (l'`uid`, un identifiant unique que Kubernetes donne à chaque objet) :
+
+```bash
+$ kubectl get pod cache -o jsonpath='{.metadata.uid}'
+eac128df-6d8f-4510-8f22-a75c07f80bd4
+```
+
+```bash title="sur le nœud du Pod (onglet ssh de ce nœud)"
+$ ls -la /var/lib/kubelet/pods/eac128df-6d8f-4510-8f22-a75c07f80bd4/volumes/kubernetes.io~empty-dir/cache
+total 12
+drwxrwxrwx 2 root root 4096 Nov 24 21:52 .
+drwxr-xr-x 3 root root 4096 Nov 24 21:51 ..
+-rw-r--r-- 1 root root   10 Nov 24 21:52 note.txt
+```
+
+C'est un simple dossier du disque du nœud. Le kubelet le monte dans le conteneur au chemin demandé.
+
+### Quand le Pod disparaît, le dossier aussi
+
+Supprime le Pod et recrée-le avec le même manifeste :
+
+```bash
+$ kubectl delete pod cache --now
+pod "cache" deleted from default namespace
+$ kubectl apply -f cache.yaml
+pod/cache created
+$ kubectl exec cache -- cat /cache/note.txt
+cat: /cache/note.txt: No such file or directory
+command terminated with exit code 1
+```
+
+Même nom de Pod, mais c'est un **nouveau** Pod, avec un nouvel `uid` et un nouvel `emptyDir` vide. L'ancien dossier a été effacé du nœud. Retiens-le bien : **emptyDir ne protège pas contre la recréation du Pod**. Il ne faut jamais y mettre des données qu'on veut garder.
+
+## Partager des fichiers entre deux conteneurs
+
+L'autre grand usage d'`emptyDir` : faire passer des fichiers d'un conteneur à un autre **dans le même Pod**. Tu l'as vu au chapitre 2 avec le sidecar (leçon « Plusieurs conteneurs dans un Pod »). Ici, un conteneur écrit et l'autre lit :
+
+```yaml title="partage.yaml" {10-12,16-19,20-22}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: partage
+spec:
+  containers:
+    - name: ecrivain
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do date >> /data/log.txt; sleep 5; done"]
+      volumeMounts:
+        - name: tmp
+          mountPath: /data
+    - name: lecteur
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: tmp
+          mountPath: /logs          # un autre chemin, le même dossier
+          readOnly: true            # ce conteneur ne peut que lire
+  volumes:
+    - name: tmp
+      emptyDir: {}
+```
+
+```bash
+$ kubectl apply -f partage.yaml
+pod/partage created
+$ kubectl exec partage -c lecteur -- tail -2 /logs/log.txt
+Mon Nov 23 20:53:43 UTC 2026
+Mon Nov 23 20:53:48 UTC 2026
+$ kubectl exec partage -c lecteur -- touch /logs/x
+touch: /logs/x: Read-only file system
+command terminated with exit code 1
+```
+
+Trois choses à remarquer :
+
+- le même volume est monté à **deux chemins différents** (`/data` et `/logs`) : le chemin est propre à chaque conteneur, le contenu est commun ;
+- `-c lecteur` choisit le conteneur dans lequel `kubectl exec` lance la commande (sans `-c`, kubectl prend le premier et le signale) ;
+- `readOnly: true` sur le montage interdit l'écriture à ce conteneur seulement. L'écrivain, lui, écrit normalement. `Read-only file system` est le message que tu verras chaque fois qu'un programme tente d'écrire sur un montage en lecture seule.
+
+<Encadre type="info" title="Le partage ne marche qu'à l'intérieur d'un Pod">
+Deux conteneurs du même Pod tournent toujours sur le même nœud : ils peuvent partager un `emptyDir`. Deux Pods différents, jamais : chaque Pod a ses propres volumes `emptyDir`, même s'ils portent le même nom dans le manifeste.
+</Encadre>
+
+## Les deux options d'emptyDir
+
+### medium: Memory, un dossier en RAM
+
+Par défaut, `emptyDir` est sur le disque du nœud. Avec `medium: Memory`, le kubelet monte à la place un **tmpfs**, un système de fichiers qui vit dans la mémoire vive :
+
+```yaml title="ram.yaml" {10-12,17-20}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ram
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      resources:
+        limits:
+          memory: 128Mi            # le plafond de mémoire du conteneur
+      volumeMounts:
+        - name: rapide
+          mountPath: /rapide
+  volumes:
+    - name: rapide
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Mi
+```
+
+```bash
+$ kubectl exec ram -- df -h /rapide
+Filesystem                Size      Used Available Use% Mounted on
+tmpfs                    64.0M         0     64.0M   0% /rapide
+```
+
+C'est très rapide, et rien n'est écrit sur le disque (pratique pour des fichiers sensibles). Mais attention : **ce qu'on écrit dans un `emptyDir` en mémoire compte dans la mémoire du conteneur**. Si le conteneur a une limite de mémoire (`resources.limits.memory`, chapitre 9), remplir le tmpfs peut le faire tuer pour dépassement (`OOMKilled`). Mets toujours un `sizeLimit` avec `medium: Memory`.
+
+### sizeLimit, une taille maximale
+
+`sizeLimit` fixe la taille que le volume ne doit pas dépasser. Avec `medium: Memory`, le `tmpfs` impose un **plafond dur** : toute écriture au-delà échoue aussitôt avec `No space left on device`. Sur disque, en revanche, ce n'est pas un vrai plafond : le conteneur **peut** écrire au-delà. Mais le kubelet mesure régulièrement l'espace utilisé, et s'il dépasse la limite, il **expulse** le Pod (*evict* : il l'arrête et le marque `Failed` pour protéger le nœud).
+
+```yaml title="limite.yaml (extrait)"
+  volumes:
+    - name: tmp
+      emptyDir:
+        sizeLimit: 10Mi
+```
+
+```bash
+$ kubectl exec limite -- dd if=/dev/zero of=/tmp/travail/gros bs=1M count=30
+30+0 records in
+30+0 records out
+31457280 bytes (30.0MB) copied, 0.016300 seconds, 1.8GB/s
+$ kubectl get pod limite
+NAME     READY   STATUS   RESTARTS   AGE
+limite   0/1     Error    0          61s
+$ kubectl describe pod limite
+…
+Events:
+  Type     Reason     Age   From               Message
+  ----     ------     ----  ----               -------
+  Normal   Scheduled  61s   default-scheduler  Successfully assigned default/limite to node01
+  …
+  Warning  Evicted    5s    kubelet            Usage of EmptyDir volume "tmp" exceeds the limit "10Mi".
+  Normal   Killing    5s    kubelet            spec.containers{app}: Stopping container app
+```
+
+L'écriture a réussi, puis, à une vérification suivante du kubelet (près d'une minute plus tard ici), le Pod a été expulsé : event `Evicted`, et statut `Error`. `kubectl get pod limite -o jsonpath='{.status.reason}'` affiche d'ailleurs `Evicted`. Un Pod expulsé n'est **pas** redémarré : s'il appartient à un Deployment, c'est le ReplicaSet qui crée un Pod de remplacement, avec un `emptyDir` neuf.
+
+## Les usages typiques d'emptyDir
+
+| Usage | Pourquoi emptyDir convient |
+| --- | --- |
+| un cache (images redimensionnées, résultats de calcul) | on peut le reconstruire si on le perd |
+| un dossier de travail temporaire, gros fichiers intermédiaires | évite de remplir la couche du conteneur |
+| des fichiers passés d'un conteneur à un autre (sidecar, init container) | les conteneurs du Pod partagent le volume |
+| des secrets déchiffrés en mémoire (`medium: Memory`) | jamais écrits sur le disque |
+| `/tmp` d'un conteneur dont la racine est en lecture seule (chapitre 13) | donne un endroit où écrire |
+
+Et ce qu'il ne faut **jamais** y mettre : les données d'une base, les fichiers envoyés par les utilisateurs, tout ce qui doit survivre à une mise à jour.
+
+## Essaie
+
+Dans un playground, applique `cache.yaml` puis `partage.yaml` (copie-les depuis cette page).
+
+<Etapes>
+<Etape title="emptyDir survit au conteneur">
+Écris un fichier dans `/cache` et un autre dans `/tmp`, puis `kubectl exec cache -- nginx -s stop`. Une fois `RESTARTS` à 1, relis les deux fichiers.
+
+**À observer :** seul le fichier de `/cache` a survécu.
+</Etape>
+<Etape title="emptyDir ne survit pas au Pod">
+`kubectl delete pod cache --now`, puis `kubectl apply -f cache.yaml` et relis `/cache/note.txt`.
+
+**À observer :** `No such file or directory`. Nouveau Pod, nouveau dossier vide.
+</Etape>
+<Etape title="Le partage entre conteneurs">
+Applique `partage.yaml`. Lis le fichier depuis le lecteur avec `kubectl exec partage -c lecteur -- tail -f /logs/log.txt` (Ctrl+C pour sortir), puis essaie d'écrire dans `/logs`.
+
+**À observer :** une ligne arrive toutes les 5 secondes, et l'écriture est refusée (`Read-only file system`).
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+Un `volumeMount` qui pointe vers un volume qui n'existe pas est refusé dès la création :
+
+```bash
+$ kubectl apply -f sans-volume.yaml
+The Pod "sans-volume" is invalid: spec.containers[0].volumeMounts[0].name: Not found: "cache"
+```
+
+Le nom ne correspond à aucun volume de `spec.volumes` : faute de frappe, ou section `volumes` oubliée (ou mal indentée, sous le conteneur au lieu du Pod).
+
+Deux montages au même endroit :
+
+```bash
+$ kubectl apply -f double.yaml
+The Pod "double" is invalid: spec.containers[0].volumeMounts[1].mountPath: Invalid value: "/data": must be unique
+```
+
+Et quelques situations qui ne donnent pas d'erreur, mais une surprise :
+
+| Ce que tu vois | La cause |
+| --- | --- |
+| les données de `emptyDir` ont disparu après une mise à jour | normal : le Pod a été recréé, `emptyDir` avec lui |
+| `Read-only file system` en écrivant | le montage a `readOnly: true`, ou la source est en lecture seule (ConfigMap, Secret) |
+| le Pod passe en `Error`, raison `Evicted`, « Usage of EmptyDir volume … exceeds the limit » | le volume a dépassé son `sizeLimit` |
+| un conteneur `OOMKilled` alors que l'appli consomme peu | un `emptyDir` en `medium: Memory` s'est rempli et compte dans sa mémoire |
+| un dossier de l'image semble vide une fois le Pod lancé | un volume est monté par-dessus : son contenu masque celui de l'image |
+
+## À retenir
+
+- Un volume se déclare dans `spec.volumes` (nom + source) et se monte dans chaque conteneur avec `volumeMounts` (nom + `mountPath`).
+- Le volume appartient au **Pod** : il survit aux redémarrages des conteneurs, et plusieurs conteneurs du Pod peuvent le monter, chacun à son chemin.
+- `emptyDir` est un dossier vide créé à l'arrivée du Pod sur le nœud, et **effacé quand le Pod disparaît**.
+- `readOnly: true` sur un montage interdit l'écriture à ce conteneur.
+- `medium: Memory` met le dossier en RAM (compté dans la mémoire du conteneur) ; `sizeLimit` fait expulser le Pod s'il est dépassé.
+- `emptyDir` sert aux caches et aux fichiers partagés, jamais aux données à garder.

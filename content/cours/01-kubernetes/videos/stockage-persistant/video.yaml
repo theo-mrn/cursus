@@ -1,0 +1,164 @@
+# Vidéo de l'étape stockage/storageclass (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/stockage-persistant
+# Déroulé fidèle au cluster des labs : StorageClass standard (rancher.io/local-path, WaitForFirstConsumer,
+# reclaimPolicy Delete), un worker node01.
+# Terminal : « type » sur tcmd (les lignes précédentes dans « before »), sortie avec « set » sur tout.
+kicker: "<b>kubernetes</b> · stockage"
+
+scenes:
+  - title: Un Pod qui veut garder ses données
+    beats:
+      - text: Un Pod nommé **db** veut garder ses fichiers, même s'il est recréé.
+        show: [pod]
+        focus: [pod]
+      - text: Il ne touche jamais le disque lui-même. Il demande du stockage par un **PersistentVolumeClaim**, un PVC.
+        show: [pvc, l-pod-pvc, term]
+        focus: [pvc]
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl apply -f pvc.yaml", at: 0.5 }]
+        set: [{ id: tout, text: "\npersistentvolumeclaim/data created", at: 1.7 }]
+      - text: "Le PVC dit juste ce qu'il faut : **1 Gio**, en lecture-écriture sur un nœud (**RWO**)."
+        focus: [pvc]
+
+  - title: La StorageClass prend le relais
+    beats:
+      - text: "Sans classe précisée, il reçoit la **StorageClass** par défaut : standard."
+        show: [sc, l-pvc-sc]
+        focus: [sc]
+        flow: [{ path: l-pvc-sc, at: 0.4 }]
+      - text: Elle nomme un **provisioner**, le programme qui fabrique les volumes. Ici, local-path.
+        focus: [sc]
+      - text: "Le PVC reste **Pending**. C'est normal : cette classe attend le premier Pod."
+        show: [tag-wait]
+        focus: [pvc]
+
+  - title: Le Pod arrive, le volume est créé
+    beats:
+      - text: On crée le Pod. Le scheduler le place sur le nœud **node01**.
+        show: [node]
+        focus: [pod, node]
+        type: [{ id: tcmd, before: "<span class=\"p\">$</span> kubectl apply -f pvc.yaml\npersistentvolumeclaim/data created\n<span class=\"p\">$</span> ", text: "kubectl apply -f db.yaml", at: 0.4 }]
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\npod/db created", at: 1.6 }
+          - { id: pod-node, text: "nœud : <span class=\"amber\">node01</span>", at: 2.0 }
+      - text: "Le nœud est connu : le provisioner crée un dossier sur le disque de node01…"
+        show: [dir]
+        focus: [sc, dir]
+        flow: [{ path: l-pvc-sc, at: 0.2 }]
+      - text: … puis le **PersistentVolume** qui décrit ce dossier. Personne ne l'a écrit à la main.
+        show: [pv, l-sc-pv, l-pv-dir]
+        focus: [pv]
+        flow: [{ path: l-sc-pv, at: 0.2 }]
+        set: [{ id: pv-status, text: Available }]
+        cls: [{ id: pv-status, remove: ok }]
+      - text: "Le PVC et le PV sont liés : **Bound**. Un PVC, un PV, réservés l'un à l'autre."
+        show: [l-pvc-pv, tag-bound]
+        hide: [tag-wait]
+        focus: [pvc, pv]
+        set:
+          - { id: pvc-status, text: Bound, at: 0.5 }
+          - { id: pv-status, text: Bound, at: 0.5 }
+        cls:
+          - { id: pvc-status, remove: wait, add: ok, at: 0.5 }
+          - { id: pv-status, add: ok, at: 0.5 }
+      - text: Le kubelet monte le volume dans le conteneur, et le Pod démarre.
+        focus: [pod]
+        set:
+          - { id: pod-status, text: ContainerCreating }
+          - { id: pod-status, text: Running, at: 1.4 }
+        cls:
+          - { id: pod-status, remove: wait, add: ok, at: 1.4 }
+
+  - title: Le Pod disparaît, les données restent
+    beats:
+      - text: Le Pod écrit un fichier dans son volume, monté sur /data.
+        hide: [tag-bound]
+        focus: [pod, dir]
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl exec db -- sh -c \\\n  'echo bonjour > /data/msg.txt'", at: 0.3 }]
+        flow: [{ path: l-pod-pvc, at: 2.2, dur: 0.5 }, { path: l-pvc-pv, at: 2.6, dur: 0.5 }, { path: l-pv-dir, at: 3.0, dur: 0.5 }]
+        set:
+          - { id: tout, text: "" }
+          - { id: dir-files, text: "/var/local-path-\n  provisioner/\n└ pvc-e7b9…_data/\n   └ <span class=\"amber\">msg.txt</span>", at: 3.4 }
+      - text: Maintenant, supprimons le Pod.
+        focus: [pod]
+        type: [{ id: tcmd, before: "<span class=\"p\">$</span> kubectl exec db -- sh -c \\\n  'echo bonjour > /data/msg.txt'\n<span class=\"p\">$</span> ", text: "kubectl delete pod db", at: 0.3 }]
+        set:
+          - { id: tout, text: "\npod \"db\" deleted", at: 1.3 }
+          - { id: pod-status, text: Terminating, at: 1.3 }
+        cls:
+          - { id: pod-status, remove: ok, add: wait, at: 1.3 }
+      - text: Le PVC et le PV n'ont pas bougé. Le fichier est toujours sur le disque.
+        hide: [pod, l-pod-pvc]
+        focus: [pvc, pv, dir]
+      - text: On recrée le Pod avec le même manifeste. Il retrouve son PVC, donc son volume.
+        show: [pod, l-pod-pvc]
+        focus: [pod, pvc]
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl apply -f db.yaml", at: 0.3 }]
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\npod/db created", at: 1.4 }
+          - { id: pod-status, text: ContainerCreating }
+          - { id: pod-status, text: Running, at: 2.2 }
+        cls:
+          - { id: pod-status, remove: wait, add: ok, at: 2.2 }
+      - text: Le fichier est là. Les données appartiennent au **PV**, pas au Pod.
+        show: [tag-data]
+        focus: [pod, dir]
+        type: [{ id: tcmd, before: "<span class=\"p\">$</span> kubectl apply -f db.yaml\npod/db created\n<span class=\"p\">$</span> ", text: "kubectl exec db -- \\\n    cat /data/msg.txt", at: 0.3 }]
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\n<span class=\"amber\">bonjour</span>", at: 2.0 }
+      - text: "Un volume local-path reste sur node01 : le PV le note, et le Pod y revient toujours."
+        show: [tag-node]
+        focus: [pv, node]
+
+  - title: Et si on supprime le PVC ?
+    beats:
+      - text: Que devient le PV quand on supprime le PVC ? C'est son **reclaimPolicy** qui décide.
+        hide: [tag-data, tag-node]
+        focus: [sc]
+        cls: [{ id: sc-state, add: amber }]
+      - text: On supprime le Pod, puis le PVC.
+        focus: [pvc]
+        hide: [pod, l-pod-pvc]
+        type:
+          - { id: tcmd, before: '<span class="p">$</span> ', text: "kubectl delete pod db", at: 0.3 }
+          - { id: tcmd, before: "<span class=\"p\">$</span> kubectl delete pod db\n<span class=\"p\">$</span> ", text: "kubectl delete pvc data", at: 1.3 }
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\npersistentvolumeclaim \"data\" deleted", at: 2.4 }
+      - text: "Avec **Delete**, la valeur par défaut, le PV et le dossier sont détruits."
+        hide: [term, pvc, l-pvc-pv, l-pvc-sc]
+        show: [rp-delete]
+        focus: [rp-delete, pv, dir]
+        set:
+          - { id: pv-status, text: supprimé, at: 0.8 }
+          - { id: dir-files, text: "/var/local-path-\n  provisioner/\n  <span class=\"ko\">(vide)</span>", at: 1.4 }
+        cls: [{ id: pv-status, remove: ok, add: ko, at: 0.8 }]
+      - text: Avec **Retain**, le PV reste, **Released**, avec ses données. Un admin décide de leur sort.
+        show: [rp-retain]
+        focus: [rp-retain, pv, dir]
+        set:
+          - { id: pv-status, text: Released }
+          - { id: dir-files, text: "/var/local-path-\n  provisioner/\n└ pvc-e7b9…_data/\n   └ msg.txt" }
+          - { id: pv-policy, text: "<span class=\"amber\">Retain</span>" }
+        cls: [{ id: pv-status, remove: ko, add: wait }]
+      - text: Données précieuses ? Passe le PV en Retain **avant** de supprimer le PVC.
+        focus: [rp-retain]
+
+  - title: En résumé
+    beats:
+      - text: Le Pod demande, la StorageClass fabrique, le PV garde. Les données survivent au Pod.
+        hide: [rp-delete, rp-retain]
+        show: [pod, pvc, l-pod-pvc, l-pvc-pv, l-pvc-sc, l-sc-pv, recap]
+        focus: []
+        set:
+          - { id: pv-status, text: Bound }
+          - { id: pv-policy, text: Delete }
+          - { id: pod-status, text: Running }
+          - { id: dir-files, text: "/var/local-path-\n  provisioner/\n└ pvc-e7b9…_data/\n   └ msg.txt" }
+        cls:
+          - { id: pv-status, remove: wait, add: ok }
+          - { id: pod-status, remove: wait, add: ok }
+          - { id: sc-state, remove: amber }
+        hold: 5

@@ -1,0 +1,248 @@
+---
+title: "Liaison et cycle de vie d'un volume"
+description: Les états d'un PV et d'un PVC (Available, Bound, Released, Pending), la protection contre les suppressions, et ce que décide reclaimPolicy (Retain ou Delete) quand on supprime le PVC.
+duration: 15
+---
+
+Dans la leçon précédente, tu as créé un PV, un PVC, et tu les as vus passer à `Bound`. Mais un stockage n'est pas éternel : un jour, l'appli est arrêtée, son PVC est supprimé. Et là, une question très concrète se pose : **que deviennent les données ?** Sont-elles effacées ? Gardées ? Peut-on redonner le volume à quelqu'un d'autre ?
+
+La réponse dépend d'un seul champ, la **politique de récupération** (`reclaimPolicy`), et elle est différente selon que le PV a été créé à la main ou automatiquement. Se tromper ici, c'est perdre une base de données en une commande. Cette leçon suit un volume de sa naissance à sa fin.
+
+## Les états d'un PV
+
+Un PV passe par quelques états, affichés dans la colonne `STATUS` de `kubectl get pv` :
+
+| STATUS | Signification |
+| --- | --- |
+| `Available` | libre, en attente d'un PVC |
+| `Bound` | lié à un PVC (colonne `CLAIM`) |
+| `Released` | son PVC a été supprimé, mais le PV et ses données sont gardés |
+| `Failed` | la récupération automatique a échoué (rare : un problème du stockage) |
+
+Et ceux d'un PVC, dans `kubectl get pvc` :
+
+| STATUS | Signification |
+| --- | --- |
+| `Pending` | pas encore lié : aucun PV ne convient, ou le volume est en cours de création |
+| `Bound` | lié à un PV (colonne `VOLUME`) |
+| `Lost` | son PV a disparu (supprimé à la main, par exemple) : les données ne sont plus accessibles |
+
+Le chemin normal est court : `Available` → `Bound` pour le PV, `Pending` → `Bound` pour le PVC. Tout l'intérêt de cette leçon est dans la suite : ce qui se passe **après** `Bound`.
+
+## Le lien entre PV et PVC : claimRef
+
+Quand le contrôleur lie un PVC à un PV, il écrit dans le PV une référence vers ce PVC, le champ **`spec.claimRef`**. Regarde-la sur un PV lié (ici `pv-manuel` lié à un PVC nommé `archives`) :
+
+```bash
+$ kubectl get pv pv-manuel -o yaml
+…
+spec:
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 1Gi
+  claimRef:
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    name: archives
+    namespace: default
+    resourceVersion: "1019"
+    uid: 54156493-c220-4be4-9ab0-2cf10c611d52
+  hostPath:
+    path: /mnt/data/pv-manuel
+    type: DirectoryOrCreate
+…
+```
+
+`claimRef` contient le nom, le namespace et surtout l'**`uid`** du PVC, un identifiant unique donné à sa création. Du côté du PVC, c'est le champ `spec.volumeName` qui contient le nom du PV. Ces deux champs **sont** la liaison.
+
+Pourquoi l'`uid` ? Parce qu'un PVC peut être supprimé puis recréé avec le **même nom**. Pour Kubernetes, c'est un autre PVC (un autre `uid`), et il ne doit pas hériter automatiquement des données de l'ancien. On va voir ce point en action.
+
+<Encadre type="astuce" title="Réserver un PV à un PVC précis">
+On peut écrire soi-même la liaison à l'avance : `spec.claimRef` (nom et namespace) dans le PV, et/ou `spec.volumeName` dans le PVC. Le PV est alors réservé à ce PVC, et aucun autre ne peut le prendre. C'est utile pour rattacher un ancien volume à une appli, comme dans le lab « un Pod coincé à cause de son stockage ».
+</Encadre>
+
+## La protection contre les suppressions
+
+Avant de parler de la fin d'un volume, un garde-fou. Tu ne peux pas arracher son disque à un Pod qui tourne. Si tu supprimes un PVC encore utilisé, il ne disparaît pas : il passe en **`Terminating`** et attend que le dernier Pod qui l'utilise s'arrête.
+
+```bash
+$ kubectl delete pvc archives --wait=false
+persistentvolumeclaim "archives" deleted from default namespace
+$ kubectl get pvc archives
+NAME       STATUS        VOLUME      CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+archives   Terminating   pv-manuel   1Gi        RWO                           <unset>                 6s
+```
+
+`--wait=false` rend la main tout de suite au lieu d'attendre la fin de la suppression (sans cette option, `kubectl delete` resterait bloqué).
+
+C'est le rôle du **finalizer** `kubernetes.io/pvc-protection`, visible dans `kubectl describe pvc`. Un finalizer est une condition à remplir avant que Kubernetes supprime vraiment un objet : tant qu'il est présent, l'objet reste là, marqué pour suppression. Ici, le contrôleur ne retire le finalizer que lorsqu'aucun Pod n'utilise plus le PVC. Dès que le Pod est supprimé, le PVC disparaît :
+
+```bash
+$ kubectl delete pod lecteur --now
+pod "lecteur" deleted from default namespace
+$ kubectl get pvc
+No resources found in default namespace.
+```
+
+Même chose pour un PV lié à un PVC, avec le finalizer `kubernetes.io/pv-protection` : supprimer un PV `Bound` le laisse en `Terminating` jusqu'à ce que son PVC soit supprimé.
+
+<Encadre type="info" title="Un PVC Terminating n'est pas un bug">
+Un PVC bloqué en `Terminating` est presque toujours un PVC encore monté par un Pod. Regarde la ligne `Used By` de `kubectl describe pvc` : elle donne le coupable. Supprime le Pod (ou réduis son Deployment à 0 réplica), et le PVC partira. Ne retire pas le finalizer à la main : tu risquerais de supprimer le volume sous les pieds d'une appli qui écrit encore dedans.
+</Encadre>
+
+## La politique de récupération : reclaimPolicy
+
+Une fois le PVC supprimé pour de bon, le PV n'est plus réclamé par personne. Son champ `spec.persistentVolumeReclaimPolicy` décide alors de son sort :
+
+| Politique | Le PV… | Les données… | Valeur par défaut pour… |
+| --- | --- | --- | --- |
+| `Retain` | reste, à l'état `Released` | sont gardées. Un administrateur les récupère ou les efface à la main | un PV créé à la main |
+| `Delete` | est supprimé | sont détruites, avec le stockage lui-même (le disque cloud, le dossier…) | un PV créé par une StorageClass |
+| `Recycle` | (obsolète) | effaçait les fichiers et rendait le PV disponible | aucun : à ne plus utiliser |
+
+Le piège est dans la dernière colonne. Un PV écrit à la main est en `Retain` si tu ne précises rien. Mais les PV créés automatiquement par une StorageClass (leçon suivante), c'est-à-dire **presque tous les PV en pratique**, prennent la politique de leur classe, et c'est **`Delete`** par défaut. Supprimer le PVC, c'est alors supprimer les données.
+
+### Retain : le PV reste, en Released
+
+Suivons notre PV `pv-manuel`, en `Retain`. Le Pod a écrit un fichier, puis on a supprimé le Pod et le PVC :
+
+```bash
+$ kubectl get pv
+NAME        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS     CLAIM              STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-manuel   1Gi        RWO            Retain           Released   default/archives                  <unset>                          24s
+```
+
+Le PV est **`Released`**. La colonne `CLAIM` affiche toujours l'ancien PVC : le `claimRef` est resté. Et les données sont intactes sur le stockage :
+
+```bash title="sur node01"
+$ cat /mnt/data/pv-manuel/msg.txt
+bonjour
+```
+
+### Un PV Released n'est jamais réutilisé tout seul
+
+Recréons le même PVC `archives` (avec `pvc-selecteur.yaml`, le manifeste utilisé pour `archives`), et attendons :
+
+```bash
+$ kubectl apply -f pvc-selecteur.yaml
+persistentvolumeclaim/archives created
+$ kubectl get pvc archives
+NAME       STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+archives   Pending                                                     <unset>                 5s
+$ kubectl describe pvc archives
+…
+Events:
+  Type    Reason         Age   From                         Message
+  ----    ------         ----  ----                         -------
+  Normal  FailedBinding  5s    persistentvolume-controller  no persistent volumes available for this claim and no storage class is set
+```
+
+Le PVC reste `Pending`, alors que le PV a exactement la bonne taille, le bon mode et la bonne classe ! C'est voulu. Le PV contient les données de l'**ancien** PVC (un autre `uid`). Kubernetes refuse de les donner à quelqu'un d'autre par erreur, même à un PVC du même nom : ce pourrait être une autre équipe, un autre client, une autre appli.
+
+C'est donc à un humain de décider. L'administrateur vérifie les données (les sauvegarde, les efface ou les garde), puis rend le PV disponible en **retirant le `claimRef`** :
+
+```bash
+$ kubectl patch pv pv-manuel --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+persistentvolume/pv-manuel patched
+$ kubectl get pv pv-manuel
+NAME        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS      CLAIM   STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-manuel   1Gi        RWO            Retain           Available                          <unset>                          29s
+```
+
+Le PV est de nouveau `Available`. Le PVC `archives` qui attendait est lié dans les secondes qui suivent (le contrôleur repasse régulièrement sur les PVC en attente) :
+
+```bash
+$ kubectl get pvc archives
+NAME       STATUS   VOLUME      CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+archives   Bound    pv-manuel   1Gi        RWO                           <unset>                 10s
+```
+
+Un Pod qui monte ce PVC retrouve le fichier `msg.txt` : les données n'ont jamais été effacées.
+
+Cette commande `kubectl patch --type=json` applique une modification précise à l'objet (chapitre 3, leçon « Modifier une ressource ») : ici, « retire le champ `/spec/claimRef` ». Tu peux aussi faire `kubectl edit pv pv-manuel` et supprimer le bloc `claimRef` à la main.
+
+<Encadre type="attention" title="Retirer le claimRef, c'est donner les données">
+Après ce patch, **n'importe quel** PVC compatible peut prendre le PV, avec tous ses fichiers. Si les données ne doivent pas être réutilisées, efface-les sur le stockage **avant**, ou supprime le PV et recrée-en un propre.
+</Encadre>
+
+### Delete : tout disparaît
+
+Avec `Delete`, pas d'état intermédiaire. Dès que le PVC est supprimé, le PV est supprimé, et le programme qui gère le stockage détruit les données (pour local-path, le dossier sur le nœud ; dans le cloud, le disque lui-même).
+
+```bash
+$ kubectl get pv
+NAME                                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM          STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d   1Gi        RWO            Delete           Bound    default/data   standard       <unset>                          2m
+$ kubectl delete pod db --now
+pod "db" deleted from default namespace
+$ kubectl delete pvc data
+persistentvolumeclaim "data" deleted from default namespace
+$ kubectl get pv
+No resources found
+```
+
+Il n'y a pas de corbeille. Si c'était ta base de production, elle est partie.
+
+### Changer la politique d'un PV existant
+
+On peut changer la politique d'un PV à tout moment. C'est **le** réflexe à avoir avant de supprimer un PVC dont on veut garder les données, ou dès qu'une base de données importante a reçu son volume :
+
+```bash
+$ kubectl patch pv pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+persistentvolume/pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d patched
+```
+
+Le nom du PV se lit dans la colonne `VOLUME` de `kubectl get pvc`, ou directement avec `kubectl get pvc data -o jsonpath='{.spec.volumeName}'`. Une fois en `Retain`, supprimer le PVC laisse le PV en `Released`, comme vu plus haut. Ce sera la dernière question du premier lab du chapitre.
+
+## Tout le cycle, en une seule vue
+
+1. Le PV est créé (à la main, ou par une StorageClass) : **`Available`**.
+2. Un PVC qui convient arrive : les deux passent **`Bound`** (`claimRef` dans le PV, `volumeName` dans le PVC).
+3. Des Pods montent le volume. Supprimer le PVC pendant ce temps le laisse **`Terminating`** (finalizer `pvc-protection`).
+4. Le dernier Pod s'arrête, le PVC est supprimé. Selon `reclaimPolicy` :
+   - **`Retain`** : le PV passe **`Released`**, les données restent. Un administrateur décide : retirer le `claimRef` pour le rendre `Available`, ou supprimer le PV ;
+   - **`Delete`** : le PV et le stockage sont détruits.
+
+<Schema src="/schemas/kubernetes/cycle-de-vie-pv-pvc.png" alt="Cycle de vie d'un PV : Available, puis Bound quand un PVC convient. Quand le PVC est supprimé, avec Retain le PV passe Released et garde ses données, et un admin peut retirer claimRef pour le rendre Available ; avec Delete, le PV et ses données sont supprimés." />
+
+## Essaie
+
+Dans un playground, avec les fichiers de la leçon précédente (`pv.yaml`, `pvc-manuel.yaml`, `db.yaml`).
+
+<Etapes>
+<Etape title="Protection">
+Crée le PV, le PVC et le Pod `db`, écris un fichier dans `/data`. Puis `kubectl delete pvc data-manuel --wait=false` et `kubectl get pvc`.
+
+**À observer :** le PVC est `Terminating`, et `kubectl describe pvc data-manuel` montre `Used By: db`.
+</Etape>
+<Etape title="Released">
+Supprime le Pod (`kubectl delete pod db --now`). Le PVC disparaît. `kubectl get pv` : le PV est `Released`, sa colonne `CLAIM` montre encore `default/data-manuel`.
+</Etape>
+<Etape title="Pas de réutilisation automatique">
+Réapplique `pvc-manuel.yaml`. Attends 30 secondes : le PVC reste `Pending`. Retire le `claimRef` avec `kubectl patch` (commande ci-dessus), attends quelques secondes et regarde `kubectl get pv,pvc`.
+
+**À observer :** le PV repasse `Available` puis `Bound`. Recrée le Pod `db` : ton fichier est toujours là.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| PVC bloqué en `Terminating` | un Pod l'utilise encore (`Used By` dans `kubectl describe pvc`). Supprime le Pod ou réduis le Deployment |
+| PV bloqué en `Terminating` | il est encore lié à un PVC : supprime d'abord le PVC |
+| PVC recréé qui reste `Pending` alors qu'un PV `Released` lui correspond | normal : un PV `Released` n'est jamais réutilisé tout seul. Retire son `claimRef` |
+| PVC `Lost` | le PV qui lui était lié a été supprimé : les données sont inaccessibles par ce PVC |
+| données disparues après `kubectl delete pvc` | le PV était en `Delete` (le cas par défaut avec une StorageClass) |
+| la colonne `RECLAIM POLICY` de `kubectl get pv` dit `Delete` sur une base importante | passe-le en `Retain` maintenant, avec `kubectl patch pv` |
+
+## À retenir
+
+- PV : `Available` → `Bound` → `Released` (ou supprimé). PVC : `Pending` → `Bound` (ou `Lost`).
+- La liaison est écrite dans `spec.claimRef` du PV (avec l'`uid` du PVC) et `spec.volumeName` du PVC.
+- Un PVC utilisé par un Pod ne peut pas être supprimé : il reste `Terminating` (finalizer `kubernetes.io/pvc-protection`) jusqu'à l'arrêt du Pod.
+- `reclaimPolicy` décide du sort du PV quand son PVC disparaît : **`Retain`** garde le PV (`Released`) et les données ; **`Delete`** détruit tout.
+- Un PV créé à la main est en `Retain` par défaut ; un PV créé par une StorageClass prend la politique de la classe, **`Delete`** par défaut.
+- Un PV `Released` n'est jamais réutilisé automatiquement : on retire son `claimRef` pour le rendre `Available`.
+- Données précieuses : `kubectl patch pv <nom> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'` **avant** de supprimer le PVC.
