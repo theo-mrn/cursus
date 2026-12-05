@@ -1,0 +1,323 @@
+---
+title: "Services particuliers : headless, ExternalName, sans sélecteur, affinité de session"
+description: Quatre variantes du Service pour les cas où la ClusterIP répartie au hasard ne convient pas, chacune avec son usage réel.
+duration: 15
+---
+
+Jusqu'ici, un Service faisait toujours la même chose : une ClusterIP, un sélecteur, et une répartition au hasard entre les Pods. C'est ce qu'il faut dans 90 % des cas. Mais certaines situations demandent autre chose :
+
+- une base de données répliquée, où le client doit parler à **un membre précis**, pas à n'importe lequel ;
+- une base de données **hors du cluster**, que tu veux appeler par un nom Kubernetes comme les autres ;
+- une application qui garde des sessions en mémoire, et qui veut que **le même client retombe sur le même Pod**.
+
+Pour chacune, Kubernetes propose une variante du Service. Cette leçon en présente quatre, avec leur cas d'usage. Il faut les reconnaître dans un manifeste et savoir les écrire, mais tu n'en auras pas besoin tous les jours.
+
+Pour suivre, prépare l'application habituelle et un Pod client :
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=3
+$ kubectl expose deployment web --port=80
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+```
+
+## 1. Le Service headless : le DNS donne les Pods
+
+### Le problème
+
+Imagine une base de données en trois exemplaires : un **primaire**, qui accepte les écritures, et deux **réplicas**, qui le copient. Les réplicas doivent joindre le primaire **précisément**, et les membres doivent se connaître entre eux. Une ClusterIP qui envoie chaque connexion au hasard est ici inutile, voire dangereuse : une écriture pourrait tomber sur un réplica.
+
+### La solution : pas de ClusterIP
+
+Un Service **headless** (« sans tête ») se déclare avec `clusterIP: None` :
+
+```yaml title="web-headless.yaml" {6}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-headless
+spec:
+  clusterIP: None      # pas de ClusterIP : c'est ce qui le rend headless
+  selector:
+    app: web
+  ports:
+    - port: 80
+```
+
+Il a un sélecteur et des endpoints, comme un Service normal. Mais il n'a **pas d'adresse virtuelle**, donc kube-proxy l'ignore : pas de règle, pas de répartition. À la place, son nom DNS renvoie **directement les IP de tous ses Pods prêts** :
+
+```bash
+$ kubectl apply -f web-headless.yaml
+service/web-headless created
+$ kubectl get svc web web-headless
+NAME           TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)   AGE
+web            ClusterIP   10.96.16.170   <none>        80/TCP    60s
+web-headless   ClusterIP   None           <none>        80/TCP    0s
+$ kubectl get pods -l app=web -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+web-6fc6c4574d-2j47k   1/1     Running   0          5s    10.244.1.17   node01   <none>           <none>
+web-6fc6c4574d-j9fsf   1/1     Running   0          5s    10.244.1.18   node01   <none>           <none>
+web-6fc6c4574d-k56v2   1/1     Running   0          64s   10.244.1.8    node01   <none>           <none>
+$ kubectl exec client -- nslookup web-headless.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+
+Name:	web-headless.default.svc.cluster.local
+Address: 10.244.1.17
+Name:	web-headless.default.svc.cluster.local
+Address: 10.244.1.18
+Name:	web-headless.default.svc.cluster.local
+Address: 10.244.1.8
+```
+
+Compare avec le Service normal, qui ne renvoie qu'une adresse, sa ClusterIP :
+
+```bash
+$ kubectl exec client -- nslookup web.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+Name:	web.default.svc.cluster.local
+Address: 10.96.16.170
+```
+
+C'est donc **le client** qui reçoit la liste et choisit à qui parler. Un `wget http://web-headless` marche toujours (wget prend la première adresse de la liste), mais sans la répartition de kube-proxy. Côté `kubectl describe svc web-headless`, tu verras `IP: None` et la liste habituelle des endpoints.
+
+### À quoi ça sert vraiment
+
+Le headless est surtout utilisé avec les **StatefulSets** (chapitre 11), qui donnent à chaque Pod un nom stable (`db-0`, `db-1`…). Associés à un Service headless, chaque Pod reçoit alors son propre nom DNS, du genre `db-0.db.default.svc.cluster.local` : c'est ce qui permet aux membres d'une base répliquée de se trouver. On le croise aussi avec les clients qui font leur propre répartition (certains clients gRPC, par exemple).
+
+<Encadre type="attention" title="On ne passe pas un Service existant en headless">
+La ClusterIP ne peut pas changer une fois attribuée, et `None` compte comme une valeur : on ne transforme pas un Service normal en headless, ni l'inverse. Essaie de donner une adresse au Service headless :
+
+```bash
+$ kubectl patch svc web-headless -p '{"spec":{"clusterIP":"10.96.0.77"}}'
+The Service "web-headless" is invalid: spec.clusterIPs[0]: Invalid value: ["10.96.0.77"]: may not change once set
+```
+
+Pour transformer un Service en headless, supprime-le et recrée-le. Le plus souvent, on garde les deux : un Service normal pour les clients, un headless pour les membres entre eux.
+</Encadre>
+
+## 2. ExternalName : un alias DNS
+
+### Le problème
+
+Ta base de données de production n'est pas dans le cluster : c'est un service managé chez un fournisseur, joignable par `db-prod.exemple.com`. Tu veux que les applications l'appellent par un nom court et stable, `db`, comme n'importe quel Service. Et le jour où la base migrera dans le cluster, tu voudrais n'avoir rien à changer dans les applications.
+
+### La solution : un CNAME
+
+Un Service de type **ExternalName** n'a ni sélecteur, ni ClusterIP, ni endpoints. Il dit seulement au DNS du cluster : « ce nom est un alias de tel autre nom ». En DNS, un alias s'appelle un **CNAME** (*canonical name*).
+
+```yaml title="docs.yaml" {6-7}
+apiVersion: v1
+kind: Service
+metadata:
+  name: docs
+spec:
+  type: ExternalName
+  externalName: kubernetes.io
+```
+
+```bash
+$ kubectl apply -f docs.yaml
+service/docs created
+$ kubectl get svc docs
+NAME   TYPE           CLUSTER-IP   EXTERNAL-IP     PORT(S)   AGE
+docs   ExternalName   <none>       kubernetes.io   <none>    3s
+$ kubectl exec client -- nslookup docs.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+docs.default.svc.cluster.local	canonical name = kubernetes.io
+Name:	kubernetes.io
+Address: 15.197.167.90
+Name:	kubernetes.io
+Address: 3.33.186.135
+
+docs.default.svc.cluster.local	canonical name = kubernetes.io
+```
+
+(La ligne `canonical name` apparaît deux fois, car busybox pose deux questions : l'adresse IPv4, puis l'adresse IPv6.) CoreDNS répond « `docs` est un autre nom de `kubernetes.io` », puis donne les adresses de `kubernetes.io`. Les adresses exactes dépendent du moment : ce qui compte, c'est la ligne `canonical name`.
+
+Autre usage pratique : un **alias vers un Service d'un autre namespace**. Ici, en supposant un Service `catalogue` déjà déployé dans un namespace `boutique`, une application du namespace `default` peut appeler `catalogue` tout court :
+
+```yaml title="alias.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalogue
+spec:
+  type: ExternalName
+  externalName: catalogue.boutique.svc.cluster.local
+```
+
+```bash
+$ kubectl exec client -- nslookup catalogue.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+
+catalogue.default.svc.cluster.local	canonical name = catalogue.boutique.svc.cluster.local
+Name:	catalogue.boutique.svc.cluster.local
+Address: 10.96.37.244
+```
+
+Le nom `catalogue` du namespace `default` renvoie vers le nom complet du vrai Service, qui donne sa ClusterIP. Un `wget http://catalogue` depuis un Pod de `default` atteint donc les Pods de `boutique`. `kubectl get svc` affiche le nom cible dans la colonne `EXTERNAL-IP` :
+
+```bash
+$ kubectl get svc catalogue docs
+NAME        TYPE           CLUSTER-IP   EXTERNAL-IP                            PORT(S)   AGE
+catalogue   ExternalName   <none>       catalogue.boutique.svc.cluster.local   <none>    112s
+docs        ExternalName   <none>       kubernetes.io                          <none>    113s
+```
+
+<Encadre type="attention" title="Les limites d'ExternalName">
+- **Rien n'est redirigé, tout se passe dans le DNS** : pas de changement de port possible, le client appelle le port qu'il veut sur l'adresse finale.
+- **Écris un nom complet** dans `externalName` (`catalogue.boutique.svc.cluster.local`, pas `catalogue.boutique`). Le nom renvoyé par le CNAME n'est pas complété avec la ligne `search` du Pod.
+- **HTTPS et HTTP se plaignent parfois** : le client envoie le nom qu'il a appelé (`docs`) dans l'en-tête `Host` et dans la vérification du certificat. Un serveur qui attend `kubernetes.io` peut refuser la requête ou présenter un certificat qui ne correspond pas.
+- **Une IP n'est pas un nom** : `externalName` attend un nom DNS. Pour une adresse IP, utilise la variante suivante.
+</Encadre>
+
+## 3. Le Service sans sélecteur : des endpoints écrits à la main
+
+### Le problème
+
+Cette fois, le serveur externe n'a pas de nom DNS, juste une IP (`192.168.10.25`, une vieille machine dans le réseau de l'entreprise). Ou tu veux, pendant une migration, faire pointer un Service vers des machines hors de Kubernetes, avec une vraie ClusterIP et un mappage de port (le port de destination est alors fixé dans l'EndpointSlice, apparié par `name`, sans `targetPort` dans le Service).
+
+### La solution : pas de sélecteur, une EndpointSlice manuelle
+
+Sans `selector`, le contrôleur EndpointSlice ne fait rien pour ce Service : c'est **à toi** de créer la liste des adresses. Tu écris une EndpointSlice qui porte le label `kubernetes.io/service-name` avec le nom du Service (c'est ce label qui fait le lien), et un label `endpointslice.kubernetes.io/managed-by` qui dit qui la gère (n'importe quelle valeur sauf celle du contrôleur, pour qu'il ne la touche pas).
+
+Pour l'exemple, l'« ancienne machine » sera l'IP d'un Pod `web` (dans la vraie vie, ce serait l'IP d'un serveur hors du cluster) :
+
+```yaml title="legacy.yaml" {6-8,14-16,22-23}
+apiVersion: v1
+kind: Service
+metadata:
+  name: legacy
+spec:                    # pas de selector
+  ports:
+    - name: http
+      port: 80
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: legacy-1
+  labels:
+    kubernetes.io/service-name: legacy               # le lien avec le Service
+    endpointslice.kubernetes.io/managed-by: equipe-infra
+addressType: IPv4
+ports:
+  - name: http           # même nom que le port du Service (c'est lui qui fixe le port cible)
+    port: 80
+    protocol: TCP
+endpoints:
+  - addresses: ["10.244.1.17"]
+```
+
+```bash
+$ kubectl apply -f legacy.yaml
+service/legacy created
+endpointslice.discovery.k8s.io/legacy-1 created
+$ kubectl get svc legacy
+NAME     TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)   AGE
+legacy   ClusterIP   10.96.207.153   <none>        80/TCP    0s
+$ kubectl get endpointslices -l kubernetes.io/service-name=legacy
+NAME       ADDRESSTYPE   PORTS   ENDPOINTS     AGE
+legacy-1   IPv4          80      10.244.1.17   0s
+$ kubectl exec client -- wget -qO- -T 3 http://legacy | head -1
+Hostname: web-6fc6c4574d-2j47k
+```
+
+Le Service a une vraie ClusterIP, kube-proxy le traite comme les autres, et le DNS le connaît. La seule différence : personne ne met à jour la liste. Si la machine change d'IP, c'est à toi de modifier l'EndpointSlice.
+
+<Encadre type="info" title="Et l'ancien objet Endpoints ?">
+Tu trouveras beaucoup de tutoriels qui créent un objet `Endpoints` (sans « Slice ») à la main pour ce cas. Ça marche encore, mais cette API est obsolète depuis Kubernetes 1.33 : écris plutôt une EndpointSlice. La leçon sur les EndpointSlices détaille la différence.
+</Encadre>
+
+## 4. L'affinité de session : toujours le même Pod
+
+### Le problème
+
+Une vieille application garde le panier de chaque utilisateur **en mémoire**, dans le Pod qui l'a servi. Si la requête suivante tombe sur un autre Pod, le panier est vide. La bonne correction est de ranger les sessions ailleurs (une base, un cache partagé), mais en attendant, il faudrait que chaque client reste sur « son » Pod.
+
+### La solution : `sessionAffinity: ClientIP`
+
+```bash
+$ kubectl patch svc web -p '{"spec":{"sessionAffinity":"ClientIP"}}'
+service/web patched
+$ for i in 1 2 3 4 5 6; do kubectl exec client -- wget -qO- -T 3 http://web | head -1; done
+Hostname: web-6fc6c4574d-j9fsf
+Hostname: web-6fc6c4574d-j9fsf
+Hostname: web-6fc6c4574d-j9fsf
+Hostname: web-6fc6c4574d-j9fsf
+Hostname: web-6fc6c4574d-j9fsf
+Hostname: web-6fc6c4574d-j9fsf
+```
+
+Six appels, toujours le même Pod. kube-proxy retient, pour chaque **adresse IP de client**, le Pod choisi la première fois, et y renvoie toutes ses connexions pendant une durée donnée :
+
+```bash
+$ kubectl get svc web -o yaml | grep -A4 sessionAffinity
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 10800
+  type: ClusterIP
+status:
+```
+
+`10800` secondes, soit trois heures par défaut. Un autre Pod client, avec une autre IP, a sa propre entrée : son premier appel est tiré au sort (il peut tomber sur le même Pod ou sur un autre), puis il y reste lui aussi.
+
+Les limites sont celles de son nom : l'affinité suit **l'adresse IP**. Derrière un NodePort avec `externalTrafficPolicy: Cluster`, l'IP vue est celle du nœud d'entrée ; derrière un proxy, tous les clients ont la même IP, et tout tombe sur un seul Pod. Pour de l'affinité par cookie, il faut un Ingress ou une Gateway (chapitre 12).
+
+Remets le comportement par défaut :
+
+```bash
+$ kubectl patch svc web -p '{"spec":{"sessionAffinity":"None"}}'
+service/web patched
+```
+
+## Récapitulatif
+
+| Variante | Comment la reconnaître | ClusterIP | Ce que renvoie le DNS | Pour quoi faire |
+| --- | --- | --- | --- | --- |
+| Service normal | `selector`, rien de spécial | oui | la ClusterIP | presque tout |
+| **headless** | `clusterIP: None` | non | les IP des Pods prêts | StatefulSets, bases répliquées, répartition par le client |
+| **ExternalName** | `type: ExternalName` | non | un CNAME vers `externalName` | alias vers un nom externe ou un autre namespace |
+| **sans sélecteur** | pas de `selector` | oui | la ClusterIP | pointer vers des IP hors du cluster, EndpointSlice manuelle |
+| **affinité de session** | `sessionAffinity: ClientIP` | oui | la ClusterIP | même client → même Pod |
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo) :
+
+1. Crée le Deployment `web` (3 réplicas), un Service normal `web` et un Service headless `web-headless`. Compare les deux `nslookup`. Supprime un Pod, attends son remplaçant, et refais le `nslookup` du headless : la liste a changé.
+2. Crée un Service ExternalName `docs` vers `kubernetes.io`, et regarde la ligne `canonical name`.
+3. Passe `web` en `sessionAffinity: ClientIP`, appelle-le six fois depuis un Pod `client`, puis depuis un second Pod `client2` : chacun a « son » Pod.
+4. Essaie de donner une ClusterIP à `web-headless` avec `kubectl patch`. Lis l'erreur.
+
+## Les erreurs fréquentes
+
+- **Transformer un Service existant en headless** (ou l'inverse) : refusé avec `spec.clusterIPs[0]: Invalid value: …: may not change once set`. Il faut supprimer et recréer le Service.
+- **Un ExternalName avec un nom incomplet** (`catalogue.boutique`) : le CNAME n'est pas résolu, et le client répond `bad address`.
+- **Une EndpointSlice manuelle sans le label `kubernetes.io/service-name`** : elle existe, mais le Service ne la voit pas, et répond `Connection refused` comme s'il n'avait aucun endpoint.
+- **Un port de l'EndpointSlice qui ne porte pas le même nom que celui du Service** : même symptôme. Les ports sont associés par leur `name`.
+- **Compter sur l'affinité de session derrière un proxy** : tous les clients partagent la même IP, et un seul Pod reçoit tout.
+
+Fais le ménage :
+
+```bash
+$ kubectl delete deployment web
+$ kubectl delete service web web-headless docs legacy catalogue
+$ kubectl delete pod client
+```
+
+## À retenir
+
+- **headless** (`clusterIP: None`) : pas d'IP virtuelle ; le DNS renvoie les IP des Pods prêts. Indispensable aux StatefulSets.
+- **ExternalName** : un simple alias DNS (CNAME) vers un autre nom, sans ClusterIP ni redirection de port.
+- **sans sélecteur** : une vraie ClusterIP devant des adresses que tu listes toi-même dans une **EndpointSlice**.
+- **`sessionAffinity: ClientIP`** : un même client (une même IP) retombe sur le même Pod, trois heures par défaut.
+- La ClusterIP d'un Service (y compris `None`) ne change jamais : pour changer de variante, on recrée le Service.

@@ -1,0 +1,170 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+
+cluster:
+  workers: 1
+
+# donnees/stock : 3 Pods whoami + Service stock:80
+# donnees/api   : 2 conteneurs par Pod, whoami --name=web sur 80 (port « http ») et whoami --name=admin sur 8080 (port « admin »)
+# boutique/client  : busybox pour tester
+# boutique/vitrine : appelle $STOCK_URL en boucle ; STOCK_URL=http://stock, faux depuis boutique (nom court)
+setup: |
+  kubectl create namespace donnees
+  kubectl create namespace boutique
+  kubectl create deployment stock --image=traefik/whoami:v1.11.0 --replicas=3 -n donnees
+  kubectl expose deployment stock --port=80 -n donnees
+  kubectl apply -f - <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: api
+    namespace: donnees
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: api
+    template:
+      metadata:
+        labels:
+          app: api
+      spec:
+        containers:
+          - name: web
+            image: traefik/whoami:v1.11.0
+            args: ["--name=web"]
+            ports:
+              - name: http
+                containerPort: 80
+          - name: admin
+            image: traefik/whoami:v1.11.0
+            args: ["--port=8080", "--name=admin"]
+            ports:
+              - name: admin
+                containerPort: 8080
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: vitrine
+    namespace: boutique
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: vitrine
+    template:
+      metadata:
+        labels:
+          app: vitrine
+      spec:
+        containers:
+          - name: vitrine
+            image: busybox:1.37
+            env:
+              - name: STOCK_URL
+                value: http://stock
+            command: ["sh", "-c", "while true; do wget -qO- -T 2 \"$STOCK_URL\" 2>&1 | head -1; sleep 3; done"]
+  YAML
+  kubectl run client -n boutique --image=busybox:1.37 -- sleep 86400
+  kubectl -n donnees rollout status deployment/stock --timeout=180s
+  kubectl -n donnees rollout status deployment/api --timeout=180s
+  kubectl -n boutique rollout status deployment/vitrine --timeout=180s
+  kubectl -n boutique wait --for=condition=Ready pod/client --timeout=180s
+
+tasks:
+  - type: input
+    title: Le Pod « client » tourne dans le namespace « boutique ». Quel est le nom DNS complet (FQDN) du Service « stock » du namespace « donnees » ?
+    hint: "La forme est <service>.<namespace>.svc.cluster.local. Vérifie avec : kubectl exec -n boutique client -- nslookup <ton nom>"
+    answer: stock.donnees.svc.cluster.local
+    solution: |
+      kubectl exec -n boutique client -- nslookup stock.donnees.svc.cluster.local
+      # Name: stock.donnees.svc.cluster.local → Address: la ClusterIP du Service
+
+  - title: "Le Deployment « vitrine » (namespace boutique) journalise « bad address 'stock' ». Corrige sa variable STOCK_URL pour qu'il joigne le Service « stock » du namespace « donnees », sans créer de Service."
+    hint: "Lis d'abord kubectl logs -n boutique deploy/vitrine. Depuis boutique, le nom court « stock » est cherché sous stock.boutique.svc.cluster.local. Ajoute le namespace : kubectl set env deployment/vitrine -n boutique STOCK_URL=http://…"
+    solution: |
+      kubectl logs -n boutique deploy/vitrine --tail=3     # wget: bad address 'stock'
+      kubectl set env deployment/vitrine -n boutique STOCK_URL=http://stock.donnees
+      kubectl rollout status deployment/vitrine -n boutique
+      kubectl logs -n boutique deploy/vitrine --tail=3     # Hostname: stock-…
+    check: |
+      v=$(kubectl get deploy vitrine -n boutique -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="STOCK_URL")].value}')
+      grep -Eq '^(http://)?stock\.donnees(\.svc(\.cluster\.local)?)?\.?(:80)?/?$' <<<"$v"
+      kubectl rollout status deployment/vitrine -n boutique --timeout=5s >/dev/null
+      grep -q '^Hostname: stock-' <<<"$(kubectl logs -n boutique deploy/vitrine --tail=2)"
+
+  - title: "Dans le namespace « donnees », crée un Service headless nommé « stock-pods », sur le port 80, devant les Pods du Deployment « stock » (label app=stock)."
+    hint: "Un Service headless est un Service ClusterIP avec « clusterIP: None ». kubectl expose accepte --cluster-ip=None, ou écris le manifeste avec selector app: stock."
+    solution: |
+      kubectl expose deployment stock -n donnees --name=stock-pods --port=80 --cluster-ip=None
+      kubectl get svc -n donnees             # CLUSTER-IP : None
+      kubectl exec -n boutique client -- nslookup stock-pods.donnees.svc.cluster.local
+    check: |
+      test "$(kubectl get svc stock-pods -n donnees -o jsonpath='{.spec.clusterIP} {.spec.selector.app} {.spec.ports[0].port}')" = "None stock 80"
+      n=$(kubectl exec -n boutique client -- nslookup stock-pods.donnees.svc.cluster.local 2>/dev/null | grep -c '^Address: 10\.244\.')
+      test "$n" -ge 3
+
+  - type: choice
+    title: "Depuis le Pod client, compare nslookup stock.donnees.svc.cluster.local et nslookup stock-pods.donnees.svc.cluster.local. Qu'observes-tu ?"
+    hint: Lance les deux nslookup, puis compare les adresses avec kubectl get svc -n donnees et kubectl get pods -n donnees -o wide.
+    options:
+      - stock renvoie une seule IP (la ClusterIP du Service), stock-pods renvoie les IP des trois Pods
+      - Les deux noms renvoient la même ClusterIP
+      - stock renvoie les IP des trois Pods, stock-pods renvoie une ClusterIP
+      - stock-pods ne renvoie rien, un Service headless n'a pas de nom DNS
+    answer: stock renvoie une seule IP (la ClusterIP du Service), stock-pods renvoie les IP des trois Pods
+    solve: "true"
+    solution: |
+      kubectl exec -n boutique client -- nslookup stock.donnees.svc.cluster.local       # 1 adresse en 10.96.x.x
+      kubectl exec -n boutique client -- nslookup stock-pods.donnees.svc.cluster.local  # 3 adresses en 10.244.x.x
+      kubectl get pods -n donnees -l app=stock -o wide
+
+  - title: "Dans le namespace « boutique », crée un Service ExternalName nommé « entrepot » qui soit un alias du Service stock de donnees, pour que http://entrepot réponde depuis le Pod client."
+    hint: "type: ExternalName, et dans externalName le nom DNS complet du Service stock (stock.donnees.svc.cluster.local). Pas de sélecteur ni de port nécessaires."
+    solution: |
+      kubectl create service externalname entrepot -n boutique --external-name=stock.donnees.svc.cluster.local
+      kubectl exec -n boutique client -- nslookup entrepot.boutique.svc.cluster.local   # un CNAME vers stock.donnees…
+      kubectl exec -n boutique client -- wget -qO- -T 3 http://entrepot
+    check: |
+      test "$(kubectl get svc entrepot -n boutique -o jsonpath='{.spec.type}')" = "ExternalName"
+      grep -Eq '^stock\.donnees\.svc\.cluster\.local\.?$' <<<"$(kubectl get svc entrepot -n boutique -o jsonpath='{.spec.externalName}')"
+      grep -q '^Hostname: stock-' <<<"$(kubectl exec -n boutique client -- wget -qO- -T 3 http://entrepot)"
+
+  - title: "Dans le namespace « donnees », crée un Service « api » à deux ports devant les Pods app=api : le port 80, nommé « http », vers le port nommé http des conteneurs, et le port 9090, nommé « admin », vers le port nommé admin. Utilise les noms de ports comme targetPort."
+    hint: "kubectl expose ne sait pas nommer les targetPort comme demandé : écris le manifeste. Sous ports, deux entrées avec name, port et targetPort (targetPort: http, puis targetPort: admin). Teste http://api.donnees et http://api.donnees:9090 depuis le Pod client : la ligne Name indique quel conteneur répond."
+    solution: |
+      cat > api-svc.yaml <<'YAML'
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: api
+        namespace: donnees
+      spec:
+        selector:
+          app: api
+        ports:
+          - name: http
+            port: 80
+            targetPort: http
+          - name: admin
+            port: 9090
+            targetPort: admin
+      YAML
+      kubectl apply -f api-svc.yaml
+      kubectl exec -n boutique client -- wget -qO- -T 3 http://api.donnees | grep Name        # Name: web
+      kubectl exec -n boutique client -- wget -qO- -T 3 http://api.donnees:9090 | grep Name   # Name: admin
+    check: |
+      test "$(kubectl get svc api -n donnees -o jsonpath='{.spec.selector.app}')" = "api"
+      p=$(kubectl get svc api -n donnees -o jsonpath='{range .spec.ports[*]}{.name}:{.port}:{.targetPort} {end}')
+      grep -q 'http:80:http ' <<<"$p"
+      grep -q 'admin:9090:admin ' <<<"$p"
+      grep -q '^Name: web' <<<"$(kubectl exec -n boutique client -- wget -qO- -T 3 http://api.donnees)"
+      grep -q '^Name: admin' <<<"$(kubectl exec -n boutique client -- wget -qO- -T 3 http://api.donnees:9090)"
+
+  - type: input
+    title: "Le DNS publie un enregistrement SRV pour chaque port nommé. Quel numéro de port annonce-t-il pour _admin._tcp.api.donnees.svc.cluster.local ?"
+    hint: "kubectl exec -n boutique client -- nslookup -type=SRV _admin._tcp.api.donnees.svc.cluster.local (il faut que le Service api de la question précédente existe). La réponse contient : priorité, poids, port, puis nom de la cible."
+    answer: "9090"
+    solution: |
+      kubectl exec -n boutique client -- nslookup -type=SRV _admin._tcp.api.donnees.svc.cluster.local
+      # … service = 0 100 9090 api.donnees.svc.cluster.local : le port du Service, pas celui du conteneur (8080)

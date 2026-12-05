@@ -1,0 +1,246 @@
+---
+title: "maxSurge et maxUnavailable : faire les calculs"
+description: Plafond, plancher, pourcentages et arrondis. Prévoir le déroulé d'une mise à jour et choisir ses réglages.
+duration: 15
+---
+
+La vidéo précédente a montré une mise à jour de 4 Pods avec des réglages de 1 et 1. Mais en vrai, les valeurs par défaut sont des **pourcentages**, les Deployments ont 3, 10 ou 50 réplicas, et le résultat dépend d'arrondis. Cette leçon te donne la méthode pour prévoir n'importe quel rollout, et pour choisir tes réglages en connaissance de cause. C'est aussi un grand classique des questions de certification.
+
+## Le problème : trois ressources en tension
+
+Pendant une mise à jour, tu jongles avec trois choses :
+
+- la **vitesse** : combien de temps dure le rollout ;
+- la **place** : combien de Pods en plus le cluster doit pouvoir accueillir (mémoire, CPU) ;
+- la **capacité** : combien de Pods servent les utilisateurs pendant ce temps.
+
+On ne peut pas tout avoir. Aller vite demande soit de la place en plus, soit d'accepter une baisse de capacité. `maxSurge` et `maxUnavailable` sont les deux curseurs qui fixent ce compromis.
+
+## Plafond et plancher
+
+Note `R` le nombre de réplicas voulus (`spec.replicas`).
+
+| | Formule | Ce qu'il limite |
+| --- | --- | --- |
+| **Plafond** | `R + maxSurge` | Le nombre total de Pods, anciens et nouveaux, prêts ou non |
+| **Plancher** | `R - maxUnavailable` | Le nombre minimal de Pods **disponibles** à tout moment |
+
+Le contrôleur de Deployment applique deux règles, en boucle :
+
+1. **Monter** : il crée des nouveaux Pods tant que le total reste sous le plafond.
+2. **Descendre** : il supprime des anciens Pods tant que le nombre de Pods disponibles reste au-dessus du plancher.
+
+Puis il attend que des nouveaux Pods deviennent disponibles, ce qui relâche le plancher, et recommence. Rappel de la leçon sur le manifeste : un Pod **disponible** est un Pod prêt depuis au moins `minReadySeconds` secondes.
+
+## Nombres ou pourcentages
+
+Les deux champs acceptent un nombre entier (`1`, `3`) ou un pourcentage de `R` sous forme de chaîne (`"25%"`). Par défaut, tous deux valent `25%`. Un pourcentage donne rarement un nombre entier, il faut donc arrondir, et Kubernetes arrondit **toujours du côté prudent** :
+
+- `maxSurge` est arrondi **vers le haut** : on s'autorise au moins un Pod de plus, sinon le rollout ne pourrait pas démarrer.
+- `maxUnavailable` est arrondi **vers le bas** : on ne perd jamais plus de capacité que demandé.
+
+Avec les valeurs par défaut (25 % et 25 %) :
+
+| R | 25 % de R | maxSurge (haut) | maxUnavailable (bas) | Plafond | Plancher |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0,25 | 1 | 0 | 2 | 1 |
+| 2 | 0,5 | 1 | 0 | 3 | 2 |
+| 3 | 0,75 | 1 | 0 | 4 | 3 |
+| 4 | 1 | 1 | 1 | 5 | 3 |
+| 5 | 1,25 | 2 | 1 | 7 | 4 |
+| 10 | 2,5 | 3 | 2 | 13 | 8 |
+| 20 | 5 | 5 | 5 | 25 | 15 |
+
+Remarque importante : **en dessous de 4 réplicas, `maxUnavailable` vaut 0** avec les réglages par défaut. Un petit Deployment ne perd donc jamais de capacité pendant une mise à jour : il crée d'abord un Pod neuf, attend qu'il soit disponible, puis supprime un ancien.
+
+`kubectl describe deploy` affiche les valeurs telles que tu les as écrites, pas le résultat du calcul :
+
+```bash
+$ kubectl describe deploy web | grep RollingUpdateStrategy
+RollingUpdateStrategy:  25% max unavailable, 25% max surge
+```
+
+## Un exemple complet : 10 réplicas, réglages par défaut
+
+Prenons un Deployment de 10 réplicas, avec `minReadySeconds: 3` pour que les étapes soient bien visibles. D'après le tableau, plafond = 13 et plancher = 8. On change l'image, et voici ce que racontent les events :
+
+```bash
+$ kubectl describe deploy web
+…
+Events:
+  Type    Reason             Age   From                   Message
+  ----    ------             ----  ----                   -------
+  Normal  ScalingReplicaSet  13s   deployment-controller  Scaled up replica set web-7d876db474 from 0 to 10
+  Normal  ScalingReplicaSet  8s    deployment-controller  Scaled up replica set web-697578869 from 0 to 3
+  Normal  ScalingReplicaSet  8s    deployment-controller  Scaled down replica set web-7d876db474 from 10 to 8
+  Normal  ScalingReplicaSet  8s    deployment-controller  Scaled up replica set web-697578869 from 3 to 5
+  Normal  ScalingReplicaSet  5s    deployment-controller  Scaled down replica set web-7d876db474 from 8 to 3
+  Normal  ScalingReplicaSet  5s    deployment-controller  Scaled up replica set web-697578869 from 5 to 10
+  Normal  ScalingReplicaSet  2s    deployment-controller  Scaled down replica set web-7d876db474 from 3 to 0
+```
+
+Refaisons le calcul à la main, ligne par ligne.
+
+<Etapes>
+<Etape title="Monter jusqu'au plafond">
+10 anciens Pods, 0 nouveau. Le plafond est 13 : le Deployment peut créer **3** nouveaux Pods (`from 0 to 3`).
+</Etape>
+<Etape title="Descendre jusqu'au plancher">
+10 anciens disponibles, il en faut au moins 8 : il peut en supprimer **2** (`from 10 to 8`). Les 3 nouveaux ne comptent pas encore, ils démarrent.
+</Etape>
+<Etape title="Remonter au plafond">
+Il ne reste plus que 8 anciens. 8 + 3 = 11, sous le plafond de 13 : il crée **2** nouveaux de plus (`from 3 to 5`). On est à 8 + 5 = 13 Pods.
+</Etape>
+<Etape title="Attendre">
+Plus rien ne bouge : le total est au plafond, et les disponibles (8 anciens) sont au plancher. Le Deployment attend que des nouveaux Pods deviennent disponibles. Ici, 3 secondes plus tard (`minReadySeconds`), les 5 nouveaux le sont.
+</Etape>
+<Etape title="Grand palier">
+Il y a maintenant 8 + 5 = 13 Pods disponibles, pour un plancher de 8. Le Deployment supprime **5** anciens (`from 8 to 3`), puis remonte le nouveau à **10** (3 + 10 = 13, le plafond).
+</Etape>
+<Etape title="Terminer">
+Quand les 10 nouveaux sont disponibles, les 3 derniers anciens disparaissent (`from 3 to 0`). Fini en 6 secondes.
+</Etape>
+</Etapes>
+
+Tu vois que les paliers ne sont pas réguliers : leur taille dépend du nombre de Pods qui deviennent disponibles en même temps. La méthode, elle, ne change jamais : monter jusqu'au plafond, descendre jusqu'au plancher, attendre.
+
+## Les réglages courants, en vrai
+
+### Prudence maximale : `maxSurge: 1`, `maxUnavailable: 0`
+
+On ne perd jamais de capacité, et il suffit de la place pour un seul Pod de plus. Le Deployment crée un nouveau Pod, attend qu'il soit disponible, supprime un ancien, et recommence. Voici le début et la fin, observés avec `kubectl get rs -w` (le nouveau ReplicaSet est `web-7d876db474`, l'ancien `web-697578869`) :
+
+```bash
+$ kubectl get rs -w
+NAME             DESIRED   CURRENT   READY   AGE
+web-697578869    10        10        10      8s
+web-7d876db474   0         0         0       13s
+web-7d876db474   1         0         0       14s
+web-7d876db474   1         1         0       14s
+web-7d876db474   1         1         1       14s
+web-697578869    9         10        10      12s
+web-7d876db474   2         1         1       17s
+web-697578869    9         9         9       12s
+web-7d876db474   2         2         2       17s
+web-697578869    8         9         9       15s
+web-7d876db474   3         2         2       20s
+…
+web-697578869    1         2         2       36s
+web-7d876db474   10        9         9       41s
+web-697578869    1         1         1       36s
+web-7d876db474   10        10        10      41s
+web-697578869    0         1         1       39s
+web-697578869    0         0         0       39s
+```
+
+(La sortie réelle est plus longue : `-w` affiche une ligne à chaque petit changement. On n'a gardé que les lignes utiles.)
+
+Le total ne dépasse jamais 11 Pods, et il y a toujours 10 Pods prêts. Mais il a fallu **10 cycles** de 3 secondes : 30 secondes au lieu de 6. Avec une application qui met 30 secondes à démarrer, compte 5 minutes.
+
+### Cluster plein : `maxSurge: 0`, `maxUnavailable: 2`
+
+Pas un seul Pod en plus : utile quand le cluster n'a plus de place, ou quand chaque Pod réserve une ressource rare. On supprime d'abord, on recrée ensuite. Cette fois, on repasse en 1.28 : l'ancien ReplicaSet est `web-7d876db474`, le nouveau `web-697578869` (il est réutilisé, puisque son template est identique) :
+
+```bash
+$ kubectl get rs -w
+NAME             DESIRED   CURRENT   READY   AGE
+web-697578869    0         0         0       41s
+web-7d876db474   10        10        10      46s
+web-7d876db474   8         10        10      47s
+web-697578869    2         0         0       42s
+web-7d876db474   8         8         8       47s
+web-697578869    2         2         2       42s
+web-7d876db474   6         8         8       50s
+web-697578869    4         2         2       45s
+…
+web-7d876db474   0         2         2       59s
+web-697578869    10        8         8       54s
+web-697578869    10        10        10      54s
+```
+
+Ici, c'est l'ancien ReplicaSet qui bouge en premier (`10` → `8`), et le total reste à 10. Pendant toute la mise à jour, l'application tourne à 8 Pods sur 10.
+
+### Le tableau des compromis
+
+| Réglage | Plafond (R = 10) | Plancher | Vitesse | Pour qui |
+| --- | --- | --- | --- | --- |
+| `25%` / `25%` (défaut) | 13 | 8 | moyenne | La plupart des applications |
+| `1` / `0` | 11 | 10 | lente | Capacité garantie, peu de place en plus |
+| `0` / `1` ou `0` / `2` | 10 | 9 ou 8 | lente à moyenne | Cluster plein, aucune place en plus |
+| `100%` / `0` | 20 | 10 | rapide | Assez de place pour doubler : tous les nouveaux d'un coup, puis tous les anciens partent |
+| `0` / `100%` | 10 | 0 | rapide | Ressemble à `Recreate` : coupure possible. Préfère `Recreate`, plus clair |
+
+## Les valeurs interdites
+
+L'API refuse ce qui empêcherait le rollout d'avancer ou n'a pas de sens :
+
+```bash
+$ kubectl patch deployment web -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":0,"maxUnavailable":0}}}}'
+The Deployment "web" is invalid: spec.strategy.rollingUpdate.maxUnavailable: Invalid value: 0: may not be 0 when `maxSurge` is 0
+```
+
+Les deux à 0 : impossible d'ajouter un Pod et impossible d'en retirer un, le rollout ne pourrait jamais commencer.
+
+```bash
+$ kubectl patch deployment web -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":"25%","maxUnavailable":"120%"}}}}'
+The Deployment "web" is invalid: spec.strategy.rollingUpdate.maxUnavailable: Invalid value: "120%": must not be greater than 100%
+```
+
+On ne peut pas perdre plus de 100 % des Pods. En revanche, `maxSurge` peut dépasser 100 % (`"150%"` est accepté), même si ça sert rarement.
+
+```bash
+$ kubectl patch deployment web -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":"25","maxUnavailable":"25%"}}}}'
+The Deployment "web" is invalid: spec.strategy.rollingUpdate.maxSurge: Invalid value: "25": a valid percent string must be a numeric string followed by an ending '%' (e.g. '1%',  or '93%', regex used for validation is '[0-9]+%')
+```
+
+`"25"` entre guillemets est une chaîne, donc l'API attend un pourcentage. Écris `25` (un nombre de Pods) ou `"25%"` (un pourcentage), pas un mélange des deux.
+
+## À toi de calculer
+
+Avant de lire les réponses, fais le calcul de tête.
+
+1. `replicas: 6`, réglages par défaut. Plafond et plancher ?
+2. `replicas: 8`, `maxSurge: 50%`, `maxUnavailable: 0`. Combien de nouveaux Pods au premier palier ?
+3. `replicas: 3`, `maxSurge: 0`, `maxUnavailable: 1`. Combien de Pods prêts au minimum pendant la mise à jour ?
+4. `replicas: 2`, `maxSurge: 0`, `maxUnavailable: 25%`. Que se passe-t-il ?
+
+<Encadre type="astuce" title="Réponses">
+1. 25 % de 6 = 1,5. maxSurge = 2 (vers le haut), maxUnavailable = 1 (vers le bas). Plafond 8, plancher 5.
+2. 50 % de 8 = 4. Plafond 12, plancher 8 : 4 nouveaux Pods d'un coup, aucun ancien supprimé avant qu'ils soient disponibles.
+3. 3 - 1 = 2 Pods prêts au minimum. Aucun Pod en plus : le Deployment supprime un ancien, crée un nouveau, attend, recommence.
+4. 25 % de 2 = 0,5, arrondi vers le bas : 0. Avec maxSurge à 0, on retombe sur le cas « les deux à 0 », qui bloquerait tout. L'API accepte pourtant le manifeste, car elle ne voit que `"25%"`, pas le résultat de l'arrondi. Le contrôleur a prévu le cas : quand les deux valeurs calculées valent 0, il prend maxUnavailable = 1. Le rollout avance donc un Pod à la fois, avec un seul Pod prêt au pire. Morale : avec un pourcentage, vérifie toujours ce que donne l'arrondi sur ton nombre de réplicas.
+</Encadre>
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+1. Crée un Deployment de 10 réplicas, et ajoute `minReadySeconds: 3` pour ralentir les paliers :
+
+   ```bash
+   $ kubectl create deployment web --image=nginx:1.27 --replicas=10
+   $ kubectl patch deployment web -p '{"spec":{"minReadySeconds":3}}'
+   ```
+
+2. Dans un second terminal : `kubectl get rs -w`.
+3. Lance `kubectl set image deployment/web nginx=nginx:1.28`. Retrouve le 3 / 8 / 5 / 13 de l'exemple.
+4. Passe en mode prudent : `kubectl patch deployment web -p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}}}'`, puis reviens en `nginx:1.27`. Chronomètre : c'est beaucoup plus long.
+5. Essaie de mettre les deux à 0, et lis le message d'erreur.
+
+Ce que tu dois observer : le total de Pods (somme des `CURRENT`) ne dépasse jamais le plafond, et la somme des `READY` ne descend jamais sous le plancher.
+
+## Erreurs fréquentes
+
+**« J'ai mis maxUnavailable: 25 % et 3 réplicas, et aucun Pod n'est arrêté avant les nouveaux »** : normal, 0,75 est arrondi à 0. Tu as un plancher de 3.
+
+**« Avec maxSurge: 0, la capacité baisse avant même que la nouvelle version démarre »** : c'est le principe. Sans Pod en plus, le Deployment doit d'abord supprimer des anciens pour faire de la place. Si la nouvelle version ne démarre pas, tu restes à `R - maxUnavailable` Pods jusqu'à ce que tu répares.
+
+**« Mes nouveaux Pods restent en `Pending` »** : avec un `maxSurge` élevé, le cluster manque peut-être de place pour les Pods en plus. Le scheduler ne trouve pas de nœud (chapitre 9). Baisse `maxSurge`, ou passe à `maxSurge: 0`.
+
+## À retenir
+
+- **Plafond** = `replicas + maxSurge` Pods au total. **Plancher** = `replicas - maxUnavailable` Pods disponibles.
+- Le contrôleur monte jusqu'au plafond, descend jusqu'au plancher, attend que des nouveaux Pods soient disponibles, et recommence.
+- Les pourcentages sont arrondis **vers le haut** pour `maxSurge` et **vers le bas** pour `maxUnavailable`. Par défaut, 25 % et 25 % ; sous 4 réplicas, maxUnavailable vaut donc 0.
+- `1` / `0` garantit la capacité mais va lentement ; `0` / `1` n'utilise aucune place en plus ; les deux à 0 sont interdits.
+- `maxUnavailable` ne peut pas dépasser 100 %, `maxSurge` si. Un nombre s'écrit sans guillemets, un pourcentage avec `%`.

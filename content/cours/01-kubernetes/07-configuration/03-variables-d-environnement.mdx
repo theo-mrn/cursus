@@ -1,0 +1,380 @@
+---
+title: Variables d'environnement
+description: Remplir les variables d'un conteneur à partir d'une ConfigMap (env, valueFrom, envFrom), et lui donner des informations sur son propre Pod avec la Downward API.
+duration: 15
+---
+
+Tu as une ConfigMap `app-config` (leçon « ConfigMap : créer et lire »). Elle ne sert à rien tant qu'aucun conteneur ne la lit. Cette leçon montre le premier chemin, le plus courant : les **variables d'environnement**.
+
+Une variable d'environnement est une paire `NOM=valeur` que le système d'exploitation donne à un programme au moment où il démarre. Tous les langages savent les lire : `process.env.APP_COLOR` en JavaScript, `os.environ["APP_COLOR"]` en Python, `System.getenv("APP_COLOR")` en Java, `$APP_COLOR` en shell. C'est pour ça que la méthode des 12 facteurs (leçon « Séparer la configuration du code ») les recommande : n'importe quelle appli peut s'en servir, sans bibliothèque particulière.
+
+On part de ce que tu connais déjà, des valeurs écrites en dur, pour arriver à des variables remplies à partir d'une ConfigMap, puis à partir du Pod lui-même.
+
+## 1. Des valeurs écrites en dur : value
+
+Dans la spec d'un conteneur, la liste `env` déclare des variables. Chaque élément a un `name` et, dans le cas le plus simple, une `value` :
+
+```yaml title="app.yaml" {10-12}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      env:
+        - name: GREETING
+          value: "Bonjour"
+```
+
+Comme pour une ConfigMap, une `value` est **toujours du texte** : `value: 8080` est refusé, il faut `value: "8080"`.
+
+C'est pratique pour une valeur qui ne change jamais, mais on retombe sur le problème de la leçon précédente : la valeur est dans le manifeste du Pod, recopiée partout où on en a besoin. On veut plutôt aller la chercher dans la ConfigMap.
+
+## 2. Une clé de ConfigMap : valueFrom.configMapKeyRef
+
+À la place de `value`, on écrit `valueFrom`, « la valeur vient de… », suivi de la source. Pour une clé de ConfigMap, la source est `configMapKeyRef` :
+
+```yaml title="app.yaml" {13-17}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      env:
+        - name: GREETING
+          value: "Bonjour"
+        - name: COLOR                 # le nom de la variable dans le conteneur
+          valueFrom:
+            configMapKeyRef:
+              name: app-config        # la ConfigMap
+              key: APP_COLOR          # la clé à lire dedans
+```
+
+Lis-le de bas en haut : « prends la clé `APP_COLOR` de la ConfigMap `app-config`, et mets sa valeur dans une variable `COLOR` ». Le nom de la variable est **libre** : il peut être différent du nom de la clé. C'est utile quand l'appli attend un nom précis (`COLOR`) qui ne correspond pas aux conventions de ta ConfigMap.
+
+```bash
+$ kubectl apply -f app.yaml
+pod/app created
+$ kubectl exec app -- printenv COLOR GREETING
+blue
+Bonjour
+```
+
+`printenv` affiche la valeur des variables qu'on lui donne, ou toutes les variables sans argument. Essaie sans argument :
+
+```bash
+$ kubectl exec app -- printenv
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+HOSTNAME=app
+GREETING=Bonjour
+COLOR=blue
+KUBERNETES_SERVICE_PORT_HTTPS=443
+KUBERNETES_PORT=tcp://10.96.0.1:443
+KUBERNETES_PORT_443_TCP=tcp://10.96.0.1:443
+KUBERNETES_PORT_443_TCP_PROTO=tcp
+KUBERNETES_PORT_443_TCP_PORT=443
+KUBERNETES_PORT_443_TCP_ADDR=10.96.0.1
+KUBERNETES_SERVICE_HOST=10.96.0.1
+KUBERNETES_SERVICE_PORT=443
+HOME=/root
+```
+
+Tu reconnais tes variables, mais aussi d'autres : `PATH` et `HOME` viennent de l'image, `HOSTNAME` vaut le nom du Pod, et les variables `KUBERNETES_…` sont ajoutées par Kubernetes dans chaque conteneur pour qu'il puisse trouver l'API server (et une série de variables du même genre pour chaque Service du namespace, une ancienne méthode de découverte que le DNS du cluster a remplacée, chapitre 6).
+
+Pour voir d'où vient chaque variable sans entrer dans le conteneur, `kubectl describe pod` affiche une section `Environment` :
+
+```bash
+$ kubectl describe pod app
+...
+    Environment:
+      GREETING:  Bonjour
+      COLOR:     <set to the key 'APP_COLOR' of config map 'app-config'>  Optional: false
+...
+```
+
+### Une variable qui en utilise une autre : $(VAR)
+
+Une `value` peut faire référence à une variable déclarée **plus haut** dans la liste, avec la syntaxe `$(NOM)` :
+
+```yaml
+      env:
+        - name: COLOR
+          valueFrom:
+            configMapKeyRef:
+              name: app-config
+              key: APP_COLOR
+        - name: MESSAGE
+          value: "Couleur choisie : $(COLOR)"
+```
+
+```bash
+$ kubectl exec app -- printenv MESSAGE
+Couleur choisie : blue
+```
+
+C'est Kubernetes qui fait le remplacement, avant de lancer le conteneur, pas le shell. Deux règles : la variable doit être déclarée **avant** celle qui l'utilise (sinon `$(COLOR)` reste tel quel, sans erreur), et pour écrire littéralement `$(COLOR)`, on double le dollar : `$$(COLOR)`. La même syntaxe marche dans `command` et `args` (chapitre 2, leçon « Commande et arguments ») : `args: ["--color=$(COLOR)"]`.
+
+## 3. Toutes les clés d'un coup : envFrom
+
+Quand une ConfigMap contient dix réglages, déclarer dix variables une par une est fastidieux, et il faut penser à modifier le Pod à chaque nouvelle clé. `envFrom` transforme **chaque clé** de la ConfigMap en variable **du même nom** :
+
+```yaml title="app2.yaml" {10-18}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app2
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      envFrom:
+        - configMapRef:
+            name: app-config          # APP_COLOR, APP_MODE
+        - configMapRef:
+            name: app-env
+          prefix: ENV_                # ENV_APP_COLOR, ENV_LOG_LEVEL…
+      env:
+        - name: APP_MODE
+          value: dev                  # gagne sur la valeur de app-config
+```
+
+`envFrom` est une liste : on peut y mettre plusieurs ConfigMaps (et des Secrets, avec `secretRef`). Le champ facultatif `prefix` ajoute un préfixe au nom de chaque variable, pour éviter les collisions entre deux sources.
+
+```bash
+$ kubectl exec app2 -- printenv APP_COLOR APP_MODE ENV_APP_COLOR ENV_LOG_LEVEL
+blue
+dev
+blue
+2
+```
+
+Qui gagne quand un même nom vient de plusieurs endroits ?
+
+- **`env` gagne toujours sur `envFrom`** : `APP_MODE` vaut `dev`, la valeur écrite dans `env`, et pas `prod`, celle de la ConfigMap. Pratique pour surcharger un seul réglage.
+- Entre deux sources d'`envFrom`, c'est **la dernière de la liste** qui gagne.
+
+<Encadre type="attention" title="Des clés qui font de bons noms de variables">
+Avec `envFrom`, les noms des variables sont ceux des clés, sans transformation. Ajoute à `app2` un troisième `configMapRef`, vers la ConfigMap `app-files` de la leçon précédente (créée avec `--from-file=conf/`, pensée pour devenir des fichiers), et regarde le résultat :
+
+```bash
+$ kubectl exec app2 -- printenv
+...
+app.properties=cache.size=512
+cache.ttl=60s
+
+logging.properties=level=info
+...
+```
+
+Une variable `app.properties`, sur plusieurs lignes : Kubernetes l'accepte (depuis la version 1.34, presque tous les caractères sont permis dans un nom de variable), mais elle est inutilisable depuis un shell, où `$app.properties` ne veut rien dire. Range les réglages destinés à `envFrom` dans une ConfigMap à part, avec des clés en majuscules et des `_` : `APP_COLOR`, `LOG_LEVEL`.
+</Encadre>
+
+### Le choix entre les deux
+
+| | `env` + `configMapKeyRef` | `envFrom` + `configMapRef` |
+| --- | --- | --- |
+| Ce qui est importé | une clé précise | toutes les clés |
+| Nom de la variable | celui que tu choisis | celui de la clé (+ `prefix`) |
+| Nouvelle clé dans la ConfigMap | ignorée tant qu'on ne modifie pas le Pod | importée au prochain démarrage du conteneur |
+| Lisibilité | on voit dans le Pod chaque variable utilisée | il faut ouvrir la ConfigMap pour savoir |
+
+En pratique, on utilise souvent `envFrom` pour une ConfigMap conçue pour l'appli, et `env` pour piocher une ou deux valeurs dans une ConfigMap partagée.
+
+## 4. Et si la ConfigMap ou la clé n'existe pas ?
+
+Kubernetes ne démarre pas un conteneur dont la configuration est incomplète. Si la clé demandée n'existe pas (ici une faute de frappe, `APP_COLOUR`) :
+
+```bash
+$ kubectl get pod app-key
+NAME      READY   STATUS                       RESTARTS   AGE
+app-key   0/1     CreateContainerConfigError   0          12s
+$ kubectl describe pod app-key
+...
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  Normal   Scheduled  12s                default-scheduler  Successfully assigned default/app-key to node01
+  Normal   Pulled     11s (x2 over 12s)  kubelet            spec.containers{app}: Container image "busybox:1.37" already present on machine and can be accessed by the pod
+  Warning  Failed     11s (x2 over 12s)  kubelet            spec.containers{app}: Error: couldn't find key APP_COLOUR in ConfigMap default/app-config
+```
+
+Si c'est la ConfigMap entière qui manque, même statut, avec `Error: configmap "app-conf" not found`.
+
+`CreateContainerConfigError` veut dire « je n'ai pas pu préparer la configuration du conteneur ». Le Pod a bien été placé sur un nœud, l'image est là, mais le kubelet refuse de lancer le conteneur. Il **réessaie régulièrement** : dès que la ConfigMap (ou la clé) existe, le conteneur démarre tout seul, sans qu'on touche au Pod (ici sur `app-cm`, un Pod qui référence `app-conf`) :
+
+```bash
+$ kubectl create configmap app-conf --from-literal=APP_COLOR=pink
+configmap/app-conf created
+$ kubectl get pod app-cm
+NAME     READY   STATUS    RESTARTS   AGE
+app-cm   1/1     Running   0          40s
+```
+
+Si un réglage est vraiment **facultatif**, ajoute `optional: true` à la référence. Le conteneur démarre alors même sans la ConfigMap ou sans la clé, et la variable n'existe simplement pas :
+
+```yaml
+      env:
+        - name: FEATURE
+          valueFrom:
+            configMapKeyRef:
+              name: features
+              key: NEW_UI
+              optional: true          # pas d'erreur si features ou NEW_UI manque
+      envFrom:
+        - configMapRef:
+            name: reglages-locaux
+            optional: true            # dans configMapRef, pas à côté
+```
+
+Attention à la place de `optional` dans `envFrom` : il va **dans** `configMapRef`, au même niveau que `name`. Placé à côté, il est refusé : `strict decoding error: unknown field "spec.containers[0].envFrom[0].optional"`.
+
+## 5. Des informations sur le Pod : la Downward API
+
+Certaines valeurs ne peuvent pas être écrites à l'avance dans une ConfigMap, parce qu'on ne les connaît qu'au moment où le Pod est créé : son **nom** (généré par un Deployment, `web-7d4b9c8f6-x2kqp`), l'**IP** qu'il a reçue, le **nœud** où il a été placé. Une appli en a pourtant souvent besoin : pour écrire son nom dans ses logs, s'annoncer auprès d'un annuaire, ou adapter sa mémoire à la limite qu'on lui a donnée.
+
+La **Downward API** (« API vers le bas » : Kubernetes descend des informations vers le conteneur) remplit des variables avec des champs du Pod. Deux sources :
+
+- `fieldRef` : un champ de l'objet Pod ;
+- `resourceFieldRef` : une `request` ou une `limit` du conteneur (chapitre 9).
+
+```yaml title="whoami.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: whoami
+  labels:
+    app: whoami
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      resources:
+        requests:
+          cpu: 100m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: APP_LABEL
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.labels['app']
+        - name: MEM_LIMIT
+          valueFrom:
+            resourceFieldRef:
+              resource: limits.memory
+        - name: CPU_REQUEST_MILLI
+          valueFrom:
+            resourceFieldRef:
+              resource: requests.cpu
+              divisor: 1m             # exprimé en millicœurs
+```
+
+```bash
+$ kubectl exec whoami -- printenv POD_NAME POD_NAMESPACE POD_IP NODE_NAME APP_LABEL MEM_LIMIT CPU_REQUEST_MILLI
+whoami
+default
+10.244.1.9
+node01
+whoami
+67108864
+100
+```
+
+La limite mémoire arrive en octets (64 Mio = 67 108 864 octets) ; `divisor` permet de choisir l'unité (`1Mi` pour l'avoir en Mio, `1m` pour les millicœurs de CPU).
+
+Les champs les plus utiles :
+
+| `fieldPath` | Valeur |
+| --- | --- |
+| `metadata.name`, `metadata.namespace`, `metadata.uid` | nom, namespace, identifiant unique du Pod |
+| `metadata.labels['clé']`, `metadata.annotations['clé']` | un label, une annotation |
+| `spec.nodeName` | le nœud où tourne le Pod |
+| `spec.serviceAccountName` | son ServiceAccount (chapitre 13) |
+| `status.podIP`, `status.hostIP` | l'IP du Pod, l'IP du nœud |
+
+La Downward API marche aussi en fichiers, dans un volume `downwardAPI` (leçon suivante). Les fichiers ont un avantage : les labels et annotations y sont mis à jour si on les modifie, alors qu'une variable reste figée.
+
+## 6. Le raccourci : kubectl set env
+
+Pour un Deployment existant, `kubectl set env` ajoute des variables sans ouvrir le manifeste. Avec `--from`, il importe toutes les clés d'une ConfigMap :
+
+```bash
+$ kubectl set env deployment/api --from=configmap/app-config
+deployment.apps/api env updated
+$ kubectl set env deployment/api --list
+# Deployment api, container busybox
+# APP_MODE from configmap app-config, key APP_MODE
+# APP_COLOR from configmap app-config, key APP_COLOR
+```
+
+Attention : `--from` ne crée pas un `envFrom`, mais **une entrée `env` par clé**, avec un `configMapKeyRef` chacune. Une clé ajoutée plus tard à la ConfigMap ne sera pas importée. Et comme toute modification du template, `set env` déclenche une mise à jour progressive du Deployment (chapitre 5). Pratique pour un essai ; pour de bon, modifie le fichier YAML.
+
+## Essaie
+
+Dans un playground (« Kubernetes · 1 nœud ») :
+
+<Etapes>
+<Etape title="Préparer">
+```bash
+$ kubectl create configmap app-config --from-literal=APP_COLOR=blue --from-literal=APP_MODE=prod
+```
+</Etape>
+<Etape title="Une clé, sous un autre nom">
+Crée le Pod `app` du paragraphe 2 (avec `COLOR` et `MESSAGE`). Vérifie avec `kubectl exec app -- printenv COLOR MESSAGE`, puis regarde la section `Environment` de `kubectl describe pod app`.
+</Etape>
+<Etape title="Toutes les clés">
+Crée un Pod avec `envFrom` sur `app-config` et une entrée `env` qui force `APP_MODE=dev`. Lance `printenv` sans argument : tu dois voir `APP_COLOR=blue` et `APP_MODE=dev`.
+</Etape>
+<Etape title="Casser exprès">
+Change `key: APP_COLOR` en `key: APP_COLOUR` dans le premier Pod, recrée-le (`kubectl replace --force -f app.yaml`), et observe `CreateContainerConfigError` et le message dans `kubectl describe`. Ajoute ensuite la clé à la ConfigMap avec `kubectl patch configmap app-config -p '{"data":{"APP_COLOUR":"red"}}'` : le Pod démarre tout seul en quelques secondes.
+</Etape>
+<Etape title="Qui suis-je ?">
+Crée le Pod `whoami`, puis compare `kubectl exec whoami -- printenv POD_IP NODE_NAME` avec les colonnes `IP` et `NODE` de `kubectl get pod whoami -o wide`.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `CreateContainerConfigError`, et `configmap "…" not found` dans `describe` | La ConfigMap n'existe pas, ou pas dans le namespace du Pod. Le conteneur démarre dès qu'elle est créée |
+| `couldn't find key APP_COLOUR in ConfigMap default/app-config` | La ConfigMap existe, mais pas cette clé. Vérifie l'orthographe avec `kubectl describe cm` |
+| `cannot unmarshal number into Go struct field EnvVar.spec.containers.env.value of type string` | Une `value` ressemble à un nombre. Mets-la entre guillemets |
+| La variable contient littéralement `$(COLOR)` | La variable référencée est déclarée **après**, ou n'existe pas |
+| La variable a l'ancienne valeur après une modification de la ConfigMap | Normal : les variables sont lues au démarrage du conteneur. Voir la leçon « Mettre à jour la configuration » |
+| `printenv` ne trouve pas une variable attendue avec `envFrom` | La clé n'existe pas dans la ConfigMap, ou un `prefix` a changé son nom |
+
+## À retenir
+
+- `env` déclare les variables une par une : `value` pour une valeur en dur, `valueFrom.configMapKeyRef` (`name` + `key`) pour une clé de ConfigMap, sous le nom de variable de ton choix.
+- `envFrom` avec `configMapRef` importe **toutes les clés**, sous leur propre nom, avec un `prefix` facultatif. `env` gagne sur `envFrom`.
+- `$(VAR)` réutilise une variable déclarée plus haut, dans `env`, `command` ou `args`.
+- ConfigMap ou clé manquante : le conteneur reste en **`CreateContainerConfigError`** et démarre tout seul dès qu'elle existe. `optional: true` rend la référence facultative.
+- La **Downward API** (`fieldRef`, `resourceFieldRef`) donne au conteneur son nom, son namespace, son IP, son nœud, ses labels, ses requests et limits.
+- Les variables d'environnement sont lues **une seule fois**, au démarrage du conteneur.

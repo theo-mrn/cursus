@@ -1,0 +1,228 @@
+---
+title: "Agrandir un volume, CSI et snapshots"
+description: Agrandir un PVC quand la classe le permet, comprendre ce qu'est un pilote CSI, et découvrir les snapshots, le clonage et les sauvegardes de volumes.
+duration: 12
+---
+
+Ta base de données tourne depuis six mois sur son PVC de 10 Gio. Elle en utilise 9,5. Deux questions arrivent en même temps : **comment lui donner plus de place**, sans tout recréer ? Et **comment la sauvegarder**, pour ne pas tout perdre si quelqu'un supprime le mauvais PVC ?
+
+Les réponses dépendent beaucoup du stockage utilisé, et donc de son **pilote**. Cette dernière leçon du chapitre présente l'agrandissement des volumes, puis les pilotes CSI qui rendent tout cela possible, et enfin les snapshots et les sauvegardes. Ce sont des sujets que tu rencontreras surtout sur des clusters dans le cloud : le stockage local des labs ne les gère pas, et on verra précisément ce qu'il répond.
+
+## Agrandir un PVC
+
+L'agrandissement se demande **sur le PVC**, en augmentant `spec.resources.requests.storage`. C'est le seul champ de la spec d'un PVC lié qu'on a le droit de modifier (avec `volumeAttributesClassName`, vu plus bas).
+
+```bash
+$ kubectl patch pvc data -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'
+persistentvolumeclaim/data patched
+```
+
+On peut aussi modifier le fichier du PVC et le réappliquer avec `kubectl apply`, ou passer par `kubectl edit pvc data`. Ensuite, le pilote du stockage fait deux choses :
+
+1. il agrandit le **disque** lui-même (côté fournisseur : AWS, Google Cloud…) ;
+2. il agrandit le **système de fichiers** qui est dessus, pour que la nouvelle place soit utilisable. Sur la plupart des pilotes récents, cela se fait **à chaud**, pendant que le Pod tourne.
+
+Pendant l'opération, `kubectl describe pvc` montre l'avancement dans ses conditions et ses events (`Resizing`, `FileSystemResizePending`, puis `FileSystemResizeSuccessful`). À la fin, la colonne `CAPACITY` de `kubectl get pvc` affiche la nouvelle taille. Tant que ce n'est pas fini, elle montre l'**ancienne** : `spec` est ce que tu demandes, `status` est ce que tu as (chapitre 3, leçon « Anatomie d'un manifeste »).
+
+### Trois conditions
+
+Pour que ça marche :
+
+1. **la StorageClass l'autorise** : `allowVolumeExpansion: true` ;
+2. **le pilote sait le faire** : la classe peut l'autoriser, si le provisioner ne sait pas agrandir, rien ne se passera ;
+3. **on agrandit, on ne rétrécit jamais.** Aucun stockage ne sait réduire un système de fichiers plein de données en toute sécurité.
+
+### Ce que répond le cluster des labs
+
+La classe `standard` n'a pas `allowVolumeExpansion`. L'API server refuse donc tout de suite, avant même de demander quoi que ce soit au stockage :
+
+```bash
+$ kubectl patch pvc data -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
+Error from server (Forbidden): persistentvolumeclaims "data" is forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize
+```
+
+Le message rappelle les deux premières conditions : le PVC doit venir d'une StorageClass (un PV fait main ne s'agrandit pas par le PVC), et la classe doit l'autoriser.
+
+Et si on crée une classe local-path **avec** `allowVolumeExpansion: true` ? L'API accepte la modification… mais local-path-provisioner ne sait pas agrandir. La demande reste en suspens :
+
+```bash
+$ kubectl patch pvc grandit -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
+persistentvolumeclaim/grandit patched
+$ kubectl get pvc grandit
+NAME      STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+grandit   Bound    pvc-52c24655-98c3-4838-8977-c19651105121   1Gi        RWO            extensible     <unset>                 25s
+$ kubectl get pvc grandit -o jsonpath='{.status}'
+{"accessModes":["ReadWriteOnce"],"capacity":{"storage":"1Gi"},"phase":"Bound"}
+```
+
+La spec demande 2 Gio, le status reste à 1 Gio, et rien ne bouge : pas d'event, pas de condition. Aucun programme ne prend en charge l'agrandissement pour ce provisioner. C'est la deuxième condition : la classe ne fait qu'**autoriser**, c'est le pilote qui **fait**.
+
+Rétrécir, enfin, est refusé par l'API, quelle que soit la classe :
+
+```bash
+$ kubectl patch pvc grandit -p '{"spec":{"resources":{"requests":{"storage":"500Mi"}}}}'
+The PersistentVolumeClaim "grandit" is invalid: spec.resources.requests.storage: Forbidden: field can not be less than status.capacity
+```
+
+<Encadre type="info" title="Et si l'agrandissement échoue ?">
+Si le fournisseur refuse (quota dépassé, taille impossible), le PVC reste avec une demande qu'on ne peut pas satisfaire. Kubernetes permet alors de **redescendre** la demande, mais pas en dessous de la taille actuelle (`status.capacity`), pour réessayer avec une valeur raisonnable.
+</Encadre>
+
+### Et la capacité de local-path ?
+
+Une remarque au passage : local-path ne **limite pas** la taille d'un volume. Son dossier est sur le disque du nœud, et le conteneur peut y écrire bien plus que les 1 Gio demandés :
+
+```bash
+$ kubectl exec db -- dd if=/dev/zero of=/data/gros bs=1M count=1500
+1500+0 records in
+1500+0 records out
+1572864000 bytes (1.5GB) copied, 6.167574 seconds, 243.2MB/s
+$ kubectl exec db -- ls -lh /data
+total 2G
+-rw-r--r--    1 root     root        1.5G Nov 24 21:54 gros
+-rw-r--r--    1 root     root           8 Nov 24 21:54 msg.txt
+```
+
+1,5 Go écrits dans un volume « de 1 Gio ». Sur un disque cloud, la taille est réelle : le disque fait 1 Gio, et l'écriture échoue avec `No space left on device` quand il est plein. C'est une des raisons pour lesquelles local-path est un stockage d'apprentissage.
+
+## CSI : les pilotes de stockage
+
+On a souvent parlé de « pilote » ou de « provisioner ». Dans un cluster réel, c'est presque toujours un **pilote CSI**.
+
+**CSI** (*Container Storage Interface*) est une interface standard entre Kubernetes et les systèmes de stockage. Avant CSI, le code pour parler à AWS, Google Cloud, Ceph ou NFS était écrit **dans** Kubernetes lui-même : chaque nouveau stockage demandait une nouvelle version de Kubernetes. Avec CSI, chaque fournisseur écrit son propre pilote, installé à part dans le cluster, comme n'importe quelle appli.
+
+Un pilote CSI se compose en général de deux parties :
+
+| Partie | Forme | Rôle |
+| --- | --- | --- |
+| le **contrôleur** | un Deployment | créer et supprimer les disques, les attacher aux nœuds, les agrandir, prendre des snapshots. Il est accompagné de petits conteneurs standard : `external-provisioner`, `external-attacher`, `external-resizer`, `external-snapshotter` |
+| le **plugin de nœud** | un DaemonSet (un Pod par nœud, chapitre 11) | monter le disque sur le nœud, puis dans le conteneur, et agrandir le système de fichiers |
+
+Chaque fonction est **facultative** : un pilote peut savoir créer des volumes, mais pas les agrandir, ni prendre de snapshots. C'est ce qui explique qu'une classe puisse autoriser l'agrandissement sans que rien ne se passe.
+
+Les pilotes CSI installés s'affichent avec :
+
+```bash
+$ kubectl get csidrivers
+No resources found
+```
+
+Aucun dans les labs : local-path-provisioner n'est **pas** un pilote CSI, c'est un provisioner externe plus simple, qui crée des PV `hostPath`. Sur un cluster EKS (AWS), tu verrais par exemple `ebs.csi.aws.com` et `efs.csi.aws.com`.
+
+## Snapshots : une photo du volume
+
+Un **snapshot** (instantané) est une copie d'un volume à un instant précis, prise par le stockage lui-même, souvent en quelques secondes. Kubernetes les manipule avec trois objets, sur le même modèle que PV, PVC et StorageClass :
+
+| Objet | Équivalent pour les volumes | Rôle |
+| --- | --- | --- |
+| `VolumeSnapshotClass` | StorageClass | quel pilote prend les snapshots, avec quels paramètres |
+| `VolumeSnapshot` | PVC | la **demande** : « prends une photo du PVC `data` », dans un namespace |
+| `VolumeSnapshotContent` | PV | la photo réelle, côté stockage, sans namespace |
+
+```yaml title="snapshot.yaml (pour un cluster qui les supporte)"
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: data-avant-migration
+spec:
+  volumeSnapshotClassName: csi-snapclass
+  source:
+    persistentVolumeClaimName: data      # le PVC à photographier
+```
+
+Pour **restaurer**, on crée un nouveau PVC dont la source de données (`dataSource`) est le snapshot. Le pilote crée un volume neuf, rempli avec le contenu de la photo :
+
+```yaml title="pvc-restaure.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-restaure
+spec:
+  storageClassName: fast
+  dataSource:
+    name: data-avant-migration
+    kind: VolumeSnapshot
+    apiGroup: snapshot.storage.k8s.io
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+```
+
+Les snapshots demandent trois choses qui ne font pas partie de Kubernetes de base : les définitions des objets (des **CRD**, *CustomResourceDefinitions*, qui ajoutent des types d'objets à l'API), un contrôleur de snapshots, et un pilote CSI qui sait les prendre. Le cluster des labs n'a rien de tout ça :
+
+```bash
+$ kubectl get volumesnapshots
+error: the server doesn't have a resource type "volumesnapshots"
+```
+
+L'API server ne connaît même pas ce type d'objet. Les offres managées (EKS, GKE, AKS) les installent en général avec leur pilote CSI.
+
+### Cloner un PVC
+
+Même principe sans passer par un snapshot : un PVC dont le `dataSource` est **un autre PVC** (`kind: PersistentVolumeClaim`) démarre avec une copie de ses données. Pratique pour tester une migration sur une copie de la base. Là encore, le pilote CSI doit le supporter, et les deux PVC doivent être dans le même namespace et la même classe.
+
+## Snapshots et sauvegardes : pas la même chose
+
+Un snapshot est rapide et pratique avant une opération risquée. Mais ce n'est pas une vraie **sauvegarde** :
+
+- il est souvent rangé **chez le même fournisseur**, parfois sur le même système de stockage : une panne grave peut emporter le volume et ses snapshots ;
+- il est lié au cluster : si on supprime le cluster ou le compte, les snapshots peuvent disparaître avec ;
+- un snapshot pris pendant qu'une base écrit peut contenir une base dans un état incohérent, si la base n'a pas été prévenue.
+
+Une stratégie sérieuse combine en général :
+
+| Méthode | Ce qu'elle protège |
+| --- | --- |
+| la sauvegarde **de l'appli** (`pg_dump` pour PostgreSQL, `mysqldump`…), dans un CronJob (chapitre 11), envoyée ailleurs (stockage objet S3) | les données, dans un format cohérent et portable |
+| un outil de sauvegarde de cluster comme **Velero** | les objets Kubernetes **et** les volumes (par snapshots ou copie de fichiers) |
+| la sauvegarde d'**etcd** (chapitre 15) | l'état du cluster : les objets, mais **pas** le contenu des volumes |
+
+Le dernier point surprend souvent : sauvegarder etcd garde la **définition** de tes PVC et PV, pas les fichiers qui sont dedans.
+
+## Deux notions avancées à connaître de nom
+
+Tu les croiseras dans la documentation ou dans les colonnes de `kubectl get` :
+
+- **VolumeAttributesClass** : la colonne `VOLUMEATTRIBUTESCLASS` (`<unset>` dans les labs). Elle permet de changer certains réglages d'un volume **existant**, comme ses performances (IOPS, débit), sans le recréer, si le pilote CSI le permet. On la choisit dans le PVC avec `volumeAttributesClassName`.
+- **Les volumes éphémères génériques** : une source `ephemeral` dans un Pod, avec un modèle de PVC. Kubernetes crée un PVC pour le Pod et le supprime avec lui. C'est un « `emptyDir` » fourni par un vrai stockage (plus grand, plus rapide, ou avec des fonctions du pilote), toujours sans survivre au Pod.
+
+## Essaie
+
+Dans un playground.
+
+<Etapes>
+<Etape title="L'agrandissement refusé">
+Crée un PVC `data` de 1Gi et un Pod qui l'utilise. Essaie de passer le PVC à 2Gi avec `kubectl patch`.
+
+**À observer :** `Forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize`.
+</Etape>
+<Etape title="Autoriser ne suffit pas">
+Crée une classe `extensible` (copie de `standard` avec `allowVolumeExpansion: true`, sans l'annotation de classe par défaut), un PVC de cette classe et un Pod. Demande 2Gi, attends 30 secondes, puis `kubectl get pvc` et `kubectl describe pvc`.
+
+**À observer :** la demande est acceptée (`patched`), mais `CAPACITY` reste à 1Gi, sans aucun event : le provisioner ne sait pas agrandir.
+</Etape>
+<Etape title="Ce qui n'existe pas ici">
+`kubectl get csidrivers` et `kubectl get volumesnapshots`.
+
+**À observer :** aucun pilote CSI, et un type d'objet inconnu de l'API.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `Forbidden: only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize` | la classe n'a pas `allowVolumeExpansion: true`, ou le PV a été fait à la main |
+| `Forbidden: field can not be less than status.capacity` | tu essaies de rétrécir : impossible |
+| demande acceptée, mais `CAPACITY` ne bouge pas | le pilote ne sait pas agrandir, ou l'agrandissement est en cours (`kubectl describe pvc`) |
+| `error: the server doesn't have a resource type "volumesnapshots"` | les CRD de snapshots ne sont pas installées dans ce cluster |
+| `No space left on device` dans le conteneur | le volume est plein : agrandis le PVC si la classe le permet |
+
+## À retenir
+
+- On agrandit un volume en augmentant `spec.resources.requests.storage` du **PVC**. Il faut `allowVolumeExpansion: true` dans la classe **et** un pilote qui sait le faire. On ne rétrécit jamais.
+- Dans les labs, la classe `standard` refuse l'agrandissement, et local-path ne sait pas agrandir (ni limiter la taille).
+- **CSI** est l'interface standard des pilotes de stockage, installés à part : un contrôleur (créer, attacher, agrandir, photographier) et un plugin par nœud (monter). `kubectl get csidrivers` les liste.
+- Les **snapshots** (`VolumeSnapshot`, `VolumeSnapshotClass`, `VolumeSnapshotContent`) photographient un PVC ; on restaure avec un nouveau PVC et son `dataSource`. Ils demandent des CRD et un pilote compatible.
+- Un snapshot n'est pas une sauvegarde : combine sauvegardes de l'appli, outil comme Velero, et sauvegarde d'etcd (qui ne contient pas les données des volumes).

@@ -1,0 +1,324 @@
+---
+title: "Stratégies, historique et rollout undo"
+description: RollingUpdate ou Recreate, reconnaître un déploiement bloqué, lire l'historique des révisions et revenir en arrière.
+duration: 18
+---
+
+Un jour ou l'autre, une mise à jour tournera mal : une faute de frappe dans un tag d'image, une version qui plante au démarrage, une configuration oubliée. La vraie question n'est pas « est-ce que ça arrivera ? », mais « combien de temps faudra-t-il pour revenir à une version qui marche ? ». Avec un Deployment, la réponse est : une commande.
+
+Cette leçon rassemble trois outils qui vont ensemble : choisir **comment** les Pods sont remplacés (la stratégie), **reconnaître** un déploiement qui bloque, et **revenir en arrière** grâce à l'historique des révisions.
+
+## Deux stratégies
+
+Un Deployment sait remplacer ses Pods de deux façons, choisies par `spec.strategy.type`.
+
+### RollingUpdate, la stratégie par défaut
+
+Tu la connais : les Pods sont remplacés par petits groupes, au rythme de `maxSurge` et `maxUnavailable` (vidéo et leçon précédentes). Sans rien préciser, tu obtiens :
+
+```bash
+$ kubectl get deploy web -o yaml | grep -A4 'strategy:'
+  strategy:
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 25%
+    type: RollingUpdate
+```
+
+Pas de coupure, mais deux versions servent en même temps pendant la transition.
+
+### Recreate : tout arrêter, puis tout relancer
+
+```yaml {3}
+spec:
+  strategy:
+    type: Recreate
+```
+
+Avec `Recreate`, le Deployment fait descendre l'ancien ReplicaSet à 0, **attend que tous les anciens Pods soient arrêtés**, puis fait monter le nouveau. Voici ce que montre `kubectl get pods -w` pendant une mise à jour de 4 Pods :
+
+```bash
+$ kubectl get pods -l app=web -w
+NAME                   READY   STATUS    RESTARTS   AGE
+web-7d876db474-4t48b   1/1     Running   0          11s
+web-7d876db474-8jwj6   1/1     Running   0          6s
+web-7d876db474-bl6nk   1/1     Running   0          11s
+web-7d876db474-j4456   1/1     Running   0          5s
+web-7d876db474-4t48b   1/1     Terminating   0          12s
+web-7d876db474-j4456   1/1     Terminating   0          6s
+web-7d876db474-bl6nk   1/1     Terminating   0          12s
+web-7d876db474-8jwj6   1/1     Terminating   0          7s
+web-7d876db474-bl6nk   0/1     Completed     0          14s
+web-7d876db474-4t48b   0/1     Completed     0          15s
+web-7d876db474-8jwj6   0/1     Completed     0          11s
+web-7d876db474-j4456   0/1     Completed     0          10s
+web-697578869-gqtb2    0/1     Pending       0          0s
+web-697578869-p2wzf    0/1     Pending       0          0s
+web-697578869-qfscn    0/1     Pending       0          0s
+web-697578869-csn7f    0/1     Pending       0          0s
+web-697578869-gqtb2    0/1     ContainerCreating   0          0s
+…
+web-697578869-qfscn    1/1     Running             0          1s
+web-697578869-p2wzf    1/1     Running             0          1s
+web-697578869-gqtb2    1/1     Running             0          1s
+web-697578869-csn7f    1/1     Running             0          1s
+```
+
+Les 4 anciens passent en `Terminating` en même temps, puis `Completed` (leurs conteneurs se sont arrêtés). Les nouveaux n'apparaissent qu'une fois les anciens complètement arrêtés. (La vraie sortie de `-w` répète certaines lignes ; on les a retirées.) Entre les deux, **aucun Pod ne sert** : l'application est coupée.
+
+Pourquoi accepter une coupure ? Parce que certaines applications ne supportent pas que deux versions tournent en même temps :
+
+- la nouvelle version change le format d'une base de données, et l'ancienne ne saurait plus la lire ;
+- l'application utilise un volume qu'un seul Pod peut monter à la fois (chapitre 8) ;
+- l'application est conçue pour une seule instance (un ancien logiciel qui pose un verrou, par exemple).
+
+Pour tout le reste, garde `RollingUpdate`.
+
+<Encadre type="attention" title="Pas de rollingUpdate avec Recreate">
+Si tu passes de `RollingUpdate` à `Recreate` en modifiant le manifeste, retire aussi le bloc `rollingUpdate:`. Sinon l'API refuse le changement : `` spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy `type` is 'Recreate' ``. Attention, `kubectl get -o yaml` affiche toujours ce bloc (avec les valeurs par défaut) : si tu pars de cette sortie, pense à le supprimer.
+</Encadre>
+
+<Schema src="/schemas/kubernetes/strategies-et-rollback.png" alt="Avec RollingUpdate, 4 Pods v1 deviennent 4 Pods v2 en passant par 3 v1 et 2 v2 en démarrage, avec toujours au moins 3 Pods prêts. Avec Recreate, les 4 Pods v1 disparaissent, il n'y a plus aucun Pod (coupure), puis 4 Pods v2 démarrent." />
+
+## Un déploiement qui bloque
+
+Que se passe-t-il si la nouvelle version ne démarre pas ? Faisons une faute de frappe dans le tag de l'image, sur un Deployment de 4 réplicas avec les réglages par défaut :
+
+```bash
+$ kubectl set image deployment/web nginx=nginx:1.277
+deployment.apps/web image updated
+$ kubectl get pods
+NAME                  READY   STATUS         RESTARTS   AGE
+web-697578869-2ltfx   1/1     Running        0          17m
+web-697578869-gjc2j   1/1     Running        0          17m
+web-697578869-h7wnw   1/1     Running        0          17m
+web-9946d8b5c-9qm5v   0/1     ErrImagePull   0          15s
+web-9946d8b5c-p8l4x   0/1     ErrImagePull   0          15s
+```
+
+Les nouveaux Pods ne démarrent pas (`ErrImagePull`, puis `ImagePullBackOff`, chapitre 2) : l'image n'existe pas. Comme ils ne deviennent jamais prêts, **le Deployment s'arrête au premier palier**. Fais le calcul de la leçon précédente : plafond 5, plancher 3. Il a créé 2 nouveaux Pods (3 + 2 = 5) et supprimé 1 ancien (il en reste 3, le plancher). Il ne peut aller plus loin : ton application tourne encore, avec 3 Pods sur 4.
+
+```bash
+$ kubectl get deploy web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    3/4     2            3           18m
+$ kubectl get rs
+NAME             DESIRED   CURRENT   READY   AGE
+web-697578869    3         3         3       25s
+web-7d876db474   0         0         0       26s
+web-9946d8b5c    2         2         0       15s
+```
+
+Trois ReplicaSets : la version d'origine (vide), la version qui marche (3 Pods) et la version cassée (2 Pods jamais prêts).
+
+### Une version qui démarre mais n'est jamais prête
+
+L'image n'est pas la seule cause. Un conteneur peut démarrer mais échouer à son test de disponibilité, la **readiness probe** (chapitre 10). Ici, on a changé le chemin testé pour une page qui n'existe pas :
+
+```bash
+$ kubectl get pods -l app=api
+NAME                   READY   STATUS    RESTARTS   AGE
+api-6594bc67d6-djzwn   1/1     Running   0          22s
+api-6594bc67d6-s6z99   1/1     Running   0          22s
+api-6594bc67d6-sqmxn   1/1     Running   0          22s
+api-d494bdb97-7tcfx    0/1     Running   0          20s
+api-d494bdb97-s5pfd    0/1     Running   0          20s
+$ kubectl get deploy api
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+api    3/4     2            3           22s
+```
+
+Le piège : le statut affiche `Running`. Mais regarde la colonne `READY` : `0/1`. Le conteneur tourne, sans jamais être prêt, et le rollout est bloqué exactement de la même façon. Lis toujours `READY`, pas seulement `STATUS`.
+
+### Le délai de progression
+
+Le Deployment ne reste pas muet éternellement. Au bout de `progressDeadlineSeconds` (600 secondes par défaut) sans progrès, il se déclare bloqué. `rollout status` s'arrête alors avec une erreur, et `describe` le confirme :
+
+```bash
+$ kubectl rollout status deployment/web
+error: deployment "web" exceeded its progress deadline
+$ kubectl describe deploy web
+…
+Replicas:               4 desired | 2 updated | 5 total | 3 available | 2 unavailable
+…
+Conditions:
+  Type           Status  Reason
+  ----           ------  ------
+  Available      True    MinimumReplicasAvailable
+  Progressing    False   ProgressDeadlineExceeded
+OldReplicaSets:  web-7d876db474 (0/0 replicas created), web-697578869 (3/3 replicas created)
+NewReplicaSet:   web-9946d8b5c (2/2 replicas created)
+```
+
+Lis les deux conditions ensemble :
+
+| Condition | Valeur | Ce qu'elle dit |
+| --- | --- | --- |
+| `Available` | `True` | Assez de Pods servent (au-dessus du plancher) : les utilisateurs ne voient pas encore de panne |
+| `Progressing` | `False`, `ProgressDeadlineExceeded` | Le rollout n'avance plus depuis trop longtemps |
+
+**Le Deployment ne revient pas en arrière tout seul.** Il te prévient, et c'est à toi de corriger l'image ou d'annuler. Les outils de déploiement continu (CI/CD) s'appuient sur ce signal : si `kubectl rollout status` échoue, ils lancent l'annulation.
+
+<Encadre type="info" title="minReadySeconds, ton allié">
+Une version qui plante 10 secondes après son démarrage devient prête… puis tombe. Avec `minReadySeconds: 15` (leçon sur le manifeste), un nouveau Pod n'est compté disponible qu'après 15 secondes sans problème : le Deployment ne remplace pas d'autres Pods avant, et la panne est repérée au premier palier.
+</Encadre>
+
+## L'historique des révisions
+
+Chaque changement du template crée une **révision**, numérotée 1, 2, 3… Une révision, c'est tout simplement un ReplicaSet que le Deployment a gardé, avec son template et un numéro. Le Deployment conserve les 10 dernières (`spec.revisionHistoryLimit`).
+
+```bash
+$ kubectl rollout history deployment/web
+deployment.apps/web
+REVISION  CHANGE-CAUSE
+1         <none>
+2         passage à nginx 1.28
+3         passage à nginx 1.28
+```
+
+### Noter la raison d'un changement
+
+La colonne `CHANGE-CAUSE` reprend l'annotation `kubernetes.io/change-cause` du Deployment au moment de chaque révision. Sans elle, l'historique n'est qu'une liste de numéros. Deux façons de la poser.
+
+**En impératif**, juste **après** le changement :
+
+```bash
+$ kubectl annotate deployment/web kubernetes.io/change-cause="passage à nginx 1.28"
+deployment.apps/web annotated
+```
+
+Ajoute `--overwrite` si l'annotation existe déjà, sinon kubectl refuse de la remplacer.
+
+**En déclaratif**, directement dans le manifeste, à mettre à jour en même temps que l'image :
+
+```yaml title="web.yaml" {5-6}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  annotations:
+    kubernetes.io/change-cause: "passage à nginx 1.28"
+spec:
+  …
+```
+
+C'est la méthode la plus fiable : la raison voyage avec le changement, dans le même fichier et le même commit Git. Après deux `apply` (la version initiale, puis la 1.28) :
+
+```bash
+$ kubectl rollout history deployment/web
+deployment.apps/web
+REVISION  CHANGE-CAUSE
+1         version initiale
+2         passage à nginx 1.28
+```
+
+<Encadre type="attention" title="Une annotation qui colle">
+L'annotation reste sur le Deployment tant que tu ne la changes pas. Elle est donc recopiée sur la révision suivante. C'est pourquoi la révision 3 (l'image cassée) affiche encore « passage à nginx 1.28 ». Mets-la à jour à chaque déploiement. L'ancienne option `--record`, qui faisait ce travail, est dépréciée dans kubectl (masquée de `--help` et accompagnée d'un avertissement) et destinée à disparaître : tu la croiseras encore dans de vieux tutoriels.
+</Encadre>
+
+### Le détail d'une révision
+
+```bash
+$ kubectl rollout history deployment/web --revision=2
+deployment.apps/web with revision #2
+Pod Template:
+  Labels:	app=web
+	pod-template-hash=697578869
+  Annotations:	kubernetes.io/change-cause: passage à nginx 1.28
+  Containers:
+   nginx:
+    Image:	nginx:1.28
+    Port:	<none>
+    Host Port:	<none>
+    Environment:	<none>
+    Mounts:	<none>
+  Volumes:	<none>
+  Node-Selectors:	<none>
+  Tolerations:	<none>
+```
+
+On retrouve le template complet de cette version : son image, ses variables, ses labels, dont le `pod-template-hash` qui identifie son ReplicaSet (ici `web-697578869`).
+
+## Revenir en arrière
+
+`kubectl rollout undo` revient à la révision précédente :
+
+```bash
+$ kubectl rollout undo deployment/web
+deployment.apps/web rolled back
+$ kubectl rollout status deployment/web
+Waiting for deployment "web" rollout to finish: 3 of 4 updated replicas are available...
+deployment "web" successfully rolled out
+$ kubectl rollout history deployment/web
+deployment.apps/web
+REVISION  CHANGE-CAUSE
+1         <none>
+3         passage à nginx 1.28
+4         passage à nginx 1.28
+```
+
+La révision 2 a disparu, et une révision 4 est apparue : **revenir en arrière crée une nouvelle révision**, avec le template de l'ancienne. Le ReplicaSet de la révision 2 (`web-697578869`) a simplement été réutilisé, et renuméroté 4. Le retour s'est fait en douceur, au rythme de `maxSurge` et `maxUnavailable` : les 3 Pods sains étaient déjà là, il a suffi d'en recréer un et de supprimer les 2 Pods cassés.
+
+Pour viser une révision précise, plutôt que la précédente :
+
+```bash
+$ kubectl rollout undo deployment/web --to-revision=1
+deployment.apps/web rolled back
+```
+
+<Encadre type="info" title="Ce qu'undo ne restaure pas">
+`rollout undo` ne remet que le **template** de la révision visée (et sa change-cause, recopiée sur le Deployment). Le nombre de réplicas, la stratégie, `minReadySeconds` et les autres réglages du Deployment restent tels qu'ils sont. C'est logique : une révision, c'est un template, rien d'autre.
+</Encadre>
+
+### Et ton fichier ?
+
+Regarde le message complet que kubectl affiche quand le Deployment a été créé avec `kubectl apply` :
+
+```bash
+$ kubectl rollout undo deployment/web
+Warning: resource deployments/web was previously managed with 'kubectl apply'. Rolling back will not update the kubectl.kubernetes.io/last-applied-configuration annotation, which may cause unexpected behavior on future 'kubectl apply' operations. Consider using 'kubectl apply' with your previous configuration file instead.
+deployment.apps/web rolled back
+```
+
+kubectl te prévient lui-même : `rollout undo` modifie le Deployment dans le cluster, mais ni ton fichier, ni l'annotation `last-applied-configuration` dont `apply` se sert pour calculer ses changements (chapitre 3).
+
+<Encadre type="danger" title="Corrige aussi le fichier">
+Si `web.yaml` contient encore l'image cassée, le prochain `kubectl apply` relancera la panne. Après un retour en arrière, corrige le fichier (et Git), puis applique-le : le template étant identique à celui qui tourne, aucun nouveau rollout ne partira. C'est exactement le dernier exercice du lab « Une mise à jour qui casse tout ».
+</Encadre>
+
+Dans une équipe qui travaille entièrement par fichiers (et par Git), on préfère d'ailleurs souvent revenir en arrière **en remettant l'ancienne version dans le fichier** puis en appliquant : l'historique Git reste la vérité. `rollout undo` reste le geste d'urgence, le plus rapide.
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+1. Crée un Deployment de 4 réplicas en `nginx:1.27`, puis passe-le en `nginx:1.28`. Annote chaque révision avec `kubectl annotate … --overwrite`.
+2. Abaisse le délai pour ne pas attendre 10 minutes : `kubectl patch deployment web -p '{"spec":{"progressDeadlineSeconds":40}}'`.
+3. Casse la mise à jour : `kubectl set image deployment/web nginx=nginx:1.277`. Observe `kubectl get deploy,rs,pods` : combien d'anciens Pods servent encore ?
+4. Lance `kubectl rollout status deployment/web` et attends l'erreur `exceeded its progress deadline`. Lis les conditions dans `kubectl describe deploy web`.
+5. Lis l'historique, puis reviens en arrière avec `kubectl rollout undo`. Relis l'historique : quelle révision a disparu, laquelle est apparue ?
+6. Passe la stratégie en `Recreate` (`kubectl patch deployment web -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'`), change l'image, et observe `kubectl get pods -w`.
+
+## Erreurs fréquentes
+
+**`error: deployment "web" exceeded its progress deadline`** : le rollout n'avance plus depuis `progressDeadlineSeconds`. Cherche pourquoi les nouveaux Pods ne sont pas prêts (`kubectl describe pod`), puis corrige ou annule.
+
+**`error: unable to find specified revision 9 in history`** : ce numéro n'existe pas, ou plus (il est sorti des 10 dernières révisions, ou il a été renuméroté par un undo). Vérifie avec `kubectl rollout history`.
+
+**`error: no rollout history found for deployment "web"`** : il n'y a qu'une seule révision, il n'y a donc rien vers quoi revenir.
+
+**`error: you cannot rollback a paused deployment; resume it first with 'kubectl rollout resume' and try again`** : le Deployment est en pause (leçon suivante). Reprends-le d'abord.
+
+**`` spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy `type` is 'Recreate' ``** : retire le bloc `rollingUpdate:` en passant à `Recreate`.
+
+**« Les Pods sont `Running`, mais le rollout ne finit pas »** : regarde `READY`. Un `0/1` signifie que la readiness probe échoue.
+
+**« Après un undo, la panne est revenue toute seule »** : quelqu'un (ou un outil de CI) a refait `kubectl apply` avec l'ancien fichier. Corrige le fichier.
+
+## À retenir
+
+- **RollingUpdate** (défaut) remplace petit à petit, sans coupure ; **Recreate** arrête tout avant de relancer, avec coupure, pour les applications qui ne supportent pas deux versions à la fois.
+- Une version qui ne devient jamais prête **bloque le rollout au premier palier** ; les anciens Pods continuent de servir. Après `progressDeadlineSeconds`, la condition `Progressing` passe à `False` (`ProgressDeadlineExceeded`). Le Deployment ne revient **pas** en arrière tout seul.
+- Chaque version du template est une **révision**, gardée dans un ReplicaSet (10 par défaut). `kubernetes.io/change-cause` documente la raison ; mets-la à jour à chaque fois, idéalement dans le fichier.
+- `kubectl rollout undo` revient à la révision précédente (`--to-revision=N` pour une autre), en créant une **nouvelle** révision. Il ne restaure que le template.
+- `undo` ne touche pas ton fichier : corrige-le, sinon le prochain `apply` relance la panne.

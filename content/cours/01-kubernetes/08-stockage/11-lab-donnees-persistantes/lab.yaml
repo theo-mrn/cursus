@@ -1,0 +1,151 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+tasks:
+  - type: choice
+    title: Quelle est la StorageClass par défaut de ce cluster ?
+    hint: kubectl get storageclass. La classe par défaut est marquée « (default) ».
+    options: [standard, local-path, default, gp3]
+    answer_cmd: |
+      kubectl get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{"\n"}{end}' | head -1
+    solution: |
+      kubectl get storageclass
+      # standard (default) : provisioner rancher.io/local-path, mode WaitForFirstConsumer
+
+  - title: "Complète ~/pvc.yaml puis crée le PVC « data » : 1Gi, en ReadWriteOnce, avec la classe par défaut."
+    hint: "Sous spec : accessModes (une liste, avec ReadWriteOnce) et resources.requests.storage: 1Gi. N'écris pas de storageClassName : la classe par défaut sera ajoutée toute seule."
+    solution: |
+      # dans ~/pvc.yaml, sous spec :
+      #   accessModes:
+      #     - ReadWriteOnce
+      #   resources:
+      #     requests:
+      #       storage: 1Gi
+      kubectl apply -f ~/pvc.yaml
+      kubectl get pvc data
+    solve: |
+      cat > ~/pvc.yaml <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+      kubectl apply -f ~/pvc.yaml
+    check: |
+      test "$(kubectl get pvc data -o jsonpath='{.spec.accessModes[*]}')" = "ReadWriteOnce"
+      test "$(kubectl get pvc data -o jsonpath='{.spec.resources.requests.storage}')" = "1Gi"
+      test "$(kubectl get pvc data -o jsonpath='{.spec.storageClassName}')" = "standard"
+
+  - type: choice
+    title: Avant de créer le moindre Pod, dans quel état est le PVC « data », et pourquoi ?
+    hint: kubectl get pvc data, puis kubectl describe pvc data et ses events. Regarde aussi la colonne VOLUMEBINDINGMODE de la StorageClass.
+    options:
+      - "Pending : le volume ne sera créé qu'à l'arrivée d'un Pod qui l'utilise (WaitForFirstConsumer)"
+      - "Bound : la StorageClass a créé le PV dès la création du PVC"
+      - "Pending : le cluster n'a plus d'espace disque"
+      - "Lost : le PV a disparu"
+    answer: "Pending : le volume ne sera créé qu'à l'arrivée d'un Pod qui l'utilise (WaitForFirstConsumer)"
+    solution: |
+      kubectl describe pvc data
+      # Normal  WaitForFirstConsumer  …  waiting for first consumer to be created before binding
+      # Le volume sera créé sur le nœud où le scheduler placera le premier Pod.
+
+  - title: "Complète ~/db.yaml puis crée le Pod « db » : il monte le PVC « data » sur /data."
+    hint: "Dans spec.volumes : un volume « data » avec persistentVolumeClaim.claimName: data. Dans le conteneur : volumeMounts avec name: data et mountPath: /data. Puis regarde le PVC passer en Bound."
+    solution: |
+      # dans ~/db.yaml :
+      #       volumeMounts:
+      #         - name: data
+      #           mountPath: /data
+      #   volumes:
+      #     - name: data
+      #       persistentVolumeClaim:
+      #         claimName: data
+      kubectl apply -f ~/db.yaml
+      kubectl get pvc data      # Bound : le PV vient d'être créé
+      kubectl get pv
+    solve: |
+      cat > ~/db.yaml <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: db
+      spec:
+        containers:
+          - name: db
+            image: busybox:1.37
+            command: ["sh", "-c", "echo \"contenu de /data :\"; ls -l /data; sleep 3600"]
+            volumeMounts:
+              - name: data
+                mountPath: /data
+        volumes:
+          - name: data
+            persistentVolumeClaim:
+              claimName: data
+      YAML
+      kubectl apply -f ~/db.yaml
+    check: |
+      vol="$(kubectl get pod db -o jsonpath='{.spec.volumes[?(@.persistentVolumeClaim.claimName=="data")].name}')"
+      test -n "$vol"
+      test "$(kubectl get pod db -o jsonpath='{.spec.containers[0].volumeMounts[?(@.mountPath=="/data")].name}')" = "$vol"
+      test "$(kubectl get pod db -o jsonpath='{.status.phase}')" = "Running"
+      test "$(kubectl get pvc data -o jsonpath='{.status.phase}')" = "Bound"
+
+  - title: "Écris « bonjour » dans /data/message.txt du Pod db. Puis supprime le Pod et recrée-le avec ~/db.yaml : le fichier doit toujours être là."
+    hint: "kubectl exec db -- sh -c 'echo bonjour > /data/message.txt'. Pour supprimer sans attendre 30 s : kubectl delete pod db --now. Ensuite kubectl apply -f ~/db.yaml, et kubectl logs db pour voir le contenu de /data au démarrage."
+    solution: |
+      kubectl exec db -- sh -c 'echo bonjour > /data/message.txt'
+      kubectl delete pod db --now
+      kubectl apply -f ~/db.yaml
+      kubectl wait --for=condition=Ready pod/db --timeout=90s
+      kubectl exec db -- cat /data/message.txt     # bonjour : les données sont dans le PV, pas dans le Pod
+    solve: |
+      kubectl exec db -- sh -c 'echo bonjour > /data/message.txt'
+      sleep 2
+      kubectl delete pod db --now
+      kubectl apply -f ~/db.yaml
+      kubectl wait --for=condition=Ready pod/db --timeout=90s
+    check: |
+      test "$(kubectl exec db -- cat /data/message.txt)" = "bonjour"
+      # Le Pod doit être au moins aussi récent que le fichier : il a bien été recréé.
+      created="$(date -d "$(kubectl get pod db -o jsonpath='{.metadata.creationTimestamp}')" +%s)"
+      written="$(kubectl exec db -- stat -c %Y /data/message.txt)"
+      test "$written" -le "$created"
+
+  - type: input
+    title: Le PV a été créé par local-path-provisioner. Dans quel dossier du nœud sont rangées les données du PVC « data » ?
+    hint: kubectl get pvc data donne le nom du PV (colonne VOLUME). Puis kubectl describe pv <nom> et sa section Source (Path).
+    answer_cmd: |
+      kubectl get pv "$(kubectl get pvc data -o jsonpath='{.spec.volumeName}')" -o jsonpath='{.spec.hostPath.path}'
+    solution: |
+      PV=$(kubectl get pvc data -o jsonpath='{.spec.volumeName}')
+      kubectl describe pv $PV
+      # Source: HostPath, Path: /var/local-path-provisioner/pvc-…_default_data
+      # Node Affinity : le PV est attaché à node01, les Pods qui l'utilisent iront sur ce nœud.
+
+  - title: "Ces données sont précieuses : passe le PV du PVC « data » en Retain, puis supprime le Pod db et le PVC data. Le PV doit rester, en Released."
+    hint: "Dans cet ordre ! D'abord kubectl patch pv <nom> -p '{\"spec\":{\"persistentVolumeReclaimPolicy\":\"Retain\"}}' (avec Delete, supprimer le PVC détruirait le PV). Puis kubectl delete pod db --now et kubectl delete pvc data."
+    solution: |
+      PV=$(kubectl get pvc data -o jsonpath='{.spec.volumeName}')
+      kubectl patch pv $PV -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+      kubectl delete pod db --now
+      kubectl delete pvc data
+      kubectl get pv      # STATUS Released, RECLAIM POLICY Retain : le PV et ses données sont gardés
+    solve: |
+      PV=$(kubectl get pvc data -o jsonpath='{.spec.volumeName}')
+      kubectl patch pv "$PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+      kubectl delete pod db --now
+      kubectl delete pvc data
+    check: |
+      pv="$(kubectl get pv -o jsonpath='{range .items[?(@.spec.claimRef.name=="data")]}{.metadata.name}{"\n"}{end}' | head -1)"
+      test -n "$pv"
+      test "$(kubectl get pv "$pv" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')" = "Retain"
+      test "$(kubectl get pv "$pv" -o jsonpath='{.status.phase}')" = "Released"

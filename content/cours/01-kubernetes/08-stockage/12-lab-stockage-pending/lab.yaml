@@ -1,0 +1,175 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Un PV fait main (archives-pv) rempli d'anciennes données sur node01, un PVC réservé sans Pod,
+# puis les quatre applis cassées des fichiers de départ.
+setup: |
+  kubectl apply -f - <<'YAML'
+  apiVersion: v1
+  kind: PersistentVolume
+  metadata:
+    name: archives-pv
+  spec:
+    capacity:
+      storage: 1Gi
+    accessModes:
+      - ReadWriteOnce
+    persistentVolumeReclaimPolicy: Retain
+    storageClassName: ""
+    hostPath:
+      path: /srv/archives
+      type: DirectoryOrCreate
+    nodeAffinity:
+      required:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: [node01]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: prep-archives
+  spec:
+    nodeName: node01
+    restartPolicy: Never
+    containers:
+      - name: prep
+        image: busybox:1.37
+        command: ["sh", "-c", "echo tournesol > /srv/archives/LISEZMOI.txt; echo 'commandes 2025' > /srv/archives/bilan.txt"]
+        volumeMounts:
+          - name: archives
+            mountPath: /srv/archives
+    volumes:
+      - name: archives
+        hostPath:
+          path: /srv/archives
+          type: DirectoryOrCreate
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: reserve
+  spec:
+    accessModes:
+      - ReadWriteOnce
+    resources:
+      requests:
+        storage: 1Gi
+  YAML
+  kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/prep-archives --timeout=150s
+  kubectl delete pod prep-archives --now
+  kubectl apply -f /root/rapport.yaml -f /root/catalogue.yaml -f /root/galerie.yaml -f /root/archives.yaml
+
+tasks:
+  - type: choice
+    title: Le PVC « reserve » est Pending. Aucun Pod ne l'utilise pour l'instant. Que faut-il faire ?
+    hint: kubectl describe pvc reserve, et regarde ses events. Puis la colonne VOLUMEBINDINGMODE de kubectl get sc.
+    options:
+      - "Rien : il attend son premier Pod (WaitForFirstConsumer), c'est normal"
+      - Le supprimer, il est cassé
+      - Créer un PV à la main pour lui
+      - Changer sa classe en Immediate
+    answer: "Rien : il attend son premier Pod (WaitForFirstConsumer), c'est normal"
+    solution: |
+      kubectl describe pvc reserve
+      # Normal  WaitForFirstConsumer  …  waiting for first consumer to be created before binding
+      # La classe standard ne crée le volume qu'à l'arrivée d'un Pod qui utilise le PVC.
+
+  - title: "Le Pod « rapport » est Pending. Répare-le : il doit tourner (Running) et utiliser le PVC « rapport-data »."
+    hint: "kubectl describe pod rapport : regarde le message du scheduler. Compare le claimName du Pod avec le nom du PVC dans ~/rapport.yaml. Les volumes d'un Pod ne se modifient pas : corrige le fichier, puis supprime et recrée le Pod (kubectl delete pod rapport --now && kubectl apply -f ~/rapport.yaml)."
+    solution: |
+      kubectl describe pod rapport
+      # FailedScheduling … persistentvolumeclaim "rapport-donnees" not found
+      # Dans ~/rapport.yaml : claimName: rapport-data
+      kubectl delete pod rapport --now && kubectl apply -f ~/rapport.yaml
+      kubectl get pod rapport
+    solve: |
+      sed -i 's/claimName: rapport-donnees/claimName: rapport-data/' ~/rapport.yaml
+      kubectl delete pod rapport --now
+      kubectl apply -f ~/rapport.yaml
+    check: |
+      test "$(kubectl get pod rapport -o jsonpath='{.spec.volumes[*].persistentVolumeClaim.claimName}')" = "rapport-data"
+      test "$(kubectl get pod rapport -o jsonpath='{.status.phase}')" = "Running"
+      test "$(kubectl get pvc rapport-data -o jsonpath='{.status.phase}')" = "Bound"
+
+  - type: choice
+    title: Pourquoi le PVC « catalogue-data » reste-t-il Pending ?
+    hint: kubectl describe pvc catalogue-data, puis kubectl get sc.
+    options:
+      - La classe « rapide » qu'il demande n'existe pas
+      - Il attend son premier Pod (WaitForFirstConsumer)
+      - local-path ne supporte pas son mode d'accès
+      - Il demande plus d'espace que le disque du nœud
+    answer: La classe « rapide » qu'il demande n'existe pas
+    solution: |
+      kubectl describe pvc catalogue-data
+      # Warning  ProvisioningFailed … storageclass.storage.k8s.io "rapide" not found
+      kubectl get sc      # une seule classe : standard
+
+  - title: "Répare « catalogue » : le PVC catalogue-data doit être Bound, avec la classe standard, et le Pod catalogue doit tourner."
+    hint: "La classe d'un PVC ne se change pas. Dans ~/catalogue.yaml, remplace « rapide » par « standard » (ou supprime la ligne storageClassName : la classe par défaut sera ajoutée). Puis kubectl delete -f ~/catalogue.yaml et kubectl apply -f ~/catalogue.yaml."
+    solution: |
+      # Dans ~/catalogue.yaml : storageClassName: standard
+      kubectl delete -f ~/catalogue.yaml
+      kubectl apply -f ~/catalogue.yaml
+      kubectl get pvc catalogue-data      # Bound une fois le Pod placé
+    solve: |
+      sed -i 's/storageClassName: rapide/storageClassName: standard/' ~/catalogue.yaml
+      kubectl delete -f ~/catalogue.yaml --wait=true
+      kubectl apply -f ~/catalogue.yaml
+    check: |
+      test "$(kubectl get pvc catalogue-data -o jsonpath='{.spec.storageClassName}')" = "standard"
+      test "$(kubectl get pvc catalogue-data -o jsonpath='{.status.phase}')" = "Bound"
+      test "$(kubectl get pod catalogue -o jsonpath='{.status.phase}')" = "Running"
+
+  - title: "Le Deployment « galerie » (2 réplicas) ne démarre pas. Fais tourner ses 2 réplicas, en gardant un PVC nommé galerie-data."
+    hint: "kubectl describe pvc galerie-data : quel mode d'accès demande-t-il, et lesquels local-path accepte-t-il ? Avec un seul worker, les deux réplicas seront sur le même nœud : ReadWriteOnce leur suffit. Corrige ~/galerie.yaml, puis delete -f et apply -f."
+    solution: |
+      kubectl describe pvc galerie-data
+      # ProvisioningFailed … NodePath only supports ReadWriteOnce and ReadWriteOncePod (1.22+) access modes
+      # Dans ~/galerie.yaml : accessModes: [ReadWriteOnce]
+      kubectl delete -f ~/galerie.yaml
+      kubectl apply -f ~/galerie.yaml
+      kubectl rollout status deployment/galerie
+      kubectl get pods -o wide -l app=galerie   # les deux sur node01, même volume RWO
+    solve: |
+      sed -i 's/- ReadWriteMany.*/- ReadWriteOnce/' ~/galerie.yaml
+      kubectl delete -f ~/galerie.yaml --wait=true
+      kubectl apply -f ~/galerie.yaml
+    check: |
+      test "$(kubectl get pvc galerie-data -o jsonpath='{.spec.accessModes[*]}')" = "ReadWriteOnce"
+      test "$(kubectl get pvc galerie-data -o jsonpath='{.status.phase}')" = "Bound"
+      test "$(kubectl get deployment galerie -o jsonpath='{.spec.replicas}')" = "2"
+      test "$(kubectl get deployment galerie -o jsonpath='{.status.readyReplicas}')" = "2"
+
+  - title: "Répare « archives » : le PVC archives doit être lié au PV archives-pv (sans modifier le PV), et le Pod archives doit tourner."
+    hint: "kubectl get pv archives-pv et kubectl get pvc archives : compare la taille offerte et la taille demandée. Un PV doit être au moins aussi grand que la demande. Corrige la demande dans ~/archives.yaml, puis delete -f et apply -f. Tu peux aussi ajouter volumeName: archives-pv sous spec du PVC pour viser ce PV précis."
+    solution: |
+      kubectl get pv archives-pv          # 1Gi, RWO, sans classe, Available
+      kubectl describe pvc archives       # no persistent volumes available for this claim…
+      # Dans ~/archives.yaml : storage: 1Gi (et, en option, volumeName: archives-pv)
+      kubectl delete -f ~/archives.yaml
+      kubectl apply -f ~/archives.yaml
+      kubectl get pv,pvc
+    solve: |
+      sed -i 's/storage: 2Gi/storage: 1Gi/' ~/archives.yaml
+      kubectl delete -f ~/archives.yaml --wait=true
+      kubectl apply -f ~/archives.yaml
+    check: |
+      test "$(kubectl get pvc archives -o jsonpath='{.spec.volumeName}')" = "archives-pv"
+      test "$(kubectl get pvc archives -o jsonpath='{.status.phase}')" = "Bound"
+      test "$(kubectl get pv archives-pv -o jsonpath='{.spec.capacity.storage}')" = "1Gi"
+      test "$(kubectl get pod archives -o jsonpath='{.status.phase}')" = "Running"
+
+  - type: input
+    title: "Les anciennes données sont revenues. Quel mot est écrit dans le fichier /archives/LISEZMOI.txt du Pod archives ?"
+    hint: kubectl exec archives -- cat /archives/LISEZMOI.txt
+    answer: tournesol
+    solution: |
+      kubectl exec archives -- ls /archives
+      kubectl exec archives -- cat /archives/LISEZMOI.txt
+      # Les fichiers étaient dans le PV (sur node01), pas dans un Pod : il suffisait de rattacher un PVC.

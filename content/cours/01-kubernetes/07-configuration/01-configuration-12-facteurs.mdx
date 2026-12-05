@@ -1,0 +1,175 @@
+---
+title: Séparer la configuration du code
+description: Pourquoi une même image doit tourner partout, ce qu'est la « configuration », et comment Kubernetes la fournit aux Pods.
+duration: 12
+---
+
+Jusqu'ici, tes Pods et tes Deployments lançaient des images toutes prêtes : `nginx:1.27`, `busybox:1.37`. Une vraie application a besoin de plus. Elle doit savoir à quelle base de données se connecter, avec quel mot de passe, quel niveau de logs écrire, quelle couleur afficher, si telle fonctionnalité est activée. Ces réglages, on les appelle la **configuration**.
+
+Ce chapitre répond à une question simple : **où ranger cette configuration, et comment la donner au conteneur ?** Avant de voir les objets Kubernetes qui s'en chargent, il faut comprendre pourquoi on ne la met pas tout simplement dans l'image. C'est le sujet de cette leçon, sans commande compliquée.
+
+## Le problème : une appli, plusieurs environnements
+
+Prends une boutique en ligne. Son code tourne au moins à trois endroits :
+
+| | Développement | Test (« staging ») | Production |
+| --- | --- | --- | --- |
+| Base de données | `db-dev`, sur ton poste | `db-staging` | `db-prod`, répliquée |
+| Mot de passe | `dev` | un vrai mot de passe | un autre, très surveillé |
+| Niveau de logs | `debug` (tout voir) | `info` | `warn` (le strict nécessaire) |
+| Paiement | faux paiements | faux paiements | vrais paiements |
+
+Le **code** est exactement le même dans les trois colonnes. Ce qui change, ce sont les **valeurs**. Tu as alors deux façons de faire.
+
+### Mauvaise idée : une image par environnement
+
+La première idée qui vient, c'est d'écrire les valeurs dans l'image, par exemple dans un fichier `config.properties` copié par le `Dockerfile`, ou avec des lignes `ENV` :
+
+```dockerfile title="Dockerfile (à ne pas faire)"
+FROM node:22
+COPY . /app
+ENV DB_HOST=db-prod
+ENV DB_PASSWORD=Pr0d-P4ssw0rd
+ENV LOG_LEVEL=warn
+CMD ["node", "/app/server.js"]
+```
+
+Et pour le test, une deuxième image avec d'autres valeurs, puis une troisième pour le développement. Tu te retrouves avec `boutique:1.4-dev`, `boutique:1.4-staging` et `boutique:1.4-prod`. Les ennuis arrivent vite :
+
+- **Ce que tu as testé n'est pas ce que tu livres.** L'image de production n'est jamais passée par le test : c'en est une autre, construite à part. Un bug de construction peut n'exister qu'en production.
+- **Chaque réglage demande un nouveau build.** Passer les logs de `warn` à `info` pour enquêter sur un incident ? Il faut reconstruire l'image, la pousser dans le registre, la redéployer. Vingt minutes pour changer un mot.
+- **Les mots de passe voyagent avec l'image.** Tout le monde peut la télécharger depuis le registre et lire ses couches. Le mot de passe de production se retrouve aussi dans le dépôt Git du `Dockerfile`.
+- **Le nombre d'images explose** : trois environnements, dix clients avec chacun leurs réglages… et autant de versions à maintenir.
+
+### Bonne idée : une image, la configuration à côté
+
+La solution est l'inverse : **construire l'image une seule fois**, sans aucune valeur propre à un environnement, et lui donner sa configuration **au moment du lancement**, de l'extérieur.
+
+```text
+           image boutique:1.4  (construite une fois)
+                     │
+      ┌──────────────┼──────────────┐
+      ▼              ▼              ▼
+  + config dev   + config test  + config prod
+  = Pod en dev   = Pod en test  = Pod en prod
+```
+
+La même image passe du test à la production sans être reconstruite. Changer un réglage ne demande plus de build : on change la configuration, puis on relance les Pods. Et les mots de passe ne sont plus dans l'image.
+
+<Encadre type="info" title="Une analogie : le logiciel de caisse">
+Une chaîne de magasins installe le **même logiciel de caisse** dans tous ses magasins. Personne ne recompile le logiciel pour le magasin de Lyon. À l'installation, on lui donne simplement l'adresse du magasin, le taux de TVA, le nom de l'imprimante à tickets. Le logiciel, c'est l'image ; ces réglages, c'est la configuration.
+</Encadre>
+
+## Les 12 facteurs
+
+Cette façon de faire n'est pas propre à Kubernetes. Elle vient d'un texte célèbre, **The Twelve-Factor App** (« l'application en douze facteurs »), écrit en 2011 par des ingénieurs de la plateforme Heroku. Il liste douze règles pour écrire des applications faciles à déployer dans le cloud. Trois d'entre elles concernent directement ce chapitre.
+
+### Facteur III : la configuration dans l'environnement
+
+> Stocke la configuration dans l'environnement.
+
+La règle définit d'abord ce qu'est la configuration : **tout ce qui change d'un déploiement à l'autre**. Les adresses des services (base de données, cache, file de messages), les identifiants et mots de passe, les valeurs propres à un environnement (nom de domaine, niveau de logs, options activées).
+
+Elle propose aussi un test très parlant : **pourrais-tu publier ton code en open source demain, sans révéler un seul mot de passe ?** Si la réponse est non, de la configuration traîne encore dans ton code.
+
+Attention, tout ce qui ressemble à un réglage n'est pas de la configuration. La liste des routes d'un site web, les règles de calcul d'un prix ou la façon dont les modules du code sont branchés entre eux ne changent pas entre le test et la production : ça reste dans le code. On ne sort que ce qui **varie selon l'endroit où l'appli tourne**.
+
+Le texte original parle de **variables d'environnement** : des paires `NOM=valeur` que tout système d'exploitation sait donner à un programme au moment de son lancement, et que tous les langages savent lire (`process.env.LOG_LEVEL` en JavaScript, `os.environ["LOG_LEVEL"]` en Python, `$LOG_LEVEL` en shell). Kubernetes les prend en charge, et il sait aussi déposer la configuration sous forme de **fichiers** dans le conteneur, pour les logiciels qui préfèrent un fichier de configuration (nginx, Prometheus, beaucoup d'applications Java…). On verra les deux.
+
+### Facteur V : construire, livrer, exécuter
+
+Ce facteur sépare la vie d'une application en trois étapes bien distinctes :
+
+| Étape | Ce qui se passe | Dans Kubernetes |
+| --- | --- | --- |
+| **Build** (construire) | le code devient un paquet exécutable | l'**image** de conteneur, construite une fois |
+| **Release** (livrer) | ce paquet est combiné avec la configuration d'un environnement | l'image **+** une ConfigMap et un Secret, référencés par un Deployment |
+| **Run** (exécuter) | la release tourne | les **Pods** lancés par le Deployment |
+
+Une release, c'est donc **une image plus une configuration**. Changer l'une ou l'autre, c'est faire une nouvelle release. Garde cette idée en tête : on la retrouvera dans la leçon « Mettre à jour la configuration », quand on se demandera comment faire prendre en compte une nouvelle configuration à des Pods qui tournent déjà.
+
+### Facteur X : des environnements qui se ressemblent
+
+Le développement, le test et la production doivent être **aussi proches que possible**. Avec une seule image pour tous, la seule différence entre eux, c'est la configuration, et elle est écrite noir sur blanc dans des fichiers qu'on peut comparer. Fini le « pourtant, ça marchait en test ».
+
+## Ce que Kubernetes propose
+
+Kubernetes range la configuration dans des **objets de l'API**, à côté des Pods, comme les Deployments ou les Services que tu connais déjà. Trois sources, deux chemins vers le conteneur.
+
+**Les sources :**
+
+| Objet | Pour quoi | Leçon |
+| --- | --- | --- |
+| **ConfigMap** | les réglages ordinaires : couleur, mode, niveau de logs, fichier de configuration nginx | « ConfigMap : créer et lire » |
+| **Secret** | les données sensibles : mots de passe, jetons d'API, certificats | « Secret : ce qu'il protège… » |
+| **Downward API** | des informations sur le Pod lui-même : son nom, son IP, son nœud | « Variables d'environnement » |
+
+**Les chemins vers le conteneur :**
+
+| Chemin | Ce que voit l'appli | Leçon |
+| --- | --- | --- |
+| **Variables d'environnement** | `LOG_LEVEL=info`, lue par `printenv` ou `process.env` | « Variables d'environnement » |
+| **Fichiers montés** | un fichier `/etc/app/config.yaml` dans le conteneur | « Fichiers de configuration montés » |
+
+Le plus important : **ces objets vivent indépendamment des Pods**. Une ConfigMap peut être créée avant ou après le Deployment qui l'utilise, partagée par plusieurs Deployments, modifiée sans toucher à l'image. Et comme ce sont des objets de l'API, ils se décrivent en YAML, se versionnent dans Git (sauf les Secrets, on en reparlera) et s'appliquent avec `kubectl apply`, exactement comme le reste (chapitre 3).
+
+Il reste une question délicate : **que se passe-t-il quand on modifie une ConfigMap alors que des Pods l'utilisent déjà ?** La réponse dépend du chemin choisi, et c'est une source de surprises fréquente. Une leçon entière y est consacrée, ainsi qu'un lab.
+
+## Essaie
+
+Dans un playground (onglet **Playgrounds**, « Kubernetes · 1 nœud »), lance **deux Pods à partir de la même image**, chacun avec sa propre configuration. L'option `--env` de `kubectl run` ajoute une variable d'environnement au conteneur :
+
+```bash
+$ kubectl run hello-dev --image=busybox:1.37 --restart=Never --env=APP_ENV=dev -- sh -c 'echo "Je tourne en $APP_ENV"'
+pod/hello-dev created
+$ kubectl run hello-prod --image=busybox:1.37 --restart=Never --env=APP_ENV=prod -- sh -c 'echo "Je tourne en $APP_ENV"'
+pod/hello-prod created
+```
+
+Attends quelques secondes que les deux Pods passent en `Completed`, puis lis ce qu'ils ont écrit :
+
+```bash
+$ kubectl logs hello-dev
+Je tourne en dev
+$ kubectl logs hello-prod
+Je tourne en prod
+```
+
+Observe : **même image, même commande, deux comportements différents**, sans rien reconstruire. C'est tout le principe. Regarde aussi où la valeur est rangée :
+
+```bash
+$ kubectl get pod hello-prod -o jsonpath='{.spec.containers[0].env}'
+[{"name":"APP_ENV","value":"prod"}]
+```
+
+Ici, la valeur est écrite **dans la spec du Pod** elle-même. Ça marche, mais si dix Deployments ont besoin de la même adresse de base de données, il faudrait la recopier dix fois, et modifier dix manifestes le jour où elle change. C'est pour éviter ça qu'on range la configuration dans un objet à part, la ConfigMap, que les Pods viennent lire. Fais le ménage avant de passer à la suite :
+
+```bash
+$ kubectl delete pod hello-dev hello-prod
+pod "hello-dev" deleted from default namespace
+pod "hello-prod" deleted from default namespace
+```
+
+## Erreurs fréquentes
+
+| Erreur | Pourquoi c'est un problème | À la place |
+| --- | --- | --- |
+| Des tags d'image par environnement (`app:prod`, `app:dev`) | Ce qui part en production n'a jamais été testé tel quel | Un seul tag par version du code (`app:1.4`), la configuration à part |
+| Des `ENV` avec de vraies valeurs dans le `Dockerfile` | Surchargeables au démarrage, mais gravées par défaut dans l'image et lisibles par quiconque la télécharge | Pas de valeurs d'environnement dans l'image ; au besoin, des valeurs par défaut sans risque |
+| Un mot de passe dans le code ou dans Git | Quiconque lit le dépôt (ou son historique) le connaît, pour toujours | Un Secret, créé hors du dépôt ou par un outil dédié (leçon « Gérer les secrets en vrai ») |
+| La même valeur recopiée dans tous les manifestes | Un changement oublié à un endroit, et deux Pods n'ont plus la même config | Une ConfigMap partagée, référencée par les Pods |
+| Tout sortir du code, même les règles métier | La configuration devient un deuxième programme, illisible | Ne sortir que ce qui varie d'un environnement à l'autre |
+
+<Encadre type="attention" title="Et si l'appli ne lit pas l'environnement ?">
+Kubernetes donne la configuration au conteneur, mais c'est **l'application** qui doit la lire. Si un programme a son mot de passe écrit en dur dans son code, aucune ConfigMap n'y changera rien. Quand tu écris une appli destinée à Kubernetes, fais-lui lire ses réglages dans des variables d'environnement ou dans un fichier dont le chemin est connu.
+</Encadre>
+
+<Schema src="/schemas/kubernetes/configuration-12-facteurs.png" alt="Une seule image boutique:1.4, construite une fois, combinée avec trois ConfigMaps (dev : db-dev et logs debug, test : db-staging et info, prod : db-prod et warn) donne les Pods de chaque environnement. Une release = une image + une configuration." />
+
+## À retenir
+
+- La **configuration**, c'est tout ce qui change d'un environnement à l'autre : adresses, identifiants, niveau de logs, options.
+- On construit **une seule image**, sans configuration dedans, et on lui donne sa configuration **au lancement**. Ce qui a été testé est exactement ce qui part en production.
+- C'est le facteur III des **12 facteurs** : la configuration vit dans l'environnement, pas dans le code. Une release = une image + une configuration.
+- Kubernetes range la configuration dans des objets à part : **ConfigMap** pour les réglages, **Secret** pour les données sensibles, **Downward API** pour les informations sur le Pod.
+- Elle arrive dans le conteneur par deux chemins : **variables d'environnement** ou **fichiers montés**. Ils ne réagissent pas pareil quand la configuration change.

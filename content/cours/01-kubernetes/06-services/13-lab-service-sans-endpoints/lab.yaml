@@ -1,0 +1,80 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+
+cluster:
+  workers: 1
+
+# Trois pannes :
+# - api   : sélecteur app=api-server, alors que les Pods portent app=api (aucun endpoint)
+# - front : targetPort 8080, alors que nginx écoute sur 80 (Connection refused)
+# - stats : le Service écoute sur le port 80, mais la consigne veut http://stats:8080
+setup: |
+  kubectl create deployment api --image=traefik/whoami:v1.11.0 --replicas=2
+  kubectl create service clusterip api-server --tcp=80:80 --dry-run=client -o yaml \
+    | sed 's/name: api-server$/name: api/' | kubectl apply -f -
+  kubectl create deployment front --image=nginx:1.27 --replicas=2
+  kubectl create service clusterip front --tcp=80:8080
+  kubectl create deployment stats --image=traefik/whoami:v1.11.0
+  kubectl create service clusterip stats --tcp=80:80
+  kubectl run client --image=busybox:1.37 -- sleep 86400
+
+tasks:
+  - type: choice
+    title: Combien d'endpoints le Service « api » a-t-il ?
+    hint: kubectl describe svc api (ligne Endpoints), ou kubectl get endpointslices -l kubernetes.io/service-name=api.
+    options: ["Aucun", "1", "2", "3"]
+    answer: Aucun
+    solve: "true"
+    solution: |
+      kubectl describe svc api
+      kubectl get endpointslices -l kubernetes.io/service-name=api
+      # ENDPOINTS <unset> : le Service ne trouve aucun Pod.
+
+  - title: Répare le Service « api » pour qu'il envoie le trafic vers les Pods du Deployment « api » (sans modifier le Deployment).
+    hint: Compare la colonne SELECTOR de kubectl get svc api -o wide avec les labels de kubectl get pods --show-labels. C'est le sélecteur du Service qu'il faut corriger.
+    solution: |
+      kubectl get svc api -o wide            # SELECTOR app=api-server
+      kubectl get pods --show-labels         # les Pods portent app=api
+      kubectl edit svc api                   # selector → app: api
+      kubectl exec client -- wget -qO- -T 3 http://api
+    solve: |
+      kubectl patch svc api -p '{"spec":{"selector":{"app":"api"}}}'
+    check: |
+      test "$(kubectl get deploy api -o jsonpath='{.spec.template.metadata.labels.app}')" = "api"
+      grep -q '^Hostname: api-' <<<"$(kubectl exec client -- wget -qO- -T 3 http://api)"
+
+  - type: choice
+    title: Le Service « front » a bien deux endpoints, mais l'appel répond « Connection refused ». Pourquoi ?
+    hint: Compare la ligne TargetPort de kubectl describe svc front avec le port sur lequel nginx écoute.
+    options:
+      - Le targetPort (8080) n'est pas le port où nginx écoute (80)
+      - Le sélecteur ne trouve aucun Pod
+      - CoreDNS ne connaît pas le nom front
+      - Les Pods nginx ne sont pas prêts
+    answer: Le targetPort (8080) n'est pas le port où nginx écoute (80)
+    solve: "true"
+    solution: |
+      kubectl describe svc front     # TargetPort: 8080/TCP, Endpoints: 10.244.1.x:8080…
+      kubectl exec client -- wget -qO- -T 3 http://front
+      # Les Pods sont trouvés, mais rien n'écoute sur leur port 8080 : nginx écoute sur 80.
+
+  - title: Répare le Service « front » pour que http://front affiche la page de nginx.
+    hint: Dans le Service, mets targetPort à 80 (le port de nginx). Le port du Service, lui, reste 80.
+    solution: |
+      kubectl edit svc front         # ports[0].targetPort: 8080 → 80
+      kubectl exec client -- wget -qO- -T 3 http://front
+    solve: |
+      kubectl patch svc front --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":80}]'
+    check: |
+      test "$(kubectl get deploy front -o jsonpath='{.spec.template.spec.containers[0].image}')" = "nginx:1.27"
+      grep -q 'Welcome to nginx' <<<"$(kubectl exec client -- wget -qO- -T 3 http://front)"
+
+  - title: "L'équipe a câblé l'adresse http://stats:8080 dans ses outils. Modifie le Service « stats » pour que cette adresse réponde (les Pods écoutent toujours sur le port 80)."
+    hint: "C'est le port du Service (port) qui doit valoir 8080 ; le targetPort, lui, reste 80, le port du conteneur."
+    solution: |
+      kubectl edit svc stats         # ports[0].port: 80 → 8080, targetPort reste 80
+      kubectl get svc stats          # PORT(S) 8080/TCP
+      kubectl exec client -- wget -qO- -T 3 http://stats:8080
+    solve: |
+      kubectl patch svc stats --type=json -p '[{"op":"replace","path":"/spec/ports/0/port","value":8080}]'
+    check: |
+      grep -q '^Hostname: stats-' <<<"$(kubectl exec client -- wget -qO- -T 3 http://stats:8080)"

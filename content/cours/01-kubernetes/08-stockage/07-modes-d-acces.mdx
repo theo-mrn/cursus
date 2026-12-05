@@ -1,0 +1,209 @@
+---
+title: "Les modes d'accès : RWO, ROX, RWX, RWOP"
+description: Ce que veulent vraiment dire ReadWriteOnce, ReadOnlyMany, ReadWriteMany et ReadWriteOncePod, pourquoi ils parlent de nœuds et pas de Pods, et ce que le stockage sait réellement faire.
+duration: 12
+---
+
+Depuis la leçon « PersistentVolume et PersistentVolumeClaim », tous tes PVC demandent `accessModes: [ReadWriteOnce]`. Tu as sans doute lu « une seule fois en lecture-écriture » et pensé « un seul Pod ». C'est l'erreur la plus répandue sur le stockage Kubernetes, y compris chez des gens expérimentés.
+
+Les modes d'accès répondent à une question précise : **depuis combien de machines ce volume peut-il être monté en même temps, et pour y faire quoi ?** Cette question vient du matériel. Un disque dur ne se branche pas sur deux ordinateurs à la fois ; un partage réseau, si. Kubernetes ne peut pas inventer ce que le stockage ne sait pas faire : les modes d'accès servent à **dire** ce qu'on veut, et à vérifier que le stockage le permet.
+
+## Les quatre modes
+
+| Mode | Abrégé | Signification |
+| --- | --- | --- |
+| `ReadWriteOnce` | RWO | lecture-écriture, monté par **un seul nœud** à la fois |
+| `ReadOnlyMany` | ROX | lecture seule, monté par **plusieurs nœuds** |
+| `ReadWriteMany` | RWX | lecture-écriture, monté par **plusieurs nœuds** |
+| `ReadWriteOncePod` | RWOP | lecture-écriture, par **un seul Pod** dans tout le cluster |
+
+Les abréviations sont celles qu'affichent `kubectl get pv` et `kubectl get pvc`, dans la colonne `ACCESS MODES`.
+
+Lis bien la dernière colonne : les trois premiers modes parlent de **nœuds**. Seul le quatrième, ajouté plus tard, parle de Pods.
+
+## RWO : un nœud, pas un Pod
+
+`ReadWriteOnce` garantit qu'un seul **nœud** monte le volume à un instant donné. Mais sur ce nœud, **plusieurs Pods** peuvent le monter, en écriture, en même temps. Vérifions-le avec deux Pods qui utilisent le même PVC RWO :
+
+```bash
+$ kubectl get pods duo1 duo2 -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+duo1   1/1     Running   0          5s    10.244.1.7   node01   <none>           <none>
+duo2   1/1     Running   0          1s    10.244.1.8   node01   <none>           <none>
+$ kubectl exec duo1 -- sh -c 'echo de-duo1 > /data/partage.txt'
+$ kubectl exec duo2 -- cat /data/partage.txt
+de-duo1
+```
+
+Les deux tournent, sur le même nœud, et partagent les mêmes fichiers. Le volume local-path de ce PVC porte une `nodeAffinity` vers `node01` (leçon précédente) : le scheduler a donc placé le second Pod sur le même nœud que le volume.
+
+Même chose avec un Deployment de 3 réplicas qui monte ce PVC, sur un cluster à **deux** workers. Le scheduler n'a pas le choix : les trois Pods vont sur le nœud du volume, et `node01` reste vide.
+
+```bash
+$ kubectl get pods -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+web-69797cf5bf-ctpsk   1/1     Running   0          0s    10.244.3.10   node02   <none>           <none>
+web-69797cf5bf-hp8r4   1/1     Running   0          0s    10.244.3.11   node02   <none>           <none>
+web-69797cf5bf-zstkh   1/1     Running   0          0s    10.244.3.12   node02   <none>           <none>
+```
+
+C'est pratique (plusieurs réplicas peuvent partager un volume RWO), mais c'est aussi un piège. Les réplicas ne sont plus répartis : si `node02` tombe, tout tombe. Une base de données comme PostgreSQL suppose qu'elle est **seule** à écrire dans ses fichiers. Deux instances qui écrivent en même temps dans le même dossier corrompent les données, et RWO ne l'empêche pas si elles sont sur le même nœud.
+
+<Encadre type="attention" title="RWO ne veut pas dire « un seul Pod »">
+Deux Pods sur le même nœud peuvent monter le même volume RWO en écriture. Si ton appli ne supporte pas deux écrivains, RWO ne suffit pas à la protéger : il faut **RWOP**, ou un seul réplica (et une stratégie `Recreate`, chapitre 5, pour que l'ancien Pod s'arrête avant le démarrage du nouveau).
+</Encadre>
+
+Et sur **deux nœuds** ? Avec un disque cloud en RWO, le disque est attaché au premier nœud. Un Pod placé sur un autre nœud reste bloqué en `ContainerCreating`, avec un event `Multi-Attach error for volume "…" Volume is already used by pod(s) …`. Avec local-path, le problème ne se pose même pas : la `nodeAffinity` du PV empêche le scheduler de placer le Pod ailleurs.
+
+## RWOP : vraiment un seul Pod
+
+`ReadWriteOncePod` est la garantie forte : **un seul Pod dans tout le cluster**. Un second Pod qui veut le même PVC n'est pas placé du tout :
+
+```bash
+$ kubectl get pods solo1 solo2 -o wide
+NAME    READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+solo1   1/1     Running   0          12s   10.244.3.15  node02   <none>           <none>
+solo2   0/1     Pending   0          8s    <none>       <none>   <none>           <none>
+$ kubectl describe pod solo2
+…
+  Warning  FailedScheduling  8s    default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) unavailable due to PersistentVolumeClaim with ReadWriteOncePod access mode already in-use by another pod. …
+```
+
+Le message est explicite : les deux workers sont « indisponibles à cause d'un PVC en ReadWriteOncePod déjà utilisé par un autre Pod » (et le control plane a sa taint habituelle). `solo2` reste `Pending` tant que `solo1` existe. Dès que `solo1` est supprimé, `solo2` est placé et démarre. L'application complète côté stockage est fournie par les pilotes CSI, et le scheduler Kubernetes applique déjà cette contrainte pour `local-path` (qui accepte `ReadWriteOncePod`, comme on va le voir).
+
+C'est le bon choix pour une base de données qui tourne en une seule instance : Kubernetes lui-même garantit qu'aucun second Pod ne viendra écrire dans ses fichiers, même pendant une mise à jour.
+
+## RWX et ROX : plusieurs nœuds
+
+`ReadWriteMany` permet à des Pods sur **plusieurs nœuds** de lire et d'écrire dans le même volume. C'est ce qu'il faut pour un dossier d'uploads partagé par tous les réplicas d'un site web, répartis sur le cluster.
+
+`ReadOnlyMany` est la version en lecture seule : plusieurs nœuds peuvent lire, personne n'écrit. Utile pour distribuer des données de référence (un modèle, un jeu de données) à beaucoup de Pods.
+
+Ces deux modes demandent un stockage **partagé par le réseau**, capable de gérer plusieurs clients en même temps : un serveur NFS, CephFS, Amazon EFS, Azure Files, Google Filestore… Un disque « bloc » (un disque dur virtuel comme AWS EBS, Google Persistent Disk ou Azure Disk) ne s'attache qu'à une machine à la fois, et ne fait donc que du RWO et du RWOP.
+
+## Le mode n'invente rien
+
+Le mode demandé doit être **supporté par le stockage**. Voici ce que font les stockages les plus courants :
+
+| Stockage | RWO | ROX | RWX | RWOP |
+| --- | --- | --- | --- | --- |
+| local-path (les labs) | oui | non | non | oui |
+| disques bloc cloud (EBS, Persistent Disk, Azure Disk) | oui | non* | non | oui |
+| NFS, CephFS, EFS, Azure Files | oui | oui | oui | oui |
+
+\* certains pilotes acceptent ROX dans des cas particuliers.
+
+Demande du RWX à local-path : le PVC reste `Pending`, et le provisioner explique pourquoi.
+
+```bash
+$ kubectl get pvc partage
+NAME      STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+partage   Pending                                      standard       <unset>                 15s
+$ kubectl describe pvc partage
+…
+  Warning  ProvisioningFailed    1s (x2 over 16s)  rancher.io/local-path_local-path-provisioner-…  failed to provision volume with StorageClass "standard": NodePath only supports ReadWriteOnce and ReadWriteOncePod (1.22+) access modes
+```
+
+Message on ne peut plus clair : « NodePath ne supporte que ReadWriteOnce et ReadWriteOncePod ». Le Pod qui utilise ce PVC (`rwx`) reste `Pending`, lui aussi, sans erreur propre au début (ou avec un simple `FailedScheduling` indiquant qu'il attend la création du volume). Le provisioner, lui, réessaie régulièrement, sans succès.
+
+<Encadre type="info" title="Une demande, pas une configuration">
+Les modes d'accès d'un PVC ne **configurent** pas le stockage. Ils sont une **exigence** : « donne-moi un volume capable de ça ». Pour un PV fait main, le contrôleur ne lie le PVC qu'à un PV qui annonce **tous** les modes demandés. Pour un PV dynamique, le provisioner refuse s'il ne sait pas faire.
+</Encadre>
+
+## Lecture seule : mode d'accès ou readOnly ?
+
+Ne confonds pas deux choses qui se ressemblent :
+
+- **`ReadOnlyMany`** est un mode d'accès du PV : la capacité du stockage à être monté en lecture seule par plusieurs nœuds ;
+- **`readOnly: true`** se met dans le Pod, sur un `volumeMount` ou sur la source `persistentVolumeClaim` : **ce** Pod (ou ce conteneur) monte le volume en lecture seule, quel que soit le mode du PV.
+
+Un PVC RWO monté avec `readOnly: true` reste un volume RWO : il ne peut toujours pas être monté depuis deux nœuds. Le détail du montage en lecture seule est dans la leçon suivante.
+
+## Plusieurs modes dans un PVC ?
+
+`accessModes` est une **liste**. Un PV fait main peut annoncer plusieurs modes (un PV NFS : `[ReadWriteOnce, ReadOnlyMany, ReadWriteMany]`), et un PVC peut en demander plusieurs : il ne sera lié qu'à un PV qui les offre tous. En pratique, demande **un seul mode**, celui dont l'appli a besoin. Et un PVC ne change pas de mode après sa création : le champ est immuable.
+
+```bash
+$ kubectl apply -f rwo.yaml
+The PersistentVolumeClaim "partage" is invalid: spec: Forbidden: spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims
+@@ -1,6 +1,6 @@
+ {
+  "AccessModes": [
+-  "ReadWriteMany"
++  "ReadWriteOnce"
+  ],
+…
+```
+
+kubectl montre même la différence refusée (`-` l'ancienne valeur, `+` la nouvelle). Pour corriger un mode d'accès, il faut supprimer le PVC et le recréer. Le Pod qui attendait en `Pending` n'a pas besoin d'être touché : dès que le nouveau PVC existe, il est placé, le volume est créé, et il démarre.
+
+```bash
+$ kubectl delete pvc partage
+persistentvolumeclaim "partage" deleted from default namespace
+$ kubectl apply -f rwo.yaml
+persistentvolumeclaim/partage created
+$ kubectl get pvc partage
+NAME      STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+partage   Bound    pvc-4d10fe32-97c1-4539-ad75-74396aacac20   1Gi        RWO            standard       <unset>                 10s
+$ kubectl get pod rwx
+NAME   READY   STATUS    RESTARTS   AGE
+rwx    1/1     Running   0          27s
+```
+
+Tu le feras dans le lab « un Pod coincé à cause de son stockage ».
+
+## Choisir son mode
+
+| Ton appli | Mode | Stockage nécessaire |
+| --- | --- | --- |
+| une base de données, une seule instance | **RWOP** (ou RWO) | disque bloc, local |
+| une appli à un réplica qui écrit des fichiers | RWO | disque bloc, local |
+| plusieurs réplicas qui partagent des uploads, sur plusieurs nœuds | RWX | partage réseau (NFS, EFS…) |
+| beaucoup de Pods qui lisent les mêmes données de référence | ROX | partage réseau |
+| plusieurs réplicas d'une base, chacune avec **ses** données | RWO, un PVC par réplica | un StatefulSet (chapitre 11) |
+
+La dernière ligne est importante. Une base répliquée (trois instances de PostgreSQL, par exemple) ne partage **pas** un volume : chaque instance a le sien. C'est le travail du StatefulSet, qui crée un PVC par Pod.
+
+<Schema src="/schemas/kubernetes/modes-d-acces.png" alt="Les quatre modes d'accès : RWO, lecture-écriture par un seul nœud (deux Pods du même nœud oui, deux nœuds non) ; RWOP, un seul Pod du cluster ; RWX, lecture-écriture depuis plusieurs nœuds, avec NFS, CephFS ou EFS mais pas local-path ; ROX, lecture seule depuis plusieurs nœuds. RWO, RWX et ROX comptent les nœuds, RWOP compte les Pods." />
+
+## Essaie
+
+Dans un playground (la classe `standard` est la même que dans les labs).
+
+<Etapes>
+<Etape title="Deux Pods, un PVC RWO">
+Crée un PVC `data` en RWO, puis deux Pods `duo1` et `duo2` qui le montent sur `/data`. Écris un fichier depuis `duo1`, lis-le depuis `duo2`. Regarde `kubectl get pods -o wide`.
+
+**À observer :** les deux Pods tournent, sur le même nœud, et partagent les fichiers.
+</Etape>
+<Etape title="RWOP">
+Fais la même chose avec un PVC `unique` en `ReadWriteOncePod`.
+
+**À observer :** le second Pod reste `Pending`. Supprime le premier : le second démarre.
+</Etape>
+<Etape title="RWX sur local-path">
+Crée un PVC en `ReadWriteMany` et un Pod qui l'utilise. Attends 15 secondes, puis `kubectl describe pvc`.
+
+**À observer :** `ProvisioningFailed … NodePath only supports ReadWriteOnce and ReadWriteOncePod`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| PVC `Pending`, `ProvisioningFailed … only supports ReadWriteOnce and ReadWriteOncePod` | le stockage ne sait pas faire le mode demandé (RWX, ROX) : change de mode ou de stockage |
+| PVC fait main `Pending`, `no persistent volumes available…` | aucun PV n'offre **tous** les modes demandés |
+| second Pod `Pending` sur un PVC RWOP | normal : RWOP n'autorise qu'un Pod |
+| Pod `ContainerCreating`, `Multi-Attach error for volume` | disque RWO déjà attaché à un autre nœud : un seul nœud à la fois |
+| données corrompues avec deux réplicas sur un volume RWO | RWO autorise plusieurs Pods sur le même nœud : passe en RWOP ou à un réplica |
+| `spec is immutable after creation` en changeant `accessModes` | supprime et recrée le PVC |
+
+## À retenir
+
+- **RWO**, **ROX** et **RWX** comptent les **nœuds** ; **RWOP** compte les **Pods**.
+- RWO = un nœud à la fois, mais plusieurs Pods de ce nœud peuvent écrire. Pour un seul écrivain garanti : RWOP.
+- RWX et ROX demandent un stockage partagé par le réseau (NFS, CephFS, EFS…). Un disque bloc et local-path ne font que RWO et RWOP.
+- Le mode d'un PVC est une **exigence** : le PV doit l'offrir, ou le provisioner doit savoir le faire. Sinon, le PVC reste `Pending`.
+- `readOnly: true` dans le Pod n'est pas un mode d'accès : c'est une option de montage.
+- Les modes d'un PVC ne se changent pas : il faut le recréer.

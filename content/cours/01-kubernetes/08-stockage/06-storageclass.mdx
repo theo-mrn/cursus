@@ -1,0 +1,371 @@
+---
+title: StorageClass et provisionnement dynamique
+description: Laisser le cluster créer les PersistentVolumes à la demande grâce à une StorageClass, comprendre WaitForFirstConsumer et la classe par défaut, et lire ce que fait local-path, le stockage des labs.
+duration: 18
+video: /videos/kubernetes/stockage-persistant.mp4
+---
+
+Créer les PV à la main, comme dans les deux leçons précédentes, ne tient pas longtemps dans un vrai cluster. Imagine le quotidien de l'administrateur :
+
+- une équipe veut 20 Gio pour sa base, une autre 500 Mio pour un cache, une troisième 1 Tio pour des archives ;
+- il faudrait préparer **à l'avance** des disques de toutes les tailles, en espérant deviner les besoins ;
+- un PV de 100 Gio lié à un PVC de 1 Gio gaspille 99 Gio (un PV ne se découpe pas) ;
+- et chaque nouvelle demande attendrait qu'un humain crée le bon disque.
+
+La solution : **laisser le cluster fabriquer le PV au moment exact où un PVC le demande**, à la bonne taille. C'est le **provisionnement dynamique** (*dynamic provisioning*), par opposition au provisionnement **statique** des PV écrits à la main. Il repose sur un objet : la **StorageClass**.
+
+La vidéo ci-dessus montre tout le parcours : un PVC, la StorageClass qui fait créer le volume, la liaison, un Pod recréé qui retrouve ses données, et la politique de récupération.
+
+## Une StorageClass, c'est quoi ?
+
+Une StorageClass (« classe de stockage ») décrit **un type de stockage** et **qui sait le créer**. Un cluster dans le cloud en a souvent plusieurs : `fast` pour du SSD rapide, `standard` pour du disque moins cher, `shared` pour un partage de fichiers… Le PVC choisit sa classe par son nom, et le reste se fait tout seul.
+
+C'est un peu comme commander un meuble sur catalogue : tu choisis la gamme (« chêne massif », « contreplaqué ») et la taille. L'usine (le *provisioner*) le fabrique sur mesure et le livre. Tu n'as pas besoin de savoir comment l'usine travaille.
+
+Regarde celle de ton cluster de lab :
+
+```bash
+$ kubectl get storageclass
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  12m
+```
+
+`kubectl get sc` est l'abréviation. Une seule classe, `standard`, marquée `(default)`. Voici son manifeste complet :
+
+```yaml title="La StorageClass standard du lab"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: standard
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"   # la classe par défaut
+provisioner: rancher.io/local-path      # qui crée les volumes
+reclaimPolicy: Delete                   # la politique des PV qu'elle crée
+volumeBindingMode: WaitForFirstConsumer # quand créer le volume
+# allowVolumeExpansion: true            # absent ici : pas d'agrandissement
+# parameters: {}                        # options propres au provisioner
+```
+
+Remarque qu'il n'y a pas de `spec` : les champs sont directement à la racine. Et une StorageClass n'a **pas de namespace**, comme un PV.
+
+| Champ | Rôle |
+| --- | --- |
+| `provisioner` | le programme qui crée vraiment le stockage. Le plus souvent un **pilote CSI** : `ebs.csi.aws.com` (AWS), `pd.csi.storage.gke.io` (Google Cloud), `disk.csi.azure.com` (Azure), `nfs.csi.k8s.io` (NFS)… Ici, `rancher.io/local-path` |
+| `parameters` | les options de ce provisioner : type de disque (`type: gp3`), performances, chiffrement… Elles changent complètement d'un provisioner à l'autre |
+| `reclaimPolicy` | la politique des PV créés : `Delete` (par défaut) ou `Retain` (leçon précédente) |
+| `volumeBindingMode` | quand créer le volume : tout de suite (`Immediate`, par défaut) ou à l'arrivée du premier Pod (`WaitForFirstConsumer`) |
+| `allowVolumeExpansion` | si on a le droit d'agrandir les PVC de cette classe (dernière leçon) |
+| `mountOptions` | des options de montage passées au système (par exemple pour NFS) |
+
+Pour comparer, voici une classe typique sur AWS :
+
+```yaml title="Une classe sur AWS (pour comparer)"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3                  # un SSD
+  encrypted: "true"
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+```
+
+Même structure, autre usine. Le PVC du développeur, lui, ne change pas : seule la ligne `storageClassName: fast` le relie à cette classe.
+
+## Qui fabrique les volumes : le provisioner
+
+Une StorageClass n'est qu'une fiche de description. Ce qui crée réellement les volumes, c'est un **programme** qui tourne dans le cluster et surveille les PVC. Dans les labs, c'est **local-path-provisioner**, installé dans son propre namespace :
+
+```bash
+$ kubectl get pods -n local-path-storage
+NAME                                      READY   STATUS    RESTARTS   AGE
+local-path-provisioner-56c4685b7c-cxhv4   1/1     Running   0          12m
+```
+
+Son travail, chaque fois qu'un PVC de classe `standard` a besoin d'un volume :
+
+1. créer un dossier sur le disque du nœud choisi, dans `/var/local-path-provisioner/`, avec les droits `0777`. Pour ça, il lance sur ce nœud un petit Pod temporaire, `helper-pod-create-pvc-…`, qui fait un simple `mkdir` ;
+2. créer un objet PV de type `hostPath` qui pointe vers ce dossier, avec une `nodeAffinity` vers ce nœud ;
+3. à la suppression du PV (politique `Delete`), lancer un Pod `helper-pod-delete-pvc-…` qui efface le dossier (`rm -rf`).
+
+Ces réglages sont dans une ConfigMap du namespace, `local-path-config` : le dossier de base (`nodePathMap`) et les scripts `setup` et `teardown`. Tu peux la lire avec `kubectl get configmap local-path-config -n local-path-storage -o yaml`.
+
+C'est un stockage **local** : simple, sans dépendance, parfait pour apprendre. Mais les données restent sur un seul nœud. En production, on utilise un stockage réseau ou des disques cloud, avec leur pilote CSI.
+
+<Encadre type="info" title="Le nom du provisioner est libre">
+`rancher.io/local-path` n'est qu'un nom (celui choisi par le projet local-path-provisioner, créé par Rancher). Le programme surveille les PVC dont la classe porte **ce nom** de provisioner, et ignore les autres. Si tu écris une classe avec un provisioner que personne ne surveille, les PVC de cette classe resteront `Pending` pour toujours.
+</Encadre>
+
+## Le provisionnement dynamique, pas à pas
+
+Un PVC qui ne précise **pas** de classe :
+
+```yaml title="pvc.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+### 1. Le PVC reçoit la classe par défaut
+
+À la création, un **contrôleur d'admission** de l'API server (un programme qui peut modifier un objet avant son enregistrement dans etcd) inscrit la classe par défaut dans `spec.storageClassName`. Tu le vois tout de suite :
+
+```bash
+$ kubectl apply -f pvc.yaml
+persistentvolumeclaim/data created
+$ kubectl get pvc data
+NAME   STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data   Pending                                      standard       <unset>                 5s
+```
+
+`STORAGECLASS standard`, alors que le manifeste n'en parlait pas.
+
+### 2. Le PVC attend un Pod
+
+Il reste `Pending`. Pas d'inquiétude :
+
+```bash
+$ kubectl describe pvc data
+…
+Events:
+  Type    Reason                Age              From                         Message
+  ----    ------                ----             ----                         -------
+  Normal  WaitForFirstConsumer  2s (x2 over 5s)  persistentvolume-controller  waiting for first consumer to be created before binding
+```
+
+« J'attends le premier consommateur avant de lier ». C'est l'effet de `volumeBindingMode: WaitForFirstConsumer`, expliqué juste après. Le premier consommateur, c'est un Pod qui utilise ce PVC.
+
+### 3. Le Pod arrive, le volume est créé
+
+On crée un Pod qui monte `data` (le `db.yaml` de la leçon « PersistentVolume et PersistentVolumeClaim », avec `claimName: data`) :
+
+```bash
+$ kubectl apply -f db.yaml
+pod/db created
+$ kubectl get pvc data
+NAME   STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data   Bound    pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d   1Gi        RWO            standard       <unset>                 9s
+$ kubectl get pv
+NAME                                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM          STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d   1Gi        RWO            Delete           Bound    default/data   standard       <unset>                          1s
+```
+
+Personne n'a écrit ce PV. Le provisioner l'a créé :
+
+- avec un nom tiré de l'`uid` du PVC (`pvc-…`), ce qui le rend unique ;
+- à la **taille demandée** exactement (1 Gio) : plus de gaspillage ;
+- avec la politique de la classe (`Delete`) et le nom de la classe.
+
+Les events du PVC racontent toute l'histoire, dans l'ordre :
+
+```bash
+$ kubectl describe pvc data
+…
+Annotations:   pv.kubernetes.io/bind-completed: yes
+               pv.kubernetes.io/bound-by-controller: yes
+               volume.beta.kubernetes.io/storage-provisioner: rancher.io/local-path
+               volume.kubernetes.io/selected-node: node01
+               volume.kubernetes.io/storage-provisioner: rancher.io/local-path
+…
+Used By:       db
+Events:
+  Type    Reason                 Age              From                                                       Message
+  ----    ------                 ----             ----                                                       -------
+  Normal  WaitForFirstConsumer   6s (x2 over 9s)  persistentvolume-controller                                waiting for first consumer to be created before binding
+  Normal  ExternalProvisioning   4s               persistentvolume-controller                                Waiting for a volume to be created either by the external provisioner 'rancher.io/local-path' or manually by the system administrator. If volume creation is delayed, please verify that the provisioner is running and correctly registered.
+  Normal  Provisioning           4s               rancher.io/local-path_local-path-provisioner-56c4685b7c-…  External provisioner is provisioning volume for claim "default/data"
+  Normal  ProvisioningSucceeded  1s               rancher.io/local-path_local-path-provisioner-56c4685b7c-…  Successfully provisioned volume pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d
+```
+
+1. `WaitForFirstConsumer` : on attend un Pod.
+2. Le scheduler place le Pod sur `node01` et l'inscrit dans l'annotation `volume.kubernetes.io/selected-node`.
+3. `ExternalProvisioning` : le contrôleur passe la main au provisioner externe.
+4. `Provisioning` puis `ProvisioningSucceeded` : local-path a créé le dossier et le PV.
+5. Le contrôleur lie le PVC au PV, et le kubelet monte le volume dans le Pod.
+
+Le tout prend deux ou trois secondes.
+
+## Immediate ou WaitForFirstConsumer
+
+| `volumeBindingMode` | Le volume est créé… | Pour quel stockage |
+| --- | --- | --- |
+| `Immediate` (valeur par défaut) | dès la création du PVC | stockage joignable de partout : NFS, partage de fichiers réseau |
+| `WaitForFirstConsumer` | quand un Pod qui l'utilise est **placé sur un nœud** | stockage lié à un nœud ou à une zone : disques cloud, stockage local |
+
+Pourquoi attendre ? Un disque AWS n'existe que dans **une** zone de disponibilité (un centre de données), et un volume local-path sur **un** nœud. Si le volume était créé tout de suite, au hasard, le scheduler pourrait ensuite placer le Pod dans une autre zone ou sur un autre nœud… et le Pod ne pourrait jamais monter son disque. En attendant le Pod, Kubernetes laisse d'abord le scheduler choisir le nœud (en tenant compte du CPU, de la mémoire, des règles de placement du chapitre 9), puis crée le volume **au bon endroit**. La plupart des classes cloud récentes utilisent ce mode.
+
+Le PV garde ensuite la trace de ce choix. Celui de local-path porte une **`nodeAffinity`** (une règle d'affinité de nœud, chapitre 9) :
+
+```bash
+$ kubectl describe pv pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d
+Name:              pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d
+Labels:            <none>
+Annotations:       local.path.provisioner/selected-node: node01
+                   pv.kubernetes.io/provisioned-by: rancher.io/local-path
+Finalizers:        [kubernetes.io/pv-protection]
+StorageClass:      standard
+Status:            Bound
+Claim:             default/data
+Reclaim Policy:    Delete
+Access Modes:      RWO
+VolumeMode:        Filesystem
+Capacity:          1Gi
+Node Affinity:     
+  Required Terms:  
+    Term 0:        kubernetes.io/hostname in [node01]
+Message:           
+Source:
+    Type:          HostPath (bare host directory volume)
+    Path:          /var/local-path-provisioner/pvc-e7b9abdb-76d2-4b9f-b334-9ef73ac60a5d_default_data
+    HostPathType:  DirectoryOrCreate
+Events:            <none>
+```
+
+Deux choses à lire :
+
+- **`Node Affinity`** : ce volume n'est accessible que depuis `node01`. Le scheduler en tient compte : **tout Pod qui utilisera ce PVC sera placé sur `node01`**. C'est ce qui permet à un Pod recréé de retrouver ses données, même dans un cluster à plusieurs nœuds ;
+- **`Source`** : un `hostPath` vers `/var/local-path-provisioner/<nom-du-pv>_<namespace>_<nom-du-pvc>`. C'est là, sur le disque du nœud, que sont les fichiers.
+
+Et si on force un Pod qui utilise ce PVC à aller sur un autre nœud ? Il ne peut pas être placé :
+
+```bash
+$ kubectl describe pod ailleurs
+…
+  Warning  FailedScheduling  5s    default-scheduler  0/3 nodes are available: 1 node(s) didn't match PersistentVolume's node affinity, 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). …
+```
+
+Le scheduler passe les trois nœuds en revue (ici un cluster à deux workers) : `node01` porte le volume mais ne correspond pas au `nodeSelector` du Pod (`didn't match Pod's node affinity/selector`), `node02` correspond au Pod mais pas à la `nodeAffinity` du PV (`didn't match PersistentVolume's node affinity`), et le control plane a une taint (chapitre 9). Aucun nœud ne convient : le Pod reste `Pending`. Tu retrouveras ces messages au chapitre 9.
+
+### Et Immediate avec local-path ?
+
+Essaie de créer une classe local-path en `Immediate` : le volume ne peut pas être créé, parce que local-path a besoin de savoir sur quel nœud créer son dossier.
+
+```bash
+$ kubectl describe pvc tout-de-suite
+…
+  Warning  ProvisioningFailed    10s   rancher.io/local-path_local-path-provisioner-…  failed to provision volume with StorageClass "local-immediate": configuration error, no node was specified
+```
+
+C'est une bonne illustration de la règle : un stockage **lié à un nœud** demande `WaitForFirstConsumer`.
+
+## La classe par défaut
+
+L'annotation `storageclass.kubernetes.io/is-default-class: "true"` désigne la **classe par défaut** : celle qu'on inscrit dans un PVC qui ne précise pas de `storageClassName`. Elle a trois conséquences pratiques :
+
+- les manifestes des applis peuvent rester **neutres** : sans classe, ils marchent sur n'importe quel cluster qui a une classe par défaut ;
+- pour un PV fait main, il faut au contraire écrire `storageClassName: ""` (leçon « PersistentVolume et PersistentVolumeClaim ») ;
+- s'il n'y a **aucune** classe par défaut, un PVC sans classe attend en `Pending`, puis reçoit la classe dès qu'une classe devient la classe par défaut.
+
+On change la classe par défaut avec la même annotation :
+
+```bash
+$ kubectl patch storageclass standard -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}'
+storageclass.storage.k8s.io/standard patched
+$ kubectl get sc
+NAME       PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  2m15s
+```
+
+Plus de `(default)` : un PVC sans classe créé maintenant reste `Pending`, sans classe. Remets l'annotation à `"true"`, et ce PVC reçoit `standard` dans les secondes qui suivent. S'il y a **plusieurs** classes par défaut, Kubernetes prend la plus récente ; c'est une erreur de configuration à éviter.
+
+## Créer sa propre classe
+
+Une classe local-path qui **garde** les données, pour des volumes précieux :
+
+```yaml title="sc-retain.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-retain
+provisioner: rancher.io/local-path
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+```
+
+```bash
+$ kubectl apply -f sc-retain.yaml
+storageclass.storage.k8s.io/local-retain created
+$ kubectl get sc
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+local-retain         rancher.io/local-path   Retain          WaitForFirstConsumer   false                  0s
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  114s
+```
+
+Un PVC qui écrit `storageClassName: local-retain` obtient un PV en `Retain`. Supprime le PVC : le PV reste `Released`, avec ses données.
+
+```bash
+$ kubectl get pv
+NAME                                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS     CLAIM              STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pvc-e714c9d9-6477-47a1-8f33-22febe586c6b   1Gi        RWO            Retain           Released   default/precieux   local-retain   <unset>                          9s
+```
+
+### Une classe ne se modifie presque pas
+
+Les champs `provisioner`, `parameters`, `reclaimPolicy` et `volumeBindingMode` sont **immuables** : on ne peut pas les changer après la création.
+
+```bash
+$ kubectl patch storageclass local-retain -p '{"reclaimPolicy":"Delete"}'
+The StorageClass "local-retain" is invalid: reclaimPolicy: Invalid value: "Delete": field is immutable
+```
+
+Pour changer de politique, il faut créer une autre classe (ou supprimer et recréer celle-ci : les PV existants ne sont pas touchés, ils ont déjà leur propre politique). Seuls les annotations, les labels et `allowVolumeExpansion` se modifient.
+
+De même, la classe d'un PVC ne se change pas après sa création : pour passer un PVC d'une classe à une autre, on le supprime et on le recrée (et les données ne suivent pas).
+
+## Essaie
+
+Dans un playground.
+
+<Etapes>
+<Etape title="Regarder l'usine">
+`kubectl get sc`, puis `kubectl get pods -n local-path-storage`.
+
+**À observer :** la classe `standard (default)`, son provisioner, et le Pod qui fait le travail.
+</Etape>
+<Etape title="Un PVC, puis un Pod">
+Applique `pvc.yaml` : le PVC est `Pending`. Lis ses events. Applique ensuite un Pod qui monte `data` sur `/data`, et relance `kubectl get pv,pvc` jusqu'à voir `Bound`.
+
+**À observer :** un PV `pvc-…` apparu tout seul, à la taille demandée, en `Delete`.
+</Etape>
+<Etape title="Sur le nœud">
+`kubectl describe pv <nom>` : note le nœud et le chemin. Écris un fichier dans `/data` depuis le Pod, puis lis-le directement sur le nœud (`ls /var/local-path-provisioner/*/` dans l'onglet ssh du bon nœud).
+</Etape>
+<Etape title="Une classe qui garde">
+Crée `local-retain`, un PVC de cette classe et un Pod qui l'utilise. Supprime le Pod puis le PVC.
+
+**À observer :** le PV reste, `Released`, alors qu'avec `standard` il aurait disparu.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois dans `kubectl describe pvc` | Ce que ça veut dire |
+| --- | --- |
+| `waiting for first consumer to be created before binding` | normal avec `WaitForFirstConsumer` : crée le Pod |
+| `storageclass.storage.k8s.io "rapide" not found` | la classe demandée n'existe pas : vérifie `kubectl get sc` |
+| côté Pod : `0/3 nodes are available: pod has unbound immediate PersistentVolumeClaims` | son PVC n'est pas lié et n'attend pas de Pod (classe introuvable, `Immediate` en échec…) : va lire les events du PVC |
+| `Waiting for a volume to be created either by the external provisioner '…'` qui dure | le provisioner ne tourne pas, ou personne ne surveille ce nom de provisioner |
+| `ProvisioningFailed … NodePath only supports ReadWriteOnce and ReadWriteOncePod` | le mode d'accès demandé n'est pas supporté par ce stockage (leçon suivante) |
+| `ProvisioningFailed … no node was specified` | une classe local-path en `Immediate` : il faut `WaitForFirstConsumer` |
+| `no persistent volumes available for this claim and no storage class is set` | `storageClassName: ""` (ou pas de classe par défaut) et aucun PV fait main ne convient |
+| `field is immutable` en modifiant une classe ou un PVC | la classe et la plupart des champs d'un PVC ne se changent pas : recrée l'objet |
+
+## À retenir
+
+- Une **StorageClass** décrit un type de stockage et le **provisioner** qui sait le créer. Les PVC la choisissent par `storageClassName`.
+- **Provisionnement dynamique** : un PV est créé automatiquement, à la taille demandée, pour chaque PVC de la classe. Son nom commence par `pvc-`.
+- **`WaitForFirstConsumer`** attend qu'un Pod soit placé avant de créer le volume, au bon endroit. Un PVC `Pending` avec ce message est normal.
+- Le PV d'un stockage local porte une **`nodeAffinity`** : les Pods qui l'utilisent iront toujours sur ce nœud.
+- La **classe par défaut** (annotation `is-default-class`) est inscrite dans tout PVC sans classe.
+- Les PV créés prennent la `reclaimPolicy` de la classe, **`Delete`** par défaut. Pour garder les données : une classe en `Retain`, ou `kubectl patch pv`.
+- Dans les labs : classe `standard`, provisioner `rancher.io/local-path`, `WaitForFirstConsumer`, `Delete`, pas d'agrandissement.

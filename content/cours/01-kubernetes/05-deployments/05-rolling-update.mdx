@@ -1,0 +1,151 @@
+---
+title: Mise à jour progressive, en images
+description: Comment un Deployment remplace ses Pods sans coupure, palier par palier, au rythme de maxSurge et maxUnavailable.
+type: video
+video: /videos/kubernetes/rolling-update.mp4
+duration: 12
+---
+
+Tu sais déclencher un rollout : on change le template, et le Deployment crée un nouveau ReplicaSet. Mais **comment** passe-t-il de l'ancien au nouveau sans couper ton application ? La vidéo ci-dessus montre le mécanisme pas à pas. Ce texte la reprend en détail, pour que tu puisses la revoir en sachant quoi regarder.
+
+## Le problème : changer de version sans couper
+
+Imagine un site avec 4 Pods en `nginx:1.27`. Tu veux passer en `nginx:1.28`. Trois approches naïves :
+
+1. **Tout supprimer, puis tout recréer.** Simple, mais le site est coupé le temps que les nouveaux Pods démarrent. Pour une image lourde, ça peut prendre une minute.
+2. **Créer 4 nouveaux Pods, puis supprimer les 4 anciens.** Pas de coupure, mais il faut de la place pour 8 Pods en même temps. Sur un cluster plein, impossible.
+3. **Remplacer à la main un Pod après l'autre.** Pas de coupure, peu de place en plus… mais il faut attendre que chaque nouveau Pod soit prêt avant de toucher au suivant, et savoir s'arrêter si la nouvelle version ne démarre pas. Long, fastidieux, et facile à rater.
+
+La stratégie **RollingUpdate** (mise à jour progressive, ou « roulante ») automatise la troisième approche, avec deux réglages pour choisir le compromis entre vitesse, place et capacité. C'est la stratégie par défaut de tout Deployment.
+
+## Deux réglages fixent le rythme
+
+```yaml {4-7}
+spec:
+  replicas: 4
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1            # au plus 4 + 1 = 5 Pods en même temps
+      maxUnavailable: 1      # au moins 4 - 1 = 3 Pods prêts en permanence
+```
+
+- **maxSurge** (le « dépassement ») : combien de Pods **en plus** du nombre voulu le Deployment peut créer pendant la mise à jour. Il fixe le **plafond** : `replicas + maxSurge` Pods au total, anciens et nouveaux confondus.
+- **maxUnavailable** (« indisponibles ») : combien de Pods peuvent **manquer** par rapport au nombre voulu, qu'ils soient absents ou pas encore prêts. Il fixe le **plancher** : au moins `replicas - maxUnavailable` Pods prêts à tout moment (ou disponibles si `minReadySeconds > 0`, voir la leçon suivante).
+
+Le Deployment avance toujours entre ce plancher et ce plafond. Plus l'écart est grand, plus la mise à jour va vite, mais plus elle consomme de ressources (un `maxSurge` élevé) ou réduit la capacité (un `maxUnavailable` élevé). La leçon suivante, « maxSurge et maxUnavailable : faire les calculs », détaille les pourcentages et les arrondis.
+
+## Le déroulé de la vidéo
+
+Avec 4 réplicas, `maxSurge: 1` et `maxUnavailable: 1`, on a un plafond de 5 Pods et un plancher de 3 Pods prêts (avec `minReadySeconds: 0`). La mise à jour de nginx 1.27 vers 1.28 se fait en trois paliers :
+
+| Palier | Ancien ReplicaSet (1.27) | Nouveau ReplicaSet (1.28) | Pods au total | Pods prêts |
+| --- | --- | --- | --- | --- |
+| Départ | 4 | 0 | 4 | 4 |
+| 1 | 3 (1 s'arrête) | 2 (démarrent) | 5, le plafond | 3, le plancher |
+| 2 | 1 (2 s'arrêtent) | 4 (2 de plus démarrent) | 5 | 3 au moins |
+| 3 | 0 | 4 | 4 | 4 |
+
+Regarde de près le **palier 1**, c'est là que tout se joue. Le Deployment fait deux choses en même temps :
+
+- il **ajoute** des Pods neufs : 2, car avec 3 anciens restants, 3 + 2 = 5, le plafond ;
+- il **retire** un ancien Pod : 1 seul, car il faut garder au moins 3 Pods prêts, et les 2 neufs ne le sont pas encore.
+
+Ensuite, il **attend**. Tant que les nouveaux Pods ne sont pas prêts, il ne peut rien retirer de plus sans passer sous le plancher. Dès qu'ils le sont, il y a 5 Pods prêts, soit 2 de plus que le minimum : il peut arrêter 2 anciens et en créer 2 neufs (palier 2). Et ainsi de suite.
+
+À chaque étape, le Deployment ne fait que **changer le nombre de réplicas de ses deux ReplicaSets**. Ce sont les ReplicaSets qui créent et suppriment les Pods. Et le Deployment n'avance que lorsque les nouveaux Pods sont **prêts** : c'est ce qui protège ton application si la nouvelle version ne démarre pas.
+
+<Encadre type="info" title="Prêt, ça veut dire quoi ?">
+Un Pod est prêt quand tous ses conteneurs ont démarré et passent leur **readiness probe**, un test que tu définis (une requête HTTP, par exemple). Sans probe, « démarré » suffit. Les probes sont au programme du chapitre 10. Avec elles, le Deployment attend que la nouvelle version réponde vraiment avant de continuer.
+</Encadre>
+
+## Et si la nouvelle version ne démarre pas ?
+
+C'est la grande force de ce mécanisme. Supposons une faute de frappe dans l'image : les 2 Pods du palier 1 ne démarrent jamais (`ErrImagePull`). Ils ne deviennent jamais prêts, donc le Deployment **reste bloqué au palier 1** : 3 anciens Pods continuent de servir, ton site fonctionne, avec un peu moins de capacité. Rien n'est perdu.
+
+Le Deployment ne revient pas en arrière tout seul, mais il ne casse pas tout non plus. Tu verras comment le détecter et réparer dans la leçon « Stratégies, historique et rollout undo », et tu le pratiqueras dans le lab « Une mise à jour qui casse tout ».
+
+## Et le Service, pendant ce temps ?
+
+Dans la vidéo, un **Service** se tient devant les Pods. Tu l'étudieras en détail au chapitre 6 ; pour l'instant, retiens qu'un Service donne une adresse unique à un groupe de Pods et répartit les requêtes entre eux. Il choisit ses Pods **par leurs labels**, comme un ReplicaSet.
+
+Les Pods de l'ancienne et de la nouvelle version portent tous `app: web` (seul le `pod-template-hash` diffère), donc le Service les voit tous. Mais il n'envoie le trafic qu'aux Pods **prêts**. D'où deux conséquences :
+
+- Un nouveau Pod ne reçoit aucune requête tant qu'il n'est pas prêt. Les utilisateurs ne tombent jamais sur un Pod en train de démarrer.
+- Pendant la transition, des requêtes arrivent sur la version 1.27, d'autres sur la 1.28. **Ton application doit le supporter** : par exemple, la version 1.28 ne doit pas changer le format d'une base de données d'une façon que la 1.27 ne comprend plus. Sinon, il faut une autre stratégie (`Recreate`, ou blue/green, plus loin dans le chapitre).
+
+## Revenir en arrière
+
+L'ancien ReplicaSet reste en place avec 0 Pod. Il garde le template de la version précédente : c'est une **révision** de l'historique du Deployment. `kubectl rollout undo` fait le même trajet à l'envers : l'ancien ReplicaSet remonte, le nouveau descend, toujours au rythme de `maxSurge` et `maxUnavailable`, et toujours sans coupure. C'est la fin de la vidéo.
+
+## Ce que montre un vrai cluster
+
+La vidéo simplifie un peu : dans un vrai cluster, les paliers se chevauchent selon le moment exact où chaque Pod devient prêt. Voici une vraie mise à jour d'un Deployment de 4 réplicas avec les réglages par défaut (25 %, ce qui fait aussi 1 et 1 pour 4 réplicas), racontée par ses events :
+
+```bash
+$ kubectl describe deploy web
+…
+Events:
+  Type    Reason             Age   From                   Message
+  ----    ------             ----  ----                   -------
+  Normal  ScalingReplicaSet  10s   deployment-controller  Scaled up replica set web-7d876db474 from 0 to 4
+  Normal  ScalingReplicaSet  9s    deployment-controller  Scaled up replica set web-697578869 from 0 to 1
+  Normal  ScalingReplicaSet  9s    deployment-controller  Scaled down replica set web-7d876db474 from 4 to 3
+  Normal  ScalingReplicaSet  9s    deployment-controller  Scaled up replica set web-697578869 from 1 to 2
+  Normal  ScalingReplicaSet  2s    deployment-controller  Scaled down replica set web-7d876db474 from 3 to 2
+  Normal  ScalingReplicaSet  2s    deployment-controller  Scaled up replica set web-697578869 from 2 to 3
+  Normal  ScalingReplicaSet  1s    deployment-controller  Scaled down replica set web-7d876db474 from 2 to 1
+  Normal  ScalingReplicaSet  1s    deployment-controller  Scaled up replica set web-697578869 from 3 to 4
+  Normal  ScalingReplicaSet  1s    deployment-controller  Scaled down replica set web-7d876db474 from 1 to 0
+```
+
+On reconnaît le palier 1 (nouveau à 2, ancien à 3, en une seconde), puis une pause de 7 secondes : le temps de télécharger l'image `nginx:1.28` et de démarrer les 2 nouveaux Pods. Ensuite tout s'enchaîne, un Pod à la fois cette fois, parce que les nouveaux Pods sont devenus prêts l'un après l'autre.
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud**, crée un Deployment de 4 réplicas, puis ouvre **deux terminaux**.
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=4
+deployment.apps/web created
+```
+
+Dans le premier, observe les ReplicaSets en direct (`-w`, arrêt avec Ctrl+C) :
+
+```bash
+$ kubectl get rs -w
+NAME             DESIRED   CURRENT   READY   AGE
+web-7d876db474   4         4         4       5m
+web-697578869    1         0         0       0s
+web-7d876db474   3         4         4       5m
+web-697578869    2         1         0       0s
+web-7d876db474   3         3         3       5m
+web-697578869    2         2         2       6s
+…
+```
+
+Dans le second, lance la mise à jour :
+
+```bash
+$ kubectl set image deployment/web nginx=nginx:1.28
+deployment.apps/web image updated
+```
+
+Ce que tu dois observer : la colonne `DESIRED` change d'abord (c'est le Deployment qui donne un ordre), puis `CURRENT` suit (le ReplicaSet crée ou supprime des Pods), puis `READY` (les Pods démarrent). Tu retrouves les paliers de la vidéo, et le total ne dépasse jamais 5 Pods. Recommence ensuite avec `kubectl rollout undo deployment/web` : le trajet se fait à l'envers.
+
+## Erreurs fréquentes
+
+**« La mise à jour reste bloquée à 2 nouveaux Pods »** : ils ne deviennent jamais prêts. Regarde leur statut avec `kubectl get pods` (`ErrImagePull`, `CrashLoopBackOff`…) et leurs events avec `kubectl describe pod`. Le Deployment attend, il ne passera pas au palier suivant.
+
+**« Pendant la mise à jour, certains utilisateurs voient l'ancienne version, d'autres la nouvelle »** : c'est normal avec RollingUpdate, les deux versions servent en même temps. Si c'est un problème pour ton application, regarde `Recreate` ou le blue/green.
+
+**« La mise à jour est très lente »** : avec de petites valeurs de `maxSurge` et `maxUnavailable` et beaucoup de réplicas, le Deployment avance par petits pas. Augmente-les (leçon suivante).
+
+## À retenir
+
+- **RollingUpdate** remplace les Pods par petits groupes, sans coupure. C'est la stratégie par défaut.
+- **maxSurge** fixe le plafond (Pods en plus), **maxUnavailable** le plancher (Pods prêts en moins).
+- Le Deployment ne fait que changer les `replicas` de ses deux ReplicaSets, palier par palier, et **n'avance que si les nouveaux Pods sont prêts**.
+- Une nouvelle version qui ne démarre pas bloque le rollout au premier palier : les anciens Pods continuent de servir.
+- Le Service n'envoie le trafic qu'aux Pods prêts ; pendant la transition, les deux versions répondent.
+- `kubectl rollout undo` fait le même trajet à l'envers.

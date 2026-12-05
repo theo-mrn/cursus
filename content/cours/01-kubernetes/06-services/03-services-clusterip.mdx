@@ -1,0 +1,329 @@
+---
+title: "Service ClusterIP : une adresse stable devant des Pods"
+description: Donner à un groupe de Pods une IP et un nom qui ne changent jamais, et répartir le trafic entre eux.
+duration: 18
+video: /videos/kubernetes/reseau-services.mp4
+---
+
+Tu l'as vu dans les deux leçons précédentes : chaque Pod a sa propre IP, joignable depuis tout le cluster, mais cette IP change à chaque remplacement. Pourtant, ton site doit bien appeler son API quelque part. La réponse de Kubernetes s'appelle un **Service**. C'est l'objet que tu utiliseras le plus après le Deployment.
+
+## Le problème, concrètement
+
+Imagine une boutique en ligne : un front web, et une API de catalogue lancée par un Deployment de trois réplicas. Le front doit appeler l'API. Avec ce que tu sais déjà, tu as trois mauvaises options :
+
+- **Écrire l'IP d'un Pod dans la configuration du front.** Au prochain déploiement, au prochain nœud qui tombe, ce Pod est remplacé, son IP disparaît, et le front tombe en panne.
+- **Écrire les trois IP.** Même problème, en trois fois pire. Et quand tu passes à cinq réplicas, il faut reconfigurer le front.
+- **Demander la liste des Pods à l'API server au démarrage du front.** Ça marche, mais chaque application doit alors parler à Kubernetes, gérer les mises à jour de la liste, répartir elle-même ses appels… C'est beaucoup de travail, et ce n'est pas le métier d'un site web.
+
+Ce qu'il faut, c'est **une adresse fixe** qui représente « l'API, quels que soient ses Pods du moment », et qui envoie chaque appel vers l'un d'eux.
+
+<Encadre type="info" title="Une analogie : le numéro du service client">
+Quand tu appelles le service client d'une entreprise, tu composes un seul numéro, toujours le même. Derrière, un standard te passe l'un des conseillers disponibles. Les conseillers changent (pauses, départs, renforts du lundi matin) : toi, tu ne t'en rends pas compte. Le Service Kubernetes est ce numéro unique, et les Pods sont les conseillers.
+</Encadre>
+
+## Le rôle d'un Service
+
+Un **Service** est un objet de l'API, comme un Pod ou un Deployment, qui se place devant un groupe de Pods et leur donne :
+
+- **une adresse IP stable**, la *ClusterIP*, qui ne change pas tant que le Service existe ;
+- **un nom DNS stable**, celui du Service (la leçon sur le DNS du cluster le détaille) ;
+- **une répartition du trafic** (*load balancing*, « équilibrage de charge ») entre tous les Pods prêts du groupe.
+
+Les Pods derrière peuvent être remplacés, se multiplier ou disparaître : les clients, eux, appellent toujours la même adresse.
+
+Il existe plusieurs **types** de Service. Le type par défaut, `ClusterIP`, donne une adresse joignable **uniquement depuis l'intérieur du cluster** : c'est celui de cette leçon, et c'est le bon choix pour tout ce qui ne sert qu'aux autres Pods (une API interne, une base de données, un cache). Les types qui sortent du cluster, `NodePort` et `LoadBalancer`, viennent un peu plus loin dans le chapitre, et ils s'appuient sur ce que tu vas voir ici.
+
+## Préparer des Pods à exposer
+
+Crée un Deployment de trois réplicas. L'image `traefik/whoami` est un petit serveur web qui écoute sur le port 80 et répond avec le nom du Pod (la ligne `Hostname:`) : pratique pour voir qui répond.
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=3
+deployment.apps/web created
+$ kubectl get pods -l app=web -o wide --show-labels
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES   LABELS
+web-6fc6c4574d-4m5hz   1/1     Running   0          4s    10.244.1.9   node01   <none>           <none>            app=web,pod-template-hash=6fc6c4574d
+web-6fc6c4574d-k56v2   1/1     Running   0          4s    10.244.1.8   node01   <none>           <none>            app=web,pod-template-hash=6fc6c4574d
+web-6fc6c4574d-qxws5   1/1     Running   0          4s    10.244.1.7   node01   <none>           <none>            app=web,pod-template-hash=6fc6c4574d
+```
+
+`kubectl create deployment` a posé le label `app=web` sur les Pods (tu as vu au chapitre 4 comment les labels servent à retrouver des objets, et au chapitre 5 comment un Deployment les utilise). C'est ce label qui va servir au Service.
+
+## Le manifeste d'un Service, champ par champ
+
+```yaml title="web-svc.yaml" {6-7,9-10}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:            # quels Pods : ceux qui ont TOUS ces labels
+    app: web
+  ports:
+    - port: 80         # le port du Service, celui qu'appellent les clients
+      targetPort: 80   # le port du conteneur, où le trafic arrive
+      protocol: TCP    # TCP par défaut ; UDP et SCTP existent aussi
+  # type: ClusterIP    # c'est le type par défaut
+```
+
+- **`apiVersion: v1`** : le Service fait partie du groupe de base de l'API, comme le Pod. Pas de `apps/` devant.
+- **`metadata.name`** : le nom du Service. Il devient aussi son **nom DNS** : choisis-le court et parlant (`web`, `api`, `postgres`), c'est lui que les autres applications vont écrire dans leur configuration.
+- **`spec.selector`** : le Service ne connaît pas ses Pods par leur nom, mais par leurs **labels**. Tout Pod qui porte `app=web` (et qui est prêt) reçoit du trafic, y compris ceux qui seront créés plus tard. C'est ce qui permet au Service de suivre les remplacements sans qu'on le touche. Attention : c'est un simple dictionnaire de labels (paires `clé: valeur`, comme `app: web`), pas un `matchLabels` comme dans un Deployment.
+- **`spec.ports`** : une liste, car un Service peut avoir plusieurs ports. Pour chacun, **`port`** est le port du Service, et **`targetPort`** le port du conteneur. Ils peuvent être différents : les clients appellent le Service sur `port`, et le trafic est envoyé aux Pods sur `targetPort`. Sans `targetPort`, Kubernetes prend la même valeur que `port`.
+
+| Champ | Sur quoi | Exemple |
+| --- | --- | --- |
+| `port` | l'IP du Service | `http://web:80` |
+| `targetPort` | l'IP de chaque Pod | le conteneur écoute sur `80` |
+
+Les ports ont leur propre leçon juste après (ports nommés, plusieurs ports, `nodePort`…). Pour l'instant, retiens juste ce duo `port` → `targetPort`.
+
+Applique le manifeste, puis regarde le résultat :
+
+```bash
+$ kubectl apply -f web-svc.yaml
+service/web created
+$ kubectl get svc
+NAME         TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)   AGE
+kubernetes   ClusterIP   10.96.0.1      <none>        443/TCP   109s
+web          ClusterIP   10.96.16.170   <none>        80/TCP    0s
+```
+
+`svc` est l'abréviation de `services`. Lis les colonnes :
+
+- `TYPE` : `ClusterIP`, le type par défaut.
+- `CLUSTER-IP` : l'adresse attribuée au Service, `10.96.16.170`. Elle est prise dans la **plage réservée aux Services** (`10.96.0.0/16` dans tes labs), bien distincte de celle des Pods (`10.244.0.0/16`). Tu as vu ces plages dans la leçon sur le modèle réseau.
+- `EXTERNAL-IP` : `<none>`, puisqu'une ClusterIP ne sort pas du cluster.
+- `PORT(S)` : le port du Service et son protocole.
+
+## Les autres façons de créer un Service
+
+À l'examen comme au quotidien, on écrit rarement un Service de zéro. Deux commandes font gagner du temps.
+
+**`kubectl expose`** crée un Service à partir d'un Deployment (ou d'un Pod, d'un ReplicaSet), en **reprenant son sélecteur** :
+
+```bash
+$ kubectl expose deployment web --port=80 --target-port=80
+service/web exposed
+```
+
+Avec `--dry-run=client -o yaml`, tu obtiens le manifeste sans rien créer, prêt à être enregistré et complété :
+
+```bash
+$ kubectl expose deployment web --port=80 --dry-run=client -o yaml
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: web
+  name: web
+spec:
+  ports:
+  - port: 80
+    protocol: TCP
+    targetPort: 80
+  selector:
+    app: web
+status:
+  loadBalancer: {}
+```
+
+**`kubectl create service clusterip`** crée un Service sans partir d'un Deployment. Attention à son piège : il pose le sélecteur `app=<nom du Service>`, que tes Pods portent ou non ce label.
+
+```bash
+$ kubectl create service clusterip test --tcp=80:8080 --dry-run=client -o yaml
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: test
+  name: test
+spec:
+  ports:
+  - name: 80-8080
+    port: 80
+    protocol: TCP
+    targetPort: 8080
+  selector:
+    app: test
+  type: ClusterIP
+status:
+  loadBalancer: {}
+```
+
+`--tcp=80:8080` se lit `port:targetPort`. La leçon *Endpoints, EndpointSlices et port-forward* montre ce qui arrive quand ce sélecteur automatique ne correspond à rien.
+
+## Appeler le Service
+
+La ClusterIP n'est joignable que **depuis l'intérieur du cluster**. Pour tester, lance un Pod client avec l'image `busybox` (une image minuscule qui contient `wget`, `nslookup` et quelques autres outils), puis appelle le Service par son nom :
+
+```bash
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+pod/client created
+$ kubectl exec client -- wget -qO- http://web
+Hostname: web-6fc6c4574d-4m5hz
+IP: 127.0.0.1
+IP: ::1
+IP: 10.244.1.9
+IP: fe80::7cd5:b9ff:fe0b:aba9
+RemoteAddr: 10.244.2.4:45398
+GET / HTTP/1.1
+Host: web
+User-Agent: Wget
+Connection: close
+```
+
+Le client a écrit `http://web`, sans connaître aucune IP : le DNS du cluster a traduit le nom `web` en ClusterIP, puis le Service a passé la connexion à l'un des Pods. La ligne `RemoteAddr` montre l'IP du Pod `client` : le Pod qui répond voit la vraie adresse de son appelant.
+
+Appelle-le plusieurs fois :
+
+```bash
+$ for i in 1 2 3 4 5 6; do kubectl exec client -- wget -qO- http://web | head -1; done
+Hostname: web-6fc6c4574d-qxws5
+Hostname: web-6fc6c4574d-k56v2
+Hostname: web-6fc6c4574d-qxws5
+Hostname: web-6fc6c4574d-k56v2
+Hostname: web-6fc6c4574d-qxws5
+Hostname: web-6fc6c4574d-4m5hz
+```
+
+Même adresse, mais ce n'est pas toujours le même Pod qui répond : le trafic est **réparti**. Le choix se fait au hasard, **connexion par connexion** : deux appels de suite peuvent tomber sur le même Pod, mais sur un grand nombre d'appels chacun reçoit à peu près sa part. Une connexion déjà ouverte, elle, reste sur son Pod jusqu'à sa fermeture.
+
+Supprime maintenant un Pod, par exemple avec `kubectl delete pod web-6fc6c4574d-4m5hz`. Le Deployment le remplace par un nouveau, avec un autre nom et une nouvelle IP… et le Service continue de répondre, sans rien changer : relance la boucle d'appels, et tu verras apparaître le nom du remplaçant parmi les réponses.
+
+Et si tu passes à cinq réplicas, les deux nouveaux Pods reçoivent du trafic dès qu'ils sont prêts, sans aucune modification du Service : ils portent le label `app=web`, c'est tout ce qui compte.
+
+## Comment ça marche, en bref
+
+Une ClusterIP est une adresse **virtuelle** : aucune machine, aucun Pod ne la porte vraiment. Deux mécanismes la font exister :
+
+<Etapes>
+<Etape title="Le contrôleur EndpointSlice tient la liste des Pods">
+Dans le control plane, un contrôleur compare en permanence le sélecteur du Service aux labels des Pods, et range les adresses des Pods prêts dans des objets **EndpointSlice**. La leçon *Endpoints, EndpointSlices et port-forward* les détaille.
+</Etape>
+<Etape title="kube-proxy traduit le Service en règles réseau">
+Sur chaque nœud, **kube-proxy** lit les Services et les EndpointSlices, et écrit des règles dans le noyau Linux : « un paquet pour `10.96.16.170:80` ? Envoie-le à l'un de ces Pods, au hasard ».
+</Etape>
+<Etape title="Le noyau redirige">
+Quand le Pod `client` envoie une requête vers la ClusterIP, le noyau de son nœud remplace l'adresse de destination par celle d'un Pod choisi, avant même que le paquet ne quitte le nœud.
+</Etape>
+</Etapes>
+
+La leçon *kube-proxy* ouvre le capot et te montre ces règles sur un vrai nœud. Ce qu'il faut retenir dès maintenant : **le Service n'est pas un programme** par lequel passe le trafic. C'est une règle de redirection, appliquée sur le nœud du client.
+
+## Le Service `kubernetes`, et les variables d'environnement
+
+Dans tout cluster, le namespace `default` contient un Service nommé `kubernetes`. C'est l'adresse de l'API server vue de l'intérieur : les Pods qui ont besoin de parler à l'API (des contrôleurs, des outils de supervision) l'appellent sur `https://kubernetes.default`. Il n'a pas de sélecteur : sa liste d'adresses est tenue par l'API server lui-même, et pointe vers le control plane (`172.19.0.4` est l'IP du nœud `controlplane`, et 6443 le port de l'API server).
+
+```bash
+$ kubectl get endpointslices kubernetes
+NAME         ADDRESSTYPE   PORTS   ENDPOINTS    AGE
+kubernetes   IPv4          6443    172.19.0.4   115s
+```
+
+Autre détail historique : au démarrage d'un Pod, le kubelet ajoute dans ses variables d'environnement l'adresse de chaque Service **qui existe déjà** dans son namespace. Un Pod créé après le Service `web` voit donc :
+
+```bash
+$ kubectl run client2 --image=busybox:1.37 -- sleep 3600
+pod/client2 created
+$ kubectl exec client2 -- env | grep -E '^WEB_' | sort
+WEB_PORT=tcp://10.96.16.170:80
+WEB_PORT_80_TCP=tcp://10.96.16.170:80
+WEB_PORT_80_TCP_ADDR=10.96.16.170
+WEB_PORT_80_TCP_PORT=80
+WEB_PORT_80_TCP_PROTO=tcp
+WEB_SERVICE_HOST=10.96.16.170
+WEB_SERVICE_PORT=80
+```
+
+Le Pod `client`, créé **avant** le Service, n'a aucune de ces variables (`kubectl exec client -- env | grep -c WEB_` affiche `0`). C'est la grande limite de ce mécanisme, et la raison pour laquelle on utilise le **DNS** à la place : un nom se résout à tout moment, quel que soit l'ordre de création.
+
+## Choisir sa ClusterIP ?
+
+En général, on laisse Kubernetes choisir l'adresse. Tu peux en imposer une avec `spec.clusterIP`, à condition qu'elle soit libre et dans la plage des Services. C'est rare : on le fait surtout pour un composant qui doit avoir une adresse connue à l'avance, comme le DNS du cluster (`10.96.0.10`). En revanche, une fois le Service créé, sa ClusterIP **ne peut plus changer** : pour en changer, il faut supprimer et recréer le Service.
+
+## Essaie
+
+Ouvre le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) et refais le parcours, en observant chaque étape.
+
+<Etapes>
+<Etape title="Crée l'application et son Service">
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=3
+$ kubectl expose deployment web --port=80
+$ kubectl get svc web
+```
+
+Note la ClusterIP de ton Service.
+</Etape>
+<Etape title="Appelle-le depuis un Pod">
+
+```bash
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+$ for i in 1 2 3 4 5 6; do kubectl exec client -- wget -qO- http://web | head -1; done
+```
+
+Tu dois voir plusieurs noms de Pods différents.
+</Etape>
+<Etape title="Casse un Pod, puis passe à l'échelle">
+
+```bash
+$ kubectl delete pod -l app=web --wait=false
+$ kubectl exec client -- wget -qO- http://web | head -1
+$ kubectl scale deployment web --replicas=5
+$ kubectl get svc web
+```
+
+Les trois Pods ont été remplacés, puis complétés jusqu'à cinq : le Service répond toujours, et sa ClusterIP n'a pas bougé.
+</Etape>
+<Etape title="Teste depuis le poste">
+
+```bash
+$ curl -m 5 http://<ta ClusterIP>
+```
+
+Rien ne répond : le terminal tourne sur le poste, **hors du cluster**. C'est normal, et c'est l'objet de la leçon *NodePort et LoadBalancer*.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Le sélecteur vise les labels des Pods, pas ceux du Deployment.** Une faute dans `selector` donne un Service qui existe, a une IP… et n'envoie le trafic nulle part. Depuis un Pod, l'appel répond immédiatement `wget: can't connect to remote host (10.96.114.105): Connection refused`. La leçon sur les EndpointSlices montre comment le voir d'un coup d'œil.
+- **`targetPort` doit être le port où le conteneur écoute vraiment.** Sinon, les Pods sont bien trouvés, mais la connexion est refusée de la même façon : `Connection refused`.
+- **Un port non déclaré ne mène nulle part.** `wget http://web:8080` alors que le Service ne déclare que le port 80 : la connexion reste sans réponse jusqu'à expiration du délai (`wget: download timed out`).
+- **La ClusterIP ne sort pas du cluster.** Depuis ton poste, `curl http://10.96.16.170` finit en `curl: (28) Connection timed out after 5003 milliseconds`, et `curl http://web` en `curl: (6) Could not resolve host: web`.
+- **Un `ping` vers une ClusterIP ne répond jamais** (`2 packets transmitted, 0 packets received, 100% packet loss`), même quand le Service marche parfaitement : seuls les ports déclarés sont redirigés. Pour tester un Service, fais une vraie requête (`wget`, `curl`, `nc`).
+- **Changer la ClusterIP d'un Service existant est refusé** :
+
+  ```text
+  The Service "fixe" is invalid: spec.clusterIPs[0]: Invalid value: ["10.96.0.51"]: may not change once set
+  ```
+
+- **Une ClusterIP imposée hors de la plage ou déjà prise est refusée** :
+
+  ```text
+  The Service "hors-plage" is invalid: spec.clusterIPs: Invalid value: ["10.97.0.5"]: failed to allocate IP 10.97.0.5: the provided network does not match the current range
+  The Service "deja-prise" is invalid: spec.clusterIPs: Invalid value: ["10.96.0.10"]: failed to allocate IP 10.96.0.10: provided IP is already allocated
+  ```
+
+- **Un Service ClusterIP classique sans port est refusé** : `The Service "sansport" is invalid: spec.ports: Required value` (seuls `ExternalName` et les Services headless acceptent l'absence de `ports`).
+
+Fais le ménage :
+
+```bash
+$ kubectl delete deployment web
+$ kubectl delete service web
+$ kubectl delete pod client
+```
+
+## À retenir
+
+- Un **Service** donne à un groupe de Pods une **IP stable** (la ClusterIP), un **nom DNS stable** (son nom) et une **répartition du trafic**.
+- Le type par défaut, **ClusterIP**, n'est joignable **que depuis le cluster**.
+- Il choisit ses Pods par **labels** (`selector`), jamais par nom : les Pods remplacés ou ajoutés sont pris en compte tout seuls.
+- **`port`** est le port du Service, **`targetPort`** celui du conteneur.
+- `kubectl expose deployment <nom> --port=…` est la façon la plus rapide d'en créer un ; `--dry-run=client -o yaml` donne le manifeste.
+- La ClusterIP est **virtuelle** : kube-proxy la traduit en IP de Pod sur le nœud du client. Pas de ping, une vraie requête.
+
+<Schema src="/schemas/kubernetes/services-clusterip.png" alt="Le Pod client appelle http://web. Le Service web (10.96.73.162, port 80, sélecteur app=web) répartit le trafic entre trois Pods qui portent le label app=web, chacun avec sa propre IP, sur leur targetPort 80." />

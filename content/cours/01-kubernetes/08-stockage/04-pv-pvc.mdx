@@ -1,0 +1,303 @@
+---
+title: "PersistentVolume et PersistentVolumeClaim"
+description: Séparer le stockage réel (le PersistentVolume, fourni par l'administrateur) de la demande (le PersistentVolumeClaim, écrit par le développeur), comprendre comment Kubernetes les associe, et garder des données au-delà du Pod.
+duration: 18
+---
+
+Les leçons précédentes ont posé le problème : une base de données a besoin d'un disque qui **survit au Pod**, et qui le suit d'un nœud à l'autre. `emptyDir` meurt avec le Pod, `hostPath` reste coincé sur un nœud et ouvre le nœud au conteneur.
+
+Il faut donc un stockage qui vive **en dehors** du Pod : un partage NFS, un disque AWS ou Google Cloud, un volume Ceph, une baie de stockage de l'entreprise… Mais là, un nouveau problème apparaît. Si chaque Pod devait décrire ce stockage (adresse du serveur NFS, identifiant du disque cloud, options de montage), alors :
+
+- le manifeste ne marcherait que sur **une** infrastructure : impossible de passer du cluster de test (sur un portable) à la production (dans le cloud) sans tout réécrire ;
+- le développeur devrait connaître les détails du stockage de l'entreprise, qui ne le regardent pas ;
+- rien n'empêcherait deux applis d'utiliser par erreur le même disque.
+
+Kubernetes résout ça en **séparant deux rôles**, avec deux objets.
+
+## Deux objets, deux rôles
+
+| | **PersistentVolume** (PV) | **PersistentVolumeClaim** (PVC) |
+| --- | --- | --- |
+| C'est… | un morceau de stockage réel, disponible dans le cluster | une **demande** de stockage : « il me faut 1 Gio, en lecture-écriture » |
+| Écrit par | l'administrateur du cluster (ou créé automatiquement, leçon « StorageClass ») | le développeur, à côté de son appli |
+| Portée | tout le cluster : **pas de namespace** | **un namespace**, comme le Pod qui l'utilise |
+| Contient | la taille, les modes d'accès, et surtout **où** sont les données | la taille voulue, les modes d'accès voulus, éventuellement une classe |
+
+*Claim* veut dire « réclamation » : le PVC réclame un volume. Le Pod, lui, ne parle **qu'au PVC**. Kubernetes cherche un PV qui convient et **lie** (*bind*) les deux.
+
+Une analogie : un parking avec voiturier. Le PV, c'est une place de parking réelle, avec sa taille et son emplacement. Le PVC, c'est le ticket que tu reçois : « une place pour une voiture moyenne ». Le Pod, c'est toi : tu présentes ton ticket et tu récupères ta voiture, sans jamais savoir à quel étage elle était garée. Et si on agrandit le parking ou qu'on change de parking, ton ticket reste le même.
+
+Les deux noms sont longs : tout le monde dit « PV » et « PVC », et kubectl accepte ces abréviations (`kubectl get pv`, `kubectl get pvc`).
+
+## 1. Le PV : du stockage disponible
+
+Commençons par le rôle de l'administrateur : déclarer un morceau de stockage. Pour apprendre, le plus simple est un PV de type `hostPath`, un dossier d'un nœud. En production, on mettrait à la place un serveur NFS ou un pilote CSI (dernière leçon du chapitre), mais le reste du manifeste serait le même.
+
+```yaml title="pv.yaml"
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-manuel                 # pas de namespace : un PV appartient à tout le cluster
+spec:
+  capacity:
+    storage: 1Gi                  # la taille offerte
+  accessModes:
+    - ReadWriteOnce               # monté en lecture-écriture par un seul nœud à la fois
+  persistentVolumeReclaimPolicy: Retain   # que faire du PV quand plus personne ne le réclame
+  storageClassName: ""            # pas de classe (on y revient plus bas)
+  hostPath:                       # OÙ sont les données : ici, un dossier du nœud
+    path: /mnt/data/pv-manuel
+    type: DirectoryOrCreate
+```
+
+Champ par champ :
+
+- **`capacity.storage`** : la taille du volume, avec les unités de Kubernetes. `Gi` (gibioctet, 1 024 Mio) et `Mi` (mébioctet) sont les plus courantes. Attention, `G` et `Gi` ne sont pas la même chose : `1G` = 1 000 000 000 octets, `1Gi` = 1 073 741 824 octets.
+- **`accessModes`** : comment le volume peut être monté. `ReadWriteOnce` (abrégé **RWO**) veut dire « en lecture-écriture, par un seul nœud à la fois ». Il en existe trois autres, détaillés dans la leçon « Les modes d'accès ».
+- **`persistentVolumeReclaimPolicy`** : ce qui arrive au PV et à ses données quand le PVC qui l'utilisait est supprimé. `Retain` = on garde tout. Ce sera le sujet de la leçon suivante.
+- **`storageClassName`** : la classe de stockage du PV. `""` veut dire « aucune classe ».
+- **La source** (`hostPath` ici) : le seul endroit où l'on dit où sont réellement les données. Ce pourrait être `nfs: {server: …, path: …}`, `local: {path: …}` ou `csi: {driver: …, volumeHandle: …}`.
+
+```bash
+$ kubectl apply -f pv.yaml
+persistentvolume/pv-manuel created
+$ kubectl get pv
+NAME        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS      CLAIM   STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-manuel   1Gi        RWO            Retain           Available                          <unset>                          0s
+```
+
+Lis les colonnes de gauche à droite : 1 Gio, RWO, politique `Retain`, statut **`Available`** (libre, en attente d'une demande), aucune `CLAIM` (aucun PVC lié), aucune classe. La colonne `VOLUMEATTRIBUTESCLASS` concerne une option avancée qu'on évoque en fin de chapitre ; ignore-la pour l'instant.
+
+## 2. Le PVC : la demande
+
+Passons du côté du développeur. Il ne sait rien de `/mnt/data` ni de `hostPath`. Il écrit juste ce dont il a besoin :
+
+```yaml title="pvc-manuel.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-manuel               # un PVC vit dans un namespace (ici : default)
+spec:
+  accessModes:
+    - ReadWriteOnce               # le mode voulu
+  storageClassName: ""            # « je veux un PV sans classe »
+  resources:
+    requests:
+      storage: 500Mi              # au moins 500 Mio
+```
+
+Remarque : la taille s'écrit sous `resources.requests.storage`. Un PVC fait une **demande minimale**, comme les requests de CPU et de mémoire d'un conteneur (chapitre 9).
+
+```bash
+$ kubectl apply -f pvc-manuel.yaml
+persistentvolumeclaim/data-manuel created
+$ kubectl get pvc
+NAME          STATUS   VOLUME      CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data-manuel   Bound    pv-manuel   1Gi        RWO                           <unset>                 3s
+$ kubectl get pv
+NAME        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM                 STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pv-manuel   1Gi        RWO            Retain           Bound    default/data-manuel                  <unset>                          3s
+```
+
+En quelques secondes, le **contrôleur des PersistentVolumes** (une des boucles du controller-manager, chapitre 1) a trouvé un PV qui convenait et a lié les deux :
+
+- le PVC est **`Bound`**, et sa colonne `VOLUME` donne le nom du PV ;
+- le PV est **`Bound`**, et sa colonne `CLAIM` donne le PVC, sous la forme `namespace/nom` (le PV n'ayant pas de namespace, il doit préciser celui du PVC).
+
+Regarde la capacité : le PVC demandait 500 Mio et reçoit **1 Gio**, toute la taille du PV. **Un PV ne se découpe pas** : il est entièrement réservé à un seul PVC. Les 500 Mio restants ne sont pas perdus pour ce PVC (il peut les utiliser), mais personne d'autre ne peut les prendre.
+
+`kubectl describe` donne la même information, plus quelques détails :
+
+```bash
+$ kubectl describe pvc data-manuel
+Name:          data-manuel
+Namespace:     default
+StorageClass:  
+Status:        Bound
+Volume:        pv-manuel
+Labels:        <none>
+Annotations:   pv.kubernetes.io/bind-completed: yes
+               pv.kubernetes.io/bound-by-controller: yes
+Finalizers:    [kubernetes.io/pvc-protection]
+Capacity:      1Gi
+Access Modes:  RWO
+VolumeMode:    Filesystem
+Used By:       <none>
+Events:        <none>
+```
+
+Deux lignes à repérer dès maintenant : **`Used By`**, qui liste les Pods qui utilisent ce PVC (aucun pour l'instant), et **`Finalizers`**, qui protège le PVC contre une suppression pendant qu'il sert (leçon suivante).
+
+## Comment Kubernetes choisit le PV
+
+Pour lier un PVC, le contrôleur cherche parmi les PV `Available` un PV qui remplit **toutes** ces conditions :
+
+| Critère | Règle |
+| --- | --- |
+| `storageClassName` | identique des deux côtés (`""` avec `""`, `standard` avec `standard`) |
+| `accessModes` | le PV offre **tous** les modes demandés par le PVC |
+| Capacité | le PV est **au moins aussi grand** que la demande ; parmi les candidats, le **plus petit** gagne |
+| `volumeMode` | identique : `Filesystem` (par défaut, un système de fichiers monté comme un dossier) ou `Block` (un disque brut, pour quelques bases de données) |
+| `selector` (facultatif) | les labels du PV correspondent au sélecteur du PVC |
+
+La règle du « plus petit qui convient » évite de gâcher un PV de 100 Gio pour une demande de 1 Gio s'il existe un PV de 2 Gio.
+
+La liaison est **exclusive** : un PV ne sert qu'un seul PVC, et un PVC n'a qu'un seul PV. On dit aussi que c'est une relation **un pour un**.
+
+### Viser un PV précis
+
+Deux façons de choisir soi-même, quand plusieurs PV conviennent :
+
+- un **sélecteur de labels** dans le PVC, comme ceux des Services (chapitre 4) : seuls les PV qui portent ces labels sont candidats ;
+- **`volumeName`** dans le PVC : le nom exact du PV voulu. On parle de liaison **pré-réservée**.
+
+```yaml title="pvc-selecteur.yaml (extrait)" {4-6}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  selector:
+    matchLabels:
+      usage: archives             # seulement les PV qui ont ce label
+  resources:
+    requests:
+      storage: 500Mi
+```
+
+### Quand aucun PV ne convient
+
+Si aucun PV ne remplit toutes les conditions, le PVC reste **`Pending`**. Ce n'est pas une erreur : il attend, et sera lié dès qu'un PV adapté apparaîtra. Exemple avec une demande de 5 Gio, alors que le seul PV fait 1 Gio :
+
+```bash
+$ kubectl get pvc trop-gros
+NAME        STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+trop-gros   Pending                                                     <unset>                 3s
+$ kubectl describe pvc trop-gros
+…
+Events:
+  Type    Reason         Age              From                         Message
+  ----    ------         ----             ----                         -------
+  Normal  FailedBinding  1s (x2 over 3s)  persistentvolume-controller  no persistent volumes available for this claim and no storage class is set
+```
+
+Le message dit deux choses : aucun PV ne convient, **et** aucune classe n'est indiquée (donc personne ne créera de PV automatiquement). Même message si le seul PV est trop petit, n'offre pas le bon mode d'accès, ou est déjà lié à un autre PVC.
+
+<Encadre type="attention" title='Le piège de storageClassName: ""'>
+Si tu **omets** `storageClassName` dans un PVC, Kubernetes y inscrit automatiquement la **StorageClass par défaut** du cluster (il y en a presque toujours une, et c'est le cas dans les labs). Le PVC ne regarde alors plus du tout ton PV fait main, qui n'a pas de classe : il demande un volume neuf à cette classe. Écrire `storageClassName: ""` veut dire « explicitement aucune classe », et seuls les PV sans classe sont candidats. C'est le piège classique des PV créés à la main.
+</Encadre>
+
+## 3. Le Pod utilise le PVC
+
+Dans le Pod, la source du volume est `persistentVolumeClaim`, avec le nom du PVC. **Rien** sur le stockage lui-même :
+
+```yaml title="db.yaml" {10-12,13-16}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db
+spec:
+  containers:
+    - name: db
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: data-manuel    # le PVC, dans le même namespace que le Pod
+```
+
+Le montage se fait exactement comme pour `emptyDir` (leçon « Les volumes ») : un volume au niveau du Pod, un `volumeMount` dans le conteneur. Seule la source change.
+
+Écris un fichier, supprime le Pod, recrée-le : le fichier est toujours là.
+
+```bash
+$ kubectl apply -f db.yaml
+pod/db created
+$ kubectl exec db -- sh -c 'echo bonjour > /data/msg.txt'
+$ kubectl delete pod db --now
+pod "db" deleted from default namespace
+$ kubectl apply -f db.yaml
+pod/db created
+$ kubectl exec db -- cat /data/msg.txt
+bonjour
+```
+
+Les données appartiennent au **PV**, pas au Pod. C'est exactement ce qui manquait à `emptyDir`. Et le manifeste du Pod ne contient aucune information sur l'infrastructure : le même `db.yaml` marcherait sur un cluster où `data-manuel` serait lié à un disque AWS.
+
+<Encadre type="info" title="Le cas hostPath">
+Un PV `hostPath` reste un dossier d'**un** nœud. Ici, ça marche parce que le Pod revient sur le même nœud (le cluster du lab n'a qu'un worker). Sur un vrai cluster, on utilise un stockage réseau, ou un PV de type `local` avec une `nodeAffinity` qui oblige les Pods à revenir sur le bon nœud. C'est ce que fait le stockage des labs, comme on le verra avec les StorageClasses.
+</Encadre>
+
+### Le PVC, toujours dans le namespace du Pod
+
+`claimName` est un simple nom, sans namespace : le PVC doit être **dans le même namespace que le Pod**. Un Pod du namespace `prod` ne peut pas utiliser un PVC de `default`. Le PV, lui, n'a pas de namespace, et c'est le PVC qui fait le lien.
+
+Si le PVC n'existe pas, le Pod n'est même pas placé sur un nœud :
+
+```bash
+$ kubectl get pod orphelin
+NAME       READY   STATUS    RESTARTS   AGE
+orphelin   0/1     Pending   0          5s
+$ kubectl describe pod orphelin
+…
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  5s    default-scheduler  0/2 nodes are available: persistentvolumeclaim "inexistant" not found. not found
+```
+
+Le scheduler (chapitre 9) refuse de placer un Pod dont le stockage est introuvable. Le Pod reste `Pending` jusqu'à ce que le PVC soit créé.
+
+## Qui fait quoi, en résumé
+
+1. L'**administrateur** crée des PV (ou, beaucoup plus souvent, installe une StorageClass qui les crée à la demande).
+2. Le **développeur** crée un PVC dans son namespace, et référence ce PVC dans son Pod.
+3. Le **contrôleur des PersistentVolumes** lie le PVC à un PV qui convient.
+4. Le **scheduler** place le Pod sur un nœud qui peut accéder au volume.
+5. Le **kubelet** de ce nœud monte le volume dans le conteneur.
+
+## Essaie
+
+Dans un playground, reproduis toute la chaîne.
+
+<Etapes>
+<Etape title="Créer le stockage">
+Applique `pv.yaml`, puis `kubectl get pv` : le PV est `Available`. Applique `pvc-manuel.yaml`, puis `kubectl get pv,pvc`.
+
+**À observer :** les deux sont `Bound`, et le PVC a reçu 1Gi alors qu'il demandait 500Mi.
+</Etape>
+<Etape title="S'en servir">
+Applique `db.yaml`, écris un fichier dans `/data`, supprime le Pod avec `--now` et recrée-le. Puis `kubectl describe pvc data-manuel`.
+
+**À observer :** le fichier est toujours là, et `Used By` affiche `db`.
+</Etape>
+<Etape title="Le piège de la classe">
+Copie `pvc-manuel.yaml` en changeant le nom (`autre`) et en **supprimant** la ligne `storageClassName: ""`. Applique, puis `kubectl get pvc autre`.
+
+**À observer :** la colonne `STORAGECLASS` affiche `standard` : le PVC a reçu la classe par défaut, et il ne regardera jamais ton PV. Supprime-le ensuite (`kubectl delete pvc autre`).
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| PVC `Pending`, event `no persistent volumes available for this claim and no storage class is set` | aucun PV sans classe ne convient : taille trop grande, mode d'accès absent du PV, PV déjà lié, ou sélecteur qui ne correspond à rien |
+| PVC qui ignore ton PV et affiche une classe (`standard`) | `storageClassName` omis : le PVC a reçu la classe par défaut. Écris `storageClassName: ""` |
+| Pod `Pending`, event `persistentvolumeclaim "…" not found` | faute de frappe dans `claimName`, ou PVC dans un autre namespace |
+| PVC qui reçoit plus que demandé | normal : il prend tout le PV, qui ne se découpe pas |
+| `spec: Forbidden: spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims` | on ne modifie pas la spec d'un PVC (classe, modes, et même la taille tant qu'il n'est pas lié) : supprime-le et recrée-le |
+| `kubectl get pvc` vide alors que `kubectl get pv` montre des volumes | tu regardes un autre namespace : les PVC sont namespacés, pas les PV (`kubectl get pvc -A`) |
+
+<Schema src="/schemas/kubernetes/pv-pvc.png" alt="Le Pod db référence le PVC data-manuel (500Mi, RWO), écrit par le développeur dans son namespace. Le PVC est lié (Bound) au PV pv-manuel (1Gi, RWO, Retain), fourni par l'administrateur pour tout le cluster, qui pointe vers le stockage réel." />
+
+## À retenir
+
+- Le **PV** est le stockage réel (taille, modes, emplacement des données), sans namespace. Le **PVC** est la demande, dans le namespace de l'appli.
+- Le Pod ne connaît que le **nom du PVC** (`persistentVolumeClaim.claimName`), jamais les détails du stockage.
+- Le contrôleur lie un PVC à un PV qui a la même classe, tous les modes demandés, une taille suffisante (le plus petit qui convient) et le même `volumeMode`. La liaison est un pour un, et le PVC reçoit tout le PV.
+- Sans PV adapté, le PVC reste `Pending`, sans erreur. `kubectl describe pvc` explique pourquoi.
+- Un PVC sans `storageClassName` reçoit la classe par défaut. Pour viser un PV sans classe, écris `storageClassName: ""`.
+- Les données vivent dans le PV : un Pod supprimé puis recréé les retrouve.

@@ -1,0 +1,234 @@
+---
+title: Le modèle réseau de Kubernetes
+description: Une adresse IP par Pod, des Pods qui se joignent directement sans NAT, trois plages d'adresses à connaître, et pourquoi les IP de Pods ne suffisent pas.
+duration: 15
+---
+
+Jusqu'ici, tes Pods tournaient chacun dans leur coin. Une vraie application, elle, est faite de morceaux qui se parlent : un site appelle une API, l'API appelle une base de données, un cache, une file de messages. Avant de voir comment les relier proprement avec des Services, il faut comprendre comment Kubernetes organise le réseau. C'est l'objet de ce chapitre, et cette première leçon en pose les fondations.
+
+## Le problème : des conteneurs éparpillés sur plusieurs machines
+
+Sur une seule machine avec Docker, le réseau est simple : les conteneurs sont sur un réseau privé de la machine, et pour en joindre un depuis l'extérieur, on **publie un port** (`docker run -p 8080:80`) : le port 8080 de la machine renvoie vers le port 80 du conteneur. C'est de la traduction d'adresse, du **NAT** (*Network Address Translation*).
+
+Maintenant, imagine cent conteneurs répartis sur dix machines, qui démarrent et s'arrêtent sans cesse, placés par un orchestrateur que tu ne contrôles pas :
+
+- deux conteneurs qui écoutent sur le port 80 ne peuvent pas tous les deux publier le port 80 de la même machine : il faudrait attribuer des ports au hasard, et que chaque client les découvre ;
+- un conteneur de la machine A qui veut joindre un conteneur de la machine B doit connaître l'IP de B **et** le port publié pour ce conteneur ;
+- chaque application devrait savoir qu'elle est derrière une traduction d'adresse, et que l'adresse qu'elle voit pour elle-même n'est pas celle que voient les autres.
+
+C'est ingérable. Kubernetes a fait un choix radical pour l'éviter : **supprimer le NAT entre les Pods**.
+
+## Les règles du modèle réseau
+
+Kubernetes impose un modèle réseau, et il tient en quelques règles :
+
+1. **Chaque Pod a sa propre adresse IP**, unique dans tout le cluster. Tous les conteneurs d'un même Pod la partagent : entre eux, ils se parlent sur `localhost` (tu l'as vu avec les Pods multi-conteneurs au chapitre 2).
+2. **Tout Pod peut joindre tout autre Pod directement, avec son IP**, qu'il soit sur le même nœud ou sur un autre. Pas de NAT ni de redirection de port à configurer : l'IP que voit le Pod pour lui-même est celle que voient les autres.
+3. **Les agents d'un nœud**, comme le kubelet, peuvent joindre les Pods de ce nœud (c'est ce qui lui permet de lancer des sondes de santé, par exemple).
+
+Pour un Pod, le cluster ressemble donc à un grand réseau plat, où chacun a son adresse, un peu comme des machines branchées sur le même réseau local.
+
+<Encadre type="info" title="Une analogie : un immeuble où chaque appartement a sa ligne directe">
+Avec Docker seul, un immeuble a un seul numéro de téléphone, et une standardiste qui transfère les appels (« poste 8080, je vous passe l'appartement 3 »). Avec Kubernetes, chaque appartement a **sa propre ligne directe**, et tous les immeubles de la ville sont reliés : tu composes le numéro, tu tombes sur l'appartement, peu importe l'immeuble.
+</Encadre>
+
+<Encadre type="info" title="Si tu viens de Docker">
+Dans Kubernetes, pas de `-p` : un Pod qui écoute sur le port 80 est joignable sur le port 80 de son IP, depuis n'importe quel Pod du cluster. Deux Pods peuvent écouter tous les deux sur le port 80, même sur le même nœud : ils ont chacun leur IP.
+</Encadre>
+
+### Une IP par Pod, concrètement
+
+Comment un Pod peut-il avoir « sa » IP, alors que ses conteneurs tournent sur un nœud qui a déjà la sienne ? Grâce aux **namespaces réseau** du noyau Linux (rien à voir avec les namespaces Kubernetes du chapitre 4). Un namespace réseau est une pile réseau isolée : ses propres interfaces, ses propres adresses, ses propres routes. À la création d'un Pod, le container runtime crée un namespace réseau rien que pour lui, et tous les conteneurs du Pod y sont placés. C'est pour cela qu'ils partagent l'IP et `localhost`.
+
+Regarde depuis l'intérieur d'un Pod :
+
+```bash
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+pod/client created
+$ kubectl exec client -- ip addr
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+    inet 127.0.0.1/8 scope host lo
+       valid_lft forever preferred_lft forever
+    inet6 ::1/128 scope host
+       valid_lft forever preferred_lft forever
+2: tunl0@NONE: <NOARP> mtu 1480 qdisc noop qlen 1000
+    link/ipip 0.0.0.0 brd 0.0.0.0
+3: gre0@NONE: <NOARP> mtu 1476 qdisc noop qlen 1000
+    link/gre 0.0.0.0 brd 0.0.0.0
+…
+11: eth0@if14: <BROADCAST,MULTICAST,UP,LOWER_UP,M-DOWN> mtu 1500 qdisc noqueue qlen 1000
+    link/ether 2a:39:59:4e:64:05 brd ff:ff:ff:ff:ff:ff
+    inet 10.244.2.4/24 brd 10.244.2.255 scope global eth0
+       valid_lft forever preferred_lft forever
+```
+
+Deux interfaces comptent : `lo` (le `localhost` du Pod) et `eth0`, avec l'IP du Pod. Les autres (`tunl0`, `gre0`… coupées dans la sortie) sont des interfaces de tunnel inactives (`noop`, sans adresse), que le noyau crée d'office dans chaque namespace réseau : ignore-les. Le Pod ne voit ni les interfaces du nœud, ni celles des autres Pods. Qui a créé ce `eth0` et choisi cette adresse ? Le **plugin CNI**, sujet de la leçon suivante.
+
+## Voir les IP des Pods
+
+Pour voir les IP des Pods sans entrer dedans, `kubectl get pods -o wide` ajoute les colonnes `IP` et `NODE`. Dans un cluster à trois nœuds, crée quelques Pods :
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=4
+deployment.apps/web created
+$ kubectl get pods -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+client                 1/1     Running   0          22s   10.244.2.4   node02   <none>           <none>
+web-7d876db474-4kbrl   1/1     Running   0          22s   10.244.2.3   node02   <none>           <none>
+web-7d876db474-5jzmx   1/1     Running   0          22s   10.244.2.2   node02   <none>           <none>
+web-7d876db474-f6njb   1/1     Running   0          22s   10.244.1.6   node01   <none>           <none>
+web-7d876db474-rtp9g   1/1     Running   0          22s   10.244.1.5   node01   <none>           <none>
+```
+
+Depuis le Pod `client` (sur `node02`), appelle un Pod `web` de `node01` directement par son IP :
+
+```bash
+$ kubectl exec client -- wget -qO- -T 3 http://10.244.1.6 | head -4
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+```
+
+Aucune configuration : le Pod `web` écoute sur le port 80, et il est joignable sur le port 80 de son IP, même d'un nœud à l'autre. Le `ping` marche aussi entre Pods :
+
+```bash
+$ kubectl exec client -- ping -c 2 10.244.1.6
+PING 10.244.1.6 (10.244.1.6): 56 data bytes
+64 bytes from 10.244.1.6: seq=0 ttl=62 time=0.523 ms
+64 bytes from 10.244.1.6: seq=1 ttl=62 time=0.526 ms
+
+--- 10.244.1.6 ping statistics ---
+2 packets transmitted, 2 packets received, 0% packet loss
+round-trip min/avg/max = 0.523/0.524/0.526 ms
+```
+
+## Trois plages d'adresses à connaître
+
+Dans un cluster, tu croises trois familles d'adresses. Les reconnaître d'un coup d'œil évite beaucoup de confusions :
+
+| Famille | Plage dans tes labs | Qui la choisit | Exemple |
+| --- | --- | --- | --- |
+| IP des **nœuds** | un réseau Docker propre à chaque lab, du genre `172.19.0.0/16` | l'infrastructure (ici Docker, ailleurs le réseau de l'entreprise ou du cloud) | `172.19.0.2` |
+| IP des **Pods** | `10.244.0.0/16` | réglée à l'installation, distribuée par le plugin CNI | `10.244.1.3` |
+| IP des **Services** | `10.96.0.0/16` | réglée à l'installation, distribuée par l'API server | `10.96.0.10` |
+
+Les IP des nœuds apparaissent dans la colonne `INTERNAL-IP` :
+
+```bash
+$ kubectl get nodes -o wide
+NAME           STATUS   ROLES           AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE                       KERNEL-VERSION            CONTAINER-RUNTIME
+controlplane   Ready    control-plane   6m    v1.36.4   172.19.0.4    <none>        Debian GNU/Linux 13 (trixie)   7.0.14-linuxkit (arm64)   containerd://2.3.4
+node01         Ready    <none>          6m    v1.36.4   172.19.0.2    <none>        Debian GNU/Linux 13 (trixie)   7.0.14-linuxkit (arm64)   containerd://2.3.4
+node02         Ready    <none>          6m    v1.36.4   172.19.0.3    <none>        Debian GNU/Linux 13 (trixie)   7.0.14-linuxkit (arm64)   containerd://2.3.4
+```
+
+Le réseau des nœuds change d'un lab à l'autre (`172.18…`, `172.19…`) : ne retiens pas ces adresses, retiens qu'elles ne ressemblent ni à celles des Pods, ni à celles des Services.
+
+Les deux autres plages sont initialement fixées à l'installation du cluster (avec kubeadm, ce sont les options `podSubnet` et `serviceSubnet` ; depuis Kubernetes 1.33, l'objet `ServiceCIDR` permet aussi d'ajouter dynamiquement de nouvelles plages de Services si besoin). On les retrouve dans les options des composants du control plane, qui tournent comme des Pods dans `kube-system` :
+
+```bash
+$ kubectl -n kube-system get pod kube-controller-manager-controlplane -o yaml | grep -E 'cluster-cidr|service-cluster-ip-range|allocate-node-cidrs'
+    - --allocate-node-cidrs=true
+    - --cluster-cidr=10.244.0.0/16
+    - --service-cluster-ip-range=10.96.0.0/16
+```
+
+Ces plages ne doivent **pas se chevaucher**, ni entre elles ni avec le réseau des nœuds : sinon, un paquet destiné à un Pod pourrait partir vers une machine, ou l'inverse.
+
+### Une plage par nœud : le podCIDR
+
+La grande plage des Pods (`10.244.0.0/16`, soit 65 536 adresses) est découpée en morceaux, un par nœud : c'est son **podCIDR**. Le kube-controller-manager les attribue à l'arrivée de chaque nœud (c'est l'option `--allocate-node-cidrs=true` vue ci-dessus) :
+
+```bash
+$ kubectl get nodes -o custom-columns=NOM:.metadata.name,PODCIDR:.spec.podCIDR
+NOM            PODCIDR
+controlplane   10.244.0.0/24
+node01         10.244.1.0/24
+node02         10.244.2.0/24
+```
+
+Un Pod qui tourne sur `node01` reçoit donc une adresse en `10.244.1.x`. Rien qu'en lisant une IP de Pod, tu sais sur quel nœud il tourne. Et chaque nœud peut distribuer ses adresses tout seul, sans risque de doublon avec ses voisins. Avec un `/24`, un nœud dispose de 253 adresses utilisables pour les Pods (le `.0`, le `.255` et le `.1` de la passerelle du nœud sont réservés), largement plus que les 110 Pods par nœud qu'accepte le kubelet par défaut.
+
+<Encadre type="info" title="Notation CIDR">
+`10.244.1.0/24` est une notation **CIDR** : l'adresse, puis le nombre de bits fixes. `/24` fixe les trois premiers nombres (`10.244.1`) et laisse le dernier libre : 256 adresses. `/16` fixe les deux premiers (`10.244`) : 65 536 adresses.
+</Encadre>
+
+## Le problème : des IP qui changent
+
+Supprime un Pod `web`. Son Deployment le remplace aussitôt :
+
+```bash
+$ kubectl get pod web-7d876db474-4kbrl -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web-7d876db474-4kbrl   1/1     Running   0          27s   10.244.2.3   node02   <none>           <none>
+$ kubectl delete pod web-7d876db474-4kbrl
+pod "web-7d876db474-4kbrl" deleted from default namespace
+$ kubectl get pods -l app=web -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web-7d876db474-5jzmx   1/1     Running   0          33s   10.244.2.2   node02   <none>           <none>
+web-7d876db474-f6njb   1/1     Running   0          33s   10.244.1.6   node01   <none>           <none>
+web-7d876db474-mgwfn   1/1     Running   0          6s    10.244.2.5   node02   <none>           <none>
+web-7d876db474-rtp9g   1/1     Running   0          33s   10.244.1.5   node01   <none>           <none>
+```
+
+Le remplaçant a un nouveau nom et une **nouvelle IP**. Une IP de Pod n'appartient qu'à ce Pod-là, pour la durée de sa vie. Et les Pods sont remplacés tout le temps : un Deployment qui se met à jour recrée tous ses Pods, un nœud qui tombe emporte les siens, un passage de 3 à 5 réplicas en ajoute de nouveaux.
+
+<Encadre type="attention" title="N'écris jamais une IP de Pod en dur">
+Si ton site appelle son API avec `http://10.244.1.6`, il cassera au prochain redémarrage de l'API. Il faut une adresse qui ne bouge pas, et qui répartit le trafic entre les réplicas. C'est exactement le rôle d'un **Service**, deux leçons plus loin.
+</Encadre>
+
+## Tout le monde parle à tout le monde
+
+Le modèle réseau a une conséquence qu'il faut garder en tête : **par défaut, rien ne filtre le trafic entre les Pods**. N'importe quel Pod, de n'importe quel namespace, peut joindre ta base de données s'il connaît son adresse. Les namespaces du chapitre 4 rangent les objets, ils **n'isolent pas** le réseau. Pour restreindre, on utilise des **NetworkPolicies**, au chapitre Sécurité.
+
+## Essaie
+
+Ouvre le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), puis :
+
+<Etapes>
+<Etape title="Repère les plages">
+
+```bash
+$ kubectl get nodes -o wide
+$ kubectl get nodes -o custom-columns=NOM:.metadata.name,PODCIDR:.spec.podCIDR
+```
+
+Note l'IP et le podCIDR de chaque nœud.
+</Etape>
+<Etape title="Crée des Pods et devine leur nœud">
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=4
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+$ kubectl get pods -o wide
+```
+
+Vérifie que chaque IP de Pod est bien dans le podCIDR de son nœud.
+</Etape>
+<Etape title="Joins un Pod d'un autre nœud">
+Choisis un Pod `web` qui n'est pas sur le même nœud que `client`, et appelle-le par son IP : `kubectl exec client -- wget -qO- -T 3 http://<IP>`. Regarde aussi `kubectl exec client -- ip addr` : tu dois retrouver l'IP de `client` sur `eth0`.
+</Etape>
+<Etape title="Remplace un Pod">
+Supprime un Pod `web` et compare l'IP de son remplaçant. Puis fais le ménage : `kubectl delete deployment web` et `kubectl delete pod client`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **`wget: can't connect to remote host (10.244.1.6): Connection refused`** en appelant un Pod par son IP : le Pod est joignable, mais rien n'écoute sur ce port. Vérifie le port de l'application (nginx écoute sur 80).
+- **`wget: download timed out`** : rien ne répond à cette adresse. Le Pod a peut-être été remplacé et son IP n'existe plus, ou une NetworkPolicy bloque le trafic.
+- **Des Pods bloqués en `ContainerCreating`**, et des nœuds `NotReady` : le réseau des Pods n'est pas en place. C'est le plugin CNI qui est en cause, et la leçon suivante montre comment le reconnaître.
+- **Confondre les plages** : une adresse en `10.96.x.x` est celle d'un Service, pas d'un Pod ; une adresse en `172.x.x.x` (dans tes labs), celle d'un nœud.
+
+## À retenir
+
+- **Une IP par Pod**, partagée par ses conteneurs, dans un namespace réseau isolé.
+- **Tout Pod joint tout Pod directement par son IP**, sans NAT, même d'un nœud à l'autre.
+- Trois plages : les **nœuds** (`172.x.x.x` dans tes labs), les **Pods** (`10.244.0.0/16`), les **Services** (`10.96.0.0/16`). Elles ne se chevauchent pas.
+- Chaque nœud reçoit un morceau de la plage des Pods, son **podCIDR** : l'IP d'un Pod dit sur quel nœud il tourne.
+- Une IP de Pod **change à chaque remplacement** : ne l'écris jamais en dur. C'est le travail des Services.
+- Par défaut, **aucun filtrage** entre Pods ; les namespaces n'isolent pas le réseau.
+
+<Schema src="/schemas/kubernetes/modele-reseau.png" alt="Deux nœuds, chacun avec sa plage d'adresses (10.244.1.0/24 et 10.244.2.0/24). Chaque Pod a sa propre IP. Le Pod front de node01 joint directement un Pod web de node02 par son IP, sans NAT. Le Pod web supprimé puis recréé a reçu une nouvelle IP." />

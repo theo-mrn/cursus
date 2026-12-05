@@ -1,0 +1,267 @@
+---
+title: "hostPath, configMap, secret, projected"
+description: Monter un dossier du nœud avec hostPath, comprendre pourquoi c'est dangereux et rarement la bonne idée, puis revoir les volumes de configuration (configMap, secret, projected) comme des volumes à part entière.
+duration: 15
+---
+
+Dans la leçon précédente, `emptyDir` t'a donné un dossier qui vit aussi longtemps que le Pod. C'est mieux que la couche du conteneur, mais ça ne survit pas à la recréation du Pod. Une idée vient alors naturellement : « Et si je montais tout simplement **un dossier du nœud** ? Le nœud, lui, ne disparaît pas. »
+
+C'est exactement ce que fait la source **`hostPath`**. Elle existe, elle marche… et elle est presque toujours une mauvaise idée pour les données d'une appli. Cette leçon montre comment elle fonctionne, pourquoi elle piège, et à quoi elle sert vraiment. Puis on replace les volumes de configuration du chapitre 7 (`configMap`, `secret`, `projected`) dans le tableau d'ensemble des volumes.
+
+## hostPath : un dossier du nœud dans le conteneur
+
+`hostPath` monte un dossier (ou un fichier) **du système de fichiers du nœud** dans le conteneur. Le nœud, c'est la machine où tourne le Pod (chapitre 1, leçon « Les nœuds en détail »).
+
+```yaml title="noeud.yaml" {10-15,16-24}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: noeud
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: logs-noeud
+          mountPath: /host-logs
+          readOnly: true
+        - name: donnees
+          mountPath: /donnees
+  volumes:
+    - name: logs-noeud
+      hostPath:
+        path: /var/log            # le dossier, sur le nœud
+        type: Directory           # il doit déjà exister
+    - name: donnees
+      hostPath:
+        path: /srv/donnees
+        type: DirectoryOrCreate   # créé s'il n'existe pas
+```
+
+Le conteneur voit maintenant les logs du nœud :
+
+```bash
+$ kubectl apply -f noeud.yaml
+pod/noeud created
+$ kubectl exec noeud -- ls /host-logs
+alternatives.log
+containers
+pods
+```
+
+`/var/log/containers` et `/var/log/pods` : ce sont les fichiers de logs de **tous** les conteneurs du nœud, ceux que lit `kubectl logs`. Écrivons maintenant dans le second volume, puis allons voir sur le nœud lui-même (onglet « ssh node01 » dans un lab) :
+
+```bash
+$ kubectl exec noeud -- sh -c 'echo depuis-le-pod > /donnees/fichier.txt'
+```
+
+```bash title="sur node01"
+$ cat /srv/donnees/fichier.txt
+depuis-le-pod
+```
+
+Le fichier est bien sur le disque du nœud. Supprime le Pod : le fichier reste. Contrairement à `emptyDir`, le kubelet ne nettoie **jamais** un `hostPath`.
+
+### Les types de hostPath
+
+Le champ `type` fait vérifier au kubelet ce qu'il trouve au chemin indiqué, avant de monter :
+
+| `type` | Le kubelet exige… |
+| --- | --- |
+| *(vide, par défaut)* | rien : aucune vérification |
+| `DirectoryOrCreate` | un dossier, qu'il crée (droits `0755`, propriétaire root) s'il n'existe pas |
+| `Directory` | un dossier qui existe déjà |
+| `FileOrCreate` | un fichier, créé vide s'il n'existe pas (le dossier parent doit exister) |
+| `File` | un fichier qui existe déjà |
+| `Socket` | une socket Unix existante (par exemple celle de containerd) |
+| `CharDevice`, `BlockDevice` | un périphérique existant |
+
+Si la vérification échoue, le Pod reste bloqué en `ContainerCreating` :
+
+```bash
+$ kubectl get pod mauvais-type
+NAME           READY   STATUS              RESTARTS   AGE
+mauvais-type   0/1     ContainerCreating   0          12s
+$ kubectl describe pod mauvais-type
+…
+Events:
+  Type     Reason       Age               From     Message
+  ----     ------       ----              ----     -------
+  Warning  FailedMount  4s (x5 over 12s)  kubelet  MountVolume.SetUp failed for volume "conf" : hostPath type check failed: /etc/mon-appli is not a directory
+```
+
+`/etc/mon-appli` n'existe pas sur le nœud, et `type: Directory` exige qu'il existe. Corrige le chemin, ou passe à `DirectoryOrCreate` si le dossier peut être créé vide.
+
+## Premier piège : les données restent sur UN nœud
+
+Le dossier `/srv/donnees` existe sur `node01`. Mais un cluster a plusieurs nœuds, et rien n'oblige le Pod à revenir sur le même. Recréons-le, cette fois placé sur `node02` :
+
+```bash
+$ kubectl exec noeud -- ls -la /donnees
+total 8
+drwxr-xr-x    2 root     root          4096 Nov 24 21:53 .
+drwxr-xr-x    1 root     root          4096 Nov 24 21:53 ..
+```
+
+Le dossier est **vide** : c'est le `/srv/donnees` de `node02`, créé à l'instant par `DirectoryOrCreate`. Le fichier écrit plus tôt est toujours sur `node01`, mais ce Pod ne peut pas le voir. Pire : si deux Pods se succèdent sur des nœuds différents, chacun écrit dans son coin, et les données divergent sans que personne ne s'en aperçoive.
+
+Pour une appli, c'est rédhibitoire. Le scheduler (chapitre 9) place les Pods là où il y a de la place, et un nœud peut tomber en panne ou être vidé pour maintenance (chapitre 15).
+
+## Second piège : une porte ouverte sur le nœud
+
+Un conteneur qui monte un dossier du nœud peut lire, et souvent modifier, ce qu'il y a dedans. Imagine ce que permettent ces montages :
+
+| Dossier du nœud monté | Ce qu'un attaquant dans le conteneur peut faire |
+| --- | --- |
+| `/` | lire et modifier tout le nœud |
+| `/etc/kubernetes` (sur le control plane) | voler les certificats et les clés du cluster |
+| `/var/run/containerd/containerd.sock` | piloter le runtime, lancer n'importe quel conteneur sur le nœud |
+| `/var/log` en écriture | effacer ses traces |
+
+Un conteneur qui tourne en `root` (le cas par défaut de beaucoup d'images) écrit dans ces dossiers comme root sur le nœud. C'est pourquoi les règles de sécurité des Pods (**Pod Security Standards**, chapitre 13) interdisent `hostPath` dès le niveau « baseline », celui qu'on applique en général aux namespaces des applis.
+
+<Encadre type="danger" title="hostPath n'est pas un stockage d'appli">
+Pour garder les données d'une appli, n'utilise jamais `hostPath` directement dans un Pod. Les données seraient liées à un nœud, et ton conteneur aurait un accès au système du nœud. Le bon outil, c'est le **PersistentVolumeClaim** (leçon « PersistentVolume et PersistentVolumeClaim »).
+</Encadre>
+
+## Alors, à quoi sert hostPath ?
+
+Aux programmes **système**, dont le travail est justement de lire ou piloter le nœud. Ils tournent en général dans un DaemonSet (un Pod sur chaque nœud, chapitre 11) :
+
+- un agent de logs (Fluent Bit, Promtail…) qui lit `/var/log/pods` pour envoyer les logs ailleurs ;
+- un agent de supervision qui lit `/proc` et `/sys` pour mesurer le CPU et la mémoire du nœud ;
+- le plugin réseau (CNI) qui écrit sa configuration dans `/etc/cni/net.d` ;
+- `kube-proxy`, qui lit `/lib/modules` pour charger les modules du noyau.
+
+Ton propre cluster en est plein. Les Pods du control plane créés par kubeadm (chapitre 1) lisent leurs certificats et leurs données par `hostPath` :
+
+```bash
+$ kubectl get pod -n kube-system etcd-controlplane -o jsonpath='{range .spec.volumes[*]}{.name}{" → "}{.hostPath.path}{"\n"}{end}'
+etcd-certs → /etc/kubernetes/pki/etcd
+etcd-data → /var/lib/etcd
+```
+
+etcd, la base de données du cluster, range ses données dans `/var/lib/etcd` sur le nœud du control plane. C'est acceptable ici parce que ce Pod est **attaché** à ce nœud (c'est un Pod statique, chapitre 11) et qu'il est géré par l'administrateur du cluster.
+
+On retrouvera aussi `hostPath` caché **dans** certains PersistentVolumes, notamment ceux du stockage local du cluster des labs. Mais là, ce n'est plus le Pod qui choisit un dossier du nœud : c'est l'administrateur, ou un programme dédié, qui fournit un volume, et Kubernetes s'arrange pour que le Pod revienne sur le bon nœud (leçon « StorageClass et provisionnement dynamique »).
+
+## Les volumes de configuration : configMap, secret, projected
+
+Au chapitre 7, tu as monté des ConfigMaps et des Secrets comme des dossiers (leçon « Fichiers de configuration montés »). Avec le vocabulaire de ce chapitre, ce sont simplement d'autres **sources** de volumes, avec leurs particularités :
+
+| Source | Contenu | Particularités |
+| --- | --- | --- |
+| `configMap` | un fichier par clé de la ConfigMap | lecture seule, mis à jour à chaud (sauf `subPath`) |
+| `secret` | un fichier par clé du Secret, décodé | lecture seule, stocké en mémoire (tmpfs) sur le nœud, jamais sur son disque |
+| `downwardAPI` | des informations sur le Pod (labels, annotations, nom, limites) | lecture seule, labels et annotations mis à jour |
+| `projected` | plusieurs des sources ci-dessus, plus un jeton de ServiceAccount, dans **un seul** dossier | lecture seule |
+
+Leur point commun : c'est le **kubelet** qui écrit les fichiers, à partir d'objets de l'API. Le conteneur ne peut pas les modifier (ici sur un Pod `projete` qui monte un volume `projected` sur `/etc/conf`) :
+
+```bash
+$ kubectl exec projete -- touch /etc/conf/x
+touch: /etc/conf/x: Read-only file system
+command terminated with exit code 1
+```
+
+Et leur durée de vie n'a rien à voir avec celle des données : les fichiers sont **recréés** à chaque démarrage de Pod à partir de l'objet. Ce ne sont pas des volumes de stockage, mais des volumes de **configuration**.
+
+### Un volume projected que tu as dans chaque Pod
+
+Tu ne l'as jamais écrit, et pourtant presque tous tes Pods ont un volume `projected`. Regarde la spec complète d'un Pod quelconque (par exemple `noeud`) :
+
+```bash
+$ kubectl get pod noeud -o yaml
+…
+  volumes:
+  …
+  - name: kube-api-access-zs2f8
+    projected:
+      defaultMode: 420
+      sources:
+      - serviceAccountToken:
+          expirationSeconds: 3607
+          path: token
+      - configMap:
+          items:
+          - key: ca.crt
+            path: ca.crt
+          name: kube-root-ca.crt
+      - downwardAPI:
+          items:
+          - fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.namespace
+            path: namespace
+```
+
+Ce volume `kube-api-access-…` est ajouté automatiquement à la création du Pod. Il réunit trois sources :
+
+- un **jeton** (*token*) qui permet au Pod de s'identifier auprès de l'API server, renouvelé automatiquement avant son expiration ;
+- le certificat de l'autorité du cluster (`ca.crt`), pour vérifier qu'on parle bien au vrai API server ;
+- le nom du namespace du Pod.
+
+Il est monté dans chaque conteneur, toujours au même endroit :
+
+```bash
+$ kubectl exec noeud -- ls /var/run/secrets/kubernetes.io/serviceaccount
+ca.crt
+namespace
+token
+```
+
+C'est ce que lisent les programmes qui parlent à l'API depuis un Pod (un contrôleur, un outil de supervision). On y reviendra avec les ServiceAccounts, au chapitre 13. Retiens ici que `projected` est la source qui **assemble** plusieurs morceaux en un seul dossier.
+
+## Récapitulatif : qui survit à quoi
+
+| Source | Créée… | Les données disparaissent… | Pour quoi faire |
+| --- | --- | --- | --- |
+| *(aucun volume)* | avec le conteneur | à chaque redémarrage du conteneur | une appli sans état |
+| `emptyDir` | quand le Pod arrive sur le nœud | à la suppression du Pod | cache, fichiers temporaires, partage entre conteneurs |
+| `hostPath` | existe sur le nœud | jamais, mais restent sur **ce** nœud | outils système qui lisent le nœud |
+| `configMap`, `secret`, `projected` | à partir des objets Kubernetes | jamais : elles vivent dans les objets | configuration en lecture seule |
+
+Aucune de ces sources ne répond au vrai besoin d'une base de données : des données qui **survivent au Pod** et le suivent, quel que soit le nœud où il redémarre, sans donner au conteneur un accès au nœud. C'est le sujet de la leçon suivante.
+
+## Essaie
+
+Dans un playground à deux workers (« Kubernetes · 3 nœuds »), si tu en as un, sinon avec un seul.
+
+<Etapes>
+<Etape title="Écrire sur le nœud">
+Applique `noeud.yaml` en ajoutant sous `spec:` un `nodeName: node01` (qui place le Pod directement sur ce nœud). Écris un fichier dans `/donnees`, puis ouvre l'onglet « ssh node01 » et lis `/srv/donnees`.
+
+**À observer :** le fichier est sur le disque du nœud.
+</Etape>
+<Etape title="Changer de nœud">
+Supprime le Pod (`kubectl delete pod noeud --now`), remplace `node01` par `node02` et réapplique. Liste `/donnees`.
+
+**À observer :** le dossier est vide. Les données sont restées sur `node01`.
+</Etape>
+<Etape title="Le volume de chaque Pod">
+Sur n'importe quel Pod, lance `kubectl get pod <nom> -o yaml` et cherche `kube-api-access`. Puis `kubectl exec <nom> -- ls /var/run/secrets/kubernetes.io/serviceaccount`.
+
+**À observer :** un volume `projected` que tu n'as pas écrit, avec `token`, `ca.crt` et `namespace`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `ContainerCreating`, event `hostPath type check failed: … is not a directory` | le chemin n'existe pas sur ce nœud (ou n'est pas du bon type) : corrige le chemin ou utilise `DirectoryOrCreate` |
+| un Pod recréé retrouve un dossier `hostPath` vide | il tourne sur un autre nœud : `hostPath` ne suit pas le Pod |
+| `Permission denied` en écrivant dans un `hostPath` | le dossier du nœud appartient à root et le conteneur ne tourne pas en root (leçon « Monter le stockage dans un Pod ») |
+| le Pod est refusé à la création avec un message `pods "…" is forbidden: violates PodSecurity "baseline:latest": hostPath volumes (volumes "…")` | le namespace applique les Pod Security Standards, qui interdisent `hostPath` (chapitre 13) |
+| `ContainerCreating`, event `MountVolume.SetUp failed for volume "…" : configmap "…" not found` | la ConfigMap montée n'existe pas (chapitre 7) |
+| `Read-only file system` dans un dossier de configuration | normal : les volumes `configMap`, `secret`, `projected` sont en lecture seule |
+
+## À retenir
+
+- `hostPath` monte un dossier ou un fichier **du nœud** ; le champ `type` fait vérifier ce qu'il y a au chemin (`Directory`, `DirectoryOrCreate`, `File`…).
+- Les données d'un `hostPath` restent sur **un** nœud : un Pod recréé ailleurs ne les retrouve pas.
+- `hostPath` ouvre l'accès au système du nœud : il est interdit par les Pod Security Standards « baseline » et réservé aux outils système (agents de logs, CNI, Pods du control plane).
+- `configMap`, `secret`, `downwardAPI` et `projected` sont des volumes de **configuration** : écrits par le kubelet, en lecture seule, recréés à chaque Pod.
+- Chaque Pod reçoit automatiquement un volume `projected` `kube-api-access-…` avec son jeton, le certificat du cluster et son namespace.
+- Pour des données qui doivent survivre au Pod, il faut un PersistentVolume.

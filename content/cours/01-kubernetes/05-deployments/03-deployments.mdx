@@ -1,0 +1,302 @@
+---
+title: "Deployment : la façon normale de lancer une appli"
+description: Créer un Deployment, lire son état, et comprendre la chaîne Deployment, ReplicaSet, Pods.
+duration: 18
+---
+
+Un ReplicaSet garde N Pods en vie, mais tu l'as vu : il ne sait pas changer leur version. Or une application change tout le temps : nouvelle image, nouvelle variable d'environnement, correctif de sécurité. Le **Deployment** ajoute ce qui manque. Il gère des ReplicaSets pour toi, et il passe de l'un à l'autre quand tu modifies l'application, sans coupure.
+
+C'est l'objet que tu utiliseras pour presque toutes tes applications **sans état** (*stateless*), c'est-à-dire qui ne gardent pas de données à elles entre deux requêtes : serveurs web, API, workers. Si un Pod disparaît, un autre identique peut le remplacer sans rien perdre.
+
+## Ce que le Deployment apporte
+
+| Besoin | ReplicaSet | Deployment |
+| --- | --- | --- |
+| Garder N Pods en vie | oui | oui (grâce à un ReplicaSet) |
+| Changer de version | non : les Pods gardent l'ancienne | oui, progressivement, sans coupure |
+| Revenir à la version précédente | non | oui, en une commande |
+| Garder un historique des versions | non | oui (10 versions par défaut) |
+| Suspendre et reprendre une mise à jour | non | oui |
+
+L'idée est simple : **une version de l'application = un ReplicaSet**. Pour passer de la version 1 à la version 2, le Deployment crée un second ReplicaSet, le fait grandir pendant qu'il fait rétrécir le premier, et garde le premier (vide) en réserve pour pouvoir revenir en arrière.
+
+## Créer un Deployment
+
+La façon la plus rapide :
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=4
+deployment.apps/web created
+```
+
+Pour un fichier à garder, génère le manifeste avec `--dry-run=client -o yaml`, comme au chapitre 3 :
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=4 --dry-run=client -o yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: web
+  name: web
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: web
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - image: nginx:1.27
+        name: nginx
+        resources: {}
+status: {}
+```
+
+Une fois nettoyé (sans `status: {}`, `strategy: {}` ni `resources: {}`, qui sont vides), et rangé dans un fichier, il ressemble à un ReplicaSet dont seul le `kind` a changé :
+
+```yaml title="web.yaml" {2}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+```
+
+On retrouve `replicas`, `selector` et `template`, avec les mêmes règles qu'à la leçon précédente : le sélecteur doit correspondre aux labels du template, et il ne change plus après la création. La leçon « Le manifeste d'un Deployment, champ par champ » détaille tout le reste.
+
+Note que `kubectl create deployment` a posé le label `app: web` à trois endroits (le Deployment, le sélecteur, le template) et qu'il a nommé le conteneur d'après l'image : ici `nginx`. Ce nom te servira pour changer l'image.
+
+## Lire son état
+
+```bash
+$ kubectl get deploy
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    4/4     4            4           1m
+```
+
+| Colonne | Ce qu'elle compte |
+| --- | --- |
+| `READY` | Pods prêts / Pods voulus |
+| `UP-TO-DATE` | Pods qui ont déjà la **dernière version** du template |
+| `AVAILABLE` | Pods prêts depuis assez longtemps pour servir (voir `minReadySeconds` dans la leçon sur le manifeste) |
+
+Quand tout va bien, les trois colonnes affichent la même chose. Pendant une mise à jour, elles divergent, et c'est justement ce qui est intéressant : `UP-TO-DATE` monte à mesure que les nouveaux Pods arrivent.
+
+`kubectl rollout status` attend la fin d'un déploiement et raconte sa progression. Il rend la main quand tout est prêt, avec un code de retour 0 : très pratique dans un script.
+
+```bash
+$ kubectl rollout status deployment/web
+Waiting for deployment "web" rollout to finish: 0 of 4 updated replicas are available...
+Waiting for deployment "web" rollout to finish: 1 of 4 updated replicas are available...
+Waiting for deployment "web" rollout to finish: 2 of 4 updated replicas are available...
+Waiting for deployment "web" rollout to finish: 3 of 4 updated replicas are available...
+deployment "web" successfully rolled out
+```
+
+## La chaîne Deployment, ReplicaSet, Pods
+
+Le Deployment ne crée pas les Pods lui-même : il crée un ReplicaSet, qui crée les Pods. Chaque niveau a son propre contrôleur dans le `kube-controller-manager` : le contrôleur de Deployments pilote les ReplicaSets, le contrôleur de ReplicaSets pilote les Pods.
+
+```bash
+$ kubectl get deploy,rs,pods
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   4/4     4            4           1m
+
+NAME                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-7d876db474   4         4         4       1m
+
+NAME                       READY   STATUS    RESTARTS   AGE
+pod/web-7d876db474-qz52p   1/1     Running   0          1m
+pod/web-7d876db474-s2d7b   1/1     Running   0          1m
+pod/web-7d876db474-t4bnb   1/1     Running   0          1m
+pod/web-7d876db474-zrhhz   1/1     Running   0          1m
+```
+
+Les noms s'emboîtent : `web` → `web-7d876db474` → `web-7d876db474-qz52p`. Chaque objet appartient au précédent, par ses `ownerReferences`. Supprimer le Deployment supprime donc tout en cascade.
+
+### Le pod-template-hash
+
+Le morceau du milieu, `7d876db474`, s'appelle le **pod-template-hash** : une empreinte calculée à partir du contenu du template. Deux templates identiques donnent la même empreinte, deux templates différents (une autre image, par exemple) en donnent une autre. Le Deployment l'ajoute comme label aux Pods, et au sélecteur du ReplicaSet :
+
+```bash
+$ kubectl get pods --show-labels
+NAME                   READY   STATUS    RESTARTS   AGE   LABELS
+web-7d876db474-qz52p   1/1     Running   0          1m    app=web,pod-template-hash=7d876db474
+web-7d876db474-s2d7b   1/1     Running   0          1m    app=web,pod-template-hash=7d876db474
+web-7d876db474-t4bnb   1/1     Running   0          1m    app=web,pod-template-hash=7d876db474
+web-7d876db474-zrhhz   1/1     Running   0          1m    app=web,pod-template-hash=7d876db474
+```
+
+Pourquoi ? Pendant une mise à jour, deux ReplicaSets du même Deployment coexistent, et leurs Pods portent tous `app=web`. Sans ce label en plus, chaque ReplicaSet compterait aussi les Pods de l'autre, et ils se les disputeraient (tu as vu le problème des sélecteurs qui se recouvrent). Grâce au hash, le ReplicaSet de la version 1 ne compte que `app=web,pod-template-hash=7d876db474`, et celui de la version 2 que les siens. Tu n'as jamais à toucher ce label : le Deployment s'en occupe.
+
+## Changer de version : un rollout
+
+Pour passer à `nginx:1.28`, deux façons :
+
+- **Déclarative** (recommandée) : modifie `image:` dans `web.yaml`, puis `kubectl apply -f web.yaml`. Le fichier reste la référence, comme on l'a vu au chapitre 3.
+- **Impérative**, pratique pour tester : `kubectl set image`, avec le **nom du conteneur** suivi de la nouvelle image.
+
+```bash
+$ kubectl set image deployment/web nginx=nginx:1.28
+deployment.apps/web image updated
+$ kubectl rollout status deployment/web
+Waiting for deployment "web" rollout to finish: 2 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 3 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "web" rollout to finish: 3 of 4 updated replicas are available...
+deployment "web" successfully rolled out
+```
+
+On appelle ce passage un **rollout** (un déploiement de la nouvelle version). Regarde les ReplicaSets :
+
+```bash
+$ kubectl get rs
+NAME             DESIRED   CURRENT   READY   AGE
+web-697578869    4         4         4       9s
+web-7d876db474   0         0         0       3m
+```
+
+Le Deployment a créé un **nouveau ReplicaSet** (`web-697578869`, une nouvelle empreinte) pour la nouvelle version. Il l'a fait monter à 4, et a fait descendre l'ancien à 0. L'ancien n'est pas supprimé : il garde le template de la version 1.27, et sert d'**historique** pour revenir en arrière.
+
+Les events du Deployment racontent ce passage de relais :
+
+```bash
+$ kubectl describe deploy web
+…
+Events:
+  Type    Reason             Age   From                   Message
+  ----    ------             ----  ----                   -------
+  Normal  ScalingReplicaSet  3m    deployment-controller  Scaled up replica set web-7d876db474 from 0 to 4
+  Normal  ScalingReplicaSet  9s    deployment-controller  Scaled up replica set web-697578869 from 0 to 1
+  Normal  ScalingReplicaSet  9s    deployment-controller  Scaled down replica set web-7d876db474 from 4 to 3
+  Normal  ScalingReplicaSet  9s    deployment-controller  Scaled up replica set web-697578869 from 1 to 2
+  Normal  ScalingReplicaSet  2s    deployment-controller  Scaled down replica set web-7d876db474 from 3 to 2
+  Normal  ScalingReplicaSet  2s    deployment-controller  Scaled up replica set web-697578869 from 2 to 3
+  Normal  ScalingReplicaSet  1s    deployment-controller  Scaled down replica set web-7d876db474 from 2 to 1
+  Normal  ScalingReplicaSet  1s    deployment-controller  Scaled up replica set web-697578869 from 3 to 4
+  Normal  ScalingReplicaSet  1s    deployment-controller  Scaled down replica set web-7d876db474 from 1 to 0
+```
+
+Lis-les ligne par ligne : le Deployment ne fait **que** changer le nombre de réplicas de ses deux ReplicaSets, un cran à la fois. Ce sont les ReplicaSets qui créent et suppriment les Pods. La vidéo « Mise à jour progressive, en images » montre ce remplacement pas à pas, et la leçon sur `maxSurge` et `maxUnavailable` explique le rythme.
+
+## Lire `describe deploy`
+
+Le haut de `kubectl describe deploy` résume l'état en quelques lignes :
+
+```bash
+$ kubectl describe deploy web
+Name:                   web
+Namespace:              default
+CreationTimestamp:      Mon, 23 Nov 2026 21:47:48 +0100
+Labels:                 app=web
+Annotations:            deployment.kubernetes.io/revision: 2
+Selector:               app=web
+Replicas:               4 desired | 4 updated | 4 total | 4 available | 0 unavailable
+StrategyType:           RollingUpdate
+MinReadySeconds:        0
+RollingUpdateStrategy:  25% max unavailable, 25% max surge
+…
+Conditions:
+  Type           Status  Reason
+  ----           ------  ------
+  Available      True    MinimumReplicasAvailable
+  Progressing    True    NewReplicaSetAvailable
+OldReplicaSets:  web-7d876db474 (0/0 replicas created)
+NewReplicaSet:   web-697578869 (4/4 replicas created)
+```
+
+| Ligne | Ce qu'elle dit |
+| --- | --- |
+| `deployment.kubernetes.io/revision: 2` | On en est à la deuxième version du template |
+| `Replicas` | 4 voulus, 4 à jour, 4 au total (anciens compris), 4 disponibles |
+| `StrategyType` | La façon de remplacer les Pods (leçon sur les stratégies) |
+| `Conditions` | `Available` : assez de Pods servent. `Progressing` : le dernier rollout avance ou est terminé |
+| `OldReplicaSets` / `NewReplicaSet` | Le ReplicaSet de la version en cours, et ceux des versions précédentes |
+
+C'est la première commande à lancer quand un déploiement ne se passe pas comme prévu.
+
+## Qu'est-ce qui déclenche un rollout ?
+
+**Seule une modification du `template` crée une nouvelle version** : l'image, une variable d'environnement, un port, un label du template… Changer `replicas` ne fait qu'ajuster le nombre de Pods du ReplicaSet en cours, sans nouvelle version.
+
+| Tu modifies… | Résultat |
+| --- | --- |
+| `spec.template` (image, env, ports, labels du template…) | Nouveau ReplicaSet, remplacement progressif des Pods |
+| `spec.replicas` | Le ReplicaSet actuel grandit ou rétrécit, pas de nouvelle version |
+| `metadata.labels` ou `metadata.annotations` du Deployment | Rien ne change pour les Pods |
+| `spec.strategy`, `spec.minReadySeconds` | Rien tout de suite : ces réglages servent au prochain rollout |
+
+Et si tu appliques un template **identique** à celui qui tourne ? Rien ne se passe : même template, même empreinte, même ReplicaSet. `kubectl apply` peut donc être relancé sans risque.
+
+## Ne touche pas aux ReplicaSets d'un Deployment
+
+Le Deployment possède ses ReplicaSets, comme un ReplicaSet possède ses Pods. Si tu modifies un ReplicaSet à la main, le Deployment le remet aussitôt comme il le veut :
+
+```bash
+$ kubectl scale rs web-697578869 --replicas=2
+replicaset.apps/web-697578869 scaled
+$ kubectl get rs web-697578869
+NAME            DESIRED   CURRENT   READY   AGE
+web-697578869   4         4         4       2m
+```
+
+C'est la même boucle, un étage plus haut. Agis toujours au niveau du Deployment. Et `kubectl delete deployment web` supprime tout : le Deployment, ses ReplicaSets et leurs Pods.
+
+<Encadre type="astuce" title="Raccourcis">
+`deploy` pour `deployment`, `rs` pour `replicaset`, `po` pour `pod`. `kubectl get deploy,rs,pods` affiche les trois niveaux d'un coup, et `kubectl get all` y ajoute les Services.
+</Encadre>
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+1. Crée le Deployment : `kubectl create deployment web --image=nginx:1.27 --replicas=4`.
+2. Affiche les trois niveaux : `kubectl get deploy,rs,pods --show-labels`. Repère le pod-template-hash dans le nom du ReplicaSet et dans les labels des Pods.
+3. Dans un second terminal, lance `kubectl get rs -w`.
+4. Change l'image : `kubectl set image deployment/web nginx=nginx:1.28`. Dans le second terminal, regarde le nouveau ReplicaSet monter pendant que l'ancien descend.
+5. Relance la même commande `set image`. Rien ne se passe : le template n'a pas changé.
+6. Lis les events de `kubectl describe deploy web`, et retrouve chaque palier.
+
+Ce que tu dois observer : deux ReplicaSets à la fin, l'ancien à 0 et le nouveau à 4, avec un hash différent.
+
+## Erreurs fréquentes
+
+**`error: unable to find container named "web"`** : `kubectl set image` attend le nom du **conteneur**, pas celui du Deployment. Avec `kubectl create deployment`, le conteneur porte le nom de l'image (`nginx`). Vérifie avec `kubectl get deploy web -o wide` (colonne `CONTAINERS`).
+
+**`deployment.apps/web image updated`, mais rien ne change** : tu as donné l'image qui tourne déjà. Même template, pas de rollout.
+
+**Des Pods en `ErrImagePull` après un `set image`** : une faute dans le nom ou le tag de l'image. Le Deployment s'arrête au premier palier et garde les anciens Pods. On traite ce cas en détail dans la leçon sur les stratégies et le retour en arrière.
+
+**« J'ai réduit le ReplicaSet, il est revenu à 4 »** : tu as agi sous le Deployment. Utilise `kubectl scale deployment`.
+
+<Encadre type="info" title="Et les applications avec état ?">
+Une base de données a besoin d'une identité et d'un stockage stables pour chaque copie. Un Deployment traite ses Pods comme interchangeables : pour ces cas, on utilise un **StatefulSet** (chapitre 11).
+</Encadre>
+
+## À retenir
+
+- Un Deployment pilote des ReplicaSets, qui pilotent des Pods : `web` → `web-7d876db474` → `web-7d876db474-qz52p`.
+- **Une version = un ReplicaSet.** Le **pod-template-hash** distingue les Pods de chaque version.
+- Seul un changement du **template** déclenche un **rollout** ; `replicas` ne fait qu'ajuster le nombre de Pods.
+- Pendant un rollout, le Deployment fait monter le nouveau ReplicaSet et descendre l'ancien, qui reste à 0 pour l'historique.
+- `kubectl get deploy` (READY, UP-TO-DATE, AVAILABLE), `kubectl rollout status` et `kubectl describe deploy` sont tes trois outils d'observation.
+- Agis toujours sur le Deployment, jamais sur ses ReplicaSets.

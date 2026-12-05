@@ -1,0 +1,91 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+
+cluster:
+  workers: 1
+
+# web : 3 Pods whoami (label app=web) · client : busybox pour tester de l'intérieur
+# boutique/catalogue : un Service dans un autre namespace, pour la question DNS
+setup: |
+  kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=3
+  kubectl run client --image=busybox:1.37 -- sleep 86400
+  kubectl create namespace boutique
+  kubectl create deployment catalogue --image=traefik/whoami:v1.11.0 -n boutique
+  kubectl expose deployment catalogue --port=80 -n boutique
+
+tasks:
+  - title: Crée un Service ClusterIP nommé « web », sur le port 80, devant les Pods du Deployment « web ».
+    hint: kubectl expose deployment web --port=80 (le type ClusterIP est celui par défaut). Vérifie ensuite qu'il a 3 endpoints.
+    solution: |
+      kubectl expose deployment web --port=80
+      kubectl get endpointslices -l kubernetes.io/service-name=web
+    check: |
+      test "$(kubectl get svc web -o jsonpath='{.spec.type} {.spec.ports[0].port}')" = "ClusterIP 80"
+      n=$(kubectl get endpointslices -l kubernetes.io/service-name=web -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready}{"\n"}{end}' | grep -c true)
+      test "$n" -ge 3
+      grep -q '^Hostname: web-' <<<"$(kubectl exec client -- wget -qO- -T 3 http://web)"
+
+  - type: choice
+    title: Depuis le Pod « client », appelle http://web plusieurs fois. Qu'est-ce qui change d'une réponse à l'autre ?
+    hint: kubectl exec client -- wget -qO- http://web | head -1, à relancer quatre ou cinq fois.
+    options:
+      - La ligne Hostname, le nom du Pod qui répond
+      - Rien, c'est toujours le même Pod qui répond
+      - L'adresse du Service, qui change à chaque appel
+      - Le port, qui alterne entre 80 et 8080
+    answer: La ligne Hostname, le nom du Pod qui répond
+    solve: "true"
+    solution: |
+      for i in 1 2 3 4 5; do kubectl exec client -- wget -qO- http://web | head -1; done
+      # Le Service répartit les connexions entre ses 3 Pods, au hasard.
+
+  - type: input
+    title: Le namespace « boutique » contient un Service « catalogue ». Quelle adresse IP le DNS du cluster renvoie-t-il pour ce Service ?
+    hint: "Depuis le Pod client : nslookup catalogue.boutique.svc.cluster.local. Le nom court « catalogue » seul ne marche pas : client est dans le namespace default."
+    answer_cmd: kubectl get svc catalogue -n boutique -o jsonpath='{.spec.clusterIP}'
+    solution: |
+      kubectl exec client -- nslookup catalogue.boutique.svc.cluster.local
+      # La réponse est la ClusterIP du Service, que montre aussi :
+      kubectl get svc catalogue -n boutique
+
+  - title: Expose le Deployment « web » hors du cluster avec un Service NodePort nommé « web-externe », sur le port 80, avec le NodePort 30080.
+    hint: kubectl expose ne permet pas de choisir le NodePort. Génère le YAML avec --type=NodePort --dry-run=client -o yaml, ajoute « nodePort 30080 » sous le port, puis applique.
+    solution: |
+      kubectl expose deployment web --name=web-externe --type=NodePort --port=80 --dry-run=client -o yaml > web-externe.yaml
+      # dans web-externe.yaml, sous « - port: 80 », ajouter :
+      #     nodePort: 30080
+      kubectl apply -f web-externe.yaml
+      curl -s http://node01:30080 | head -1
+    solve: |
+      kubectl expose deployment web --name=web-externe --type=NodePort --port=80 --dry-run=client -o yaml > ~/web-externe.yaml
+      sed -i 's/^  - port: 80$/  - port: 80\n    nodePort: 30080/' ~/web-externe.yaml
+      kubectl apply -f ~/web-externe.yaml
+    check: |
+      test "$(kubectl get svc web-externe -o jsonpath='{.spec.type} {.spec.ports[0].port} {.spec.ports[0].nodePort}')" = "NodePort 80 30080"
+      grep -q '^Hostname: web-' <<<"$(curl -s -m 5 http://node01:30080)"
+
+  - type: choice
+    title: "Dans l'onglet navigateur, ouvre http://node01:30080, puis http://controlplane:30080. Aucun Pod « web » ne tourne sur controlplane. Que se passe-t-il ?"
+    hint: Vérifie où tournent les Pods avec kubectl get pods -o wide, puis essaie les deux adresses (ou curl depuis le terminal).
+    options:
+      - Les deux adresses affichent la page, kube-proxy de controlplane renvoie vers un Pod de node01
+      - Seul node01 répond, controlplane refuse la connexion
+      - controlplane répond par une erreur 404
+      - Aucune ne répond, un NodePort n'est joignable que depuis les Pods
+    answer: Les deux adresses affichent la page, kube-proxy de controlplane renvoie vers un Pod de node01
+    solve: "true"
+    solution: |
+      kubectl get pods -l app=web -o wide     # tous sur node01
+      curl -s http://node01:30080 | head -1
+      curl -s http://controlplane:30080 | head -1
+      # Un NodePort est ouvert sur TOUS les nœuds, même ceux sans Pod de l'appli.
+
+  - title: "Avec kubectl port-forward, rends le Service « web » joignable sur le port 8080 du poste (http://localhost:8080), et laisse le tunnel ouvert."
+    hint: kubectl port-forward svc/web 8080:80 reste au premier plan. Ajoute « & » à la fin pour garder la main dans le terminal, puis vérifie avec curl http://localhost:8080 ou dans le navigateur.
+    solution: |
+      kubectl port-forward svc/web 8080:80 &
+      curl -s http://localhost:8080 | head -1
+    solve: |
+      setsid nohup kubectl port-forward svc/web 8080:80 >/tmp/port-forward.log 2>&1 < /dev/null &
+      sleep 3
+    check: |
+      grep -q '^Hostname: web-' <<<"$(curl -s -m 5 http://localhost:8080)"

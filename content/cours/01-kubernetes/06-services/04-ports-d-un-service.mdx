@@ -1,0 +1,339 @@
+---
+title: "Les ports d'un Service"
+description: "port, targetPort, nodePort et containerPort : qui fait quoi. Puis les ports nommés et les Services à plusieurs ports."
+duration: 15
+---
+
+Dans la leçon précédente, tu as écrit `port: 80` et `targetPort: 80`, et tout a marché. Mais dès qu'une application écoute sur un autre port, qu'elle en ouvre plusieurs, ou qu'on la sort du cluster, les ports deviennent la première source d'erreurs avec les Services. Il y en a **quatre** sortes, avec des noms qui se ressemblent. Cette leçon les démêle une bonne fois.
+
+## Le problème : quatre « ports » pour une seule requête
+
+Suis une requête qui vient de l'extérieur du cluster jusqu'à un conteneur :
+
+<Etapes>
+<Etape title="nodePort : la porte du nœud">
+Le client externe appelle `http://node01:30080`. `30080` est le **`nodePort`** : le port ouvert sur chaque nœud (seulement pour les types NodePort et LoadBalancer).
+</Etape>
+<Etape title="port : la porte du Service">
+Un Pod du cluster, lui, appelle `http://web:80`. `80` est le **`port`** du Service, sur sa ClusterIP. C'est le port que les clients internes écrivent dans leur configuration.
+</Etape>
+<Etape title="targetPort : la porte du conteneur">
+Dans les deux cas, le trafic arrive au Pod sur le **`targetPort`**, par exemple `8080`. C'est là que le processus du conteneur doit vraiment écouter.
+</Etape>
+<Etape title="containerPort : l'étiquette sur la porte">
+Dans la spec du Pod, **`containerPort`** déclare le port sur lequel le conteneur écoute. C'est une **information**, pas un réglage : il ne change rien au fait que le conteneur écoute ou non.
+</Etape>
+</Etapes>
+
+<Encadre type="info" title="Une analogie : l'adresse d'un bureau">
+Imagine un immeuble de bureaux. Le **nodePort**, c'est la porte de la rue (il y en a une, identique, sur chaque bâtiment du campus). Le **port**, c'est le numéro de poste interne que les collègues composent. Le **targetPort**, c'est le bureau où la personne est vraiment assise. Et le **containerPort**, c'est la plaque avec son nom sur la porte : utile pour s'y retrouver, mais si la personne a changé de bureau, la plaque ne la fera pas revenir.
+</Encadre>
+
+## Un exemple où rien n'est égal
+
+Pour bien séparer les rôles, prends une application qui écoute sur le port `8080`. L'image `traefik/whoami` accepte l'option `--port` :
+
+```yaml title="app.yaml" {18-20}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: app
+  template:
+    metadata:
+      labels:
+        app: app
+    spec:
+      containers:
+        - name: whoami
+          image: traefik/whoami:v1.11.0
+          args: ["--port=8080"]          # le processus écoute sur 8080
+          ports:
+            - containerPort: 8080        # on le déclare (information)
+```
+
+Et son Service, de type NodePort pour voir les trois ports du Service d'un coup :
+
+```yaml title="app-svc.yaml" {10-12}
+apiVersion: v1
+kind: Service
+metadata:
+  name: app
+spec:
+  type: NodePort
+  selector:
+    app: app
+  ports:
+    - port: 80            # les Pods appellent http://app:80 (ou http://app)
+      targetPort: 8080    # le trafic arrive sur le 8080 du conteneur
+      nodePort: 30081     # l'extérieur appelle http://<nœud>:30081
+```
+
+```bash
+$ kubectl get svc app
+NAME   TYPE       CLUSTER-IP      EXTERNAL-IP   PORT(S)        AGE
+app    NodePort   10.96.106.136   <none>        80:30081/TCP   1s
+$ kubectl describe svc app | grep -i port
+Type:                     NodePort
+Port:                     <unset>  80/TCP
+TargetPort:               8080/TCP
+NodePort:                 <unset>  30081/TCP
+$ kubectl exec client -- wget -qO- -T 3 http://app | head -1
+Hostname: app-66bf7b4c65-c69px
+$ curl -s http://node01:30081 | head -1
+Hostname: app-66bf7b4c65-c69px
+```
+
+Remarque la colonne `PORT(S)` de `kubectl get svc` : elle montre `port:nodePort`, **jamais** le targetPort. Pour le voir, il faut `describe`, ou la ligne `Endpoints` du `describe` complet, qui affiche `IP du Pod:targetPort`.
+
+| Port | Où il est écrit | Qui l'utilise | Valeur ici |
+| --- | --- | --- | --- |
+| `nodePort` | Service (`spec.ports[].nodePort`) | les clients **hors** du cluster, sur l'IP d'un nœud | 30081 |
+| `port` | Service (`spec.ports[].port`) | les Pods, sur la ClusterIP ou le nom du Service | 80 |
+| `targetPort` | Service (`spec.ports[].targetPort`) | kube-proxy, pour envoyer au conteneur | 8080 |
+| `containerPort` | Pod (`spec.containers[].ports[].containerPort`) | les humains et les outils (et les ports nommés, juste après) | 8080 |
+
+### Pourquoi `port` et `targetPort` sont séparés
+
+Parce qu'ils appartiennent à deux mondes différents. Le `port` est un **contrat avec les clients** : « l'API se joint sur le port 80 ». Le `targetPort` est un **détail d'implémentation** de l'application. Le jour où la nouvelle version de l'API écoute sur 9000, tu changes le `targetPort` du Service, et aucun client n'a besoin de le savoir.
+
+### Les valeurs par défaut
+
+- Sans `targetPort`, Kubernetes prend la valeur de `port`.
+- Sans `nodePort` (pour un NodePort), Kubernetes en choisit un libre entre 30000 et 32767.
+- Sans `protocol`, c'est `TCP`. `UDP` sert par exemple au DNS ; `SCTP` est plus rare.
+
+## containerPort : déclaratif, pas obligatoire
+
+Un point surprend souvent : **un conteneur qui écoute sur un port non déclaré est quand même joignable**. Le `containerPort` ne filtre rien et n'ouvre rien. Tu as d'ailleurs déjà joint des Pods `traefik/whoami` créés par `kubectl create deployment`, qui ne déclarent aucun port.
+
+Alors pourquoi le déclarer ? Pour trois raisons :
+
+- c'est de la **documentation** : celui qui lit le manifeste sait où l'appli écoute ;
+- `kubectl expose` s'en sert pour remplir le Service tout seul ;
+- c'est là qu'on **nomme** les ports, ce qui ouvre la porte aux ports nommés.
+
+## Les ports nommés
+
+Dans la spec du Pod, un port peut recevoir un `name`. Le Service peut alors viser ce **nom** dans son `targetPort`, au lieu d'un numéro :
+
+```yaml title="Dans le Pod"
+ports:
+  - name: http
+    containerPort: 8080
+```
+
+```yaml title="Dans le Service"
+ports:
+  - port: 80
+    targetPort: http        # le port du conteneur qui s'appelle « http »
+```
+
+Pour chaque Pod, Kubernetes cherche le port qui porte ce nom et utilise **son** numéro. Intérêt : le jour où une nouvelle version de l'image écoute sur 9000, tu changes le `containerPort` dans le Deployment, et le Service suit tout seul. Mieux : pendant la mise à jour progressive, les anciens Pods (sur 8080) et les nouveaux (sur 9000) reçoivent chacun le trafic sur le bon port, parce que la traduction se fait Pod par Pod.
+
+Un nom de port fait au plus 15 caractères, en minuscules, chiffres et tirets (`http`, `metrics`, `grpc-api`).
+
+## Plusieurs ports dans un Service
+
+Une application ouvre souvent plusieurs ports : le trafic principal, une interface d'administration, des métriques pour la supervision… Un seul Service peut tous les exposer : `ports` est une liste.
+
+Prépare un Deployment dont chaque Pod a deux conteneurs (tu as vu les Pods multi-conteneurs au chapitre 2) : `web` écoute sur 80, `admin` sur 8080. L'option `--name` de whoami ajoute une ligne `Name:` à la réponse, pour savoir quel conteneur a répondu.
+
+```yaml title="api.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+        - name: web
+          image: traefik/whoami:v1.11.0
+          args: ["--name=web"]
+          ports:
+            - name: http
+              containerPort: 80
+        - name: admin
+          image: traefik/whoami:v1.11.0
+          args: ["--port=8080", "--name=admin"]
+          ports:
+            - name: admin
+              containerPort: 8080
+```
+
+Écris maintenant un Service à deux ports, sans leur donner de nom :
+
+```yaml title="api-svc.yaml (première version)"
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector:
+    app: api
+  ports:
+    - port: 80
+      targetPort: http
+    - port: 9090
+      targetPort: admin
+```
+
+```bash
+$ kubectl apply -f api-svc.yaml
+The Service "api" is invalid:
+* spec.ports[0].name: Required value
+* spec.ports[1].name: Required value
+```
+
+Refusé : **dès qu'il y a plusieurs ports, chacun doit avoir un nom**, unique dans le Service. Avec un seul port, le nom est facultatif. Corrige :
+
+```yaml title="api-svc.yaml" {9,12}
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector:
+    app: api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+    - name: admin
+      port: 9090
+      targetPort: admin
+```
+
+```bash
+$ kubectl apply -f api-svc.yaml
+service/api created
+$ kubectl get svc api
+NAME   TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)           AGE
+api    ClusterIP   10.96.119.40   <none>        80/TCP,9090/TCP   0s
+$ kubectl describe svc api
+Name:                     api
+Namespace:                default
+Labels:                   <none>
+Annotations:              <none>
+Selector:                 app=api
+Type:                     ClusterIP
+IP Family Policy:         SingleStack
+IP Families:              IPv4
+IP:                       10.96.119.40
+IPs:                      10.96.119.40
+Port:                     http  80/TCP
+TargetPort:               http/TCP
+Endpoints:                10.244.1.13:80,10.244.1.14:80
+Port:                     admin  9090/TCP
+TargetPort:               admin/TCP
+Endpoints:                10.244.1.13:8080,10.244.1.14:8080
+Session Affinity:         None
+Internal Traffic Policy:  Cluster
+Events:                   <none>
+$ kubectl get endpointslices -l kubernetes.io/service-name=api
+NAME        ADDRESSTYPE   PORTS     ENDPOINTS                 AGE
+api-jr4sr   IPv4          80,8080   10.244.1.13,10.244.1.14   0s
+```
+
+`describe` montre un bloc par port : le port du Service avec son nom (`http  80/TCP`), le targetPort tel qu'écrit (`http`), et les endpoints avec le numéro **résolu** dans chaque Pod (`:80`, puis `:8080`). L'EndpointSlice, elle aussi, liste les **targetPorts résolus** (`80` et `8080`), pas les ports du Service. Teste les deux ports :
+
+```bash
+$ kubectl exec client -- wget -qO- -T 3 http://api | grep Name
+Name: web
+$ kubectl exec client -- wget -qO- -T 3 http://api:9090 | grep Name
+Name: admin
+```
+
+Un seul nom, `api`, deux ports, deux conteneurs. Le nom des ports du Service (`http`, `admin`) sert aussi au DNS : la leçon sur le DNS du cluster montre les enregistrements SRV qui en découlent.
+
+<Encadre type="astuce" title="Le nom du port du Service ≠ le nom du port du conteneur">
+Ici, on a donné les mêmes noms des deux côtés (`http` et `admin`), par clarté. Mais ce sont deux champs différents : `spec.ports[].name` nomme le port **du Service**, et `targetPort: http` désigne le port **du conteneur** qui s'appelle `http`. Rien n'oblige à ce qu'ils soient identiques.
+</Encadre>
+
+### Et `kubectl expose` ?
+
+`kubectl expose` reprend les ports déclarés dans le Pod. Avec plusieurs `containerPort`, il crée un Service multi-ports, en nommant les ports `port-1`, `port-2`… et en reprenant les numéros :
+
+```bash
+$ kubectl expose deployment api --dry-run=client -o yaml
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: api
+  name: api
+spec:
+  ports:
+  - name: port-1
+    port: 80
+    protocol: TCP
+    targetPort: 80
+  - name: port-2
+    port: 8080
+    protocol: TCP
+    targetPort: 8080
+  selector:
+    app: api
+status:
+  loadBalancer: {}
+```
+
+Pratique comme point de départ, mais les noms ne veulent rien dire : renomme-les, et passe les `targetPort` aux noms des ports si tu veux profiter des ports nommés.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo) :
+
+<Etapes>
+<Etape title="Crée l'appli à deux conteneurs et son Service">
+Enregistre `api.yaml` et la version corrigée de `api-svc.yaml` ci-dessus (l'onglet éditeur est le plus simple), applique-les, puis lance un Pod `client` : `kubectl run client --image=busybox:1.37 -- sleep 3600`.
+</Etape>
+<Etape title="Appelle chaque port">
+`kubectl exec client -- wget -qO- -T 3 http://api` puis `…http://api:9090`. Repère la ligne `Name:`. Essaie aussi `http://api:8080` : c'est un targetPort, pas un port du Service, donc il ne répond pas (délai dépassé).
+</Etape>
+<Etape title="Casse un nom de port">
+Dans le Service, remplace `targetPort: admin` par `targetPort: admn`, applique, et regarde `kubectl describe svc api` et l'EndpointSlice. Puis rappelle `http://api:9090`. Remets le bon nom.
+</Etape>
+<Etape title="Retire les noms">
+Supprime les deux lignes `name:` des ports du Service et applique : lis l'erreur.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Plusieurs ports sans nom** : `spec.ports[0].name: Required value`. Nomme chaque port.
+- **Deux ports avec le même nom** : refusé aussi, `spec.ports[1].name: Duplicate value: "http"`.
+- **Un `targetPort` nommé qui n'existe dans aucun conteneur** (une faute de frappe, `htpp`) : le Service est accepté, les Pods sont trouvés, mais aucun port ne peut être résolu. L'EndpointSlice affiche `PORTS <unset>`, la ligne `Endpoints` de `describe` montre des IP **sans** `:port`, et le client reçoit `wget: can't connect to remote host (10.96.20.188): Connection refused`. Compare avec `kubectl get pod <pod> -o jsonpath='{.spec.containers[*].ports}'`.
+- **Confondre `port` et `targetPort`** : le client appelle le `targetPort` (`http://api:8080`) au lieu du `port` (`9090`). Le port n'est pas déclaré dans le Service, la connexion n'aboutit pas : `wget: download timed out`.
+- **Croire que `containerPort` ouvre le port** : si l'application écoute sur 8080, déclarer `containerPort: 80` ne la fera pas écouter sur 80. Le Service qui vise ce port recevra `Connection refused`.
+- **Lire le targetPort dans `kubectl get svc`** : la colonne `PORT(S)` ne le montre pas. Regarde `describe` ou les endpoints.
+
+Fais le ménage :
+
+```bash
+$ kubectl delete deployment api
+$ kubectl delete service api
+$ kubectl delete pod client
+```
+
+## À retenir
+
+- **`port`** : le port du Service, celui qu'appellent les Pods. **`targetPort`** : le port du conteneur. **`nodePort`** : le port ouvert sur les nœuds (NodePort, LoadBalancer).
+- **`containerPort`** est une déclaration dans le Pod : il documente et permet de **nommer** le port, mais n'ouvre ni ne ferme rien.
+- Un **port nommé** (`targetPort: http`) est résolu Pod par Pod : le Service suit les changements de numéro.
+- Un Service peut avoir **plusieurs ports** ; chacun doit alors avoir un **`name`** unique.
+- `kubectl get svc` montre `port:nodePort` ; pour le targetPort, regarde `describe` ou les endpoints.
+
+<Schema src="/schemas/kubernetes/ports-d-un-service.png" alt="Hors du cluster, curl node01:30080 arrive sur le nodePort du nœud ; un Pod client appelle web:80, le port du Service. Dans les deux cas, kube-proxy envoie le trafic au Pod web sur le targetPort 8080, le port où le conteneur écoute vraiment (containerPort 8080)." />

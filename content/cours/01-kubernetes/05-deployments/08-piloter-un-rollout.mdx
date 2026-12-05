@@ -1,0 +1,233 @@
+---
+title: "Piloter un rollout : status, pause, resume, restart"
+description: Suivre un déploiement depuis un script, regrouper plusieurs changements en une seule révision, redémarrer proprement, et documenter chaque version.
+duration: 15
+---
+
+Tu sais lancer un rollout et l'annuler. Dans la vraie vie, il faut aussi le **piloter** : savoir dans un script s'il a réussi, regrouper trois changements en un seul déploiement au lieu de trois, redémarrer tous les Pods sans rien changer, et laisser une trace lisible de chaque version. La famille de commandes `kubectl rollout` sert à tout ça.
+
+| Commande | Effet |
+| --- | --- |
+| `kubectl rollout status deployment/web` | Suit le rollout en cours, rend la main à la fin (code 0) ou en cas d'échec (code 1) |
+| `kubectl rollout history deployment/web` | Liste les révisions (leçon précédente) |
+| `kubectl rollout undo deployment/web` | Revient à la révision précédente (leçon précédente) |
+| `kubectl rollout pause deployment/web` | Suspend les rollouts : les changements du template s'accumulent sans partir |
+| `kubectl rollout resume deployment/web` | Reprend, et déploie tous les changements accumulés en une seule révision |
+| `kubectl rollout restart deployment/web` | Remplace tous les Pods progressivement, sans rien changer d'autre |
+
+## rollout status : savoir où on en est
+
+`kubectl rollout status` affiche la progression, puis rend la main quand le rollout est terminé. Ses messages suivent les étapes de la mise à jour progressive :
+
+```bash
+$ kubectl set image deployment/web nginx=nginx:1.28
+deployment.apps/web image updated
+$ kubectl rollout status deployment/web
+Waiting for deployment "web" rollout to finish: 2 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 3 out of 4 new replicas have been updated...
+Waiting for deployment "web" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "web" rollout to finish: 3 of 4 updated replicas are available...
+deployment "web" successfully rolled out
+```
+
+| Message | Ce qui se passe |
+| --- | --- |
+| `Waiting for deployment spec update to be observed...` | Le contrôleur n'a pas encore vu ta modification (`observedGeneration` en retard, leçon sur le manifeste) |
+| `2 out of 4 new replicas have been updated...` | 2 Pods de la nouvelle version existent sur les 4 voulus |
+| `1 old replicas are pending termination...` | Tous les nouveaux sont là, il reste un ancien Pod à arrêter |
+| `3 of 4 updated replicas are available...` | Les nouveaux Pods existent, mais ne sont pas tous disponibles |
+| `successfully rolled out` | Terminé : tous les Pods sont à jour et disponibles |
+
+### Dans un script
+
+Le vrai intérêt de `rollout status`, c'est son **code de retour** : 0 si le rollout réussit, autre chose s'il échoue. Deux options le rendent utilisable dans un script ou une chaîne de déploiement continu (CI/CD) :
+
+- `--timeout=2m` : abandonner au bout de 2 minutes, au lieu d'attendre sans fin ;
+- `--watch=false` : afficher l'état actuel une seule fois, sans attendre.
+
+```bash
+$ kubectl rollout status deployment/web --timeout=5s
+error: timed out waiting for the condition
+$ kubectl rollout status deployment/web --watch=false
+deployment "web" successfully rolled out
+```
+
+Le schéma classique d'un déploiement automatisé tient en trois lignes :
+
+```bash title="deployer.sh"
+kubectl apply -f web.yaml
+if ! kubectl rollout status deployment/web --timeout=3m; then
+  kubectl rollout undo deployment/web     # la nouvelle version ne démarre pas : on annule
+  exit 1
+fi
+```
+
+Si la nouvelle version ne devient pas disponible en 3 minutes, on revient en arrière automatiquement, et la chaîne s'arrête en erreur.
+
+## pause et resume : regrouper des changements
+
+Chaque modification du template déclenche un rollout. Si tu changes l'image, puis une variable d'environnement, puis une limite mémoire, avec trois commandes `kubectl set`, tu obtiens **trois rollouts** à la suite, trois révisions, et tous tes Pods remplacés trois fois. Pour éviter ça, on met le Deployment **en pause**.
+
+```bash
+$ kubectl rollout pause deployment/web
+deployment.apps/web paused
+$ kubectl set image deployment/web nginx=nginx:1.28
+deployment.apps/web image updated
+$ kubectl set env deployment/web MODE=prod
+deployment.apps/web env updated
+$ kubectl get rs
+NAME            DESIRED   CURRENT   READY   AGE
+web-cc544bdcc   4         4         4       1s
+```
+
+Les deux changements sont enregistrés dans le Deployment, mais **aucun nouveau ReplicaSet** n'a été créé : rien n'est parti. `describe` le signale par une condition particulière :
+
+```bash
+$ kubectl describe deploy web
+…
+Conditions:
+  Type           Status   Reason
+  ----           ------   ------
+  Available      True     MinimumReplicasAvailable
+  Progressing    Unknown  DeploymentPaused
+OldReplicaSets:  web-cc544bdcc (4/4 replicas created)
+NewReplicaSet:   <none>
+```
+
+`rollout status` attend… sans fin, puisque rien ne bouge :
+
+```bash
+$ kubectl rollout status deployment/web --timeout=5s
+error: timed out waiting for the condition
+```
+
+Quand tous tes changements sont prêts, reprends :
+
+```bash
+$ kubectl rollout resume deployment/web
+deployment.apps/web resumed
+$ kubectl rollout status deployment/web
+deployment "web" successfully rolled out
+$ kubectl rollout history deployment/web
+deployment.apps/web
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+```
+
+Deux changements, **une seule révision**, un seul remplacement des Pods.
+
+Quelques règles du mode pause :
+
+- `kubectl scale` fonctionne toujours : seuls les rollouts sont suspendus, pas le nombre de Pods.
+- `kubectl rollout undo` est refusé sur un Deployment en pause : `error: you cannot rollback a paused deployment; resume it first with 'kubectl rollout resume' and try again`.
+- `kubectl get deploy` affiche `UP-TO-DATE` à 0 : aucun Pod n'a encore le template modifié.
+- Le délai `progressDeadlineSeconds` ne court pas pendant une pause.
+- Si tu mets en pause **en plein rollout**, il s'arrête là où il en est, avec un mélange d'anciens et de nouveaux Pods, jusqu'au `resume`.
+
+<Encadre type="info" title="Et en déclaratif ?">
+Avec des fichiers, le problème ne se pose pas : tu fais tous tes changements dans `web.yaml`, puis un seul `kubectl apply`. Un seul changement de template, un seul rollout. `pause` sert surtout quand tu enchaînes des commandes impératives, ou quand plusieurs outils modifient le même Deployment.
+</Encadre>
+
+## restart : remplacer tous les Pods
+
+Parfois, on veut **redémarrer** une application sans rien changer : elle doit relire une configuration montée depuis un ConfigMap (chapitre 7), elle a une fuite de mémoire, ou on veut retélécharger une image publiée sous le même tag. Supprimer tous les Pods à la main provoquerait une coupure. La bonne méthode :
+
+```bash
+$ kubectl rollout restart deployment/web
+deployment.apps/web restarted
+$ kubectl rollout status deployment/web
+Waiting for deployment spec update to be observed...
+Waiting for deployment "web" rollout to finish: 1 out of 4 new replicas have been updated...
+…
+deployment "web" successfully rolled out
+```
+
+Comment `restart` déclenche-t-il un rollout sans rien changer ? En changeant quand même quelque chose : il ajoute au template une annotation avec la date et l'heure.
+
+```bash
+$ kubectl get deploy web -o jsonpath='{.spec.template.metadata.annotations}'
+{"kubectl.kubernetes.io/restartedAt":"2026-11-24T22:17:21+01:00"}
+```
+
+Le template a changé, donc un nouveau pod-template-hash, un nouveau ReplicaSet, et une mise à jour progressive normale, **sans coupure**, au rythme de `maxSurge` et `maxUnavailable`. C'est aussi une nouvelle révision dans l'historique.
+
+<Encadre type="attention" title="restart et apply">
+L'annotation `restartedAt` n'est pas dans ton fichier. Le prochain `kubectl apply` ne la supprimera pas (apply ne retire que ce qu'il a lui-même posé), donc aucun rollout surprise. Mais si tu remplaces l'objet avec `kubectl replace`, elle disparaît, et tous les Pods sont à nouveau remplacés.
+</Encadre>
+
+## Documenter chaque version
+
+On l'a vu à la leçon précédente : sans `kubernetes.io/change-cause`, l'historique n'est qu'une liste de numéros. Avec des commandes impératives, pose l'annotation juste après le changement, avec `--overwrite` :
+
+```bash
+$ kubectl annotate deployment/web kubernetes.io/change-cause="nginx 1.28 et MODE=prod" --overwrite
+deployment.apps/web annotated
+```
+
+Attention aux guillemets : sans eux, le shell coupe le texte aux espaces et kubectl comprend autre chose.
+
+```bash
+$ kubectl annotate deployment/web kubernetes.io/change-cause=nginx 1.28 + MODE=prod
+error: all resources must be specified before annotation changes: 1.28
+```
+
+En déclaratif, mets l'annotation dans `metadata.annotations` du fichier, et change-la en même temps que l'image. Avec `pause`, pose-la avant le `resume` : elle sera recopiée dans l'unique révision.
+
+### Une révision, c'est un ReplicaSet
+
+Pour finir, une commande qui montre bien ce qu'est une révision. `rollout history` accepte `-o yaml` :
+
+```bash
+$ kubectl rollout history deployment/web --revision=3 -o yaml
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  annotations:
+    deployment.kubernetes.io/desired-replicas: "4"
+    deployment.kubernetes.io/max-replicas: "5"
+    deployment.kubernetes.io/revision: "3"
+  labels:
+    app: web
+    pod-template-hash: 65b6cdccd6
+  name: web-65b6cdccd6
+  ownerReferences:
+  - apiVersion: apps/v1
+    blockOwnerDeletion: true
+    controller: true
+    kind: Deployment
+    name: web
+…
+```
+
+La révision 3 **est** le ReplicaSet `web-65b6cdccd6`, avec son numéro dans l'annotation `deployment.kubernetes.io/revision`. Tu y vois aussi les deux nombres que le Deployment lui a confiés : 4 réplicas voulus, et 5 au maximum pendant un rollout (le plafond de `maxSurge`).
+
+## Essaie
+
+Dans le playground **Kubernetes · 1 nœud** :
+
+1. Crée un Deployment de 4 réplicas : `kubectl create deployment web --image=nginx:1.27 --replicas=4`.
+2. Mets-le en pause, puis change l'image (`nginx:1.28`) et ajoute une variable (`kubectl set env deployment/web MODE=prod`). Vérifie avec `kubectl get rs` que rien n'est parti.
+3. Pose une change-cause avec `kubectl annotate … --overwrite`, puis reprends avec `resume`. Combien de révisions dans l'historique ?
+4. Lance `kubectl rollout restart deployment/web` en observant `kubectl get pods -w` dans un second terminal. Retrouve l'annotation `restartedAt` dans le template.
+5. Écris le petit script `deployer.sh` ci-dessus, puis teste-le avec une image qui n'existe pas dans `web.yaml` et un `--timeout=30s`. Le script doit annuler tout seul.
+
+## Erreurs fréquentes
+
+**`error: deployments.apps "web" is already paused`** / **`error: deployments.apps "web" is not paused`** : tu mets en pause un Deployment déjà en pause, ou tu reprends un Deployment qui ne l'est pas. Sans gravité.
+
+**`error: timed out waiting for the condition`** : le `--timeout` de `rollout status` est écoulé. Le rollout est peut-être juste lent, ou bloqué, ou en pause : regarde `kubectl describe deploy` (conditions).
+
+**« J'ai changé l'image, et rien ne se passe depuis dix minutes »** : le Deployment est peut-être en pause. `kubectl describe deploy` affiche alors `Progressing  Unknown  DeploymentPaused`, et `kubectl get deploy web -o jsonpath='{.spec.paused}'` affiche `true`.
+
+**`error: all resources must be specified before annotation changes`** : une valeur avec des espaces, sans guillemets.
+
+**« J'ai fait rollout restart, mais mes Pods ont gardé l'ancienne image »** : `restart` recrée les Pods avec le **même** template. Si le tag n'a pas changé et que `imagePullPolicy` vaut `IfNotPresent`, le nœud réutilise l'image qu'il a déjà. Utilise des tags précis et change-les à chaque version.
+
+## À retenir
+
+- `rollout status` suit un rollout et renvoie un code de retour : 0 en cas de succès. Avec `--timeout`, c'est la brique de base d'un déploiement automatisé (et d'un `undo` automatique).
+- `rollout pause` suspend les rollouts : les changements s'accumulent ; `rollout resume` les déploie en **une seule révision**. Le scaling continue de fonctionner, l'undo non.
+- `rollout restart` remplace tous les Pods sans coupure, en ajoutant une annotation `restartedAt` au template : c'est un vrai rollout, avec une nouvelle révision.
+- Documente chaque révision avec `kubernetes.io/change-cause`, entre guillemets et avec `--overwrite`, ou mieux, dans le fichier.
+- Une révision n'est rien d'autre qu'un ReplicaSet numéroté par l'annotation `deployment.kubernetes.io/revision`.
