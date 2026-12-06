@@ -1,0 +1,483 @@
+---
+title: "Les trois probes : liveness, readiness, startup"
+description: Ce que fait chaque probe, quand elle tourne, et ce qui se passe quand elle échoue, vérifié sur un vrai cluster avec les events du kubelet.
+duration: 18
+video: /videos/kubernetes/probes.mp4
+---
+
+Dans la leçon précédente, tu as vu qu'un Pod peut rester `1/1 Running` alors que son appli est figée, en train de démarrer ou débordée. Tu as aussi vu les trois questions qu'il faudrait poser à l'appli : es-tu vivante, es-tu prête, as-tu fini de démarrer ? Une **probe** (« sonde » en français), c'est exactement ça : un test que le kubelet lance à intervalle régulier sur un conteneur, et dont il tire une conséquence.
+
+Cette leçon présente les trois probes une par une, avec ce qu'elles font sur un vrai cluster. La suivante détaillera tous leurs réglages.
+
+## Où se déclarent les probes
+
+Les probes se déclarent **par conteneur**, dans la spec du Pod, au même niveau que `image` ou `ports` :
+
+```yaml title="extrait d'un Pod"
+spec:
+  containers:
+    - name: api
+      image: registry.exemple.fr/boutique/api:2.4
+      startupProbe:     # « as-tu fini de démarrer ? »
+        …
+      readinessProbe:   # « peux-tu recevoir du trafic ? »
+        …
+      livenessProbe:    # « es-tu encore en vie ? »
+        …
+```
+
+Chacune est facultative, et chacune est indépendante. Un conteneur peut n'en avoir aucune, une seule, ou les trois. Dans un Deployment, elles vont dans le modèle de Pod (`spec.template.spec.containers`), comme le reste.
+
+Chaque probe se compose de deux parties :
+
+- **un mécanisme de test** : une requête HTTP (`httpGet`), une connexion TCP (`tcpSocket`), une commande lancée dans le conteneur (`exec`) ou un appel gRPC (`grpc`) ;
+- **un rythme** : toutes les combien de secondes tester (`periodSeconds`), combien de temps attendre la réponse (`timeoutSeconds`), et combien d'échecs de suite tolérer avant d'agir (`failureThreshold`).
+
+Chaque test donne un résultat : **succès** ou **échec**. Un seul échec ne déclenche rien : le kubelet attend `failureThreshold` échecs **consécutifs** (3 par défaut). Un seul succès remet le compteur à zéro.
+
+La vidéo en haut de la page montre les trois probes en action, de bout en bout. La suite de la leçon reprend chaque cas sur un vrai cluster.
+
+## Dans quel ordre elles tournent
+
+Les trois probes ne tournent pas toutes en même temps. Voici la chronologie d'un conteneur qui démarre :
+
+<Etapes>
+<Etape title="Le conteneur démarre">
+Le kubelet lance le conteneur. S'il a une startup probe, elle commence, **seule**. La liveness et la readiness attendent.
+</Etape>
+<Etape title="La startup probe réussit">
+Dès son premier succès, elle s'arrête **pour toujours** (pour ce conteneur). Si elle échoue trop longtemps, le conteneur est redémarré, et tout recommence.
+</Etape>
+<Etape title="La liveness et la readiness prennent le relais">
+Elles démarrent ensemble, en parallèle, et tournent **pendant toute la vie** du conteneur, chacune à son rythme.
+</Etape>
+</Etapes>
+
+Sans startup probe, la liveness et la readiness commencent dès le démarrage du conteneur (après `initialDelaySeconds`, s'il est réglé).
+
+Deux détails comptent pour la suite :
+
+- **avant son premier succès**, une readiness probe est considérée en échec : un conteneur qui a une readiness probe démarre **non prêt**, et ne reçoit du trafic qu'une fois qu'elle a réussi ;
+- **sans probe**, c'est l'inverse : un conteneur sans readiness probe est prêt dès qu'il démarre, et un conteneur sans liveness probe n'est jamais redémarré pour cause de « mauvaise santé ».
+
+Pour les essais de cette leçon, on utilise une petite configuration nginx qui permet de **simuler** les pannes. Le chemin `/healthz` répond `500` si le fichier `/tmp/malade` existe, `200` sinon ; le chemin `/ready` répond `503` si le fichier `/tmp/occupe` existe :
+
+```yaml title="web-conf.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-conf
+data:
+  default.conf: |
+    server {
+      listen 80;
+      location /healthz { if (-f /tmp/malade) { return 500; } return 200 "ok\n"; }
+      location /ready   { if (-f /tmp/occupe) { return 503; } return 200 "pret\n"; }
+      location / { root /usr/share/nginx/html; }
+    }
+```
+
+Cette ConfigMap (chapitre 7) remplace la configuration de nginx quand on la monte dans `/etc/nginx/conf.d`. Pour rendre l'appli « malade », il suffira de créer le fichier avec `kubectl exec … -- touch /tmp/malade`.
+
+## La liveness probe : redémarrer ce qui est bloqué
+
+La **liveness probe** pose la question « es-tu encore en vie ? ». Quand elle échoue `failureThreshold` fois de suite, le kubelet **tue le conteneur**, puis le relance selon la `restartPolicy` du Pod (`Always` par défaut). C'est la seule réponse possible à une appli bloquée qui ne s'en sortira pas seule.
+
+```yaml title="web.yaml" {10-15}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+      ports:
+        - containerPort: 80
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 80
+        periodSeconds: 5
+        failureThreshold: 3
+      volumeMounts:
+        - name: conf
+          mountPath: /etc/nginx/conf.d
+  volumes:
+    - name: conf
+      configMap:
+        name: web-conf
+```
+
+La probe envoie `GET /healthz` sur le port 80 toutes les 5 secondes, et agit au troisième échec consécutif. `kubectl describe pod` la résume sur une ligne, dans la section du conteneur :
+
+```bash
+$ kubectl apply -f web-conf.yaml -f web.yaml
+configmap/web-conf created
+pod/web created
+$ kubectl describe pod web
+…
+    State:          Running
+      Started:      Sat, 05 Dec 2026 22:13:22 +0100
+    Ready:          True
+    Restart Count:  0
+    Liveness:       http-get http://:80/healthz delay=0s timeout=1s period=5s #success=1 #failure=3
+…
+```
+
+On y lit le test (`http-get` sur le port 80, chemin `/healthz`) et le rythme : pas de délai initial, 1 seconde pour répondre, un test toutes les 5 secondes, 1 succès pour être « bon », 3 échecs pour agir.
+
+Rends maintenant l'appli malade, et observe :
+
+```bash
+$ kubectl exec web -- touch /tmp/malade
+$ kubectl get pod web -w
+NAME   READY   STATUS    RESTARTS     AGE
+web    1/1     Running   0            1s
+web    1/1     Running   1 (1s ago)   16s
+```
+
+Treize secondes plus tard (trois tests ratés à 5 secondes d'intervalle), `RESTARTS` passe à 1. Les events racontent la scène :
+
+```bash
+$ kubectl describe pod web
+…
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  Normal   Scheduled  34s                default-scheduler  Successfully assigned default/web to node01
+  Normal   Pulled     19s (x2 over 33s)  kubelet            spec.containers{web}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal   Created    19s (x2 over 33s)  kubelet            spec.containers{web}: Container created
+  Warning  Unhealthy  19s (x3 over 29s)  kubelet            spec.containers{web}: Liveness probe failed: HTTP probe failed with statuscode: 500
+  Normal   Killing    19s                kubelet            spec.containers{web}: Container web failed liveness probe, will be restarted
+  Normal   Started    18s (x2 over 33s)  kubelet            spec.containers{web}: Container started
+```
+
+Deux events sont à connaître par cœur :
+
+- **`Unhealthy`**, de type `Warning` : une probe a échoué. Le message dit laquelle (`Liveness probe failed`) et pourquoi (`HTTP probe failed with statuscode: 500`). `(x3 over 29s)` : trois fois, la première il y a 29 secondes ;
+- **`Killing`** : `Container web failed liveness probe, will be restarted`. Le kubelet arrête le conteneur à cause de la liveness.
+
+Le préfixe `spec.containers{web}:` indique le conteneur concerné, utile quand le Pod en a plusieurs.
+
+Le conteneur est arrêté proprement, comme lors d'une suppression (signal `SIGTERM`, puis `SIGKILL` si besoin, voir la leçon [Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret)). Son état précédent le confirme :
+
+```bash
+$ kubectl get pod web -o jsonpath='{.status.containerStatuses[0].lastState}'
+{"terminated":{"containerID":"containerd://02bbc1e713124c7b04e4e28a8ea5445ed688f17f0be7e6a5d7902c29b07b3a86","exitCode":0,"finishedAt":"2026-12-05T21:38:32Z","reason":"Completed","startedAt":"2026-12-05T21:38:18Z"}}
+```
+
+nginx a reçu son signal d'arrêt et s'est arrêté tout seul, avec le code 0 : pour le runtime, c'est un arrêt normal (`Completed`). Le motif réel du redémarrage, la liveness, ne se lit que dans les events.
+
+Et après le redémarrage ? Le nouveau conteneur repart de l'image, avec un système de fichiers neuf : le fichier `/tmp/malade` a disparu (chapitre 8, leçon [Le problème : un conteneur oublie tout](/parcours/kubernetes/stockage/pourquoi-le-stockage)). `/healthz` répond de nouveau `200`, et l'appli est guérie. C'est exactement ce qu'on attend d'une liveness : un redémarrage qui remet l'appli d'aplomb.
+
+<Encadre type="info" title="Un conteneur redémarré, pas un Pod recréé">
+La liveness redémarre **le conteneur**, dans le même Pod, sur le même nœud : même nom de Pod, même IP, mêmes volumes. C'est le même mécanisme qu'un conteneur qui plante (chapitre 2). Si la liveness échoue en boucle, le kubelet espace les redémarrages avec le délai croissant habituel, et le Pod finit par afficher `CrashLoopBackOff`.
+</Encadre>
+
+## La readiness probe : mettre à l'écart sans redémarrer
+
+La **readiness probe** pose la question « peux-tu recevoir du trafic, là, maintenant ? ». Quand elle échoue `failureThreshold` fois de suite, le conteneur passe **non prêt**. Le Pod perd sa condition `Ready`, et les Services arrêtent de lui envoyer des requêtes. **Le conteneur, lui, continue de tourner.** Quand la probe réussit de nouveau, le Pod revient dans la rotation.
+
+Pour le voir, il faut un Service devant plusieurs Pods : un Deployment `front` de deux réplicas, et son Service.
+
+```yaml title="front.yaml" {20-25}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: front
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: front
+  template:
+    metadata:
+      labels:
+        app: front
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 80
+            periodSeconds: 5
+            failureThreshold: 1
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/nginx/conf.d
+      volumes:
+        - name: conf
+          configMap:
+            name: web-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: front
+spec:
+  selector:
+    app: front
+  ports:
+    - port: 80
+```
+
+`failureThreshold: 1` : un seul échec suffit à sortir le Pod du trafic. C'est un réglage courant pour une readiness, qui ne fait de mal à personne (on verra pourquoi dans la leçon [Les pièges des probes](/parcours/kubernetes/sante/pieges-des-probes)).
+
+```bash
+$ kubectl apply -f front.yaml
+deployment.apps/front created
+service/front created
+$ kubectl get pods -l app=front -o wide
+NAME                     READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+front-75c7c4df95-pqksq   1/1     Running   0          1s    10.244.1.12   node01   <none>           <none>
+front-75c7c4df95-tcgsj   1/1     Running   0          1s    10.244.1.11   node01   <none>           <none>
+$ kubectl get endpointslices -l kubernetes.io/service-name=front
+NAME          ADDRESSTYPE   PORTS   ENDPOINTS                 AGE
+front-l6d8c   IPv4          80      10.244.1.11,10.244.1.12   1s
+```
+
+Les deux Pods sont prêts, et l'EndpointSlice du Service (chapitre 6, leçon [Endpoints, EndpointSlices, port-forward](/parcours/kubernetes/services/endpoints-et-port-forward)) contient leurs deux adresses. Simule maintenant une surcharge sur le premier :
+
+```bash
+$ kubectl exec front-75c7c4df95-pqksq -- touch /tmp/occupe
+$ kubectl get pods -l app=front
+NAME                     READY   STATUS    RESTARTS   AGE
+front-75c7c4df95-pqksq   0/1     Running   0          12s
+front-75c7c4df95-tcgsj   1/1     Running   0          12s
+```
+
+En quelques secondes, le Pod passe à `READY 0/1`. Mais `STATUS` reste `Running`, et `RESTARTS` reste à `0` : personne ne l'a tué. Les events disent pourquoi il n'est plus prêt :
+
+```bash
+$ kubectl describe pod front-75c7c4df95-pqksq
+…
+    Ready:          False
+    Restart Count:  0
+    Readiness:      http-get http://:80/ready delay=0s timeout=1s period=5s #success=1 #failure=1
+…
+Conditions:
+  Type                        Status
+  PodReadyToStartContainers   True 
+  Initialized                 True 
+  Ready                       False 
+  ContainersReady             False 
+  PodScheduled                True 
+…
+Events:
+  Type     Reason     Age              From               Message
+  ----     ------     ----             ----               -------
+  Normal   Scheduled  12s              default-scheduler  Successfully assigned default/front-75c7c4df95-pqksq to node01
+  Normal   Pulled     11s              kubelet            spec.containers{web}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal   Created    11s              kubelet            spec.containers{web}: Container created
+  Normal   Started    11s              kubelet            spec.containers{web}: Container started
+  Warning  Unhealthy  11s              kubelet            spec.containers{web}: Readiness probe failed: Get "http://10.244.1.12:80/ready": dial tcp 10.244.1.12:80: connect: connection refused
+  Warning  Unhealthy  1s (x3 over 6s)  kubelet            spec.containers{web}: Readiness probe failed: HTTP probe failed with statuscode: 503
+```
+
+Pas d'event `Killing` cette fois : une readiness ne tue jamais. Remarque aussi le premier échec, `connection refused`, à la seconde même où le conteneur a démarré : la readiness a testé avant que nginx ait ouvert son port. C'est normal, et sans conséquence : le Pod a simplement attendu le test suivant pour devenir prêt. Et côté Service, l'adresse du Pod est toujours dans l'EndpointSlice, mais marquée **non prête** :
+
+```bash
+$ kubectl get endpointslices -l kubernetes.io/service-name=front -o yaml
+…
+  endpoints:
+  - addresses:
+    - 10.244.1.11
+    conditions:
+      ready: true
+      serving: true
+      terminating: false
+    nodeName: node01
+    targetRef:
+      kind: Pod
+      name: front-75c7c4df95-tcgsj
+      namespace: default
+      uid: 077f69e7-7b2e-4d2e-8e11-67a65847d644
+  - addresses:
+    - 10.244.1.12
+    conditions:
+      ready: false
+      serving: false
+      terminating: false
+    nodeName: node01
+    targetRef:
+      kind: Pod
+      name: front-75c7c4df95-pqksq
+      namespace: default
+      uid: 24fab2a3-ebac-40ac-bb05-aba24001482b
+…
+```
+
+kube-proxy n'envoie le trafic qu'aux adresses `ready: true` : toutes les requêtes du Service vont désormais à l'autre Pod. Supprime le fichier, et le premier revient :
+
+```bash
+$ kubectl exec front-75c7c4df95-pqksq -- rm /tmp/occupe
+$ kubectl get pods -l app=front
+NAME                     READY   STATUS    RESTARTS   AGE
+front-75c7c4df95-pqksq   1/1     Running   0          40s
+front-75c7c4df95-tcgsj   1/1     Running   0          40s
+```
+
+C'est le comportement voulu pour une appli qui démarre, qui perd temporairement sa base, ou qui est débordée : on la laisse tranquille le temps qu'elle se remette, sans la redémarrer. La leçon [Readiness et trafic](/parcours/kubernetes/sante/readiness-et-trafic) montre tout ce qui dépend de cette condition `Ready`, et notamment les mises à jour progressives.
+
+## La startup probe : protéger un démarrage lent
+
+Certaines applis mettent longtemps à démarrer : une appli Java qui charge son contexte, un service qui remplit un cache, une base qui rejoue son journal. Pendant ce démarrage, une liveness probe échoue forcément, puisque l'appli ne répond pas encore. Avec des réglages normaux, elle tue le conteneur avant qu'il ait fini… qui redémarre, recommence à charger, et se fait tuer de nouveau.
+
+La **startup probe** règle ce problème. Tant qu'elle n'a pas réussi, **la liveness et la readiness ne tournent pas**. Elle laisse donc à l'appli jusqu'à `failureThreshold × periodSeconds` secondes pour démarrer. Dès son premier succès, elle s'arrête définitivement, et les deux autres prennent le relais. Si le délai est dépassé, le conteneur est tué, comme avec une liveness.
+
+Pour simuler une appli lente, ce conteneur busybox attend 25 secondes, puis crée une page et lance le petit serveur web `httpd` sur le port 80 (le `trap` permet au shell de s'arrêter tout de suite s'il reçoit `SIGTERM` pendant l'attente, au lieu d'ignorer le signal ; la leçon [Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret) explique pourquoi) :
+
+```yaml title="lent-ok.yaml" {10-16}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lent-ok
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "trap 'exit 143' TERM; echo chargement...; sleep 25 & wait; echo prêt; mkdir -p /www; echo ok > /www/index.html; exec httpd -f -p 80 -h /www"]
+      startupProbe:          # jusqu'à 30 × 2 = 60 s pour démarrer
+        httpGet:
+          path: /
+          port: 80
+        periodSeconds: 2
+        failureThreshold: 30
+      livenessProbe:         # ensuite : 2 échecs à 3 s d'intervalle suffisent
+        httpGet:
+          path: /
+          port: 80
+        periodSeconds: 3
+        failureThreshold: 2
+```
+
+La liveness est volontairement sévère : deux échecs de suite, à 3 secondes d'intervalle, soit 6 secondes. Sans startup probe, elle tuerait ce conteneur bien avant ses 25 secondes de chargement. Avec :
+
+```bash
+$ kubectl apply -f lent-ok.yaml
+pod/lent-ok created
+$ kubectl get pod lent-ok -w
+NAME      READY   STATUS    RESTARTS   AGE
+lent-ok   0/1     ContainerCreating   0          0s
+lent-ok   0/1     Running             0          0s
+lent-ok   0/1     Running             0          26s
+lent-ok   1/1     Running             0          26s
+```
+
+Pendant 26 secondes, le conteneur tourne mais n'est pas prêt (`0/1`). Puis la startup probe réussit, et il passe prêt, sans aucun redémarrage. Les events montrent les échecs de la startup probe pendant le chargement :
+
+```bash
+$ kubectl describe pod lent-ok
+…
+    Liveness:       http-get http://:80/ delay=0s timeout=1s period=3s #success=1 #failure=2
+    Startup:        http-get http://:80/ delay=0s timeout=1s period=2s #success=1 #failure=30
+…
+Events:
+  Type     Reason     Age                From     Message
+  ----     ------     ----               ----     -------
+  …
+  Warning  Unhealthy  71s (x12 over 93s)  kubelet  spec.containers{app}: Startup probe failed: Get "http://10.244.1.7:80/": dial tcp 10.244.1.7:80: connect: connection refused
+```
+
+`connection refused` : personne n'écoute encore sur le port 80. Douze échecs, aucun `Killing` : la startup probe patiente, c'est son rôle.
+
+Pourquoi ne pas simplement retarder la liveness avec un gros `initialDelaySeconds` ? Parce que ce délai fixe s'applique à chaque démarrage, même rapide, et qu'une appli qui démarre plus lentement que prévu (un nœud chargé, un cache plus gros) tombe quand même dans le piège. La startup probe, elle, s'adapte : elle rend la main dès que l'appli est prête, et elle ne tolère la lenteur que pendant le démarrage. Une fois l'appli lancée, la liveness reste réactive.
+
+## Les trois probes ensemble
+
+Voici un conteneur réaliste avec ses trois probes :
+
+```yaml title="api.yaml" {11-29}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+spec:
+  containers:
+    - name: api
+      image: registry.exemple.fr/boutique/api:2.4
+      ports:
+        - containerPort: 8080
+      startupProbe:               # le démarrage peut prendre jusqu'à 30 × 5 = 150 s
+        httpGet:
+          path: /healthz
+          port: 8080
+        periodSeconds: 5
+        failureThreshold: 30
+      readinessProbe:             # prête à recevoir du trafic ?
+        httpGet:
+          path: /ready
+          port: 8080
+        periodSeconds: 5
+        failureThreshold: 2
+      livenessProbe:              # toujours vivante ?
+        httpGet:
+          path: /healthz
+          port: 8080
+        periodSeconds: 10
+        failureThreshold: 3
+        timeoutSeconds: 2
+```
+
+Remarque que la startup et la liveness interrogent souvent **le même** endpoint (`/healthz`) : elles posent au fond la même question, « le processus fonctionne-t-il ? », avec une tolérance différente. La readiness, elle, a souvent son propre endpoint (`/ready`), qui peut tenir compte de la charge ou des dépendances.
+
+| | startup | readiness | liveness |
+| --- | --- | --- | --- |
+| La question | as-tu fini de démarrer ? | peux-tu recevoir du trafic ? | es-tu encore en vie ? |
+| Quand elle tourne | au démarrage, jusqu'à son premier succès | après la startup, toute la vie du conteneur | après la startup, toute la vie du conteneur |
+| Si elle échoue | patiente ; au-delà du budget, redémarre le conteneur | Pod non prêt, retiré des endpoints prêts | redémarre le conteneur |
+| Effet sur `READY` | `0/1` tant qu'elle n'a pas réussi | `0/1` | `0/1` pendant le redémarrage |
+| Effet sur `RESTARTS` | +1 si le budget est dépassé | aucun | +1 |
+| Event | `Startup probe failed` | `Readiness probe failed` | `Liveness probe failed`, puis `Killing` |
+
+<Schema src="/schemas/kubernetes/probes.png" alt="Les trois probes et ce que déclenche leur échec : la startup probe (as-tu fini de démarrer ?) met les deux autres en pause puis redémarre le conteneur si le démarrage est trop long ; la readiness probe (peux-tu recevoir du trafic ?) retire le Pod du Service sans changer RESTARTS ; la liveness probe (es-tu encore en vie ?) redémarre le conteneur." />
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes). Copie `web-conf.yaml`, `web.yaml` et `front.yaml` depuis cette page.
+
+<Etapes>
+<Etape title="Une liveness qui redémarre">
+Applique `web-conf.yaml` et `web.yaml`. Lance `kubectl get pod web -w` dans un terminal, puis `kubectl exec web -- touch /tmp/malade` dans un autre.
+
+**À observer :** `RESTARTS` passe à 1 au bout d'une quinzaine de secondes. Dans `kubectl describe pod web`, les events `Unhealthy` (statuscode 500) et `Killing`. Puis le Pod reste sain : le fichier a disparu avec l'ancien conteneur.
+</Etape>
+<Etape title="Une readiness qui met à l'écart">
+Applique `front.yaml`. Crée `/tmp/occupe` dans un des deux Pods, puis compare `kubectl get pods -l app=front` et `kubectl get endpointslices -l kubernetes.io/service-name=front -o yaml`.
+
+**À observer :** `READY 0/1`, `RESTARTS 0`, et `ready: false` pour son adresse. Supprime le fichier : tout revient en quelques secondes.
+</Etape>
+<Etape title="Une liveness sans filet">
+Applique `lent-ok.yaml`, puis une copie nommée `lent` **sans** sa `startupProbe`. Suis les deux avec `kubectl get pods -w` pendant deux minutes (`-w` ne suit qu'un seul nom de Pod, ou tous les Pods).
+
+**À observer :** `lent-ok` passe prêt vers 26 secondes, sans redémarrage. `lent` est tué toutes les quelques secondes, et finit en `CrashLoopBackOff` : il n'a pas le temps de démarrer. La leçon [Les pièges des probes](/parcours/kubernetes/sante/pieges-des-probes) revient sur ce piège.
+</Etape>
+</Etapes>
+
+Fais le ménage : `kubectl delete pod web lent lent-ok --now`, `kubectl delete -f front.yaml` et `kubectl delete configmap web-conf`.
+
+## Les erreurs fréquentes
+
+| Event ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `Liveness probe failed: HTTP probe failed with statuscode: 500`, puis `Container … failed liveness probe, will be restarted` | la liveness a échoué `failureThreshold` fois : redémarrage, `RESTARTS` +1 |
+| `Readiness probe failed: …`, `READY 0/1`, `RESTARTS` stable | la readiness échoue : Pod retiré du trafic, mais pas redémarré |
+| `Startup probe failed: … connect: connection refused` | l'appli démarre encore. Normal pendant le budget de la startup probe |
+| `CrashLoopBackOff` avec des events `Killing … failed liveness probe` | la liveness tue le conteneur en boucle. Ce n'est pas l'appli qui plante : regarde les réglages de la probe (port, chemin, délais) |
+| Un Service sans aucun endpoint prêt, tous les Pods `0/1` | la readiness échoue partout : mauvais chemin, mauvais port, ou dépendance commune en panne |
+
+Une remarque sur les logs : `kubectl logs --previous` montre les logs du conteneur tué par une liveness, mais ces logs ne disent souvent rien d'anormal. L'appli n'a pas planté, on l'a arrêtée. La cause est dans les **events**.
+
+## À retenir
+
+- Une probe = un **mécanisme** (`httpGet`, `tcpSocket`, `exec`, `grpc`) + un **rythme**. Le kubelet agit après `failureThreshold` échecs **consécutifs**.
+- **startup** tourne seule au démarrage, met les deux autres en pause, s'arrête à son premier succès, et redémarre le conteneur si son budget (`failureThreshold × periodSeconds`) est dépassé.
+- **readiness** tourne toute la vie du conteneur : en échec, le Pod passe `READY 0/1` et sort des endpoints prêts du Service, **sans redémarrage**.
+- **liveness** tourne toute la vie du conteneur : en échec, le kubelet **redémarre le conteneur** (event `Killing`, `RESTARTS` +1).
+- Sans readiness probe, un conteneur est prêt dès qu'il démarre ; avec, il démarre non prêt.
+- Les events `Unhealthy` et `Killing` de `kubectl describe pod` disent quelle probe a échoué et pourquoi.

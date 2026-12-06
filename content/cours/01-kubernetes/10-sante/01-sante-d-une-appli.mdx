@@ -1,0 +1,233 @@
+---
+title: "Running ne veut pas dire « ça marche » : vivant, prêt, démarré"
+description: Ce que Kubernetes sait vraiment de ton appli sans aide, pourquoi ça ne suffit pas, et les trois questions qu'il faut lui apprendre à poser.
+duration: 12
+---
+
+Tu as déployé ton appli. `kubectl get pods` affiche `1/1 Running` partout, la colonne `RESTARTS` est à zéro. Tout va bien ? Pas forcément. Les utilisateurs, eux, voient peut-être des pages blanches, des erreurs 502 ou des requêtes qui n'en finissent pas.
+
+Ce chapitre commence par ce décalage. Tu vas voir ce que Kubernetes sait réellement de ton appli quand tu ne lui dis rien, pourquoi c'est trop peu, et quelles questions il faut lui apprendre à poser. Les leçons suivantes montreront comment les poser, avec les **probes**.
+
+## Le problème : trois pannes que Kubernetes ne voit pas
+
+Voici trois situations bien réelles. Dans les trois, le Pod affiche `Running`.
+
+**1. L'appli est bloquée.** Un serveur web Java attend un verrou qui ne sera jamais libéré (un *interblocage*, ou *deadlock*). Son processus existe toujours, il occupe de la mémoire, mais il ne répond plus à aucune requête. Il restera dans cet état jusqu'à ce que quelqu'un le redémarre.
+
+**2. L'appli n'a pas fini de démarrer.** Au démarrage, elle charge 2 Go de données en mémoire, ce qui lui prend 40 secondes. Pendant ces 40 secondes, son processus tourne, mais elle refuse les connexions. Si on lui envoie du trafic trop tôt, les utilisateurs reçoivent des erreurs.
+
+**3. L'appli est débordée, ou privée d'une dépendance.** Elle a perdu temporairement la connexion à sa base de données, ou elle croule sous un pic de requêtes. Elle vit, elle n'est pas bloquée, mais elle ferait mieux de ne pas recevoir de nouvelles requêtes pendant quelques secondes.
+
+Trois pannes différentes, qui demandent trois réactions différentes : **redémarrer** la première, **attendre** la deuxième, **mettre à l'écart** la troisième. Et pour l'instant, Kubernetes n'en voit aucune.
+
+## Ce que Kubernetes sait sans aide
+
+Reprenons ce que tu as vu au chapitre 2 (leçon [Le cycle de vie d'un Pod](/parcours/kubernetes/pods/cycle-de-vie-pod)). Sur chaque nœud, le **kubelet** (l'agent de Kubernetes sur la machine) demande au *container runtime* (containerd) de lancer les conteneurs, puis il surveille leur état. Cet état peut être `Waiting`, `Running` ou `Terminated`.
+
+`Running` veut dire une seule chose : **le processus principal du conteneur existe**. Le kubelet ne regarde pas plus loin. Il ne sait pas si ce processus répond, s'il a fini de démarrer ou s'il est figé.
+
+Le kubelet ne réagit donc qu'à un événement : **la fin du processus**. Quand le processus s'arrête (plantage, erreur, fin normale), le conteneur passe `Terminated`, et la `restartPolicy` du Pod décide de le relancer ou non (leçon [Redémarrages : restartPolicy, codes de sortie, CrashLoopBackOff](/parcours/kubernetes/pods/redemarrages-et-crashloop)). Tant que le processus tourne, même s'il ne fait plus rien d'utile, Kubernetes le considère en bonne santé.
+
+Et pour décider si un Pod peut recevoir du trafic, c'est encore plus simple : sans autre information, **un conteneur est déclaré prêt dès qu'il a démarré**. Le Service du chapitre 6 lui envoie des requêtes dans la seconde, même si l'appli met 40 secondes à se lancer.
+
+Tu peux le vérifier sur n'importe quel Pod sans configuration particulière. Ses **conditions** (les cases à cocher du Pod, vues au chapitre 2) passent toutes à `True` dès que le conteneur tourne :
+
+```bash
+$ kubectl run sans-test --image=busybox:1.37 -- sleep 3600
+pod/sans-test created
+$ kubectl get pod sans-test -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'
+PodReadyToStartContainers=True
+Initialized=True
+Ready=True
+ContainersReady=True
+PodScheduled=True
+```
+
+`Ready=True` : le Pod est déclaré prêt à recevoir du trafic, alors que `sleep 3600` n'écoute sur aucun port. Kubernetes n'a rien vérifié, parce qu'on ne lui a rien demandé de vérifier.
+
+## Voir une appli figée qui reste « Running »
+
+Le plus parlant, c'est de fabriquer la panne n°1. Ce Pod lance un petit serveur web, `httpd`, fourni par l'image busybox :
+
+```yaml title="gele.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gele
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "mkdir -p /www && echo bonjour > /www/index.html && httpd -f -p 8080 -h /www & wait"]
+      ports:
+        - containerPort: 8080
+```
+
+La commande crée une page `index.html`, lance `httpd` sur le port 8080 en arrière-plan (`&`), puis le shell attend (`wait`). Le processus principal du conteneur est donc le shell, et `httpd` est son enfant. On en a besoin pour la suite : on va figer `httpd` sans toucher au processus principal.
+
+Il nous faut aussi un Pod « client », pour envoyer des requêtes depuis l'intérieur du cluster :
+
+```bash
+$ kubectl apply -f gele.yaml
+pod/gele created
+$ kubectl run client --image=busybox:1.37 -- sleep 3600
+pod/client created
+$ kubectl get pod gele -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+gele   1/1     Running   0          1s    10.244.1.48   node01   <none>           <none>
+$ kubectl exec client -- wget -qO- -T 3 http://10.244.1.48:8080
+bonjour
+$ kubectl exec gele -- ps
+PID   USER     TIME  COMMAND
+    1 root      0:00 sh -c mkdir -p /www && echo bonjour > /www/index.html && httpd -f -p 8080 -h /www & wait
+   11 root      0:00 httpd -f -p 8080 -h /www
+   14 root      0:00 ps
+```
+
+`wget -qO- -T 3` télécharge la page et l'affiche (`-O-`), sans bavardage (`-q`), en abandonnant au bout de 3 secondes (`-T 3`). Et `ps` confirme la structure : le shell est le processus n°1, `httpd` est un autre processus (n°11).
+
+Le serveur répond. Maintenant, on le fige. Le signal `SIGSTOP` suspend un processus : il existe toujours, mais il ne s'exécute plus, comme une vidéo sur pause. `pkill -STOP httpd` envoie ce signal à `httpd` :
+
+```bash
+$ kubectl exec gele -- pkill -STOP httpd
+$ kubectl exec client -- wget -qO- -T 3 http://10.244.1.48:8080
+wget: download timed out
+command terminated with exit code 1
+$ kubectl get pod gele
+NAME   READY   STATUS    RESTARTS   AGE
+gele   1/1     Running   0          5s
+$ kubectl get pod gele -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'
+PodReadyToStartContainers=True
+Initialized=True
+Ready=True
+ContainersReady=True
+PodScheduled=True
+```
+
+Voilà la situation qui nous intéresse : le serveur ne répond plus du tout (`download timed out` : rien au bout de 3 secondes), et Kubernetes affiche fièrement `1/1 Running`, zéro redémarrage, `Ready=True`. Si ce Pod était derrière un Service, il continuerait à recevoir sa part des requêtes, qui tomberaient toutes dans le vide. Et il resterait dans cet état indéfiniment : aucun processus ne s'est arrêté, donc le kubelet n'a aucune raison d'agir.
+
+## Les trois questions à poser
+
+Pour que Kubernetes réagisse correctement aux trois pannes du début, il faut qu'il puisse poser trois questions à l'appli.
+
+| Question | Si la réponse est non… | La panne qu'elle détecte |
+| --- | --- | --- |
+| **Es-tu vivante ?** (*liveness*) | l'appli est bloquée et ne s'en sortira pas seule : il faut **redémarrer** le conteneur | n°1, l'interblocage |
+| **Es-tu prête ?** (*readiness*) | l'appli ne peut pas servir maintenant : il faut **arrêter de lui envoyer du trafic**, sans la tuer | n°3, la surcharge ou la dépendance perdue |
+| **As-tu fini de démarrer ?** (*startup*) | l'appli se lance encore : il faut **patienter**, et ne pas encore poser les deux autres questions | n°2, le démarrage lent |
+
+Une analogie peut aider. Imagine le cuisinier d'un restaurant :
+
+- *vivant* : est-il conscient ? S'il s'est évanoui, on appelle les secours (on le « redémarre »). Inutile de le faire pour un simple coup de fatigue ;
+- *prêt* : peut-il prendre une commande, là, tout de suite ? S'il est débordé, on arrête de lui en envoyer un moment, et on donne les commandes à ses collègues. On ne le renvoie pas chez lui pour autant ;
+- *démarré* : a-t-il fini sa mise en place du matin ? Tant que ce n'est pas fait, on ne lui demande ni s'il est prêt, ni s'il va bien : on attend.
+
+Ces trois questions sont indépendantes. Une appli peut être vivante mais pas prête (débordée). Elle ne peut pas vraiment être prête sans être vivante, mais Kubernetes ne fait pas ce raisonnement à ta place : chaque question a son test, et son test a sa conséquence.
+
+## Qui pose les questions, et qui écoute les réponses
+
+C'est le **kubelet** du nœud qui fait les tests, pour chaque conteneur, à intervalle régulier. Les tests ne passent pas par le control plane : ils partent du nœud où tourne le Pod. Ça compte quand on dépanne : une probe qui échoue n'a rien à voir avec un problème de Service ou de DNS, c'est le kubelet qui n'arrive pas à joindre le conteneur sur sa propre machine.
+
+Les réponses, elles, sont utilisées à plusieurs endroits :
+
+- **la réponse à « es-tu vivante ? »** ne sert qu'au kubelet, qui redémarre le conteneur si elle est négative ;
+- **la réponse à « es-tu prête ? »** remonte dans le statut du Pod, sous forme de la condition `Ready`. Et beaucoup de monde la lit :
+  - les **EndpointSlices** des Services (chapitre 6) ne marquent comme `ready` que les Pods prêts, et kube-proxy n'envoie le trafic qu'à ceux-là ;
+  - les **Deployments** (chapitre 5) ne considèrent un nouveau Pod comme disponible qu'une fois prêt, et règlent le rythme d'une mise à jour progressive là-dessus ;
+  - la colonne `READY` de `kubectl get pods`, et `kubectl rollout status`, s'appuient aussi dessus ;
+- **la réponse à « as-tu fini de démarrer ? »** ne sert qu'au kubelet, pour savoir quand commencer à poser les deux autres questions.
+
+## Comment une appli répond : les endpoints de santé
+
+Kubernetes ne devine pas l'état de ton appli. Il lui pose une question technique simple, par exemple une requête HTTP, et regarde la réponse. Beaucoup d'applis exposent pour ça des chemins dédiés, qu'on appelle des **endpoints de santé** : `/healthz` (« en bonne santé ? »), `/livez` (« vivante ? »), `/readyz` ou `/ready` (« prête ? »). Une réponse `200` veut dire oui, une erreur `500` ou `503` veut dire non.
+
+Kubernetes lui-même en est le meilleur exemple. L'API server, que tu as vu au chapitre 1, expose ces endpoints. Tu peux les interroger directement avec `kubectl get --raw`, qui envoie une requête brute à l'API :
+
+```bash
+$ kubectl get --raw='/livez'
+ok
+$ kubectl get --raw='/readyz?verbose'
+[+]ping ok
+[+]log ok
+[+]etcd ok
+[+]etcd-readiness ok
+[+]informer-sync ok
+[+]poststarthook/start-apiserver-admission-initializer ok
+…
+[+]poststarthook/apiservice-openapiv3-controller ok
+[+]shutdown ok
+readyz check passed
+```
+
+Chaque ligne est un contrôle interne. `readyz` vérifie par exemple que etcd répond : un API server privé de sa base n'est pas prêt à servir. `livez`, lui, est plus indulgent : il ne vérifie que ce qui justifierait un redémarrage. Et le kubelet du control plane interroge justement ces endpoints. Sur un cluster kubeadm, le Pod `kube-apiserver` a ses trois probes :
+
+```bash
+$ kubectl -n kube-system describe pod kube-apiserver-controlplane | grep -E "Liveness|Readiness|Startup"
+    Liveness:     http-get https://172.21.0.2:probe-port/livez delay=10s timeout=15s period=10s #success=1 #failure=8
+    Readiness:    http-get https://172.21.0.2:probe-port/readyz delay=0s timeout=15s period=1s #success=1 #failure=3
+    Startup:      http-get https://172.21.0.2:probe-port/livez delay=10s timeout=15s period=10s #success=1 #failure=24
+```
+
+Les trois interrogent l'API server en HTTPS, sur l'adresse du nœud (`172.21.0.2`) et sur un port nommé `probe-port` (le 6443, déclaré sous ce nom dans le manifeste du Pod). Tu sauras lire chacun des autres réglages à la fin de la leçon [Configurer une probe](/parcours/kubernetes/sante/configurer-une-probe). Pour l'instant, retiens l'idée : les composants de Kubernetes appliquent à eux-mêmes ce que ce chapitre va t'apprendre. CoreDNS, le DNS du cluster, a lui aussi sa liveness (sur `/health`) et sa readiness (sur `/ready`).
+
+<Encadre type="info" title="Et si mon appli n'a pas d'endpoint de santé ?">
+Ce n'est pas bloquant. Une probe peut aussi simplement tenter d'ouvrir une connexion TCP sur un port, ou lancer une commande dans le conteneur. Tu verras ces quatre mécanismes (HTTP, TCP, commande, gRPC) dans la leçon [Configurer une probe](/parcours/kubernetes/sante/configurer-une-probe). Mais un vrai endpoint de santé, écrit par les développeurs de l'appli, reste le test le plus fiable.
+</Encadre>
+
+## Le reste du chapitre
+
+Les probes sont la pièce centrale, mais pas la seule. Un Pod a toute une vie autour de son appli : un démarrage, et un arrêt.
+
+| Leçon | Le moment de la vie du Pod |
+| --- | --- |
+| [Les trois probes](/parcours/kubernetes/sante/probes), [Configurer une probe](/parcours/kubernetes/sante/configurer-une-probe), [Readiness et trafic](/parcours/kubernetes/sante/readiness-et-trafic), [Les pièges des probes](/parcours/kubernetes/sante/pieges-des-probes) | pendant toute la vie du conteneur : est-il démarré, prêt, vivant ? |
+| [Init containers](/parcours/kubernetes/sante/init-containers) | **avant** l'appli : préparer le terrain, attendre une dépendance |
+| [Sidecars natifs](/parcours/kubernetes/sante/sidecars-natifs) | **autour** de l'appli : des conteneurs d'appoint qui démarrent avant elle et s'arrêtent après |
+| [Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret) | **à la fin** : finir les requêtes en cours avant de s'arrêter |
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), reproduis l'appli figée.
+
+<Etapes>
+<Etape title="Un Pod sans test est prêt tout de suite">
+Lance `kubectl run sans-test --image=busybox:1.37 -- sleep 3600`, puis affiche ses conditions avec la commande `jsonpath` de cette leçon.
+
+**À observer :** `Ready=True` en quelques secondes, alors que rien n'écoute dans ce conteneur.
+</Etape>
+<Etape title="Fige le serveur">
+Applique `gele.yaml`, lance le Pod `client`, puis récupère l'IP de `gele` avec `kubectl get pod gele -o wide`. Vérifie que `kubectl exec client -- wget -qO- -T 3 http://<IP>:8080` répond `bonjour`, puis `kubectl exec gele -- pkill -STOP httpd`.
+
+**À observer :** la requête suivante échoue (`download timed out`), mais `kubectl get pod gele` affiche toujours `1/1 Running` et `RESTARTS 0`. Attends une minute : rien ne change.
+</Etape>
+<Etape title="Réveille-le">
+`kubectl exec gele -- pkill -CONT httpd` (le signal `SIGCONT` relance un processus suspendu), puis refais la requête.
+
+**À observer :** `bonjour` revient. Kubernetes n'a rien vu passer, ni la panne ni la guérison.
+</Etape>
+<Etape title="Regarde les probes du control plane">
+`kubectl -n kube-system get pods`, puis `kubectl -n kube-system describe pod <nom du Pod kube-apiserver> | grep -E "Liveness|Readiness|Startup"`.
+
+**À observer :** trois lignes, une par probe, qui interrogent `/livez` et `/readyz`.
+</Etape>
+</Etapes>
+
+Fais le ménage : `kubectl delete pod sans-test gele client --now`.
+
+## Les erreurs fréquentes
+
+Ici, pas encore de message d'erreur : ce sont des erreurs de raisonnement, qu'on croise souvent.
+
+- **« Le Pod est Running, donc l'appli marche. »** Running veut seulement dire que le processus existe. Pour savoir si l'appli répond, il faut la tester, ou configurer une probe qui le fera.
+- **« RESTARTS à 0, donc tout va bien. »** Une appli figée ne redémarre jamais toute seule : le compteur reste à zéro précisément parce que Kubernetes ne voit pas le problème.
+- **« Le Service répartit la charge, donc un Pod en panne sera évité. »** Sans readiness probe, un Pod est prêt dès que son conteneur démarre, et le Service lui envoie sa part du trafic quoi qu'il arrive.
+- **« Kubernetes va redémarrer mon appli si elle ne répond plus. »** Seulement si tu lui as appris à le détecter, avec une liveness probe.
+
+## À retenir
+
+- Pour Kubernetes, `Running` signifie : **le processus principal du conteneur existe**. Rien de plus.
+- Sans aide, le kubelet ne réagit qu'à la **fin** d'un processus, et un conteneur est déclaré **prêt dès qu'il démarre**.
+- Une appli peut être bloquée, en train de démarrer ou débordée tout en restant `1/1 Running`.
+- Trois questions, trois réactions : **vivante ?** (sinon redémarrer), **prête ?** (sinon retirer du trafic), **démarrée ?** (sinon patienter).
+- C'est le **kubelet** qui pose ces questions, depuis le nœud du Pod. La réponse « prête » devient la condition `Ready`, que lisent les Services et les Deployments.
+- Les applis répondent souvent par des endpoints de santé (`/healthz`, `/livez`, `/readyz`), comme l'API server lui-même.

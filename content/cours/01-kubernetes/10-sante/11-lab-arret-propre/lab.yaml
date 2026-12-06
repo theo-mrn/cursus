@@ -1,0 +1,148 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# - boutique   : init container qui attend le Service « base », qui n'existe pas (le Deployment base, si)
+# - rapport    : init container qui copie /source/page.html, alors que la ConfigMap fournit index.html
+# - lent       : preStop de 5 s, SIGTERM ignoré (sh en PID 1), délai de grâce 20 s → supprimé en ~20 s
+# - web        : Deployment nginx derrière un Service, sans preStop
+# - sauvegarde : Job dont l'agent de logs est un sidecar « classique » → le Job ne se termine jamais
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl create deployment base --image=redis:7.4
+  kubectl apply -f /root/boutique.yaml -f /root/rapport.yaml -f /root/lent.yaml -f /root/web.yaml -f /root/sauvegarde.yaml
+  kubectl wait --for=jsonpath='{.status.initContainerStatuses[0].started}'=true pod/boutique --timeout=150s
+  kubectl wait --for=condition=Ready pod/lent --timeout=150s
+
+tasks:
+  - type: choice
+    title: Le Pod « boutique » reste bloqué en Init:0/1. Pourquoi ?
+    hint: "kubectl get pod boutique, puis kubectl logs boutique -c attendre-base. Ensuite kubectl get deploy,svc."
+    options:
+      - Son init container attend que le nom « base » existe dans le DNS, et aucun Service base n'existe
+      - L'image nginx:1.27 ne peut pas être téléchargée
+      - Le Deployment « base » n'a aucun Pod prêt
+      - Le conteneur web échoue sa readiness probe
+    answer: Son init container attend que le nom « base » existe dans le DNS, et aucun Service base n'existe
+    solution: |
+      kubectl get pod boutique                     # Init:0/1
+      kubectl logs boutique -c attendre-base       # NXDOMAIN, puis « base pas encore là »
+      kubectl get deploy,svc                       # un Deployment base, mais pas de Service base
+
+  - title: "Débloque « boutique » sans modifier ce Pod : crée le Service « base » devant le Deployment base (Redis, port 6379)."
+    hint: "kubectl expose deployment base --port=6379 crée un Service nommé comme le Deployment, avec le bon sélecteur. L'init container réessaie toutes les 2 secondes : boutique passe à Running tout seul."
+    solution: |
+      kubectl expose deployment base --port=6379
+      kubectl get pod boutique -w        # Init:0/1 → PodInitializing → Running
+    solve: |
+      kubectl expose deployment base --port=6379
+    check: |
+      kubectl get svc base >/dev/null
+      test "$(kubectl get svc base -o jsonpath='{.spec.ports[0].port}')" = "6379"
+      test "$(kubectl get pod boutique -o jsonpath='{.spec.initContainers[0].name}')" = "attendre-base"
+      test "$(kubectl get pod boutique -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = "True"
+
+  - title: "Le Pod « rapport » est en Init:CrashLoopBackOff. Répare-le : il doit tourner, et sa page d'accueil doit afficher « Rapport mensuel »."
+    hint: "kubectl logs rapport -c copier-page dit quel fichier manque. kubectl describe configmap rapport-page montre les clés disponibles (chaque clé devient un fichier dans /source). La commande d'un init container ne se modifie pas : corrige ~/rapport.yaml, puis kubectl replace --force -f ~/rapport.yaml."
+    solution: |
+      kubectl logs rapport -c copier-page
+      # cp: can't stat '/source/page.html': No such file or directory
+      kubectl describe configmap rapport-page      # la clé s'appelle index.html
+      # Dans ~/rapport.yaml : cp /source/index.html /travail/index.html
+      kubectl replace --force -f ~/rapport.yaml
+      kubectl exec rapport -c web -- cat /usr/share/nginx/html/index.html
+    solve: |
+      sed -i 's#/source/page.html#/source/index.html#' ~/rapport.yaml
+      kubectl replace --force -f ~/rapport.yaml
+    check: |
+      test "$(kubectl get pod rapport -o jsonpath='{.status.phase}')" = "Running"
+      grep -q "Rapport mensuel" <<<"$(kubectl exec rapport -c web -- cat /usr/share/nginx/html/index.html)"
+
+  - type: choice
+    title: "Le Pod « lent » a un hook preStop de 5 secondes, un délai de grâce de 20 secondes, et son processus (sh) ignore SIGTERM. Supprime-le en mesurant le temps : time kubectl delete pod lent. Combien de temps faut-il ?"
+    hint: "Lis ~/lent.yaml. Le délai de grâce est compté dès le début de l'arrêt, preStop compris. Qu'arrive-t-il quand le processus ignore SIGTERM ?"
+    options:
+      - "Environ 20 secondes : preStop (5 s), puis SIGTERM ignoré, puis SIGKILL à la fin du délai de grâce"
+      - "Environ 25 secondes : 5 s de preStop, puis 20 s de délai de grâce"
+      - "Environ 5 secondes : le temps du preStop"
+      - "Environ 30 secondes : le délai de grâce par défaut"
+    answer: "Environ 20 secondes : preStop (5 s), puis SIGTERM ignoré, puis SIGKILL à la fin du délai de grâce"
+    solution: |
+      time kubectl delete pod lent
+      # real ≈ 20 s : le délai de grâce (20 s) court dès le début, preStop compris.
+      # À 5 s, le preStop est fini et le kubelet envoie SIGTERM, que sh ignore.
+      # À 20 s, SIGKILL.
+
+  - title: "Le Deployment « web » perd quelques requêtes à chaque mise à jour. Ajoute à son conteneur un hook preStop qui attend 5 secondes (action sleep, ou exec avec sleep 5), et laisse la mise à jour se terminer."
+    hint: "Sous le conteneur nginx de ~/web.yaml : lifecycle, puis preStop, puis sleep avec seconds: 5. Puis kubectl apply -f ~/web.yaml et kubectl rollout status deployment/web."
+    solution: |
+      # Dans ~/web.yaml, sous le conteneur nginx :
+      #   lifecycle:
+      #     preStop:
+      #       sleep:
+      #         seconds: 5
+      kubectl apply -f ~/web.yaml
+      kubectl rollout status deployment/web
+    solve: |
+      kubectl patch deployment web -p '{"spec":{"template":{"spec":{"containers":[{"name":"nginx","lifecycle":{"preStop":{"sleep":{"seconds":5}}}}]}}}}'
+    check: |
+      c='{.spec.template.spec.containers[0].lifecycle.preStop'
+      s=$(kubectl get deploy web -o jsonpath="$c.sleep.seconds}")
+      e=$(kubectl get deploy web -o jsonpath="$c.exec.command}")
+      if [ -n "$s" ]; then test "$s" -ge 5; else grep -q "sleep" <<<"$e"; fi
+      kubectl rollout status deployment/web --timeout=5s
+      test "$(kubectl get deploy web -o jsonpath='{.status.readyReplicas}')" = "2"
+
+  - title: "Le Job « sauvegarde » ne se termine jamais, alors que la sauvegarde est faite. Transforme son agent de logs en sidecar natif pour que le Job se termine (Complete)."
+    hint: "kubectl get pods -l job-name=sauvegarde : NotReady, 1/2. L'agent tourne toujours. Dans ~/sauvegarde.yaml, déplace le conteneur agent dans une liste initContainers (au même niveau que containers) et ajoute-lui restartPolicy: Always. Le modèle de Pod d'un Job ne se modifie pas : kubectl replace --force -f ~/sauvegarde.yaml."
+    solution: |
+      kubectl get pods -l job-name=sauvegarde         # 1/2 NotReady, pour toujours
+      # Dans ~/sauvegarde.yaml :
+      #     spec:
+      #       restartPolicy: Never
+      #       initContainers:
+      #         - name: agent
+      #           image: busybox:1.37
+      #           restartPolicy: Always
+      #           command: [...]
+      #           volumeMounts: [...]
+      #       containers:
+      #         - name: sauvegarde
+      #           ...
+      kubectl replace --force -f ~/sauvegarde.yaml
+      kubectl get job sauvegarde -w                   # COMPLETIONS 1/1 au bout d'une dizaine de secondes
+    solve: |
+      cat > ~/sauvegarde.yaml <<'YAML'
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: sauvegarde
+      spec:
+        backoffLimit: 0
+        template:
+          spec:
+            restartPolicy: Never
+            initContainers:
+              - name: agent
+                image: busybox:1.37
+                restartPolicy: Always
+                command: ["sh", "-c", "trap 'exit 0' TERM; touch /logs/sauvegarde.log; tail -F /logs/sauvegarde.log & wait"]
+                volumeMounts:
+                  - name: logs
+                    mountPath: /logs
+            containers:
+              - name: sauvegarde
+                image: busybox:1.37
+                command: ["sh", "-c", "echo 'sauvegarde en cours' >> /logs/sauvegarde.log; sleep 10; echo 'sauvegarde terminée' >> /logs/sauvegarde.log"]
+                volumeMounts:
+                  - name: logs
+                    mountPath: /logs
+            volumes:
+              - name: logs
+                emptyDir: {}
+      YAML
+      kubectl replace --force -f ~/sauvegarde.yaml
+    check: |
+      test "$(kubectl get job sauvegarde -o jsonpath='{.spec.template.spec.initContainers[?(@.name=="agent")].restartPolicy}')" = "Always"
+      test "$(kubectl get job sauvegarde -o jsonpath='{.status.succeeded}')" = "1"

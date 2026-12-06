@@ -1,0 +1,329 @@
+---
+title: "Readiness et trafic : sortir un Pod du Service sans le tuer, et les rollouts"
+description: Le chemin complet entre une readiness probe et le trafic d'un Service (condition Ready, EndpointSlice, kube-proxy), les conditions ready, serving et terminating, et le rôle de la readiness dans les mises à jour progressives.
+duration: 15
+---
+
+La readiness probe est la plus discrète des trois : elle ne redémarre rien. C'est pourtant celle qui a le plus d'effets autour d'elle. Elle décide quels Pods reçoivent du trafic, elle règle le rythme des mises à jour progressives, et elle protège les utilisateurs d'une nouvelle version cassée. Cette leçon suit le chemin complet, de la probe jusqu'au trafic, puis montre ce qu'elle change pendant un rollout et pendant l'arrêt d'un Pod.
+
+## Le problème : quand un Pod doit-il recevoir du trafic ?
+
+Un Service envoie ses requêtes à un ensemble de Pods (chapitre 6). Mais à chaque instant, certains de ces Pods ne devraient **pas** en recevoir :
+
+- un Pod qui vient de démarrer et charge encore ses données ;
+- un Pod débordé, ou qui a perdu une connexion dont il a besoin ;
+- un Pod d'une nouvelle version qui ne fonctionne pas ;
+- un Pod en train de s'arrêter.
+
+Le Service lui-même ne sait rien de tout ça. Il lui faut une information à jour, Pod par Pod : **celui-ci est-il prêt ?** C'est la condition `Ready` du Pod, et la readiness probe est ce qui la rend fiable.
+
+## Le chemin, de la probe au trafic
+
+Voici ce qui se passe entre un échec de readiness et le moment où le trafic évite le Pod :
+
+<Etapes>
+<Etape title="Le kubelet teste">
+Sur le nœud du Pod, le kubelet lance la readiness probe. Après `failureThreshold` échecs, il marque le conteneur **non prêt**.
+</Etape>
+<Etape title="Le Pod perd sa condition Ready">
+Un Pod est prêt si **tous** ses conteneurs sont prêts (sidecars natifs compris). Le kubelet met à jour le statut du Pod dans l'API : `ContainersReady=False`, `Ready=False`.
+</Etape>
+<Etape title="L'EndpointSlice est mis à jour">
+Le contrôleur des EndpointSlices, dans le control plane, surveille les Pods des Services. Il passe l'adresse du Pod à `ready: false` dans l'EndpointSlice du Service.
+</Etape>
+<Etape title="kube-proxy réécrit ses règles">
+Sur **chaque nœud**, kube-proxy surveille les EndpointSlices et retire l'adresse de ses règles (iptables, IPVS ou nftables). Les nouvelles connexions ne vont plus vers ce Pod.
+</Etape>
+</Etapes>
+
+Chaque étape prend un peu de temps : quelques secondes pour la probe (selon `periodSeconds` et `failureThreshold`), puis généralement moins d'une seconde pour le reste. Retiens deux conséquences :
+
+- le retrait n'est **pas instantané** : un Pod continue de recevoir des requêtes quelques instants après être devenu non prêt ;
+- il ne touche que les **nouvelles** connexions. Une connexion déjà ouverte (une connexion HTTP gardée ouverte, un WebSocket) reste en place jusqu'à ce que l'une des deux parties la ferme.
+
+## Les trois conditions d'un endpoint
+
+Tu as vu dans la leçon [Les trois probes](/parcours/kubernetes/sante/probes) qu'un Pod non prêt reste dans l'EndpointSlice, avec `ready: false`. Chaque adresse porte en réalité **trois** conditions :
+
+| Condition | Vaut `true` quand… |
+| --- | --- |
+| `ready` | le Pod est prêt **et** n'est pas en train de s'arrêter. C'est celle que kube-proxy utilise pour le trafic normal |
+| `serving` | le Pod est prêt, **qu'il s'arrête ou non** |
+| `terminating` | le Pod est en train de s'arrêter (`Terminating`) |
+
+En temps normal, `ready` et `serving` sont identiques. Ils ne diffèrent que pour un Pod qui s'arrête : il n'est plus `ready` (on ne lui envoie plus de nouveau trafic), mais il peut encore être `serving` (il répond toujours à sa readiness probe pendant qu'il finit son travail). On le verra en fin de leçon.
+
+Pour les voir, `kubectl get endpointslices -o yaml`. L'ancienne commande `kubectl get endpoints` marche encore, mais elle est dépréciée et le dit :
+
+```bash
+$ kubectl get endpoints front
+Warning: v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice
+NAME    ENDPOINTS        AGE
+front   10.244.1.11:80   12s
+```
+
+Elle n'affiche que les adresses **prêtes** : le Pod non prêt n'y figure pas du tout. `kubectl describe service` fait de même dans sa ligne `Endpoints`.
+
+## Mettre un Pod à l'écart pour le dépanner
+
+La readiness permet une manœuvre utile : **retirer un Pod du trafic sans le tuer**, pour l'examiner tranquillement. Avec une readiness qui teste un fichier (comme notre `/tmp/occupe`), il suffit de créer ce fichier. Beaucoup d'applis prévoient un endpoint d'administration qui fait la même chose (« drain » ou « mode maintenance »).
+
+L'image `traefik/whoami` en est un bon exemple. C'est un petit serveur web qui répond avec le nom du Pod (`Hostname`), et dont le chemin `/health` renvoie le code qu'on lui a demandé par un `POST`. Prenons un Deployment de trois réplicas, avec une readiness sur `/health` :
+
+```yaml title="who.yaml" {20-25}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: who
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: who
+  template:
+    metadata:
+      labels:
+        app: who
+    spec:
+      containers:
+        - name: whoami
+          image: traefik/whoami:v1.11.0
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            periodSeconds: 2
+            failureThreshold: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: who
+spec:
+  selector:
+    app: who
+  ports:
+    - port: 80
+```
+
+Depuis un Pod client, envoyons quelques requêtes au Service :
+
+```bash
+$ kubectl get pods -l app=who -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+who-6478fdc888-cqwdn   1/1     Running   0          7s    10.244.1.55   node01   <none>           <none>
+who-6478fdc888-kjgrb   1/1     Running   0          7s    10.244.1.56   node01   <none>           <none>
+who-6478fdc888-s4sxw   1/1     Running   0          7s    10.244.1.54   node01   <none>           <none>
+$ for i in 1 2 3 4 5 6 7 8 9; do kubectl exec client -- wget -qO- http://who | grep Hostname; done
+Hostname: who-6478fdc888-s4sxw
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-cqwdn
+Hostname: who-6478fdc888-s4sxw
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-s4sxw
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-cqwdn
+Hostname: who-6478fdc888-s4sxw
+```
+
+Les trois Pods se partagent le trafic (au hasard, pas chacun son tour : kube-proxy choisit une destination aléatoire à chaque connexion). Demandons à `who-6478fdc888-cqwdn` de répondre `503` sur `/health` :
+
+```bash
+$ kubectl exec client -- wget -qO- --post-data=503 http://10.244.1.55/health
+$ kubectl get pods -l app=who
+NAME                   READY   STATUS    RESTARTS   AGE
+who-6478fdc888-cqwdn   0/1     Running   0          13s
+who-6478fdc888-kjgrb   1/1     Running   0          13s
+who-6478fdc888-s4sxw   1/1     Running   0          13s
+$ for i in 1 2 3 4 5 6 7 8 9; do kubectl exec client -- wget -qO- http://who | grep Hostname; done
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-s4sxw
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-s4sxw
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-kjgrb
+Hostname: who-6478fdc888-s4sxw
+$ kubectl exec client -- wget -S -qO- http://10.244.1.55/health
+  HTTP/1.1 503 Service Unavailable
+wget: server returned error: HTTP/1.1 503 Service Unavailable
+command terminated with exit code 1
+```
+
+`who-6478fdc888-cqwdn` ne reçoit plus rien du Service, mais il tourne toujours : on peut lire ses logs, lui envoyer des requêtes directement sur son IP (c'est ce que fait la dernière commande ; `-S` affiche la réponse du serveur). Un `POST` de `200` le remet dans le trafic en quelques secondes.
+
+<Encadre type="info" title="Et retirer le label ?">
+Au chapitre 4, tu as vu une autre façon de sortir un Pod d'un Service : changer son label. Le Service ne le sélectionne plus… mais le ReplicaSet non plus. Il crée aussitôt un Pod de remplacement, et le Pod isolé vit désormais sa vie seul :
+
+```bash
+$ kubectl label pod who-6478fdc888-cqwdn app=debug --overwrite
+pod/who-6478fdc888-cqwdn labeled
+$ kubectl get pods -L app
+NAME                   READY   STATUS    RESTARTS   AGE   APP
+who-6478fdc888-cqwdn   1/1     Running   0          21s   debug
+who-6478fdc888-kjgrb   1/1     Running   0          21s   who
+who-6478fdc888-s4sxw   1/1     Running   0          21s   who
+who-6478fdc888-vwfwz   1/1     Running   0          3s    who
+```
+
+Quatre Pods au lieu de trois. Avec la readiness, le Pod reste compté dans son ReplicaSet : le nombre de réplicas ne change pas.
+</Encadre>
+
+## La readiness et les mises à jour progressives
+
+C'est là que la readiness est la plus précieuse. Pendant une mise à jour progressive (chapitre 5, leçon [Mise à jour progressive, en images](/parcours/kubernetes/deployments/rolling-update)), le Deployment remplace ses Pods par paliers. Pour passer au palier suivant, il attend que les nouveaux Pods soient **disponibles** : prêts, et restés prêts pendant `minReadySeconds` (0 par défaut).
+
+Sans readiness probe, un Pod est prêt dès que son conteneur démarre. Le Deployment avance donc dès que les nouveaux conteneurs tournent, **même si la nouvelle version ne répond pas**. Il remplace tous les anciens Pods par des Pods cassés, et l'appli tombe entièrement.
+
+Avec une readiness probe, une version cassée **bloque le rollout**. Voyons-le avec un Deployment `api` de trois réplicas, dont la nouvelle version a une readiness qui ne réussira jamais (ici, on change simplement le chemin testé vers `/casse`, qui renvoie 404) :
+
+```bash
+$ kubectl patch deploy api --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path","value":"/casse"}]'
+deployment.apps/api patched
+$ kubectl rollout status deploy/api --timeout=70s
+Waiting for deployment "api" rollout to finish: 1 out of 3 new replicas have been updated...
+error: deployment "api" exceeded its progress deadline
+$ kubectl get deploy api
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+api    3/3     1            3           41s
+$ kubectl get rs -l app=api
+NAME             DESIRED   CURRENT   READY   AGE
+api-64bf4d896b   1         1         0       41s
+api-bcb7d8d5f    3         3         3       41s
+$ kubectl get pods -l app=api
+NAME                   READY   STATUS    RESTARTS   AGE
+api-64bf4d896b-tgdgp   0/1     Running   0          41s
+api-bcb7d8d5f-d7qw9    1/1     Running   0          41s
+api-bcb7d8d5f-mbt5w    1/1     Running   0          41s
+api-bcb7d8d5f-xb5df    1/1     Running   0          41s
+```
+
+Lisons ce qui s'est passé :
+
+- le Deployment a créé **un** nouveau ReplicaSet et **un** nouveau Pod (`maxSurge` de 25 % de 3, arrondi au-dessus : 1) ;
+- ce Pod n'est jamais devenu prêt (`0/1`). Il ne compte pas comme disponible ;
+- `maxUnavailable` (25 % de 3, arrondi en dessous : 0) interdit de supprimer un ancien Pod tant qu'aucun nouveau n'est disponible. Les trois anciens Pods continuent de servir : **les utilisateurs ne voient rien** ;
+- au bout de `progressDeadlineSeconds` (ici 40 secondes pour l'exemple, 600 par défaut), le Deployment déclare le rollout bloqué.
+
+`kubectl describe deploy api` le dit dans ses conditions :
+
+```bash
+$ kubectl describe deploy api
+…
+Replicas:               3 desired | 1 updated | 4 total | 3 available | 1 unavailable
+StrategyType:           RollingUpdate
+MinReadySeconds:        0
+RollingUpdateStrategy:  25% max unavailable, 25% max surge
+Pod Template:
+  Labels:  app=api
+  Containers:
+   web:
+    Image:         nginx:1.27
+    Readiness:     http-get http://:80/casse delay=0s timeout=1s period=2s #success=1 #failure=3
+…
+Conditions:
+  Type           Status  Reason
+  ----           ------  ------
+  Available      True    MinimumReplicasAvailable
+  Progressing    False   ProgressDeadlineExceeded
+OldReplicaSets:  api-bcb7d8d5f (3/3 replicas created)
+NewReplicaSet:   api-64bf4d896b (1/1 replicas created)
+…
+```
+
+Kubernetes ne revient pas en arrière tout seul. C'est à toi de décider : corriger et relancer, ou annuler.
+
+```bash
+$ kubectl rollout undo deploy/api
+Warning: resource deployments/api was previously managed with 'kubectl apply'. Rolling back will not update the kubectl.kubernetes.io/last-applied-configuration annotation, which may cause unexpected behavior on future 'kubectl apply' operations. Consider using 'kubectl apply' with your previous configuration file instead.
+deployment.apps/api rolled back
+$ kubectl rollout status deploy/api
+deployment "api" successfully rolled out
+```
+
+L'avertissement rappelle une leçon du chapitre 3 : le fichier reste la référence. Après un `undo`, pense à corriger aussi ton manifeste, sinon le prochain `kubectl apply` remettra la version cassée. Le retour est immédiat : les trois anciens Pods n'ont jamais été arrêtés, il suffit de supprimer le nouveau.
+
+C'est pour ça qu'on dit qu'une readiness probe est **indispensable** à toute appli mise à jour par un Deployment : c'est elle qui empêche une version cassée de remplacer une version qui marche.
+
+## Pendant l'arrêt d'un Pod
+
+Dernier moment où la readiness entre en jeu : l'arrêt. Quand un Pod est supprimé (par un rollout, un `scale`, une maintenance), il passe `Terminating`, et **dès cet instant**, le contrôleur le retire du trafic, sans attendre la readiness probe. Ici, un Deployment `shop` de deux réplicas, dont le conteneur a un hook preStop qui le garde en vie 15 secondes après le début de l'arrêt (leçon [Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret)) ; son ReplicaSet a déjà créé un remplaçant :
+
+```bash
+$ kubectl delete pod shop-bfff55b49-5gwk8 --wait=false
+pod "shop-bfff55b49-5gwk8" deleted from default namespace
+$ kubectl get pods -l app=shop
+NAME                   READY   STATUS        RESTARTS   AGE
+shop-bfff55b49-5gwk8   1/1     Terminating   0          3s
+shop-bfff55b49-8m9h9   1/1     Running       0          3s
+shop-bfff55b49-md8lf   1/1     Running       0          3s
+$ kubectl get endpointslices -l kubernetes.io/service-name=shop -o yaml
+…
+  - addresses:
+    - 10.244.1.37
+    conditions:
+      ready: false
+      serving: true
+      terminating: true
+    nodeName: node01
+    targetRef:
+      kind: Pod
+      name: shop-bfff55b49-5gwk8
+      namespace: default
+…
+```
+
+`terminating: true`, `ready: false` : plus de nouveau trafic. `serving: true` : le conteneur, qui n'est pas encore arrêté, répond toujours à sa readiness probe. Mais comme tu l'as vu plus haut, la mise à jour de kube-proxy sur tous les nœuds prend un petit moment, alors que le conteneur commence à s'arrêter au même instant. La leçon [Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret) montre comment éviter les requêtes perdues pendant cet intervalle.
+
+## Deux options à connaître
+
+Tu les croiseras moins souvent, mais elles existent :
+
+- **`publishNotReadyAddresses: true`**, sur un Service, publie aussi les Pods non prêts dans le DNS et les EndpointSlices. Utile pour des applis qui doivent se trouver entre elles **avant** d'être prêtes, comme les membres d'une base de données en cluster (chapitre 11, StatefulSets) ;
+- **`readinessGates`**, dans la spec d'un Pod, ajoutent des conditions supplémentaires que **d'autres composants** doivent valider avant que le Pod soit prêt. Par exemple, un contrôleur de load balancer cloud qui attend d'avoir enregistré le Pod. On les voit dans la colonne `READINESS GATES` de `kubectl get pods -o wide`.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), copie `who.yaml` depuis cette page.
+
+<Etapes>
+<Etape title="Le trafic suit la readiness">
+Applique `who.yaml`, lance un Pod client (`kubectl run client --image=busybox:1.37 -- sleep 3600`), puis envoie six requêtes au Service avec la boucle `for` de cette leçon.
+
+**À observer :** trois noms de Pods différents dans les réponses.
+</Etape>
+<Etape title="Mets un Pod à l'écart">
+Prends l'IP d'un Pod (`kubectl get pods -l app=who -o wide`), puis `kubectl exec client -- wget -qO- --post-data=503 http://<IP>/health`. Relance la boucle.
+
+**À observer :** le Pod passe `0/1`, `RESTARTS` reste à 0, et son nom disparaît des réponses. Remets-le avec `--post-data=200`.
+</Etape>
+<Etape title="Un rollout qui se bloque">
+Change le chemin de la readiness de `who` avec `kubectl patch` (comme pour `api` plus haut, avec `"value":"/casse"`), puis `kubectl rollout status deploy/who --timeout=60s` et `kubectl get pods -l app=who`.
+
+**À observer :** un nouveau Pod `0/1`, les trois anciens toujours là, et le Service répond toujours. Termine par `kubectl rollout undo deploy/who`.
+</Etape>
+</Etapes>
+
+Fais le ménage : `kubectl delete -f who.yaml` et `kubectl delete pod client --now`.
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `kubectl get endpoints` vide, alors que les Pods existent | aucun Pod n'est prêt : regarde la colonne `READY` et les events `Readiness probe failed` |
+| `Warning: v1 Endpoints is deprecated in v1.33+` | rien de grave : préfère `kubectl get endpointslices` |
+| `Waiting for deployment "…" rollout to finish: 1 out of 3 new replicas have been updated...` qui ne bouge plus | les nouveaux Pods ne deviennent pas prêts : regarde leurs events |
+| `error: deployment "…" exceeded its progress deadline` | le rollout est bloqué depuis `progressDeadlineSeconds` : corrige ou `kubectl rollout undo` |
+| Une nouvelle version cassée a remplacé tous les Pods | pas de readiness probe : le Deployment n'a aucun moyen de savoir que la version ne marche pas |
+| Quelques requêtes échouent quand un Pod sort du trafic | normal pendant le court délai de propagation ; pour l'arrêt, un preStop règle le problème |
+
+## À retenir
+
+- Le chemin : **readiness probe** → condition `Ready` du Pod → **EndpointSlice** (`ready`) → **kube-proxy** sur chaque nœud. Il prend un peu de temps et ne touche que les nouvelles connexions.
+- Un endpoint a trois conditions : `ready` (trafic normal), `serving` (prêt, même pendant l'arrêt), `terminating`.
+- La readiness permet de **mettre un Pod à l'écart sans le tuer**, en gardant le bon nombre de réplicas.
+- Pendant un rollout, un Pod ne compte comme **disponible** qu'une fois prêt : une version cassée **bloque** le rollout au lieu de tout remplacer, puis `ProgressDeadlineExceeded`.
+- Un Pod qui s'arrête sort du trafic **dès** qu'il passe `Terminating`, sans attendre sa probe.

@@ -1,0 +1,47 @@
+---
+title: "Lab : une appli qui redémarre en boucle (réparer ses probes)"
+description: Quatre services d'une boutique en ligne ont des probes mal réglées. Lire les events, comprendre quelle probe agit et pourquoi, puis corriger le port, le chemin, la startup probe et le timeout.
+duration: 20
+---
+
+L'équipe a ajouté des probes à quatre services de la boutique, dans le namespace `default` : `panier`, `paiement`, `catalogue` et `stock`. Depuis, plus rien ne marche : des Pods redémarrent en boucle, un Service ne répond plus. Les manifestes sont dans ton dossier (`~/panier.yaml`, `~/paiement.yaml`, `~/catalogue.yaml`, `~/stock.yaml`) : ouvre-les dans l'onglet **éditeur**.
+
+Les applis elles-mêmes n'ont aucun bug. Ce sont les probes qu'il faut réparer, **sans les supprimer**.
+
+## La méthode
+
+Pour chaque Deployment qui va mal :
+
+1. `kubectl get pods -l app=<nom>` : la colonne `RESTARTS` grimpe (une liveness ou une startup probe tue le conteneur) ou la colonne `READY` reste à `0/1` (la readiness probe échoue) ?
+2. `kubectl describe pod <pod>` : la ligne de chaque probe (`Liveness:`, `Readiness:`, `Startup:`) donne ce qu'elle teste et son rythme. La section `Events` dit ce qui a raté.
+3. Corrige le fichier, puis `kubectl apply -f <fichier>`. Les probes font partie du modèle de Pod (le *template*) : le Deployment remplace ses Pods par une mise à jour progressive. Suis-la avec `kubectl rollout status deployment/<nom>`.
+
+## Lire une ligne de probe
+
+```bash
+    Liveness:   http-get http://:80/ delay=0s timeout=1s period=5s #success=1 #failure=3
+```
+
+| Morceau | Champ | Sens |
+| --- | --- | --- |
+| `http-get http://:80/` | `httpGet` (`port`, `path`) | une requête HTTP GET sur le port 80, chemin `/` |
+| `delay=0s` | `initialDelaySeconds` | attente avant le premier test |
+| `timeout=1s` | `timeoutSeconds` | temps maximum pour répondre |
+| `period=5s` | `periodSeconds` | un test toutes les 5 secondes |
+| `#failure=3` | `failureThreshold` | échecs de suite avant d'agir |
+
+## Les messages à connaître
+
+| Message (event `Unhealthy`) | Ce qu'il veut dire |
+| --- | --- |
+| `connect: connection refused` | rien n'écoute sur ce port (mauvais port, ou appli pas encore démarrée) |
+| `HTTP probe failed with statuscode: 404` | le serveur répond, mais ce chemin n'existe pas |
+| `HTTP probe failed with statuscode: 500` ou `503` | l'appli répond qu'elle va mal |
+| `context deadline exceeded (Client.Timeout exceeded while awaiting headers)` | la réponse arrive après `timeoutSeconds` |
+| `Container … failed liveness probe, will be restarted` (event `Killing`) | la liveness a échoué `failureThreshold` fois : redémarrage |
+
+## Rappels
+
+- La **readiness** retire le Pod du Service sans le redémarrer. La **liveness** redémarre le conteneur. La **startup** met les deux autres en pause tant que l'appli démarre, et redémarre le conteneur si son budget est dépassé.
+- Budget d'une startup probe : `initialDelaySeconds + failureThreshold × periodSeconds`.
+- Pour tester l'appli de l'intérieur : `kubectl exec deploy/<nom> -- wget -qO- localhost:<port><chemin>` (busybox) ou `curl` (nginx).

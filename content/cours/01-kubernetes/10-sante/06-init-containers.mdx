@@ -1,0 +1,366 @@
+---
+title: "Init containers : préparer avant de démarrer"
+description: Faire tourner des conteneurs de préparation avant l'appli, un par un et jusqu'à leur fin, pour attendre une dépendance, générer une configuration ou préparer un volume ; suivre leur progression et les dépanner.
+duration: 15
+---
+
+Les probes surveillent un conteneur qui tourne déjà. Mais certaines applis ont besoin qu'on prépare le terrain **avant** même de démarrer. Au chapitre 2, tu as croisé les **init containers** en passant (leçon [Sidecar, ambassador, adapter, et les sidecars natifs](/parcours/kubernetes/pods/patterns-multi-conteneurs)). Cette leçon les prend en détail : leurs règles, leurs usages, ce qu'on voit quand ils échouent et comment les dépanner.
+
+## Le problème : tout ce qu'il faut faire avant l'appli
+
+Avant de démarrer, une appli a souvent besoin que quelque chose soit prêt :
+
+- sa base de données doit exister dans le DNS du cluster, sinon elle plante au démarrage ;
+- un fichier de configuration doit être généré à partir de variables d'environnement ;
+- un dossier partagé doit appartenir au bon utilisateur ;
+- des données doivent être téléchargées ou copiées dans un volume.
+
+On pourrait ajouter ces étapes au script de démarrage de l'image de l'appli. Mais ça pose trois problèmes :
+
+1. **Ça mélange les rôles.** Le script de démarrage devient un fourre-tout, modifié par tout le monde, et l'image de l'appli dépend de détails du cluster.
+2. **Ça alourdit l'image.** Pour attendre une base, il faut un client réseau ; pour télécharger, `wget` ou `git` ; pour changer des droits, être `root`. Chaque outil ajouté dans l'image de l'appli est un outil de plus dont un attaquant pourrait se servir.
+3. **Ça ne garantit aucun ordre** entre plusieurs conteneurs du Pod : les conteneurs de `containers` démarrent tous en même temps.
+
+Les init containers répondent aux trois : chaque étape de préparation est un conteneur à part, avec sa propre image, qui tourne **avant** l'appli et doit **finir** avant elle.
+
+## Les règles
+
+Les init containers se déclarent dans `spec.initContainers`, une liste à côté de `spec.containers`. Ils ont presque tous les champs d'un conteneur normal (`image`, `command`, `env`, `volumeMounts`, `resources`…). Leur comportement suit quatre règles :
+
+1. Ils démarrent **un par un, dans l'ordre** de la liste.
+2. Chacun doit **se terminer**, avec le **code de sortie 0**, avant que le suivant démarre.
+3. Les conteneurs de l'appli (`containers`) ne démarrent qu'une fois **tous** les init containers terminés avec succès.
+4. Si un init container échoue, il est **relancé** selon la `restartPolicy` du Pod, et rien ne démarre après lui tant qu'il n'a pas réussi.
+
+Pour Kubernetes, un Pod dont les init containers ne sont pas tous terminés est encore en phase `Pending`, et sa condition `Initialized` vaut `False`.
+
+Une analogie : une équipe qui ouvre un magasin le matin. L'agent de sécurité désactive l'alarme, puis le gérant allume les caisses, puis les vendeurs ouvrent les portes aux clients. Chacun attend que le précédent ait fini sa tâche, et personne ne sert les clients avant que tout soit prêt. Les init containers sont les tâches d'ouverture, les conteneurs de l'appli sont les vendeurs.
+
+## Un exemple complet
+
+Ce Pod a deux init containers. Le premier attend que le Service `db` existe ; le second écrit une page web dans un volume, que nginx sert ensuite.
+
+```yaml title="web.yaml" {6-17}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  initContainers:
+    - name: attendre-db             # 1. attendre que le nom db existe dans le DNS
+      image: busybox:1.37
+      command: ["sh", "-c", "until nslookup db.default.svc.cluster.local; do echo 'db pas encore là'; sleep 2; done"]
+    - name: preparer-page           # 2. écrire la page dans un volume partagé
+      image: busybox:1.37
+      command: ["sh", "-c", "echo '<h1>Bonjour</h1>' > /travail/index.html"]
+      volumeMounts:
+        - name: site
+          mountPath: /travail
+  containers:
+    - name: web                     # 3. l'appli, une fois tout prêt
+      image: nginx:1.27
+      volumeMounts:
+        - name: site
+          mountPath: /usr/share/nginx/html
+  volumes:
+    - name: site
+      emptyDir: {}
+```
+
+Quelques remarques sur ce manifeste :
+
+- `attendre-db` boucle (`until … do … done`) tant que `nslookup` échoue. `nslookup` interroge le DNS du cluster (chapitre 6, leçon [Le DNS du cluster](/parcours/kubernetes/services/dns-interne)) : le nom `db.default.svc.cluster.local` n'existe que si un Service `db` existe dans le namespace `default`. Quand le nom répond, la boucle s'arrête, le shell sort avec le code 0, et l'init container est terminé ;
+- `preparer-page` écrit dans un volume `emptyDir` (chapitre 8, leçon [Les volumes](/parcours/kubernetes/stockage/volumes)), que nginx monte à son tour. C'est le moyen classique de passer un résultat d'un init container à l'appli : **les init containers partagent les volumes du Pod**, comme son réseau ;
+- les deux utilisent l'image busybox, qui contient `nslookup` et un shell. L'image nginx, elle, n'a pas besoin d'outils réseau.
+
+## Suivre l'initialisation
+
+Applique le manifeste, sans créer le Service `db` :
+
+```bash
+$ kubectl apply -f web.yaml
+pod/web created
+$ kubectl get pod web
+NAME   READY   STATUS     RESTARTS   AGE
+web    0/1     Init:0/2   0          12s
+```
+
+La colonne `STATUS` affiche `Init:` suivi du nombre d'init containers terminés sur le total : ici, zéro sur deux. Le premier tourne encore.
+
+Pour savoir ce qu'il fait, lis ses logs. Comme le Pod a plusieurs conteneurs, on précise lequel avec `-c` :
+
+```bash
+$ kubectl logs web -c attendre-db --tail=12
+
+** server can't find db.default.svc.cluster.local: NXDOMAIN
+
+db pas encore là
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+** server can't find db.default.svc.cluster.local: NXDOMAIN
+
+** server can't find db.default.svc.cluster.local: NXDOMAIN
+
+db pas encore là
+```
+
+`NXDOMAIN` : le nom n'existe pas. `10.96.0.10`, c'est l'adresse du Service de CoreDNS. L'init container fait exactement ce qu'on lui a demandé : il attend.
+
+Et si tu demandes les logs sans `-c`, kubectl vise le conteneur de l'appli, qui n'a pas encore démarré :
+
+```bash
+$ kubectl logs web
+Defaulted container "web" out of: web, attendre-db (init), preparer-page (init)
+Error from server (BadRequest): container "web" in pod "web" is waiting to start: PodInitializing
+```
+
+`kubectl describe pod` donne la vue complète. Les init containers ont leur propre section, avant `Containers` :
+
+```bash
+$ kubectl describe pod web
+…
+Status:           Pending
+…
+Init Containers:
+  attendre-db:
+    Image:         busybox:1.37
+    Port:          <none>
+    Command:
+      sh
+      -c
+      until nslookup db.default.svc.cluster.local; do echo 'db pas encore là'; sleep 2; done
+    State:          Running
+      Started:      Sat, 05 Dec 2026 22:39:58 +0100
+    Ready:          False
+    Restart Count:  0
+    …
+  preparer-page:
+    Image:         busybox:1.37
+    Port:          <none>
+    Command:
+      sh
+      -c
+      echo '<h1>Bonjour</h1>' > /travail/index.html
+    State:          Waiting
+      Reason:       PodInitializing
+    Ready:          False
+    Restart Count:  0
+    …
+Containers:
+  web:
+    Image:          nginx:1.27
+    Port:           <none>
+    State:          Waiting
+      Reason:       PodInitializing
+    Ready:          False
+    Restart Count:  0
+    …
+Conditions:
+  Type                        Status
+  PodReadyToStartContainers   True 
+  Initialized                 False 
+  Ready                       False 
+  ContainersReady             False 
+  PodScheduled                True 
+…
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  …
+  Normal  Started    12s   kubelet            spec.initContainers{attendre-db}: Container started
+```
+
+La phase du Pod est `Pending`, `attendre-db` tourne, `preparer-page` et `web` attendent (`PodInitializing`), et la condition `Initialized` vaut `False`. Dans les events, le préfixe `spec.initContainers{attendre-db}` désigne un init container.
+
+Crée maintenant le Service qui manque, et suis le Pod :
+
+```bash
+$ kubectl create service clusterip db --tcp=5432:5432
+service/db created
+$ kubectl get pod web -w
+NAME   READY   STATUS            RESTARTS   AGE
+web    0/1     Init:0/2          0          12s
+web    0/1     Init:1/2          0          15s
+web    0/1     Init:1/2          0          15s
+web    0/1     PodInitializing   0          16s
+web    1/1     Running           0          16s
+```
+
+En quelques secondes, la boucle de `attendre-db` trouve le nom et s'arrête (`Init:1/2`), `preparer-page` écrit sa page et s'arrête aussi, puis nginx démarre (`PodInitializing`, puis `Running`). La page vient bien de l'init container (le message `Defaulted container` rappelle que, sans `-c`, kubectl choisit le conteneur de l'appli) :
+
+```bash
+$ kubectl exec web -- cat /usr/share/nginx/html/index.html
+Defaulted container "web" out of: web, attendre-db (init), preparer-page (init)
+<h1>Bonjour</h1>
+```
+
+Les init containers terminés restent visibles dans `kubectl describe`, avec l'état `Terminated`, la raison `Completed` et le code de sortie `0`. Leurs logs restent lisibles avec `kubectl logs web -c attendre-db`.
+
+| STATUS | Ce qui se passe |
+| --- | --- |
+| `Init:0/2`, `Init:1/2` | N init containers terminés sur le total ; le suivant tourne |
+| `PodInitializing` | tous sont terminés, les conteneurs de l'appli démarrent |
+| `Init:Error` | un init container vient d'échouer (code de sortie différent de 0) |
+| `Init:CrashLoopBackOff` | il échoue en boucle, le kubelet attend de plus en plus entre deux essais |
+
+## Quand un init container échoue
+
+Un init container qui sort avec un code différent de 0 a échoué. Prenons une migration de base qui plante :
+
+```yaml title="init-ko.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: init-ko
+spec:
+  initContainers:
+    - name: migration
+      image: busybox:1.37
+      command: ["sh", "-c", "echo 'migration de la base...'; echo 'erreur : base injoignable' >&2; exit 1"]
+  containers:
+    - name: app
+      image: nginx:1.27
+```
+
+```bash
+$ kubectl get pod init-ko
+NAME      READY   STATUS       RESTARTS      AGE
+init-ko   0/1     Init:Error   1 (12s ago)   12s
+$ kubectl logs init-ko -c migration
+migration de la base...
+erreur : base injoignable
+$ kubectl describe pod init-ko
+…
+Init Containers:
+  migration:
+    …
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Sat, 05 Dec 2026 22:40:35 +0100
+      Finished:     Sat, 05 Dec 2026 22:40:35 +0100
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Sat, 05 Dec 2026 22:40:13 +0100
+      Finished:     Sat, 05 Dec 2026 22:40:13 +0100
+    Ready:          False
+    Restart Count:  3
+…
+Containers:
+  app:
+    …
+    State:          Waiting
+      Reason:       PodInitializing
+…
+Events:
+  Type     Reason   Age                From     Message
+  ----     ------   ----               ----     -------
+  …
+  Normal   Started  31s (x4 over 68s)  kubelet  spec.initContainers{migration}: Container started
+  Warning  BackOff  30s (x3 over 66s)  kubelet  spec.initContainers{migration}: Back-off restarting failed container migration in pod init-ko_default(557c1c3d-aa2a-4538-9418-b4d82d779887)
+```
+
+Avec la `restartPolicy` par défaut du Pod (`Always`), le kubelet relance l'init container (quatre démarrages en 68 secondes ici), avec le même délai croissant qu'un conteneur qui plante (10 s, 20 s, 40 s… jusqu'à 5 minutes, voir la leçon [Redémarrages : restartPolicy, codes de sortie, CrashLoopBackOff](/parcours/kubernetes/pods/redemarrages-et-crashloop)). La colonne `RESTARTS` compte ces relances, et `STATUS` alterne entre `Init:Error` (l'essai vient d'échouer) et `Init:CrashLoopBackOff` (le kubelet attend avant le suivant). Et nginx ne démarre jamais tant que la migration n'a pas réussi : il reste `Waiting`, raison `PodInitializing`.
+
+Avec `restartPolicy: Never`, pas de seconde chance : au premier échec d'un init container, le Pod entier passe en phase `Failed`, et l'appli ne démarre pas.
+
+```bash
+$ kubectl get pod init-ko-never
+NAME            READY   STATUS       RESTARTS   AGE
+init-ko-never   0/1     Init:Error   0          68s
+$ kubectl describe pod init-ko-never
+…
+Status:           Failed
+…
+```
+
+<Encadre type="attention" title="Un init container doit pouvoir être rejoué">
+Un init container peut tourner plusieurs fois : après un échec, bien sûr, mais aussi si le Pod entier redémarre sur son nœud (après un redémarrage du nœud, par exemple). Écris-le pour qu'il supporte d'être rejoué : créer un dossier qui existe déjà, copier un fichier déjà présent ou appliquer une migration déjà faite ne doit pas le faire échouer. `mkdir -p` plutôt que `mkdir`, une migration qui vérifie ce qui est déjà fait, etc.
+</Encadre>
+
+## Les usages courants
+
+| Besoin | Ce que fait l'init container | À savoir |
+| --- | --- | --- |
+| attendre une dépendance | boucle sur `nslookup`, `nc -z` ou une requête HTTP jusqu'à ce qu'elle réponde | n'attend qu'**au démarrage** : l'appli doit quand même savoir réagir si la dépendance tombe plus tard |
+| générer une configuration | lit des variables d'environnement ou un Secret, écrit un fichier dans un `emptyDir` | l'appli lit le fichier au démarrage, comme une ConfigMap montée |
+| préparer un volume | `chown`, `chmod`, création de dossiers sur un volume partagé | souvent le seul conteneur qui tourne en `root` (chapitre 13) |
+| récupérer des données | `wget`, `git clone`, copie depuis une ConfigMap | l'image de l'appli n'a pas besoin de ces outils |
+| migrer un schéma de base | lance l'outil de migration avant l'appli | attention : **chaque réplica** lance ses init containers. Avec 3 réplicas, 3 migrations démarrent en même temps. Un Job (chapitre 11) est souvent un meilleur choix |
+
+## Ce qu'un init container n'a pas
+
+Un init container « classique » est fait pour se terminer. Il lui manque donc deux choses par rapport à un conteneur normal :
+
+- **pas de probes.** Il n'a ni liveness, ni readiness, ni startup probe : son seul test de santé, c'est son code de sortie. L'API refuse d'ailleurs le manifeste si tu en mets une :
+
+```bash
+$ kubectl apply -f init-avec-probe.yaml
+The Pod "init-avec-probe" is invalid: spec.initContainers[0].readinessProbe: Forbidden: may not be set for init containers without restartPolicy=Always
+```
+
+- **pas de ports utiles.** Personne ne lui envoie de trafic : il ne fait que préparer.
+
+Le message d'erreur cite `restartPolicy=Always`. C'est l'exception qui fait l'objet de la leçon suivante : un init container avec `restartPolicy: Always` ne se termine pas, et devient un **sidecar natif**.
+
+Côté ressources (les `requests` du chapitre 9), le scheduler tient compte des init containers d'une façon particulière : comme ils tournent un par un, avant l'appli, le Pod réserve **la plus grande** des deux valeurs suivantes : la plus grosse demande d'un init container, ou la somme des demandes des conteneurs de l'appli.
+
+## Init container, probe ou appli : qui doit attendre ?
+
+Attendre une dépendance peut se faire à trois endroits. Ils ne s'excluent pas.
+
+| Où | Comportement | Quand c'est utile |
+| --- | --- | --- |
+| un init container | l'appli ne démarre pas tant que la dépendance n'existe pas | l'appli plante si la dépendance manque au démarrage, et tu ne peux pas la modifier |
+| une readiness probe | l'appli démarre, mais ne reçoit pas de trafic tant qu'elle ne se déclare pas prête | l'appli sait démarrer sans sa dépendance et l'attendre elle-même |
+| l'appli elle-même | elle réessaie ses connexions, avec un délai croissant | toujours souhaitable : une dépendance peut tomber à n'importe quel moment, pas seulement au démarrage |
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Un Pod qui attend">
+Applique `web.yaml` **sans** créer le Service `db`. Regarde `kubectl get pod web`, puis `kubectl logs web -c attendre-db`.
+
+**À observer :** `Init:0/2`, et des `NXDOMAIN` suivis de `db pas encore là` toutes les deux secondes.
+</Etape>
+<Etape title="Débloque-le">
+Lance `kubectl get pod web -w` dans un terminal, et `kubectl create service clusterip db --tcp=5432:5432` dans un autre (ou à la suite, puis relance `get`).
+
+**À observer :** `Init:1/2`, `PodInitializing`, puis `Running` en quelques secondes. `kubectl exec web -- cat /usr/share/nginx/html/index.html` affiche `<h1>Bonjour</h1>`.
+</Etape>
+<Etape title="Un init container qui échoue">
+Applique `init-ko.yaml` et suis-le avec `kubectl get pod init-ko -w` pendant une minute.
+
+**À observer :** l'alternance `Init:Error` / `Init:CrashLoopBackOff`, la colonne `RESTARTS` qui grimpe, et nginx qui ne démarre jamais. `kubectl logs init-ko -c migration` montre le message d'erreur.
+</Etape>
+</Etapes>
+
+Fais le ménage : `kubectl delete pod web init-ko --now` et `kubectl delete service db`.
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | La cause probable |
+| --- | --- |
+| `Init:0/1` qui ne bouge plus | l'init container attend quelque chose qui n'arrive pas : faute dans le nom du Service, mauvais namespace (`db.default` contre `db.prod`), dépendance pas encore déployée. Lis ses logs |
+| `Init:CrashLoopBackOff` | l'init container sort en erreur à chaque essai : commande fausse, fichier manquant, dépendance qui refuse. `kubectl logs <pod> -c <init container>` (ajoute `--previous` pour l'essai d'avant) |
+| `container "web" in pod "…" is waiting to start: PodInitializing` | tu as demandé les logs de l'appli, qui n'a pas encore démarré : ajoute `-c <init container>` |
+| `may not be set for init containers without restartPolicy=Always` | une probe sur un init container classique : retire-la, ou fais-en un sidecar natif si c'était l'intention |
+| Init container qui ne finit jamais, alors qu'il « marche » | sa commande tourne en continu (un serveur, `tail -f`…) : un init container doit se terminer. Pour un conteneur qui doit rester en vie, c'est un sidecar natif (leçon suivante) |
+| Pod `Failed` dès le premier échec | `restartPolicy: Never` : un seul échec d'init container suffit |
+
+Et un piège de modification : la commande, l'image (sauf exception) et les volumes d'un init container font partie de la spec du Pod, qu'on ne modifie pas sur un Pod existant. Corrige le fichier, puis recrée le Pod (`kubectl replace --force -f fichier.yaml`). Dans un Deployment, modifier le modèle de Pod lance simplement une mise à jour progressive.
+
+<Schema src="/schemas/kubernetes/init-containers.png" alt="Frise du démarrage d'un Pod : l'init container attendre-db tourne jusqu'à sa fin (code 0), puis preparer-page, puis l'appli web démarre. La colonne STATUS passe de Init:0/2 à Init:1/2, puis PodInitializing et Running. Un échec relance l'init container (Init:Error, Init:CrashLoopBackOff)." />
+
+## À retenir
+
+- Les **init containers** (`spec.initContainers`) tournent **avant** l'appli, **un par un**, et chacun doit **se terminer avec le code 0** avant le suivant.
+- Ils partagent les **volumes** et le **réseau** du Pod : un `emptyDir` sert à passer un résultat à l'appli.
+- `STATUS` affiche `Init:N/M`, puis `PodInitializing`. En cas d'échec : `Init:Error`, `Init:CrashLoopBackOff`, ou `Failed` avec `restartPolicy: Never`.
+- Pour dépanner : `kubectl logs <pod> -c <init container>` et `kubectl describe pod`.
+- Un init container peut être rejoué : il doit être **idempotent**.
+- Pas de probes sur un init container classique. Avec `restartPolicy: Always`, il devient un sidecar natif.

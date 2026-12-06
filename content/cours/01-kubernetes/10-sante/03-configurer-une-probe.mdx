@@ -1,0 +1,354 @@
+---
+title: "Configurer une probe : mécanismes, délais, seuils"
+description: Les quatre façons de tester un conteneur (httpGet, tcpSocket, exec, grpc), les cinq réglages de rythme et leurs valeurs par défaut, les calculs à savoir faire, et les messages d'échec de chaque mécanisme.
+duration: 18
+---
+
+Tu sais maintenant ce que fait chaque probe. Reste à bien l'écrire. Une probe mal configurée est pire que pas de probe du tout : elle peut déclarer prête une appli qui ne l'est pas, ou redémarrer en boucle une appli en parfaite santé. Cette leçon passe en revue tous les champs d'une probe, avec leurs valeurs par défaut, et les messages que tu verras quand quelque chose ne va pas.
+
+Les trois probes (`livenessProbe`, `readinessProbe`, `startupProbe`) ont **exactement les mêmes champs**. Tout ce qui suit vaut pour les trois.
+
+## Les champs d'une probe
+
+`kubectl explain` donne la liste, comme pour n'importe quel objet (chapitre 3, leçon [Trouver les bons champs](/parcours/kubernetes/manifestes/trouver-les-champs)) :
+
+```bash
+$ kubectl explain pod.spec.containers.livenessProbe | head -12
+KIND:       Pod
+VERSION:    v1
+
+FIELD: livenessProbe <Probe>
+
+
+DESCRIPTION:
+    Periodic probe of container liveness. Container will be restarted if the
+    probe fails. Cannot be updated. More info:
+    https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#container-probes
+    Probe describes a health check to be performed against a container to
+    determine whether it is alive or ready to receive traffic.
+$ kubectl explain pod.spec.containers.livenessProbe | grep -E '^  [a-zA-Z]'
+  exec	<ExecAction>
+  failureThreshold	<integer>
+  grpc	<GRPCAction>
+  httpGet	<HTTPGetAction>
+  initialDelaySeconds	<integer>
+  periodSeconds	<integer>
+  successThreshold	<integer>
+  tcpSocket	<TCPSocketAction>
+  terminationGracePeriodSeconds	<integer>
+  timeoutSeconds	<integer>
+```
+
+On y trouve deux familles de champs :
+
+- **le mécanisme** : `httpGet`, `tcpSocket`, `exec` ou `grpc`. **Un seul** par probe ;
+- **le rythme** : `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `successThreshold`, `failureThreshold`, et `terminationGracePeriodSeconds`.
+
+Note les mots `Cannot be updated` : sur un Pod existant, on ne modifie pas une probe. Il faut recréer le Pod. Dans un Deployment, en revanche, modifier une probe du modèle de Pod lance une mise à jour progressive, qui crée des Pods neufs avec la nouvelle probe.
+
+## Mécanisme n°1 : httpGet, une requête HTTP
+
+C'est le plus courant. Le kubelet envoie une requête `GET` au conteneur, et regarde le **code de réponse** :
+
+- de **200 à 399** : succès (les redirections `3xx` comptent comme un succès) ;
+- tout le reste (`404`, `500`, `503`…), une connexion refusée ou une réponse trop lente : échec.
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /ready          # le chemin demandé (/ par défaut)
+    port: 8080            # obligatoire : un numéro, ou le nom d'un port du conteneur
+    scheme: HTTP          # HTTP (défaut) ou HTTPS
+    httpHeaders:          # facultatif : des en-têtes à ajouter
+      - name: X-Sonde
+        value: kubelet
+```
+
+Quelques détails utiles :
+
+- **`port`** peut être un numéro ou le **nom** d'un port déclaré dans `ports` (chapitre 6, leçon [Les ports d'un Service](/parcours/kubernetes/services/ports-d-un-service)). Avec `ports: [{name: http, containerPort: 80}]`, on écrit `port: http`. Si le port change un jour, la probe suit ;
+- **`scheme: HTTPS`** chiffre la requête, mais le kubelet **ne vérifie pas le certificat**. Pratique pour une appli qui n'écoute qu'en HTTPS avec un certificat interne ;
+- **`host`** existe aussi, mais on le laisse presque toujours vide : par défaut, la requête vise l'IP du Pod.
+
+La requête part du kubelet, sur le nœud. Côté appli, elle ressemble à n'importe quelle requête, avec un `User-Agent` reconnaissable. Voici les logs d'un nginx dont la readiness probe interroge `/` toutes les 2 secondes :
+
+```bash
+$ kubectl logs probe-log --tail=3
+10.244.1.1 - - [05/Dec/2026:21:44:02 +0000] "GET / HTTP/1.1" 200 615 "-" "kube-probe/1.36" "-"
+10.244.1.1 - - [05/Dec/2026:21:44:04 +0000] "GET / HTTP/1.1" 200 615 "-" "kube-probe/1.36" "-"
+10.244.1.1 - - [05/Dec/2026:21:44:06 +0000] "GET / HTTP/1.1" 200 615 "-" "kube-probe/1.36" "-"
+```
+
+`kube-probe/1.36` : c'est le kubelet, en version 1.36. L'adresse `10.244.1.1` est celle du nœud sur le réseau des Pods. Si tes logs sont envahis par ces lignes, c'est normal : une probe toutes les 2 secondes, c'est 43 200 lignes par jour.
+
+## Mécanisme n°2 : tcpSocket, une connexion TCP
+
+Le kubelet tente d'ouvrir une connexion TCP sur un port. Si la connexion s'établit, c'est un succès ; il la referme aussitôt, sans rien envoyer.
+
+```yaml
+livenessProbe:
+  tcpSocket:
+    port: 6379            # un numéro ou un nom de port
+```
+
+C'est le mécanisme des services qui ne parlent pas HTTP : une base de données, un cache Redis, un serveur de messages. Il vérifie seulement que **quelque chose écoute** sur ce port.
+
+Et c'est sa limite. Sous Linux, c'est le **noyau** qui accepte les connexions TCP, pas le programme lui-même : un processus figé dont le port est encore ouvert accepte toujours les connexions. Reprenons le serveur figé de la première leçon, avec deux variantes : `gele-tcp` a une liveness `tcpSocket` sur le port 8080, `gele-http` une liveness `httpGet` sur le même port. On fige les deux avec `pkill -STOP httpd`, puis on attend 30 secondes :
+
+```bash
+$ kubectl describe pod gele-http
+…
+    Liveness:       http-get http://:8080/ delay=0s timeout=1s period=5s #success=1 #failure=3
+…
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  …
+  Warning  Unhealthy  18s (x3 over 28s)  kubelet            spec.containers{app}: Liveness probe failed: Get "http://10.244.1.50:8080/": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+  Normal   Killing    18s                kubelet            spec.containers{app}: Container app failed liveness probe, will be restarted
+$ kubectl describe pod gele-tcp
+…
+    Liveness:       tcp-socket :8080 delay=0s timeout=1s period=5s #success=1 #failure=3
+…
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  …
+  Normal  Started    34s   kubelet            spec.containers{app}: Container started
+```
+
+La probe HTTP a vu que le serveur ne répondait plus (pas de réponse dans le délai), et a demandé son redémarrage. La probe TCP, elle, n'a rien vu : la connexion s'ouvre toujours, et aucun event ne signale de problème. Elle a fini par échouer… une minute plus tard environ, quand la file d'attente où le noyau range les connexions en attente a été pleine. C'est trop tard, et c'est un effet de bord, pas une détection. **Préfère `httpGet` dès que l'appli parle HTTP.**
+
+## Mécanisme n°3 : exec, une commande dans le conteneur
+
+Le kubelet lance une commande **à l'intérieur** du conteneur (comme un `kubectl exec`). Si elle sort avec le **code 0**, c'est un succès ; tout autre code est un échec.
+
+```yaml
+livenessProbe:
+  exec:
+    command: ["cat", "/tmp/healthy"]
+```
+
+Utile quand l'appli n'expose rien sur le réseau, ou quand le test est plus fin qu'une requête : vérifier qu'un fichier est récent, lancer l'outil de diagnostic fourni avec l'appli (`pg_isready` pour PostgreSQL, `redis-cli ping` pour Redis).
+
+Trois choses à savoir :
+
+- la commande n'est **pas** lancée dans un shell. Pour utiliser `&&`, `|` ou des variables, il faut l'écrire `["sh", "-c", "…"]` ;
+- le programme doit **exister dans l'image**. `curl` n'est pas dans busybox, `wget` n'est pas dans toutes les images ;
+- chaque test **lance un processus**. Toutes les 10 secondes, c'est négligeable ; avec un programme lourd (une JVM, un gros script), ça peut coûter cher en CPU et en mémoire.
+
+## Mécanisme n°4 : grpc, le contrôle de santé gRPC
+
+gRPC est un protocole d'appel entre services, très utilisé entre microservices. Il a un protocole de santé standard (le *gRPC Health Checking Protocol*), que Kubernetes sait interroger directement :
+
+```yaml
+livenessProbe:
+  grpc:
+    port: 9090            # un numéro de port (pas de nom ici)
+    service: paiement     # facultatif : le service gRPC à tester
+```
+
+Le test réussit si l'appli répond `SERVING`. Il suppose que l'appli **implémente** ce protocole de santé : c'est le cas de beaucoup d'applis gRPC, mais pas de toutes. Contrairement aux autres mécanismes, `port` n'accepte qu'un numéro.
+
+## Les réglages de rythme
+
+| Champ | Rôle | Défaut | Minimum |
+| --- | --- | --- | --- |
+| `initialDelaySeconds` | attente avant le premier test, après le démarrage du conteneur | 0 | 0 |
+| `periodSeconds` | intervalle entre deux tests | 10 | 1 |
+| `timeoutSeconds` | temps maximum pour répondre ; au-delà, le test compte comme un échec | 1 | 1 |
+| `successThreshold` | succès consécutifs pour repasser « bon » après un échec | 1 | 1 (doit valoir 1 pour liveness et startup) |
+| `failureThreshold` | échecs consécutifs avant d'agir | 3 | 1 |
+| `terminationGracePeriodSeconds` | délai de grâce quand cette probe tue le conteneur (liveness et startup) | celui du Pod | 1 |
+
+Le défaut le plus piégeux, c'est `timeoutSeconds: 1`. Une seconde, c'est beaucoup pour une appli au repos, et très peu pour une appli sous charge ou qui fait une requête en base pour répondre. On y revient dans la leçon [Les pièges des probes](/parcours/kubernetes/sante/pieges-des-probes).
+
+`successThreshold` n'a de sens que pour la readiness : on peut exiger, par exemple, 2 succès de suite avant de remettre un Pod dans le trafic. Pour la liveness et la startup, l'API refuse toute autre valeur que 1 :
+
+```bash
+$ kubectl apply -f inv1.yaml
+The Pod "inv1" is invalid: spec.containers[0].livenessProbe.successThreshold: Invalid value: 2: must be 1
+```
+
+`terminationGracePeriodSeconds`, au niveau de la probe, remplace le délai de grâce du Pod (30 secondes par défaut, leçon [Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret)) **seulement** quand c'est cette probe qui tue le conteneur. Utile pour une appli qui met longtemps à s'arrêter proprement lors d'une suppression, mais qu'on veut redémarrer vite quand elle est bloquée.
+
+## Les calculs à savoir faire
+
+Trois questions reviennent tout le temps, et l'examen CKAD adore les poser.
+
+**1. Au bout de combien de temps une liveness redémarre-t-elle une appli bloquée ?** Environ `failureThreshold × periodSeconds`. Avec les valeurs par défaut, 3 × 10 = 30 secondes. Au pire, il faut ajouter un `timeoutSeconds` (le dernier test attend sa réponse jusqu'au bout).
+
+**2. Combien de temps une startup probe laisse-t-elle pour démarrer ?** `initialDelaySeconds + failureThreshold × periodSeconds`. Avec `periodSeconds: 10` et `failureThreshold: 30`, c'est 300 secondes, soit 5 minutes.
+
+**3. Combien de temps un Pod met-il à sortir du trafic, puis à y revenir ?** Pour sortir : environ `failureThreshold × periodSeconds` de la readiness. Pour revenir : `successThreshold × periodSeconds`. Avec une readiness à `periodSeconds: 5` et `failureThreshold: 1`, un Pod en difficulté sort du trafic en 5 secondes au plus.
+
+Appliquons-le aux probes de l'API server, vues dans la première leçon :
+
+```bash
+    Liveness:     http-get https://172.21.0.2:probe-port/livez delay=10s timeout=15s period=10s #success=1 #failure=8
+    Readiness:    http-get https://172.21.0.2:probe-port/readyz delay=0s timeout=15s period=1s #success=1 #failure=3
+    Startup:      http-get https://172.21.0.2:probe-port/livez delay=10s timeout=15s period=10s #success=1 #failure=24
+```
+
+- **startup** : 10 + 24 × 10 = 250 secondes pour démarrer. L'API server peut être long à démarrer (il attend etcd) ;
+- **liveness** : 8 échecs à 10 secondes, soit 80 secondes avant un redémarrage. On ne redémarre pas l'API server sur un simple hoquet ;
+- **readiness** : un test par seconde, 3 échecs : en 3 secondes, un API server malade ne reçoit plus de requêtes ;
+- **timeout** de 15 secondes partout : `/livez` et `/readyz` font de vrais contrôles internes, qui peuvent prendre du temps sous charge.
+
+C'est un bon modèle : une readiness **rapide**, une liveness **patiente**, une startup **généreuse**.
+
+## Lire une ligne de describe
+
+`kubectl describe pod` résume chaque probe sur une ligne. Tu en as déjà croisé plusieurs ; voici la correspondance complète :
+
+```bash
+    Liveness:   http-get http://:80/healthz delay=0s timeout=1s period=5s #success=1 #failure=3
+```
+
+| Morceau | Champ |
+| --- | --- |
+| `http-get http://:80/healthz` | `httpGet` : schéma, port, chemin (l'hôte vide veut dire « l'IP du Pod ») |
+| `tcp-socket :6379` | `tcpSocket` |
+| `exec [cat /tmp/healthy]` | `exec` |
+| `grpc <pod>:9090 paiement` | `grpc` : port et service (`<pod>` veut dire « l'IP du Pod ») |
+| `delay=0s` | `initialDelaySeconds` |
+| `timeout=1s` | `timeoutSeconds` |
+| `period=5s` | `periodSeconds` |
+| `#success=1` | `successThreshold` |
+| `#failure=3` | `failureThreshold` |
+
+## Écrire une probe rapidement
+
+`kubectl run` et `kubectl create deployment` n'ont pas d'option pour les probes. Deux méthodes :
+
+- générer le manifeste avec `--dry-run=client -o yaml > fichier.yaml` (chapitre 3), puis ajouter la probe à la main, en t'aidant de `kubectl explain` ;
+- sur un Deployment existant, `kubectl edit`, ou un `kubectl patch` qui ajoute la probe au conteneur visé par son nom :
+
+```bash
+$ kubectl patch deployment web -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","readinessProbe":{"httpGet":{"path":"/","port":80},"periodSeconds":5}}]}}}}'
+deployment.apps/web patched
+```
+
+Sur un Pod nu, en revanche, rien à faire : la probe ne se modifie pas.
+
+```bash
+$ kubectl patch pod probe-log -p '{"spec":{"containers":[{"name":"web","readinessProbe":{"periodSeconds":5}}]}}'
+The Pod "probe-log" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)
+…
+```
+
+## Les messages d'échec
+
+Chaque mécanisme a ses messages. Ils apparaissent dans les events `Unhealthy` de `kubectl describe pod`, après `Liveness probe failed:`, `Readiness probe failed:` ou `Startup probe failed:`. Voici ceux qu'on a relevés sur un cluster 1.36 :
+
+| Message | Mécanisme | Ce qu'il veut dire |
+| --- | --- | --- |
+| `HTTP probe failed with statuscode: 404` | httpGet | le serveur répond, mais ce chemin n'existe pas : faute dans `path` |
+| `HTTP probe failed with statuscode: 500` (ou `503`) | httpGet | l'appli répond qu'elle va mal |
+| `Get "http://10.244.1.14:80/healthz": dial tcp 10.244.1.14:80: connect: connection refused` | httpGet | rien n'écoute sur ce port : mauvais `port`, ou appli pas encore démarrée |
+| `Get "http://10.244.1.20:8080/cgi-bin/lent": context deadline exceeded (Client.Timeout exceeded while awaiting headers)` | httpGet | la réponse arrive après `timeoutSeconds` |
+| `dial tcp 10.244.1.15:81: connect: connection refused` | tcpSocket | rien n'écoute sur ce port |
+| `cat: can't open '/tmp/healthy': No such file or directory` | exec | la sortie de la commande, qui a échoué |
+| `timeout: failed to connect service "10.244.1.22:80" within 1s: context deadline exceeded` | grpc | rien ne répond en gRPC sur ce port |
+
+Et deux erreurs qui ne viennent pas de l'appli, mais de la probe elle-même. Leur message commence par `Readiness probe errored and resulted in unknown state` (ou `Liveness probe errored…`) : le kubelet n'a même pas pu faire le test.
+
+| Message (après `errored and resulted in unknown state:`) | Ce qu'il veut dire |
+| --- | --- |
+| `strconv.Atoi: parsing "http": invalid syntax` | `port: http`, mais aucun port du conteneur ne porte ce nom : le kubelet a essayé de le lire comme un numéro |
+| `rpc error: … OCI runtime exec failed: exec failed: unable to start container process: exec: "curl": executable file not found in $PATH` | le programme de la probe `exec` n'existe pas dans l'image |
+
+Pour une readiness, un test qui « erre » laisse le conteneur non prêt, comme un échec. Enfin, une erreur arrive dès la création, quand la probe a deux mécanismes à la fois :
+
+```bash
+$ kubectl apply -f inv4.yaml
+The Pod "inv4" is invalid: spec.containers[0].livenessProbe.httpGet: Forbidden: may not specify more than 1 handler type
+```
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), fabrique tous les messages d'échec. Applique ce fichier de trois Pods, dont les readiness probes sont fausses chacune à sa manière :
+
+```yaml title="probes-fausses.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: msg-404
+spec:
+  containers:
+    - name: app
+      image: nginx:1.27
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: 80
+        periodSeconds: 3
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: msg-tcp
+spec:
+  containers:
+    - name: app
+      image: nginx:1.27
+      readinessProbe:
+        tcpSocket:
+          port: 81
+        periodSeconds: 3
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: msg-curl
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+      readinessProbe:
+        exec:
+          command: ["curl", "-f", "http://localhost/"]
+        periodSeconds: 3
+```
+
+<Etapes>
+<Etape title="Lis les trois échecs">
+`kubectl get pods`, puis `kubectl describe pod msg-404 | tail -3` (et de même pour les deux autres).
+
+**À observer :** les trois Pods sont `Running` mais `0/1`, sans redémarrage (ce sont des readiness). Trois messages différents : `statuscode: 404`, `connection refused`, et un long `errored and resulted in unknown state` qui se termine par `executable file not found in $PATH`. Pour `msg-404`, tu verras peut-être aussi un premier `connection refused` : la probe a testé avant que nginx ait ouvert son port.
+</Etape>
+<Etape title="Répare-les">
+Ces probes ne se modifient pas sur un Pod existant. Dans le fichier, corrige `msg-404` (`path: /`) et `msg-tcp` (`port: 80`), puis `kubectl replace --force -f probes-fausses.yaml`. `msg-curl`, lui, n'a rien à réparer côté probe : rien n'écoute dans ce conteneur busybox, la probe n'a aucun sens ici.
+
+**À observer :** `msg-404` et `msg-tcp` passent `1/1` en quelques secondes.
+</Etape>
+<Etape title="Fais le calcul">
+Pour une liveness `periodSeconds: 15`, `failureThreshold: 4`, `timeoutSeconds: 2`, au bout de combien de temps une appli bloquée est-elle redémarrée ?
+
+**À observer :** environ 4 × 15 = 60 secondes (jusqu'à 62 avec le timeout du dernier test).
+</Etape>
+</Etapes>
+
+Fais le ménage : `kubectl delete -f probes-fausses.yaml --now`.
+
+## Les erreurs fréquentes
+
+- **Un mauvais port.** `connection refused` sur tous les tests : le port de la probe ne correspond pas à celui où l'appli écoute. Compare avec `ports` du conteneur, ou vérifie avec `kubectl exec <pod> -- netstat -tln` si l'image l'a.
+- **Un mauvais chemin.** `statuscode: 404` : le chemin n'existe pas. Teste-le depuis le conteneur (`kubectl exec <pod> -- wget -qO- localhost:8080/ready`) ou avec un `port-forward`.
+- **Un timeout trop court.** `context deadline exceeded` de temps en temps, surtout sous charge : `timeoutSeconds: 1` ne suffit pas.
+- **Un programme absent.** `executable file not found in $PATH` : l'outil de la probe `exec` n'est pas dans l'image.
+- **Un shell oublié.** `exec: ["test -f /tmp/ok && echo ok"]` cherche un programme nommé `test -f /tmp/ok && echo ok`. Il faut `["sh", "-c", "test -f /tmp/ok"]`.
+- **Deux mécanismes à la fois** : `may not specify more than 1 handler type`.
+- **Un nom de port inconnu** : `strconv.Atoi: parsing "http": invalid syntax`. Le nom doit exister dans `ports` du conteneur.
+- **`successThreshold` différent de 1** sur une liveness ou une startup : `must be 1`.
+- **Modifier la probe d'un Pod nu** : `pod updates may not change fields…`. Recrée le Pod, ou utilise un Deployment.
+
+## À retenir
+
+- Quatre mécanismes, **un seul par probe** : `httpGet` (code 200 à 399), `tcpSocket` (connexion ouverte), `exec` (code de sortie 0), `grpc` (réponse `SERVING`).
+- `tcpSocket` ne voit pas un processus figé : préfère `httpGet` quand l'appli parle HTTP.
+- Les défauts : `periodSeconds: 10`, `timeoutSeconds: 1`, `failureThreshold: 3`, `successThreshold: 1`, `initialDelaySeconds: 0`.
+- Délai avant d'agir ≈ `failureThreshold × periodSeconds`. Budget d'une startup = `initialDelaySeconds + failureThreshold × periodSeconds`.
+- `successThreshold` doit valoir 1 pour la liveness et la startup.
+- Une probe ne se modifie pas sur un Pod existant ; dans un Deployment, la modifier lance un rollout.

@@ -1,0 +1,237 @@
+---
+title: "Les pièges des probes : liveness trop agressive, dépendances, démarrage lent"
+description: Comment des probes mal réglées créent les pannes qu'elles devaient éviter, comment le reconnaître dans les events, et les règles simples pour bien les régler.
+duration: 15
+---
+
+Une probe est un pouvoir : celui de redémarrer un conteneur ou de le retirer du trafic, automatiquement, sans qu'un humain valide. Bien réglée, elle répare des pannes la nuit pendant que tout le monde dort. Mal réglée, elle **provoque** des pannes : des redémarrages en boucle d'une appli saine, ou un Service qui n'a soudain plus aucun Pod derrière lui.
+
+Cette leçon passe en revue les pièges les plus courants. Pour chacun : ce qui se passe, comment le reconnaître, et comment l'éviter. Tous viennent de situations réelles, et beaucoup ont causé des pannes chez des gens sérieux.
+
+## Piège n°1 : une liveness sans startup probe sur une appli lente
+
+C'est le plus fréquent. Une appli met 25 secondes à démarrer, et sa liveness probe lui laisse 6 secondes : deux échecs à 3 secondes d'intervalle.
+
+```yaml title="lent.yaml" {9-14}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lent
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "trap 'exit 143' TERM; echo chargement...; sleep 25 & wait; echo prêt; mkdir -p /www; echo ok > /www/index.html; exec httpd -f -p 80 -h /www"]
+      livenessProbe:
+        httpGet:
+          path: /
+          port: 80
+        periodSeconds: 3
+        failureThreshold: 2
+```
+
+(La commande simule une appli qui charge ses données pendant 25 secondes avant d'ouvrir le port 80 avec le serveur `httpd` de busybox. On l'a déjà utilisée dans la leçon [Les trois probes](/parcours/kubernetes/sante/probes). Le `trap 'exit 143' TERM` fait sortir le shell avec le code 143 dès qu'il reçoit `SIGTERM`, comme le ferait une appli tuée par ce signal.)
+
+```bash
+$ kubectl apply -f lent.yaml
+pod/lent created
+$ kubectl get pod lent -w
+NAME   READY   STATUS              RESTARTS   AGE
+lent   0/1     ContainerCreating   0          0s
+lent   1/1     Running             0          0s
+lent   1/1     Running             1 (0s ago)    6s
+lent   1/1     Running             2 (0s ago)    12s
+lent   0/1     CrashLoopBackOff    2 (1s ago)    19s
+lent   1/1     Running             3 (15s ago)   33s
+lent   0/1     CrashLoopBackOff    3 (1s ago)    37s
+lent   1/1     Running             4 (25s ago)   61s
+lent   0/1     CrashLoopBackOff    4 (0s ago)    66s
+```
+
+Le conteneur ne démarre jamais : 6 secondes après chaque démarrage, la liveness le tue, en plein chargement. Après quelques redémarrages, le kubelet espace les essais (`CrashLoopBackOff`, de plus en plus long), et l'appli passe la plupart de son temps à attendre. Remarque aussi `1/1` pendant les quelques secondes où le conteneur tourne : sans readiness probe, il est déclaré prêt alors qu'il ne répond pas. Les events racontent la boucle :
+
+```bash
+$ kubectl describe pod lent
+…
+    State:          Waiting
+      Reason:       CrashLoopBackOff
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    143
+      Started:      Sat, 05 Dec 2026 22:55:18 +0100
+      Finished:     Sat, 05 Dec 2026 22:55:23 +0100
+    Ready:          False
+    Restart Count:  4
+    Liveness:       http-get http://:80/ delay=0s timeout=1s period=3s #success=1 #failure=2
+…
+Events:
+  Type     Reason     Age                 From     Message
+  ----     ------     ----                ----     -------
+  …
+  Warning  Unhealthy  29s (x10 over 92s)  kubelet  spec.containers{app}: Liveness probe failed: Get "http://10.244.1.6:80/": dial tcp 10.244.1.6:80: connect: connection refused
+  Normal   Killing    29s (x5 over 89s)   kubelet  spec.containers{app}: Container app failed liveness probe, will be restarted
+  Warning  BackOff    29s (x6 over 77s)   kubelet  spec.containers{app}: Back-off restarting failed container app in pod lent_default(fbec0629-8f04-4f74-928a-5f70caa602a6)
+```
+
+Trois indices à lire ensemble :
+
+- `connection refused` : l'appli n'écoute pas encore. Elle n'est pas en panne, elle **démarre** ;
+- `Killing … failed liveness probe` : c'est la liveness qui tue, pas l'appli qui plante ;
+- `Exit Code: 143` (128 + 15, le signal `SIGTERM`) : le conteneur a été arrêté de l'extérieur.
+
+Et un indice trompeur : `kubectl logs lent --previous` ne montre que `chargement...`. Aucune erreur, puisque l'appli n'en a commis aucune.
+
+**La parade :** une startup probe, avec un budget large (deux à trois fois le temps de démarrage normal). La liveness peut rester réactive, elle ne commencera qu'après. C'est ce que fait `lent-ok.yaml` dans la leçon précédente. Un gros `initialDelaySeconds` sur la liveness marche aussi, mais il s'applique à chaque démarrage, même rapide, et ne protège pas un démarrage plus lent que prévu.
+
+## Piège n°2 : un timeout trop court
+
+`timeoutSeconds` vaut **1 seconde** par défaut. Si l'endpoint de santé répond en 1,2 seconde, chaque test échoue, même si l'appli fonctionne parfaitement. Ce petit serveur busybox répond sur `/cgi-bin/lent` en 3 secondes (son script fait un `sleep 3`) ; sa liveness attend 1 seconde :
+
+```yaml title="extrait de msg-timeout.yaml"
+      livenessProbe:
+        httpGet:
+          path: /cgi-bin/lent
+          port: 8080
+        periodSeconds: 5
+        timeoutSeconds: 1
+        failureThreshold: 3
+```
+
+```bash
+$ kubectl get pod msg-timeout
+NAME          READY   STATUS    RESTARTS      AGE
+msg-timeout   1/1     Running   1 (29s ago)   75s
+$ kubectl describe pod msg-timeout
+…
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    137
+…
+Events:
+  Type     Reason     Age                From     Message
+  ----     ------     ----               ----     -------
+  Warning  Unhealthy  14s (x6 over 69s)  kubelet  spec.containers{app}: Liveness probe failed: Get "http://10.244.1.20:8080/cgi-bin/lent": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+  Normal   Killing    14s (x2 over 59s)  kubelet  spec.containers{app}: Container app failed liveness probe, will be restarted
+```
+
+`context deadline exceeded (Client.Timeout exceeded while awaiting headers)` : le kubelet a abandonné avant d'avoir reçu la réponse. Et il redémarre une appli qui n'a aucun problème. (Le code `137` vient d'un autre défaut de cette appli : `httpd` ignore `SIGTERM`, et il est tué par `SIGKILL` au bout du délai de grâce. On y revient dans la leçon [Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret).)
+
+Le vrai danger, c'est **la charge**. Au repos, ton endpoint répond en 50 millisecondes. Un lundi matin, sous un pic de trafic, il répond en 1,5 seconde. Les liveness échouent, les Pods redémarrent… et pendant ce temps, les Pods restants reçoivent leur part du trafic, ralentissent à leur tour, échouent leur liveness, redémarrent. C'est une **cascade** : la probe transforme un ralentissement en panne totale, au pire moment.
+
+**La parade :** un `timeoutSeconds` large pour la liveness (plusieurs secondes), et un `failureThreshold` d'au moins 3. Une liveness doit attraper une appli **bloquée**, pas une appli **lente**.
+
+## Piège n°3 : une liveness qui teste les dépendances
+
+Ton appli a besoin de sa base de données. Il est tentant d'écrire un `/healthz` qui vérifie la connexion à la base, et de l'utiliser en liveness : « si je ne peux pas joindre la base, je ne vais pas bien ».
+
+Imagine la base qui tombe cinq minutes pour une maintenance. Toutes les liveness échouent en même temps, et **tous** les Pods de l'appli redémarrent, encore et encore. Ça ne répare pas la base. Pire : au retour de la base, des dizaines de Pods redémarrent ensemble et se connectent tous à la fois, ce qui peut la faire retomber.
+
+**La parade :** la liveness ne teste que **le processus lui-même**. La seule question est : « ce programme est-il bloqué au point qu'un redémarrage l'aiderait ? ». Une dépendance en panne n'est jamais réparée par un redémarrage de l'appli. Beaucoup d'équipes font de `/livez` un endpoint presque vide, qui répond `200` dès que le serveur web de l'appli tourne.
+
+## Piège n°4 : une readiness qui dépend d'un service partagé
+
+Avec la readiness, la question est plus subtile. Si la base tombe et que la readiness la teste, tous les Pods deviennent non prêts **en même temps**. Le Service n'a plus aucun endpoint prêt. Les clients ne reçoivent plus une page d'erreur propre de ton appli (« service momentanément indisponible »), mais un refus de connexion brutal.
+
+Parfois c'est ce qu'on veut, souvent non. Une appli qui peut encore servir une partie de ses pages (le catalogue en cache, une page d'excuses) rend un meilleur service en restant prête. Pose-toi la question pour chaque dépendance : **si elle tombe, vaut-il mieux que tous mes Pods disparaissent du Service ?**
+
+**La parade :** la readiness teste ce qui est propre au Pod (a-t-il fini de démarrer, est-il débordé, son cache local est-il chargé ?). Les dépendances partagées se gèrent dans l'appli, avec des messages d'erreur et des nouvelles tentatives.
+
+## Piège n°5 : la même probe pour la liveness et la readiness
+
+Copier-coller la readiness pour en faire une liveness, avec le même chemin et les mêmes seuils, est très courant. Résultat : dès que l'appli est débordée, la readiness la retire du trafic (bien), **et** la liveness la tue au même moment (mal). L'appli n'a jamais l'occasion de récupérer.
+
+**La parade :** une liveness toujours **plus tolérante** que la readiness. Par exemple, une readiness à `periodSeconds: 5, failureThreshold: 1`, et une liveness à `periodSeconds: 10, failureThreshold: 6` avec un timeout de plusieurs secondes. La readiness réagit en 5 secondes, la liveness n'intervient qu'après une minute de blocage réel.
+
+## Piège n°6 : une probe qui ne teste rien
+
+L'inverse existe aussi : une probe qui réussit toujours, même quand l'appli est cassée.
+
+- **une connexion TCP sur un processus figé** : on l'a vu dans la leçon [Configurer une probe](/parcours/kubernetes/sante/configurer-une-probe), le noyau accepte la connexion même si le programme ne répond plus ;
+- **une page statique** : une probe sur `/` d'un nginx placé devant l'appli teste nginx, pas l'appli ;
+- **un sidecar** : une probe sur le port du proxy sidecar (chapitre 2) teste le proxy, pas l'appli derrière ;
+- **un `exec` sans effet** : `["true"]` ou `["ls", "/"]` réussissent quoi qu'il arrive.
+
+**La parade :** la probe doit passer par le code de l'appli. Un endpoint de santé écrit par les développeurs, qui traverse le même chemin qu'une vraie requête, sans faire de travail coûteux.
+
+## Piège n°7 : une probe trop coûteuse
+
+Une probe `exec` qui lance un programme lourd (un client Java, un gros script Python) toutes les 5 secondes, multipliée par cent Pods sur un nœud, finit par consommer beaucoup de CPU et de mémoire. Le temps que le programme démarre peut aussi dépasser le timeout. Même chose pour un `/healthz` qui exécute une vraie requête SQL à chaque appel.
+
+**La parade :** des tests légers, et un rythme raisonnable (`periodSeconds` de 10 secondes suffit souvent pour une liveness).
+
+## La méthode de diagnostic
+
+Face à un Pod qui redémarre ou qui n'est jamais prêt, quatre étapes :
+
+<Etapes>
+<Etape title="Quelle colonne bouge ?">
+`kubectl get pod` : `RESTARTS` qui grimpe → une liveness ou une startup tue le conteneur (ou l'appli plante d'elle-même). `READY 0/1` avec `RESTARTS` stable → la readiness échoue.
+</Etape>
+<Etape title="Qui a agi ?">
+`kubectl describe pod`, section `Events` : un `Killing … failed liveness probe` (ou `startup probe`) désigne la probe. Sans `Killing`, si le conteneur s'arrête quand même, c'est l'appli qui plante : regarde `Last State`, le code de sortie, et `kubectl logs --previous`.
+</Etape>
+<Etape title="Pourquoi la probe échoue-t-elle ?">
+Le message de l'event `Unhealthy` : `connection refused` (personne n'écoute encore, ou mauvais port), `statuscode: 404` (mauvais chemin), `context deadline exceeded` (trop lent), `statuscode: 500` ou `503` (l'appli se dit malade).
+</Etape>
+<Etape title="Teste toi-même">
+Rejoue la probe depuis le conteneur, en mesurant le temps : `kubectl exec <pod> -- time wget -qO- localhost:8080/healthz` dans une image busybox, ou `kubectl exec <pod> -- curl -s -o /dev/null -w '%{http_code} %{time_total}\n' localhost:8080/healthz` dans une image qui a curl. Compare avec `timeoutSeconds`. Et compare le temps de démarrage réel (les logs de l'appli) avec le budget de la startup probe.
+</Etape>
+</Etapes>
+
+## Les règles à retenir pour bien régler ses probes
+
+| Règle | Pourquoi |
+| --- | --- |
+| Une **readiness** pour toute appli derrière un Service | sinon elle reçoit du trafic dès son démarrage, et pendant ses difficultés |
+| Une **startup** pour toute appli qui démarre lentement, avec un budget large | protège le démarrage sans affaiblir la liveness |
+| Une **liveness** seulement si l'appli peut se bloquer sans planter | une appli qui plante quand elle va mal est déjà redémarrée par le kubelet |
+| La liveness ne teste **que le processus**, jamais une dépendance | redémarrer l'appli ne répare pas la base |
+| La liveness est **plus tolérante** que la readiness | on met à l'écart d'abord, on redémarre en dernier recours |
+| `timeoutSeconds` adapté au temps de réponse **sous charge** | le défaut d'1 seconde est souvent trop court |
+| Des endpoints de santé **légers** | une probe tourne en permanence, sur chaque Pod |
+
+La troisième règle surprend souvent : **pas de liveness du tout** est un choix parfaitement valable. Beaucoup d'applis plantent proprement quand elles vont mal, et le kubelet les redémarre sans probe. Une liveness n'apporte quelque chose que pour une appli qui peut rester figée sans s'arrêter.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Fabrique la boucle">
+Applique `lent.yaml` et suis-le avec `kubectl get pod lent -w` pendant une minute et demie.
+
+**À observer :** `RESTARTS` qui grimpe toutes les 6 secondes au début, puis `CrashLoopBackOff`. Dans `kubectl describe pod lent` : `connection refused`, `Killing … failed liveness probe`, et `Exit Code: 143`.
+</Etape>
+<Etape title="Répare-la sans toucher à la liveness">
+Supprime le Pod, ajoute une `startupProbe` (même `httpGet`, `periodSeconds: 5`, `failureThreshold: 12`), puis réapplique.
+
+**À observer :** `0/1 Running` pendant environ 26 secondes, puis `1/1`, sans aucun redémarrage.
+</Etape>
+<Etape title="Mesure le temps de réponse">
+Avec le Pod réparé, lance `kubectl exec lent -- time wget -qO- localhost`. Busybox affiche la page, puis la durée de la requête.
+
+**À observer :** `ok`, et une durée proche de zéro (`real 0m 0.00s`). C'est ce temps-là, sous charge, qu'il faut comparer au `timeoutSeconds`.
+</Etape>
+</Etapes>
+
+Fais le ménage : `kubectl delete pod lent --now`.
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Le piège probable |
+| --- | --- |
+| `CrashLoopBackOff`, `connection refused` dans les events, logs sans erreur | liveness sans startup probe sur une appli lente (piège n°1) |
+| Redémarrages aux heures de pointe seulement, `context deadline exceeded` | timeout trop court, cascade sous la charge (piège n°2) |
+| Tous les Pods redémarrent en même temps qu'une panne de base | liveness qui teste une dépendance (piège n°3) |
+| Le Service n'a plus aucun endpoint prêt pendant une panne d'un autre service | readiness qui dépend d'un service partagé (piège n°4) |
+| Un Pod débordé est redémarré au lieu d'être simplement mis à l'écart | liveness aussi sévère que la readiness (piège n°5) |
+| L'appli ne répond plus, mais le Pod reste `1/1` sans redémarrer | probe qui ne teste pas vraiment l'appli (piège n°6) |
+
+## À retenir
+
+- Une probe mal réglée **crée** des pannes : redémarrages en boucle, cascade sous la charge, Service vidé de ses Pods.
+- Appli lente au démarrage → **startup probe**, pas une liveness affaiblie.
+- La **liveness** ne teste que le processus, avec un timeout large et un seuil d'au moins 3 ; elle est **plus tolérante** que la readiness.
+- La **readiness** teste ce qui est propre au Pod ; une dépendance partagée peut vider tout le Service.
+- Indices d'une liveness qui tue une appli saine : `Killing … failed liveness probe`, `Exit Code: 143`, et des logs sans erreur.
+- Pas de liveness du tout, c'est souvent mieux qu'une mauvaise liveness.
