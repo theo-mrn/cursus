@@ -1,0 +1,354 @@
+---
+title: Affinité entre Pods et répartition
+description: Placer un Pod près d'autres Pods (podAffinity) ou loin d'eux (podAntiAffinity), comprendre topologyKey et les domaines, puis répartir équitablement avec topologySpreadConstraints.
+duration: 18
+---
+
+La leçon précédente plaçait un Pod d'après les caractéristiques des **nœuds** : un SSD, un GPU, une architecture. Mais souvent, ce qui compte n'est pas le nœud lui-même, c'est **qui tourne déjà dessus**.
+
+- Ton site a 3 réplicas. Si les trois atterrissent sur le même nœud et que ce nœud tombe, ton site tombe avec lui, alors que tu avais justement pris 3 copies pour résister à une panne. Tu veux les **éloigner** les unes des autres.
+- Ton appli interroge un cache Redis des milliers de fois par seconde. Chaque aller-retour réseau entre deux nœuds coûte un peu de temps. Tu veux mettre le cache **à côté** de l'appli.
+- Tu as des nœuds dans trois zones d'un fournisseur de cloud. Tu veux autant de Pods dans chaque zone, pour qu'une zone en panne n'emporte qu'un tiers de ta capacité. Tu veux **répartir équitablement**.
+
+Ces trois besoins ont chacun leur outil : l'**anti-affinité** entre Pods, l'**affinité** entre Pods, et les **contraintes de répartition** (`topologySpreadConstraints`). Les trois reposent sur la même idée, qu'il faut comprendre d'abord : la **topologie**.
+
+## topologyKey : découper le cluster en domaines
+
+« Loin » et « près », ça veut dire quoi pour un Pod ? Pas le même nœud ? Pas la même zone ? Pas le même rack de serveurs ? Kubernetes te laisse choisir, avec un label de nœud qu'on appelle la **clé de topologie** (`topologyKey`).
+
+La règle est simple : **tous les nœuds qui ont la même valeur pour ce label forment un domaine**.
+
+| `topologyKey` | Un domaine = | « Pas deux Pods dans le même domaine » veut dire |
+| --- | --- | --- |
+| `kubernetes.io/hostname` | un nœud (chaque nœud a une valeur différente : son nom) | pas deux Pods sur le même nœud |
+| `topology.kubernetes.io/zone` | une zone (tous les nœuds de la zone `eu-west-1a` ensemble) | pas deux Pods dans la même zone |
+| `topology.kubernetes.io/region` | une région | pas deux Pods dans la même région |
+| un label à toi, comme `rack` | les nœuds du même rack | pas deux Pods dans le même rack |
+
+Imagine un immeuble. Avec `topologyKey: appartement`, « éloigner » veut dire « pas dans le même appartement » ; avec `topologyKey: étage`, « pas au même étage », ce qui est bien plus fort. La règle est la même, seule la taille du domaine change.
+
+Dans le playground, il n'y a pas de zones. On peut en simuler, en posant le label à la main :
+
+```bash
+$ kubectl label node node01 topology.kubernetes.io/zone=zone-a
+node/node01 labeled
+$ kubectl label node node02 topology.kubernetes.io/zone=zone-b
+node/node02 labeled
+$ kubectl get nodes -L topology.kubernetes.io/zone
+NAME           STATUS   ROLES           AGE   VERSION   ZONE
+controlplane   Ready    control-plane   20m   v1.36.4
+node01         Ready    <none>          20m   v1.36.4   zone-a
+node02         Ready    <none>          20m   v1.36.4   zone-b
+```
+
+## L'anti-affinité : éloigner les copies
+
+Le cas le plus courant de tout ce chapitre : un Deployment dont les réplicas ne doivent jamais partager un nœud.
+
+```yaml title="web.yaml" {15-21}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: web                          # loin des Pods qui ont ce label…
+              topologyKey: kubernetes.io/hostname   # …à l'échelle d'un nœud
+      containers:
+        - name: web
+          image: nginx:1.27
+```
+
+Lis la règle à voix haute : « ce Pod ne peut **pas** aller dans un **domaine** (un nœud, d'après `topologyKey`) où tourne déjà un Pod qui correspond au **`labelSelector`** (`app: web`) ». Comme les Pods du Deployment portent eux-mêmes `app: web`, ils se repoussent entre eux.
+
+Les mots `required…IgnoredDuringExecution` ont le même sens qu'à la leçon précédente : une règle obligatoire, vérifiée seulement au placement.
+
+```bash
+$ kubectl apply -f web.yaml
+deployment.apps/web created
+$ kubectl get pods -l app=web -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web-56c99579db-9fdls   1/1     Running   0          6s    10.244.2.10   node01   <none>           <none>
+web-56c99579db-hcbz5   1/1     Running   0          6s    10.244.1.13   node02   <none>           <none>
+```
+
+Un Pod par worker. Et avec un troisième réplica ? Le control plane est exclu par sa taint (leçon « Taints et tolerations »), et chaque worker a déjà un Pod `web` :
+
+```bash
+$ kubectl scale deployment web --replicas=3
+deployment.apps/web scaled
+$ kubectl get pods -l app=web -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web-56c99579db-9fdls   1/1     Running   0          40s   10.244.2.10   node01   <none>           <none>
+web-56c99579db-ft7dg   0/1     Pending   0          5s    <none>        <none>   <none>           <none>
+web-56c99579db-hcbz5   1/1     Running   0          40s   10.244.1.13   node02   <none>           <none>
+$ kubectl describe pod web-56c99579db-ft7dg
+…
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  5s    default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match pod anti-affinity rules. no new claims to deallocate, preemption: 0/3 nodes are available: 1 Preemption is not helpful for scheduling, 2 No preemption victims found for incoming pod.
+```
+
+`2 node(s) didn't match pod anti-affinity rules` : la règle est respectée, au prix d'un Pod en attente. C'est le revers d'une règle `required` : avec 3 réplicas, il te faut au moins 3 nœuds. Le Pod démarrera tout seul le jour où un troisième worker rejoindra le cluster.
+
+### La version souple
+
+Si tu veux étaler **autant que possible**, sans jamais bloquer, utilise une préférence. La syntaxe change un peu : chaque préférence a un poids et un `podAffinityTerm` qui contient le même `labelSelector` et la même `topologyKey` :
+
+```yaml title="souple.yaml (extrait du template)"
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: souple
+                topologyKey: kubernetes.io/hostname
+```
+
+```bash
+$ kubectl get pods -l app=souple -o wide
+NAME                      READY   STATUS    RESTARTS   AGE   IP            NODE     …
+souple-5d576b84b5-96w28   1/1     Running   0          8s    10.244.1.16   node02   …
+souple-5d576b84b5-vkq6v   1/1     Running   0          8s    10.244.1.15   node02   …
+souple-5d576b84b5-wx8z9   1/1     Running   0          8s    10.244.2.13   node01   …
+souple-5d576b84b5-xgfnw   1/1     Running   0          8s    10.244.2.12   node01   …
+```
+
+Quatre Pods sur deux nœuds : tous tournent, deux par nœud. La préférence a été respectée tant que c'était possible, puis le scheduler a placé les suivants quand même.
+
+| | `required` | `preferred` |
+| --- | --- | --- |
+| Si la règle ne peut pas être respectée | le Pod reste `Pending` | le Pod est placé quand même |
+| Pour | une vraie garantie de haute disponibilité, quand tu as assez de nœuds | étaler au mieux, sans risque de blocage |
+
+## L'affinité : rapprocher
+
+L'affinité entre Pods (`podAffinity`) s'écrit **exactement** comme l'anti-affinité, avec l'effet inverse : « ce Pod doit aller dans un domaine où tourne déjà un Pod qui correspond au `labelSelector` ».
+
+```yaml title="cache.yaml" {14-21}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cache
+  template:
+    metadata:
+      labels:
+        app: cache
+    spec:
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: web                          # près des Pods web…
+              topologyKey: kubernetes.io/hostname   # …sur le même nœud
+      containers:
+        - name: cache
+          image: busybox:1.37
+          command: ["sleep", "3600"]
+```
+
+```bash
+$ kubectl apply -f cache.yaml
+deployment.apps/cache created
+$ kubectl get pods -l 'app in (web,cache)' -o wide
+NAME                    READY   STATUS    RESTARTS   AGE   IP            NODE     …
+cache-cc8bc7874-46b2g   1/1     Running   0          5s    10.244.2.11   node01   …
+cache-cc8bc7874-88tzs   1/1     Running   0          5s    10.244.1.14   node02   …
+web-56c99579db-9fdls    1/1     Running   0          2m    10.244.2.10   node01   …
+web-56c99579db-hcbz5    1/1     Running   0          2m    10.244.1.13   node02   …
+```
+
+Chaque cache est sur un nœud qui a un Pod `web`. Ici, les deux caches sont tombés sur deux nœuds différents, mais rien ne l'obligeait : deux caches sur le même nœud `web` auraient aussi respecté la règle. Pour avoir exactement « un cache à côté de chaque web, et un seul par nœud », on combine une `podAffinity` vers `app: web` et une `podAntiAffinity` vers `app: cache`.
+
+Et si les Pods visés n'existent nulle part, le Pod attend :
+
+```bash
+$ kubectl describe pod orphelin
+…
+  Warning  FailedScheduling  4s    default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match pod affinity rules. no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+### Quelques règles du jeu
+
+- **Le `labelSelector` cherche dans le namespace du Pod**, par défaut. Pour viser des Pods d'autres namespaces, ajoute `namespaces: [autre-ns]` ou un `namespaceSelector` dans le terme.
+- **`topologyKey` est obligatoire** dans une règle `required`. L'oublier est refusé à la création :
+
+```bash
+$ kubectl apply -f sanscle.yaml
+The Pod "sanscle" is invalid: 
+* spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey: Required value: can not be empty
+…
+```
+
+- **L'anti-affinité est symétrique** : si un Pod déjà placé refuse les Pods `app: batch` sur son nœud, le scheduler n'y mettra pas de nouveau Pod `batch`, même si celui-ci n'a aucune règle.
+- **Ces règles coûtent cher** au scheduler : pour chaque Pod, il doit regarder les Pods de tous les nœuds. La documentation de Kubernetes déconseille l'affinité entre Pods sur les clusters de plusieurs centaines de nœuds.
+
+## topologySpreadConstraints : répartir équitablement
+
+L'anti-affinité a une limite : elle sait dire « au plus un par domaine », mais pas « autant dans chaque domaine ». Avec 6 réplicas et 3 zones, tu ne veux pas « au plus un par zone » (3 Pods en attente), tu veux **2 par zone**. C'est le rôle des **contraintes de répartition** (*topology spread constraints*).
+
+```yaml title="zones.yaml" {14-20}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zones
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app: zones
+  template:
+    metadata:
+      labels:
+        app: zones
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: zones
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: ["sleep", "3600"]
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `topologyKey` | le label qui découpe en domaines, comme pour l'affinité |
+| `labelSelector` | les Pods à compter (en général, ceux du Deployment lui-même) |
+| `maxSkew` | l'**écart** maximal autorisé entre le domaine le plus rempli et le moins rempli |
+| `whenUnsatisfiable` | que faire si l'écart serait dépassé : `DoNotSchedule` (laisser le Pod `Pending`) ou `ScheduleAnyway` (le placer quand même, en préférant les domaines les moins remplis) |
+
+Le *skew* (« déséquilibre ») d'un domaine, c'est son nombre de Pods moins celui du domaine le moins rempli. Avec `maxSkew: 1`, aucun domaine ne peut avoir plus d'un Pod de plus que le moins rempli. Avec 5 réplicas sur deux zones : 3 et 2. Jamais 4 et 1.
+
+```bash
+$ kubectl apply -f zones.yaml
+deployment.apps/zones created
+$ kubectl get pods -l app=zones -o wide
+NAME                     READY   STATUS    RESTARTS   AGE   IP            NODE     …
+zones-6f8b9d7c5d-5xq2k   1/1     Running   0          10s   10.244.1.14   node01   …
+zones-6f8b9d7c5d-8km4n   1/1     Running   0          10s   10.244.2.15   node02   …
+zones-6f8b9d7c5d-c7v9t   1/1     Running   0          10s   10.244.1.15   node01   …
+zones-6f8b9d7c5d-hn2w6   1/1     Running   0          10s   10.244.2.16   node02   …
+zones-6f8b9d7c5d-x4r8p   1/1     Running   0          10s   10.244.1.16   node01   …
+```
+
+Trois dans `zone-a` (node01), deux dans `zone-b` (node02) : l'écart est de 1.
+
+### Le piège du control plane
+
+Changeons une seule chose : `topologyKey: kubernetes.io/hostname`, pour répartir 4 réplicas entre les **nœuds**. On s'attend à 2 Pods par worker.
+
+```bash
+$ kubectl get pods -l app=front -o wide
+NAME                     READY   STATUS    RESTARTS   AGE   IP            NODE     …
+front-6ddb5ddd47-2rf4r   0/1     Pending   0          15s   <none>        <none>   …
+front-6ddb5ddd47-7bhw9   1/1     Running   0          15s   10.244.1.17   node02   …
+front-6ddb5ddd47-879sx   1/1     Running   0          15s   10.244.2.14   node01   …
+front-6ddb5ddd47-qnxlv   0/1     Pending   0          15s   <none>        <none>   …
+$ kubectl describe pod front-6ddb5ddd47-2rf4r
+…
+  Warning  FailedScheduling  16s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match pod topology spread constraints. no new claims to deallocate, preemption: 0/3 nodes are available: 1 Preemption is not helpful for scheduling, 2 No preemption victims found for incoming pod.
+```
+
+Deux Pods seulement ! Le coupable : le **control plane compte comme un domaine**. Par défaut, les contraintes de répartition ignorent les taints des nœuds pour compter les domaines (`nodeTaintsPolicy: Ignore`). Le domaine `controlplane` existe donc, avec 0 Pod (il ne peut en recevoir aucun, à cause de sa taint). Le domaine le moins rempli est à 0, chaque worker a déjà 1 Pod : un deuxième Pod par worker ferait un écart de 2, au-delà de `maxSkew: 1`.
+
+La solution : demander de tenir compte des taints, avec un champ de plus dans la contrainte :
+
+```yaml
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor            # ignorer les nœuds dont le Pod ne tolère pas la taint
+          labelSelector:
+            matchLabels:
+              app: front
+```
+
+Les 4 Pods tournent alors, 2 par worker. Retiens la leçon : une répartition `DoNotSchedule` sur `kubernetes.io/hostname` peut bloquer à cause de nœuds où tes Pods ne vont de toute façon jamais. `nodeTaintsPolicy: Honor` (ou `whenUnsatisfiable: ScheduleAnyway`) évite la surprise. Son cousin `nodeAffinityPolicy` (par défaut `Honor`) fait de même pour les nœuds exclus par un `nodeSelector` ou une affinité.
+
+### La répartition par défaut
+
+Tu as peut-être remarqué que, depuis le début du cours, les Pods d'un Deployment se répartissent déjà plutôt bien entre les nœuds, sans aucune règle. Ce n'est pas un hasard : le scheduler applique une **répartition par défaut** aux Pods qui appartiennent à un Deployment, un ReplicaSet ou un Service, en version souple (`ScheduleAnyway`), par nœud et par zone. Il préfère étaler, sans jamais bloquer. Les règles de cette leçon servent quand tu as besoin de **plus** que cette préférence.
+
+## Récapitulatif
+
+| Outil | Pour dire | Strict ? |
+| --- | --- | --- |
+| `podAntiAffinity` | « pas dans le même domaine que ces Pods » | `required` ou `preferred` |
+| `podAffinity` | « dans le même domaine que ces Pods » | `required` ou `preferred` |
+| `topologySpreadConstraints` | « autant que possible dans chaque domaine, à `maxSkew` près » | `DoNotSchedule` ou `ScheduleAnyway` |
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**.
+
+<Etapes>
+<Etape title="Étaler">
+Applique `web.yaml` et vérifie que ses deux Pods sont sur deux nœuds différents. Passe à 3 réplicas et lis l'event du Pod `Pending`.
+
+**À observer :** `didn't match pod anti-affinity rules`. Repasse à 2 réplicas : le Pod en trop disparaît.
+</Etape>
+<Etape title="Rapprocher">
+Applique `cache.yaml`.
+
+**À observer :** chaque Pod `cache` est sur un nœud qui a un Pod `web`. Supprime le Deployment `web`, puis recrée un Pod `cache` (`kubectl delete pod` sur l'un d'eux) : le remplaçant reste `Pending`.
+</Etape>
+<Etape title="Répartir">
+Pose les labels de zone, applique `zones.yaml`, puis passe-le à 6 réplicas.
+
+**À observer :** 3 et 2, puis 3 et 3.
+</Etape>
+<Etape title="Tomber dans le piège">
+Copie `zones.yaml` en `front.yaml`, renomme tout en `front`, mets 4 réplicas et `topologyKey: kubernetes.io/hostname`. Applique, observe, puis ajoute `nodeTaintsPolicy: Honor`.
+
+**À observer :** 2 Pods `Pending`, puis 4 Pods `Running`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `didn't match pod anti-affinity rules` | Chaque domaine a déjà un Pod repoussé par la règle. Plus de réplicas que de nœuds (ou de zones) avec une règle `required` : passe en `preferred`, ou ajoute des nœuds. |
+| `didn't match pod affinity rules` | Aucun domaine ne contient les Pods visés. Vérifie le `labelSelector`, et le namespace : par défaut, seulement celui du Pod. |
+| `didn't match pod topology spread constraints` | Placer le Pod dépasserait `maxSkew`. Pense au control plane compté comme un domaine (`nodeTaintsPolicy: Honor`). |
+| `topologyKey: Required value: can not be empty` | Une règle `required` sans `topologyKey`. |
+| La mise à jour d'un Deployment reste bloquée, ses nouveaux Pods `Pending` (`didn't match pod anti-affinity rules`) | L'anti-affinité `required` est symétrique : les anciens Pods repoussent les nouveaux de leurs nœuds. Il faut plus de nœuds que de réplicas, une règle `preferred`, ou supprimer puis recréer le Deployment. |
+| Tous les Pods sur le même nœud malgré une anti-affinité | Le `labelSelector` ne correspond pas aux labels des Pods (faute de frappe), ou la règle est `preferred` et un autre critère l'a emporté. |
+
+## À retenir
+
+- **`topologyKey`** découpe le cluster en **domaines** : les nœuds qui ont la même valeur pour ce label. `kubernetes.io/hostname` = un nœud, `topology.kubernetes.io/zone` = une zone.
+- **`podAntiAffinity`** éloigne un Pod des Pods qui correspondent au `labelSelector` ; **`podAffinity`** l'en rapproche. En `required`, le Pod attend en `Pending` ; en `preferred`, il est placé quand même.
+- Une anti-affinité `required` sur ses propres Pods veut dire : **au plus un réplica par domaine**.
+- **`topologySpreadConstraints`** répartit équitablement : `maxSkew` est l'écart maximal entre domaines, `whenUnsatisfiable` dit s'il faut bloquer ou non.
+- Par défaut, les domaines comptent aussi les nœuds à taint, comme le control plane : `nodeTaintsPolicy: Honor` évite des Pods bloqués pour rien.
+
+<Schema src="/schemas/kubernetes/affinite-entre-pods.png" alt="Trois façons de placer des Pods les uns par rapport aux autres : l'anti-affinité met au plus un Pod web par nœud, l'affinité met un cache sur un nœud qui a déjà un Pod web, et une contrainte de répartition avec maxSkew 1 répartit cinq Pods en trois et deux entre deux zones." />

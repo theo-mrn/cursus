@@ -1,0 +1,123 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Le namespace boutique a un quota (requests et limits de mémoire, CPU, 5 Pods) mais pas de LimitRange.
+# catalogue (3 réplicas, sans ressources) est refusé par le quota ; import a des ressources,
+# mais une limit de mémoire trop basse : OOMKilled en boucle.
+setup: |
+  kubectl create namespace boutique
+  kubectl create quota budget -n boutique --hard=requests.cpu=2,requests.memory=2Gi,limits.memory=4Gi,pods=5
+  kubectl apply -f /root/catalogue.yaml -f /root/import.yaml
+
+tasks:
+  - type: choice
+    title: Le Deployment « catalogue » du namespace boutique affiche 0/3, sans aucun Pod. Pourquoi ?
+    hint: "Un Deployment crée ses Pods par son ReplicaSet : kubectl describe rs -n boutique -l app=catalogue, section Events. Puis kubectl describe quota -n boutique."
+    options:
+      - "Le quota du namespace exige des requests et une limit de mémoire, et ses conteneurs n'en déclarent pas : le ReplicaSet est refusé (must specify)"
+      - node01 n'a plus assez de CPU
+      - Le quota du namespace est déjà plein
+      - L'image nginx:1.27 est introuvable
+    answer: "Le quota du namespace exige des requests et une limit de mémoire, et ses conteneurs n'en déclarent pas : le ReplicaSet est refusé (must specify)"
+    solution: |
+      kubectl get deploy,rs,pods -n boutique
+      kubectl describe rs -n boutique -l app=catalogue
+      # FailedCreate … failed quota: budget: must specify limits.memory for: catalogue; requests.cpu for: catalogue; requests.memory for: catalogue
+      kubectl describe quota budget -n boutique
+
+  - title: "Complète ~/limitrange.yaml et crée le LimitRange « defauts » (requests par défaut : 100m de CPU et 128Mi de mémoire ; limit de mémoire par défaut : 256Mi). Puis fais démarrer les 3 réplicas de catalogue, sans modifier son manifeste."
+    hint: "Sous le type Container : defaultRequest (cpu, memory) et default (memory), qui est la limit par défaut. Le ReplicaSet réessaie de plus en plus lentement : après kubectl apply -f ~/limitrange.yaml, accélère avec kubectl rollout restart deployment catalogue -n boutique."
+    solution: |
+      cat > ~/limitrange.yaml <<'YAML'
+      apiVersion: v1
+      kind: LimitRange
+      metadata:
+        name: defauts
+        namespace: boutique
+      spec:
+        limits:
+          - type: Container
+            defaultRequest:
+              cpu: 100m
+              memory: 128Mi
+            default:
+              memory: 256Mi
+      YAML
+      kubectl apply -f ~/limitrange.yaml
+      kubectl rollout restart deployment catalogue -n boutique
+      kubectl get pods -n boutique
+    check: |
+      lr="$(kubectl get limitrange defauts -n boutique -o jsonpath='{.spec.limits[?(@.type=="Container")].defaultRequest.cpu} {.spec.limits[?(@.type=="Container")].defaultRequest.memory} {.spec.limits[?(@.type=="Container")].default.memory}')"
+      test "$lr" = "100m 128Mi 256Mi"
+      test -z "$(kubectl get deploy catalogue -n boutique -o jsonpath='{.spec.template.spec.containers[0].resources}' | tr -d '{}')"
+      test "$(kubectl get deploy catalogue -n boutique -o jsonpath='{.status.readyReplicas}')" = "3"
+
+  - type: input
+    title: "Une fois les 3 réplicas de catalogue démarrés (et avant de toucher au reste), quelle valeur le quota affiche-t-il pour requests.cpu, colonne Used ? Recopie-la telle que l'affiche Kubernetes."
+    hint: "kubectl describe quota budget -n boutique, ligne requests.cpu. Pendant une mise à jour, les Pods en plus comptent aussi : attends que kubectl get pods -n boutique ne montre plus que 3 Pods catalogue. Tu peux aussi faire le calcul : 3 Pods catalogue avec la request par défaut, plus le Pod import."
+    answer: 400m
+    solution: |
+      kubectl describe quota budget -n boutique
+      # requests.cpu  400m  2   ← 3 catalogue × 100m (LimitRange) + import 100m
+
+  - type: choice
+    title: Quelle est la classe QoS des Pods de catalogue ?
+    hint: "kubectl get pods -n boutique -l app=catalogue -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass. Leurs requests et leurs limits (posées par le LimitRange) sont-elles égales ?"
+    options: [Guaranteed, Burstable, BestEffort]
+    answer: Burstable
+    solution: |
+      kubectl get pods -n boutique -l app=catalogue -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass
+      kubectl get pod -n boutique -l app=catalogue -o jsonpath='{.items[0].spec.containers[0].resources}'
+      # requests 100m / 128Mi, limit de mémoire 256Mi, pas de limit de CPU : Burstable
+
+  - title: "Le Deployment « import » redémarre en boucle. Trouve pourquoi, et répare-le : son Pod doit aller au bout de son import (« import terminé » dans ses logs) sans redémarrer."
+    hint: "kubectl get pods -n boutique -l app=import, puis kubectl describe pod sur ce Pod : regarde Last State, Reason et Exit Code. Le conteneur charge environ 60 Mio en mémoire. Dans ~/import.yaml, monte la request et la limit de mémoire à 256Mi, puis kubectl apply -f ~/import.yaml."
+    solution: |
+      kubectl describe pod -n boutique -l app=import
+      # Last State: Terminated · Reason: OOMKilled · Exit Code: 137 · Limits: memory: 32Mi
+      # Dans ~/import.yaml :
+      #   requests: { cpu: 100m, memory: 256Mi }
+      #   limits:   { memory: 256Mi }
+      kubectl apply -f ~/import.yaml
+      kubectl rollout status deployment import -n boutique
+      kubectl logs -n boutique deploy/import       # import en cours / import terminé
+    solve: |
+      sed -i 's/memory: 32Mi/memory: 256Mi/g' ~/import.yaml
+      kubectl apply -f ~/import.yaml
+      kubectl rollout status deployment import -n boutique --timeout=90s
+    check: |
+      lim="$(kubectl get deploy import -n boutique -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}')"
+      test -n "$lim"
+      test "$(kubectl get deploy import -n boutique -o jsonpath='{.status.updatedReplicas}')" = "1"
+      test "$(kubectl get deploy import -n boutique -o jsonpath='{.status.replicas}')" = "1"
+      # Un Pod actuel (pas en cours de suppression), jamais redémarré, qui a fini son import.
+      # Une seule lecture de la liste : un ancien Pod peut disparaître entre deux commandes.
+      ok=0
+      pods="$(kubectl get pods -n boutique -l app=import -o jsonpath='{range .items[*]}{.metadata.name}|{.metadata.deletionTimestamp}|{.status.containerStatuses[0].restartCount}{"\n"}{end}')"
+      while IFS='|' read -r name deleted restarts; do
+        [ -n "$name" ] && [ -z "$deleted" ] && [ "$restarts" = "0" ] || continue
+        logs="$(kubectl logs -n boutique "$name" 2>/dev/null || true)"
+        if [[ "$logs" == *"import terminé"* ]]; then ok=1; fi
+      done <<< "$pods"
+      test "$ok" = 1
+
+  - title: "L'équipe veut 6 réplicas de catalogue. Passe-le à 6 réplicas et fais-les tous tourner, en relevant seulement le nombre de Pods autorisé par le quota (pas le CPU ni la mémoire)."
+    hint: "Après kubectl scale, compte les Pods : le quota n'en autorise que 5 (kubectl describe quota budget -n boutique, et les events FailedCreate du ReplicaSet). Modifie la ligne pods du quota (kubectl edit quota budget -n boutique, ou kubectl patch). Si les Pods tardent à venir, kubectl rollout restart deployment catalogue -n boutique."
+    solution: |
+      kubectl scale deployment catalogue -n boutique --replicas=6
+      kubectl describe rs -n boutique -l app=catalogue
+      # exceeded quota: budget, requested: pods=1, used: pods=5, limited: pods=5
+      kubectl patch quota budget -n boutique -p '{"spec":{"hard":{"pods":"10"}}}'
+      kubectl get pods -n boutique -l app=catalogue
+    solve: |
+      kubectl patch quota budget -n boutique -p '{"spec":{"hard":{"pods":"10"}}}'
+      kubectl scale deployment catalogue -n boutique --replicas=6
+    check: |
+      test "$(kubectl get quota budget -n boutique -o jsonpath='{.spec.hard.requests\.cpu}')" = "2"
+      test "$(kubectl get quota budget -n boutique -o jsonpath='{.spec.hard.requests\.memory}')" = "2Gi"
+      test "$(kubectl get quota budget -n boutique -o jsonpath='{.spec.hard.limits\.memory}')" = "4Gi"
+      test "$(kubectl get quota budget -n boutique -o jsonpath='{.spec.hard.pods}')" -ge 7
+      test "$(kubectl get deploy catalogue -n boutique -o jsonpath='{.spec.replicas}')" = "6"
+      test "$(kubectl get deploy catalogue -n boutique -o jsonpath='{.status.readyReplicas}')" = "6"

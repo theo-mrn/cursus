@@ -1,0 +1,363 @@
+---
+title: "Requests et limits : réserver et plafonner"
+description: Dire à Kubernetes ce dont un conteneur a besoin (requests) et ce qu'il n'a pas le droit de dépasser (limits), lire les ressources d'un nœud, et ne plus se tromper d'unité.
+duration: 18
+---
+
+Depuis le début du cours, tes Pods ne disaient rien de leurs besoins. Un nginx, un busybox qui dort, une base Redis : Kubernetes les a placés sur un nœud, et ils ont consommé ce qu'ils voulaient. Sur un cluster d'apprentissage, ça passe. Sur un vrai cluster, partagé par des dizaines d'applications, ça pose trois problèmes.
+
+1. **Le scheduler place à l'aveugle.** Le scheduler est le composant du control plane qui choisit le nœud de chaque Pod (leçon « Le control plane en détail »). S'il ne sait pas qu'une appli a besoin de 2 Gio de mémoire, il peut la mettre sur un nœud où il n'en reste que 500 Mio.
+2. **Un voisin bruyant affame les autres.** Un conteneur qui fuit (il consomme de plus en plus de mémoire sans jamais la rendre) ou qui calcule en boucle prend toute la machine. Les autres Pods du nœud ralentissent, puis tombent.
+3. **Personne ne peut prévoir.** Combien de nœuds faut-il pour faire tourner tout ça ? Sans chiffres, impossible de répondre.
+
+La réponse de Kubernetes tient en deux mots, à déclarer pour chaque conteneur : des **requests** et des **limits**. Ce chapitre commence par eux, parce que tout le reste (les classes de QoS, les quotas, le travail du scheduler) en dépend.
+
+## Deux chiffres par ressource
+
+Pour le CPU et la mémoire, un conteneur peut déclarer, dans son champ `resources` :
+
+- une **request** (une « demande ») : ce qu'il lui faut pour bien fonctionner. C'est une **réservation**. Kubernetes garantit que cette quantité est disponible sur le nœud où il place le Pod ;
+- une **limit** (une « limite ») : ce qu'il n'a **jamais** le droit de dépasser. C'est un **plafond**.
+
+Pense à un parking d'entreprise. La request, c'est ta **place réservée** : elle t'attend même si tu arrives tard, et personne d'autre ne peut la prendre. La limit, c'est la **règle du parking** : pas plus de deux places par personne, même si le parking est vide. Entre les deux, tu peux utiliser des places libres… tant qu'il y en a.
+
+```yaml title="web.yaml" {9-15}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+      resources:
+        requests:
+          cpu: 250m          # un quart de CPU réservé
+          memory: 128Mi      # 128 Mio réservés
+        limits:
+          cpu: 500m          # jamais plus d'un demi-CPU
+          memory: 256Mi      # au-delà, le conteneur est tué
+```
+
+Quelques points sur la syntaxe :
+
+- `resources` se place **dans chaque conteneur**, au même niveau que `image`. Il n'y a pas de `resources` au niveau du Pod dans un manifeste classique : les besoins du Pod sont la **somme** de ceux de ses conteneurs ;
+- `requests` et `limits` sont deux dictionnaires indépendants. Tu peux remplir l'un, l'autre, les deux, et pour une seule ressource ou les deux ;
+- il existe une troisième ressource, `ephemeral-storage` : l'espace disque local que le conteneur utilise (ses logs, sa couche inscriptible, ses volumes `emptyDir`). Elle s'écrit pareil. On la croisera à la leçon suivante.
+
+Tu retrouves ces valeurs dans `kubectl describe pod`, conteneur par conteneur :
+
+```bash
+$ kubectl apply -f web.yaml
+pod/web created
+$ kubectl describe pod web
+…
+Containers:
+  web:
+    Image:          nginx:1.27
+    …
+    Limits:
+      cpu:     500m
+      memory:  256Mi
+    Requests:
+      cpu:        250m
+      memory:     128Mi
+…
+QoS Class:                   Burstable
+…
+```
+
+La ligne `QoS Class` est le sujet de la leçon « Les classes QoS ». Pour l'instant, retiens qu'elle découle directement de ces quatre chiffres.
+
+## Les unités, sans se tromper
+
+C'est ici que se cachent la moitié des erreurs du chapitre. Les deux ressources ne se comptent pas du tout pareil.
+
+### Le CPU : des cœurs et des millièmes de cœur
+
+L'unité du CPU est **un cœur** : un cœur physique, un vCPU de machine virtuelle dans le cloud, ou un *hyperthread* (un cœur logique) sur une machine physique. On peut en demander des fractions, de deux façons :
+
+| Écriture | Valeur | Se lit |
+| --- | --- | --- |
+| `1` ou `1000m` | un cœur entier | « un CPU » |
+| `0.5` ou `500m` | la moitié d'un cœur | « 500 millicores » |
+| `250m` | un quart de cœur | « 250 milli » |
+| `100m` ou `0.1` | un dixième | |
+| `2` | deux cœurs | |
+
+Le `m` veut dire **milli** : `250m`, ce sont 250 millièmes de cœur. Kubernetes enregistre toujours la forme la plus simple : si tu écris `cpu: "0.5"`, tu liras `500m` dans le Pod. La plus petite valeur possible est `1m`. En pratique, on voit surtout des multiples de `50m` ou `100m`.
+
+Demander `500m`, ce n'est pas « la moitié d'un cœur précis », c'est « l'équivalent d'un demi-cœur de temps de calcul ». Un conteneur à `500m` peut très bien utiliser quatre cœurs en même temps, chacun un huitième du temps. On verra à la leçon suivante comment le noyau Linux fait ce partage.
+
+### La mémoire : des octets, avec un suffixe
+
+La mémoire se compte en **octets**. On ajoute un suffixe pour ne pas écrire des nombres à rallonge, et il en existe deux familles :
+
+| Suffixe binaire | Valeur | Suffixe décimal | Valeur |
+| --- | --- | --- | --- |
+| `Ki` (kibioctet) | 1 024 octets | `k` | 1 000 octets |
+| `Mi` (mébioctet) | 1 048 576 octets | `M` | 1 000 000 octets |
+| `Gi` (gibioctet) | 1 073 741 824 octets | `G` | 1 000 000 000 octets |
+| `Ti` | 1 024 Gi | `T` | 1 000 G |
+
+`128Mi` et `128M` ne sont donc pas égaux : `128Mi` fait environ 134 millions d'octets, soit 5 % de plus. Pour la mémoire, prends l'habitude des **suffixes binaires** (`Mi`, `Gi`) : ce sont ceux qu'utilisent le noyau, `free` et la plupart des outils.
+
+<Encadre type="danger" title="Le piège du m minuscule">
+Pour la mémoire, `m` veut aussi dire « milli ». `memory: 128m` est donc lu comme **128 millièmes d'octet**, pas 128 mégaoctets. Kubernetes l'accepte (avec un simple avertissement) et ton conteneur se retrouve avec une réservation absurde. Pour la mémoire : toujours `Mi` ou `Gi`, jamais `m`.
+
+L'erreur inverse existe aussi : `memory: 256Gi` au lieu de `256Mi` demande mille fois trop. Aucun nœud ne peut l'accueillir, et le Pod reste `Pending` pour toujours.
+</Encadre>
+
+Dernier détail de syntaxe : un nombre seul, comme `cpu: 2`, est un entier YAML, et c'est accepté. Une valeur décimale comme `0.5` aussi. Mais pour éviter toute surprise de type (leçon « Le YAML qu'il faut connaître »), beaucoup d'équipes mettent les valeurs entre guillemets : `cpu: "0.5"`, `cpu: "2"`.
+
+## Ce qu'un nœud a à offrir
+
+Avant de voir à quoi servent les requests, regardons l'autre côté : le nœud. `kubectl describe node` résume ses ressources en trois blocs.
+
+```bash
+$ kubectl describe node node01
+Name:               node01
+Roles:              <none>
+…
+Capacity:
+  cpu:                10
+  ephemeral-storage:  474064968Ki
+  hugepages-1Gi:      0
+  hugepages-2Mi:      0
+  hugepages-32Mi:     0
+  hugepages-64Ki:     0
+  memory:             8124516Ki
+  pods:               110
+Allocatable:
+  cpu:                10
+  ephemeral-storage:  474064968Ki
+  hugepages-1Gi:      0
+  hugepages-2Mi:      0
+  hugepages-32Mi:     0
+  hugepages-64Ki:     0
+  memory:             8124516Ki
+  pods:               110
+…
+Non-terminated Pods:          (3 in total)
+  Namespace                   Name                CPU Requests  CPU Limits  Memory Requests  Memory Limits  Age
+  ---------                   ----                ------------  ----------  ---------------  -------------  ---
+  default                     web                 250m (2%)     500m (5%)   128Mi (1%)       256Mi (3%)     46s
+  kube-system                 kindnet-srh8v       100m (1%)     0 (0%)      50Mi (0%)        0 (0%)         59s
+  kube-system                 kube-proxy-kqqpr    0 (0%)        0 (0%)      0 (0%)           0 (0%)         59s
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests    Limits
+  --------           --------    ------
+  cpu                350m (3%)   500m (5%)
+  memory             178Mi (2%)  256Mi (3%)
+  ephemeral-storage  0 (0%)      0 (0%)
+…
+```
+
+- **Capacity** : ce que la machine possède. Ici 10 cœurs et environ 7,7 Gio de mémoire (`8124516Ki`, en kibioctets). Le nombre de Pods est lui aussi une ressource : 110 au plus par nœud, par défaut.
+- **Allocatable** : ce qui reste **pour les Pods**, une fois mis de côté ce que l'administrateur réserve au système d'exploitation, au kubelet et au runtime (les réglages `systemReserved` et `kubeReserved` du kubelet), plus une petite marge de sécurité. Sur un vrai serveur, l'allocatable est plus petit que la capacity. Dans les labs, rien n'est réservé : les deux sont égaux.
+- **Non-terminated Pods** : chaque Pod du nœud, avec ses requests et ses limits, et le pourcentage de l'allocatable que ça représente.
+- **Allocated resources** : la **somme** des requests et des limits de tous ces Pods.
+
+<Encadre type="info" title="Pourquoi tes chiffres sont différents">
+Les nœuds des labs et des playgrounds sont des conteneurs qui tournent sur une même machine. Chacun annonce donc **toute** la machine hôte : ici 10 CPU et 7,7 Gio, chez toi peut-être 4 CPU et 16 Gio. Les principes ne changent pas, seuls les chiffres. Dans un vrai cluster, chaque nœud annonce sa propre machine.
+</Encadre>
+
+## Les requests servent au placement
+
+Voici la règle la plus importante de la leçon : **le scheduler ne regarde que les requests**. Pour placer un Pod, il additionne les requests de ses conteneurs, puis, pour chaque nœud, il vérifie :
+
+> requests du nouveau Pod + requests des Pods déjà sur le nœud ≤ allocatable du nœud
+
+Et ce, séparément pour le CPU, la mémoire et le nombre de Pods. Sur `node01` ci-dessus, 350m de CPU sont déjà réservés sur 10 : un nouveau Pod peut en demander jusqu'à 9,65.
+
+Trois conséquences, souvent mal comprises :
+
+- **La consommation réelle ne compte pas.** Un nœud peut être occupé à 95 % par des Pods sans requests, le scheduler le voit vide. À l'inverse, un nœud dont les requests sont toutes prises refuse un nouveau Pod, même si ses processeurs sont en train de dormir.
+- **Une request est réservée même si elle ne sert pas.** Un Pod qui demande 2 CPU et n'en utilise que 0,1 bloque quand même 2 CPU pour le scheduler. Des requests trop généreuses gaspillent des nœuds entiers.
+- **Un Pod sans requests ne réserve rien.** Il passe partout, et rien ne garantit qu'il aura de quoi tourner.
+
+Quand aucun nœud n'a assez de place réservable, le Pod reste **Pending**, et le scheduler l'explique dans un event :
+
+```bash
+$ kubectl get pod gros
+NAME   READY   STATUS    RESTARTS   AGE
+gros   0/1     Pending   0          6s
+$ kubectl describe pod gros
+…
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  6s    default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+Ce Pod demandait `cpu: "20"`, sur des nœuds de 10 CPU. Le message se lit nœud par nœud : sur les 3 nœuds, aucun ne convient ; 1 a une *taint* que le Pod ne tolère pas (le control plane, leçon « Taints et tolerations ») et 2 manquent de CPU (`Insufficient cpu`). La leçon « Comment le scheduler décide » apprend à lire ce message morceau par morceau.
+
+## Les limits s'appliquent pendant l'exécution
+
+Les limits ne jouent **aucun rôle** dans le placement. C'est le **kubelet** (l'agent de chaque nœud, leçon « Les nœuds en détail ») qui les transmet au runtime de conteneurs, et c'est le **noyau Linux** du nœud qui les fait respecter, pendant que le conteneur tourne. Il utilise pour ça les **cgroups** (*control groups*) : une fonction du noyau qui range des processus dans un groupe et plafonne ce que le groupe consomme.
+
+Tu peux voir ces plafonds depuis l'intérieur du conteneur :
+
+```bash
+$ kubectl exec web -- cat /sys/fs/cgroup/cpu.max
+50000 100000
+$ kubectl exec web -- cat /sys/fs/cgroup/memory.max
+268435456
+```
+
+- `cpu.max` : « 50 000 microsecondes de calcul toutes les 100 000 », soit la moitié du temps d'un cœur. C'est notre `500m`.
+- `memory.max` : 268 435 456 octets, soit exactement `256Mi`.
+
+Et quand un conteneur atteint son plafond, les deux ressources ne réagissent pas du tout pareil :
+
+| Le conteneur atteint… | Ce qui se passe | Pourquoi |
+| --- | --- | --- |
+| sa limit de **CPU** | Il est **freiné** (*throttling*) : il tourne plus lentement, mais il continue | Le temps de calcul se partage : on peut toujours en donner moins |
+| sa limit de **mémoire** | Il est **tué** : `OOMKilled`, code de sortie 137 | La mémoire déjà occupée ne peut pas être reprise |
+
+On dit que le CPU est une ressource **compressible** et la mémoire une ressource **incompressible**. La leçon suivante, « Dépasser ses limites », montre les deux cas en vrai, et ce qui arrive quand c'est tout le nœud qui sature.
+
+## Request seule, limit seule
+
+Tu n'es pas obligé de remplir les quatre valeurs. Voici ce que fait Kubernetes dans chaque cas, ressource par ressource :
+
+| Tu déclares | Request | Limit |
+| --- | --- | --- |
+| request et limit | ta valeur | ta valeur |
+| request seule | ta valeur | **aucune** : le conteneur peut prendre toute la place libre du nœud |
+| limit seule | **copiée depuis la limit** | ta valeur |
+| rien | 0 | aucune |
+
+Le troisième cas surprend souvent. Démonstration :
+
+```yaml title="limite-seule.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: limite-seule
+spec:
+  containers:
+    - name: app
+      image: nginx:1.27
+      resources:
+        limits:
+          cpu: 200m
+          memory: 64Mi
+```
+
+```bash
+$ kubectl apply -f limite-seule.yaml
+pod/limite-seule created
+$ kubectl get pod limite-seule -o jsonpath='{.spec.containers[0].resources}'
+{"limits":{"cpu":"200m","memory":"64Mi"},"requests":{"cpu":"200m","memory":"64Mi"}}
+```
+
+Les requests sont apparues toutes seules, égales aux limits. C'est l'API server qui les a ajoutées à la création.
+
+Une seule règle de cohérence : la request ne peut pas dépasser la limit. Une réservation plus grande que le plafond n'aurait aucun sens, et le Pod est refusé dès sa création :
+
+```bash
+$ kubectl apply -f incoherent.yaml
+The Pod "incoherent" is invalid: spec.containers[0].resources.requests: Invalid value: "500m": must be less than or equal to cpu limit of 250m
+```
+
+## Changer les ressources d'un Pod
+
+Les ressources se règlent à la création du Pod. Que faire quand on s'est trompé ?
+
+**Avec un Deployment** (le cas normal, chapitre 5), tu modifies `resources` dans le template, et le Deployment remplace ses Pods par une mise à jour progressive. Rien de nouveau.
+
+**Pour un Pod qui tourne**, Kubernetes 1.36 sait changer le CPU et la mémoire **sur place**, sans recréer le Pod (*in-place resize*, stable depuis la version 1.35). Mais pas avec un simple `kubectl patch` :
+
+```bash
+$ kubectl patch pod web -p '{"spec":{"containers":[{"name":"web","resources":{"requests":{"cpu":"300m"}}}]}}'
+The Pod "web" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)
+…
+```
+
+La modification passe par une porte dédiée, la **sous-ressource** `resize` (une partie de l'objet qu'on modifie à part, avec ses propres droits) :
+
+```bash
+$ kubectl patch pod web --subresource resize -p '{"spec":{"containers":[{"name":"web","resources":{"requests":{"cpu":"300m"},"limits":{"cpu":"600m"}}}]}}'
+pod/web patched
+$ kubectl get pod web -o jsonpath='{.status.containerStatuses[0].resources}'
+{"limits":{"cpu":"600m","memory":"256Mi"},"requests":{"cpu":"300m","memory":"128Mi"}}
+$ kubectl get pod web
+NAME   READY   STATUS    RESTARTS   AGE
+web    1/1     Running   0          6m
+```
+
+Le kubelet a modifié les cgroups du conteneur, sans le redémarrer : `RESTARTS` est resté à 0. Le champ `status.containerStatuses[].resources` montre ce qui est **réellement appliqué** ; il rejoint la `spec` une fois le changement fait. C'est pratique pour dépanner, mais en temps normal, c'est le template du Deployment qui doit porter les bonnes valeurs : un Pod recréé repartira de lui.
+
+## Choisir ses valeurs
+
+Comment savoir combien demander ? Il n'y a pas de formule magique, mais une méthode :
+
+1. **Mesure** la consommation de l'appli dans des conditions normales. Le chapitre 14 montre `kubectl top`, qui affiche le CPU et la mémoire réellement utilisés par chaque Pod.
+2. **Request = consommation habituelle**, avec un peu de marge. Pas le pire cas : sinon tu réserves des ressources qui dorment 99 % du temps.
+3. **Limit de mémoire = le maximum raisonnable**, au-delà duquel c'est sûrement une fuite. Mieux vaut un conteneur tué et relancé seul qu'un nœud entier en détresse.
+4. **Limit de CPU** : un vrai débat. Une limit freine l'appli même quand le nœud a du CPU libre ; beaucoup d'équipes n'en mettent pas, et comptent sur la request pour garantir leur part (la leçon suivante explique pourquoi c'est possible). D'autres en mettent pour des raisons de prévisibilité ou de facturation. La request, elle, n'est jamais en option.
+
+<Encadre type="astuce" title="Les bonnes pratiques en bref">
+- **Toujours des requests**, CPU et mémoire, sur chaque conteneur.
+- **Une limit de mémoire**, presque toujours.
+- **Des unités claires** : `m` pour le CPU, `Mi`/`Gi` pour la mémoire.
+- **Revois les valeurs** quand l'appli change : une request fixée il y a deux ans n'a souvent plus rien à voir avec la réalité.
+</Encadre>
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds** (`/playgrounds/kubernetes`).
+
+<Etapes>
+<Etape title="Lire un nœud">
+`kubectl describe node node01`. Note sa capacity, son allocatable, et ce qui est déjà réservé dans **Allocated resources**.
+
+**À observer :** les Pods système (`kindnet`, `kube-proxy`) ont déjà leurs propres requests.
+</Etape>
+<Etape title="Créer un Pod qui réserve">
+Applique `web.yaml` (en haut de la page), puis `kubectl get pod web -o wide` pour connaître son nœud. Relance `kubectl describe node` sur ce nœud.
+
+**À observer :** `web` apparaît dans **Non-terminated Pods** avec `250m` et `128Mi`, et les totaux de **Allocated resources** ont augmenté d'autant.
+</Etape>
+<Etape title="Voir les plafonds">
+`kubectl exec web -- cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max`.
+
+**À observer :** `50000 100000` (500m) et `268435456` (256Mi).
+</Etape>
+<Etape title="Demander l'impossible">
+Crée un Pod qui demande plus de CPU que tes nœuds n'en ont (regarde leur capacity et ajoute 10) :
+
+`kubectl run gros --image=nginx:1.27 --overrides='{"spec":{"containers":[{"name":"gros","image":"nginx:1.27","resources":{"requests":{"cpu":"20"}}}]}}'`
+
+**À observer :** le Pod reste `Pending`, avec `Insufficient cpu` dans ses events. Supprime-le ensuite.
+</Etape>
+<Etape title="Une limit seule">
+Applique `limite-seule.yaml` et lis ses `resources` avec `-o jsonpath`.
+
+**À observer :** les requests ont été copiées depuis les limits.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Pod `Pending`, event `Insufficient cpu` ou `Insufficient memory` | Ses requests ne rentrent dans l'allocatable restant d'aucun nœud. Vérifie les unités (`Gi` au lieu de `Mi` ?) et `kubectl describe node`. |
+| `must be less than or equal to cpu limit of …` | Une request plus grande que la limit. |
+| `Warning: … fractional byte value "128m" is invalid` | Un `m` (milli) au lieu de `Mi` pour la mémoire. |
+| `spec: Forbidden: pod updates may not change fields other than …` en modifiant `resources` | Les ressources d'un Pod ne se changent pas par un `patch` ou un `edit` ordinaire : passe par `--subresource resize`, ou modifie le template du Deployment. |
+| Un nœud refuse des Pods alors qu'il ne fait rien | Ses requests sont toutes réservées. Le scheduler compte les réservations, pas l'usage réel. |
+| Un nœud est saturé alors que le scheduler continue d'y placer des Pods | Des Pods sans requests (ou avec des requests trop basses) : le scheduler ne voit pas ce qu'ils consomment. |
+
+## À retenir
+
+- Chaque conteneur déclare, dans `resources`, des **requests** (une réservation) et des **limits** (un plafond), pour le CPU et la mémoire.
+- **CPU** : en cœurs, `1` = `1000m`. **Mémoire** : en octets, avec `Mi` et `Gi`. Jamais `m` pour la mémoire.
+- Un nœud offre son **allocatable**. Le scheduler place un Pod seulement si la somme des **requests** y rentre. Il ne regarde ni la consommation réelle, ni les limits.
+- Les **limits** s'appliquent pendant l'exécution, par les cgroups du noyau : au-delà, le CPU est **freiné**, la mémoire provoque un **OOMKilled**.
+- Une limit seule copie sa valeur dans la request. Une request ne peut pas dépasser la limit.
+- Pour changer les ressources : le template du Deployment, ou `kubectl patch --subresource resize` pour un Pod qui tourne.
+
+<Schema src="/schemas/kubernetes/requests-et-limits.png" alt="À gauche, le placement : le scheduler additionne les requests et cherche un nœud dont l'allocatable restant suffit. À droite, l'exécution : au-delà de sa limit de CPU, le conteneur est freiné ; au-delà de sa limit de mémoire, il est tué (OOMKilled)." />

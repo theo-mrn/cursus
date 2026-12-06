@@ -1,0 +1,245 @@
+---
+title: Comment le scheduler décide
+description: La file d'attente, le filtrage, le score et le binding ; lire un event FailedScheduling morceau par morceau, et savoir pourquoi un Pod attend sans le moindre message.
+duration: 15
+video: /videos/kubernetes/scheduler-filtrage-score.mp4
+---
+
+Depuis le début du chapitre, un personnage revient sans cesse : le **scheduler**. Il compare les requests à l'allocatable des nœuds, il lit les `nodeSelector`, les affinités et les taints, il publie les events `FailedScheduling`. Chaque leçon a montré une de ses règles. Celle-ci les rassemble, et montre comment il s'en sert pour prendre **une** décision : sur quel nœud mettre ce Pod.
+
+La vidéo ci-dessus déroule cette décision en images, pour un Pod qui trouve sa place, puis pour un Pod qui n'en trouve aucune.
+
+## Qui est le scheduler ?
+
+C'est un programme du control plane, `kube-scheduler` (leçon « Le control plane en détail »). Sur un cluster kubeadm comme ceux des labs, il tourne dans un **Pod statique** : un Pod lancé directement par le kubelet du control plane, à partir d'un fichier posé sur le disque (chapitre 11).
+
+```bash
+$ kubectl get pods -n kube-system -l component=kube-scheduler
+NAME                          READY   STATUS    RESTARTS   AGE
+kube-scheduler-controlplane   1/1     Running   0          45m
+```
+
+Son manifeste est sur le control plane, dans `/etc/kubernetes/manifests/kube-scheduler.yaml` (onglet « ssh controlplane » dans un lab) :
+
+```yaml title="/etc/kubernetes/manifests/kube-scheduler.yaml (extrait)"
+spec:
+  containers:
+  - command:
+    - kube-scheduler
+    - --authentication-kubeconfig=/etc/kubernetes/scheduler.conf
+    - --authorization-kubeconfig=/etc/kubernetes/scheduler.conf
+    - --bind-address=127.0.0.1
+    - --kubeconfig=/etc/kubernetes/scheduler.conf
+    - --leader-elect=true
+    image: registry.k8s.io/kube-scheduler:v1.36.4
+```
+
+Comme tous les composants, il ne parle qu'à l'API server, avec ses propres identifiants (`scheduler.conf`). `--leader-elect=true` sert quand il y a plusieurs control planes : un seul scheduler travaille à la fois, les autres attendent en réserve.
+
+Son travail tient en une phrase : **pour chaque Pod qui n'a pas de nœud, en choisir un**. Un Pod « sans nœud », c'est un Pod dont le champ `spec.nodeName` est vide. Le scheduler surveille ces Pods (avec un *watch*, leçon « Le parcours d'une requête »), et les traite un par un, en quatre étapes.
+
+## 1. La file d'attente
+
+Les Pods à placer entrent dans une **file d'attente**, triée par **priorité** (leçon suivante), puis par ancienneté. Le scheduler prend le premier de la file et cherche un nœud pour lui.
+
+S'il n'en trouve pas, le Pod n'est pas abandonné : il est rangé de côté, et **remis dans la file** dès qu'un événement du cluster pourrait changer la réponse. Un nœud qui arrive, un label posé, une taint retirée, un Pod supprimé qui libère de la place… C'est pour ça qu'un Pod `Pending` démarre tout seul quand tu corriges le cluster, sans qu'on ait besoin de le recréer. Et par sécurité, chaque Pod en attente est retenté au moins toutes les cinq minutes.
+
+## 2. Le filtrage : éliminer les nœuds impossibles
+
+Pour le Pod choisi, le scheduler passe chaque nœud au crible d'une série de **filtres**. Chaque filtre est un petit module (un *plugin*) qui répond par oui ou par non. Un nœud doit passer **tous** les filtres pour rester candidat. Tu les connais presque tous :
+
+| Filtre | Il élimine un nœud… | Leçon |
+| --- | --- | --- |
+| `NodeUnschedulable` | mis de côté avec `kubectl cordon` | « Taints et tolerations » |
+| `NodeName` | qui n'est pas celui écrit dans `spec.nodeName` (s'il est rempli) | « nodeName, PriorityClass et préemption » |
+| `TaintToleration` | qui porte une taint `NoSchedule` ou `NoExecute` que le Pod ne tolère pas | « Taints et tolerations » |
+| `NodeAffinity` | qui ne respecte pas le `nodeSelector` ou l'affinité `required` | « nodeSelector et affinité de nœud » |
+| `NodeResourcesFit` | où les requests du Pod ne rentrent pas dans l'allocatable restant | « Requests et limits » |
+| `NodePorts` | où le `hostPort` demandé est déjà pris | |
+| `VolumeBinding`, `VolumeZone`… | où le stockage du Pod n'est pas accessible | chapitre 8 |
+| `InterPodAffinity` | qui viole une affinité ou anti-affinité entre Pods `required` | « Affinité entre Pods » |
+| `PodTopologySpread` | où le Pod dépasserait le `maxSkew` d'une contrainte `DoNotSchedule` | « Affinité entre Pods » |
+
+À la fin du filtrage, il reste les nœuds **possibles** (*feasible nodes*). S'il n'en reste aucun, on saute directement à la section « Quand aucun nœud ne passe ».
+
+## 3. Le score : choisir le meilleur
+
+Parmi les nœuds possibles, le scheduler choisit le **meilleur**. D'autres plugins donnent chacun une note de 0 à 100 à chaque nœud, et la note finale est la somme (pondérée) de ces notes :
+
+| Critère | Il préfère… |
+| --- | --- |
+| `NodeResourcesFit` | le nœud **le moins chargé** en requests, pour étaler la charge |
+| `NodeResourcesBalancedAllocation` | le nœud où CPU et mémoire resteront **équilibrés** (pas un nœud plein en mémoire mais vide en CPU) |
+| `ImageLocality` | le nœud qui a **déjà l'image** du conteneur : le démarrage sera plus rapide |
+| `NodeAffinity` | les nœuds qui respectent les affinités `preferred`, selon leur `weight` |
+| `TaintToleration` | les nœuds sans taint `PreferNoSchedule` non tolérée |
+| `InterPodAffinity`, `PodTopologySpread` | les nœuds qui respectent les préférences entre Pods et la répartition souple |
+
+Le nœud qui a la meilleure note gagne. En cas d'égalité, le scheduler tire au sort parmi les ex aequo.
+
+Deux conséquences pratiques :
+
+- une préférence (`preferred`, `PreferNoSchedule`, `ScheduleAnyway`) n'est **qu'un critère parmi d'autres**. Un nœud qui la respecte peut perdre face à un nœud bien moins chargé ;
+- sans aucune règle, c'est la place libre qui décide : les Pods vont naturellement sur les nœuds les moins remplis. C'est ce qui donne l'impression d'une répartition « équitable » par défaut.
+
+<Encadre type="info" title="Sur les très grands clusters">
+Pour aller vite, le scheduler n'évalue pas toujours tous les nœuds. Sur un cluster de plusieurs centaines de nœuds, il s'arrête dès qu'il a trouvé assez de candidats possibles (une part qui diminue avec la taille du cluster) et ne note que ceux-là. Sur un cluster de quelques dizaines de nœuds, tous sont examinés.
+</Encadre>
+
+## 4. Le binding : écrire la décision
+
+Le scheduler ne démarre rien lui-même. Il écrit simplement sa décision dans l'API : il crée un objet **Binding** qui associe le Pod au nœud choisi, et l'API server remplit `spec.nodeName`. C'est le **binding** (« liaison »).
+
+Le kubelet du nœud choisi, qui surveille les Pods qui lui sont attribués, voit arriver ce nouveau Pod et le démarre : il télécharge l'image, crée les conteneurs, et remonte leur état. Les events gardent la trace de ce passage de relais :
+
+```bash
+$ kubectl run vu --image=nginx:1.27
+pod/vu created
+$ kubectl describe pod vu
+…
+Events:
+  Type    Reason     Age   From               Message
+  ----    ------     ----  ----               -------
+  Normal  Scheduled  6s    default-scheduler  Successfully assigned default/vu to node02
+  Normal  Pulled     5s    kubelet            spec.containers{vu}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal  Created    5s    kubelet            spec.containers{vu}: Container created
+  Normal  Started    5s    kubelet            spec.containers{vu}: Container started
+$ kubectl get pod vu -o jsonpath='{.spec.schedulerName} {.spec.nodeName}'
+default-scheduler node02
+```
+
+`Scheduled`, émis par `default-scheduler`, est la seule trace du scheduler quand tout va bien. Tout ce qui suit vient du `kubelet`. Si un Pod est `Pending` **avec** un event `Scheduled`, le scheduler a fini son travail : le problème est sur le nœud (image introuvable, volume impossible à monter…), pas dans le placement.
+
+Une fois placé, un Pod **ne bouge plus**. Le scheduler ne revient jamais sur une décision, même si un meilleur nœud se libère ou si les labels changent. Seules une expulsion (taint `NoExecute`, éviction par le kubelet, préemption) ou une suppression font repasser par lui un Pod de remplacement.
+
+## Quand aucun nœud ne passe
+
+Si le filtrage élimine tous les nœuds, le Pod reste **Pending**, et le scheduler publie un event `FailedScheduling`. C'est l'outil de diagnostic le plus utile du chapitre. Prenons un Pod qui cumule les problèmes : un `nodeSelector` `disk: ssd` (seul `node02` a ce label), 20 CPU de request, et une taint posée sur `node01`.
+
+```bash
+$ kubectl describe pod combine
+…
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  1s (x2 over 5s)  default-scheduler  0/3 nodes are available: 1 Insufficient cpu, 2 node(s) had untolerated taint(s). no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+Découpons-le.
+
+**`0/3 nodes are available:`** : aucun des 3 nœuds ne convient.
+
+**Puis une liste `nombre raison`**, une entrée par raison d'élimination, qui donne combien de nœuds ont été éliminés pour cette raison. Pour chaque nœud, seule la **première** raison rencontrée est comptée : le total fait toujours le nombre de nœuds.
+
+- `2 node(s) had untolerated taint(s)` : le control plane et `node01` ont une taint que le Pod ne tolère pas ;
+- `1 Insufficient cpu` : `node02` a passé les autres filtres, mais n'a pas 20 CPU.
+
+Remarque que le `nodeSelector` n'apparaît pas : `node01` aurait aussi échoué sur le label, mais il a été éliminé d'abord par sa taint. Corriger la première raison peut donc en faire apparaître une autre. Lis le message, corrige, relis.
+
+**`preemption: …`** : le scheduler a ensuite cherché s'il pouvait faire de la place en expulsant des Pods **moins prioritaires** (la préemption, leçon suivante). Ici, `3 Preemption is not helpful for scheduling` : sur aucun des 3 nœuds, ça n'aiderait. Expulser des Pods n'enlève pas une taint, et même vidé, `node02` n'a que 10 CPU. Quand des Pods moins prioritaires existent mais ne libéreraient pas assez de place, le message dit `No preemption victims found for incoming pod`.
+
+`(x2 over 5s)` : le scheduler a déjà essayé deux fois en 5 secondes, avec le même résultat.
+
+**`no new claims to deallocate`** : un morceau lié à l'allocation dynamique de matériel (cartes graphiques…), une fonction avancée qu'on n'utilise pas dans ce cours. Ignore-le.
+
+### Le dictionnaire des raisons
+
+| Morceau du message | Ce qu'il veut dire | Où regarder |
+| --- | --- | --- |
+| `Insufficient cpu`, `Insufficient memory` | les requests ne rentrent pas | les `resources` du Pod, `kubectl describe node` (Allocated resources) |
+| `Too many pods` | le nœud a atteint son maximum de Pods (110 par défaut) | `kubectl describe node` (Capacity : pods) |
+| `node(s) didn't match Pod's node affinity/selector` | aucun nœud n'a les bons labels | `nodeSelector`, `affinity`, `kubectl get nodes --show-labels` |
+| `node(s) had untolerated taint(s)` | taint sans toleration | `kubectl describe node <nœud> \| grep Taints`, `tolerations` du Pod |
+| `node(s) were unschedulable` | nœud mis de côté avec `cordon` | `kubectl get nodes` (`SchedulingDisabled`) |
+| `node(s) didn't match pod anti-affinity rules` | anti-affinité impossible à respecter | `podAntiAffinity`, nombre de nœuds |
+| `node(s) didn't match pod affinity rules` | les Pods visés par l'affinité n'existent nulle part | `podAffinity`, labels et namespace des Pods visés |
+| `node(s) didn't match pod topology spread constraints` | le `maxSkew` serait dépassé | `topologySpreadConstraints` |
+| `node(s) didn't have free ports for the requested pod ports` | `hostPort` déjà pris | `ports[].hostPort` |
+| `persistentvolumeclaim "…" not found`, `didn't match PersistentVolume's node affinity` | un problème de stockage | chapitre 8 |
+
+Le même message est aussi rangé dans le **statut** du Pod, dans sa condition `PodScheduled` :
+
+```bash
+$ kubectl get pod gros -o jsonpath='{.status.conditions}'
+[{"lastProbeTime":null,"lastTransitionTime":"2026-12-05T21:27:15Z","message":"0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.","observedGeneration":1,"reason":"Unschedulable","status":"False","type":"PodScheduled"}]
+```
+
+Et pour voir d'un coup tous les Pods coincés du namespace :
+
+```bash
+$ kubectl get events --field-selector reason=FailedScheduling
+LAST SEEN   TYPE      REASON             OBJECT       MESSAGE
+6s          Warning   FailedScheduling   pod/enorme   0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient memory. no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+6s          Warning   FailedScheduling   pod/gros     0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+<Encadre type="astuce" title="Le réflexe">
+Un Pod `Pending` ? `kubectl describe pod <nom>`, tout en bas. Un event `FailedScheduling` : lis-le morceau par morceau, chaque raison pointe vers une leçon de ce chapitre. Un event `Scheduled` : le placement est fait, cherche du côté du nœud. **Aucun event du tout** : lis la section suivante.
+</Encadre>
+
+## Un Pod Pending sans aucun event
+
+Un cas déroutant : un Pod `Pending` depuis des minutes, et `describe` qui n'affiche **rien** dans `Events`.
+
+```bash
+$ kubectl get pod hors
+NAME   READY   STATUS    RESTARTS   AGE
+hors   0/1     Pending   0          6s
+$ kubectl describe pod hors
+…
+Events:                      <none>
+```
+
+Si aucun scheduler n'a écrit le moindre event, c'est souvent qu'**aucun scheduler ne s'occupe de ce Pod**. Chaque Pod a un champ `spec.schedulerName`, qui vaut `default-scheduler` par défaut. Un cluster peut faire tourner plusieurs schedulers (un scheduler maison pour des besoins particuliers, par exemple), et chacun ne traite que les Pods qui portent son nom. Ce Pod-là demandait `schedulerName: mon-scheduler`, qui n'existe pas : personne ne le regardera jamais.
+
+```bash
+$ kubectl get pod hors -o jsonpath='{.spec.schedulerName}'
+mon-scheduler
+```
+
+Les autres causes d'un Pod `Pending` sans event `FailedScheduling` sont rares : le scheduler lui-même en panne (vérifie son Pod dans `kube-system`), ou un `spec.nodeName` qui désigne un nœud inexistant (leçon suivante).
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**.
+
+<Etapes>
+<Etape title="Regarder le scheduler travailler">
+`kubectl run vu --image=nginx:1.27`, puis `kubectl describe pod vu`.
+
+**À observer :** l'event `Scheduled` de `default-scheduler`, puis ceux du `kubelet`.
+</Etape>
+<Etape title="Lire ses journaux">
+`kubectl logs -n kube-system kube-scheduler-controlplane --tail=20`.
+
+**À observer :** le démarrage, avec quelques erreurs `forbidden` dans les toutes premières secondes (les droits du scheduler n'étaient pas encore en place, c'est normal), puis `Caches are synced` et l'élection du leader (`Successfully acquired lease`). Ensuite, le scheduler écrit peu : ses décisions sont dans les events.
+</Etape>
+<Etape title="Cumuler les problèmes">
+Pose la taint `equipe=data:NoSchedule` sur `node01` et le label `disk=ssd` sur `node02`, puis crée un Pod avec `nodeSelector: {disk: ssd}` et une request de 20 CPU.
+
+**À observer :** le message `FailedScheduling`. Retire la taint de `node01` : le message change-t-il ? Pourquoi ?
+</Etape>
+<Etape title="Personne ne s'en occupe">
+`kubectl run hors --image=nginx:1.27 --overrides='{"spec":{"schedulerName":"mon-scheduler"}}'`.
+
+**À observer :** `Pending`, et `Events: <none>`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `Pending` avec `FailedScheduling` | Le filtrage a éliminé tous les nœuds. Lis les raisons une par une. |
+| `Pending` avec un event `Scheduled` | Le placement est fait. Le problème est sur le nœud : image, volume, configuration (chapitres 2, 7 et 8). |
+| `Pending` sans aucun event | Pas de scheduler pour ce Pod : `schedulerName` inconnu, scheduler arrêté, ou `nodeName` vers un nœud inexistant. |
+| Le message change après une correction | Normal : seule la première raison d'élimination de chaque nœud est affichée. |
+| Un Pod ne revient pas sur le meilleur nœud libéré | Le scheduler ne déplace jamais un Pod placé. Supprime-le pour qu'il soit replacé. |
+
+## À retenir
+
+- Le **kube-scheduler** place chaque Pod dont `spec.nodeName` est vide. Sur kubeadm, c'est un Pod statique de `kube-system`.
+- Quatre étapes : la **file d'attente** (par priorité), le **filtrage** (éliminer les nœuds impossibles), le **score** (noter les autres, le meilleur gagne), le **binding** (écrire `spec.nodeName`). Le kubelet du nœud prend ensuite le relais.
+- Un Pod sans nœud possible reste `Pending` avec un event **`FailedScheduling`** : `0/N nodes are available`, puis une raison par groupe de nœuds, puis le résultat de la préemption.
+- Un Pod en attente est **retenté** dès qu'un changement du cluster pourrait l'aider. Pas besoin de le recréer.
+- Un Pod placé ne bouge plus. Un Pod `Pending` sans event : vérifie `schedulerName`.

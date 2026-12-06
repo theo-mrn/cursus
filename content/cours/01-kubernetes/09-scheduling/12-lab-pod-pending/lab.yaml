@@ -1,0 +1,193 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# node01 porte le label disk=ssd. Cinq charges de travail, toutes coincées en Pending :
+# rapport (request de mémoire en Gi), facture (mauvaise clé de nodeSelector), sauvegarde (vise le
+# control plane sans toleration), veille (anti-affinité stricte, 2 réplicas pour 1 worker),
+# archive (schedulerName inconnu : aucun event).
+setup: |
+  kubectl label node node01 disk=ssd
+  kubectl apply -f /root/rapport.yaml -f /root/facture.yaml -f /root/sauvegarde.yaml -f /root/veille.yaml -f /root/archive.yaml
+
+tasks:
+  - type: choice
+    title: Le Pod « rapport » est Pending. D'après le scheduler, pourquoi ?
+    hint: kubectl describe pod rapport, tout en bas (Events). Puis compare avec la mémoire de node01 (kubectl describe node node01, Allocatable).
+    options:
+      - Aucun nœud n'a assez de mémoire pour sa request (Insufficient memory)
+      - Aucun nœud ne porte le label qu'il demande
+      - node01 porte une taint que le Pod ne tolère pas
+      - Son image est introuvable
+    answer: Aucun nœud n'a assez de mémoire pour sa request (Insufficient memory)
+    solution: |
+      kubectl describe pod rapport
+      # FailedScheduling … 0/2 nodes are available: 1 Insufficient memory, 1 node(s) had untolerated taint(s). …
+      kubectl get pod rapport -o jsonpath='{.spec.containers[0].resources}'
+      # {"requests":{"cpu":"100m","memory":"256Gi"}} : 256 Gio, au lieu de 256 Mio
+
+  - title: "Répare « rapport » : il doit tourner (Running) avec une request de mémoire de 256 Mio, comme prévu."
+    hint: "Dans ~/rapport.yaml, la mémoire est en Gi au lieu de Mi. Les ressources d'un Pod Pending ne se changent pas avec kubectl apply : corrige le fichier, puis kubectl replace --force -f ~/rapport.yaml."
+    solution: |
+      # Dans ~/rapport.yaml : memory: 256Mi
+      kubectl replace --force -f ~/rapport.yaml
+      kubectl get pod rapport -o wide
+    solve: |
+      sed -i 's/memory: 256Gi/memory: 256Mi/' ~/rapport.yaml
+      kubectl delete pod rapport --now
+      kubectl apply -f ~/rapport.yaml
+    check: |
+      test "$(kubectl get pod rapport -o jsonpath='{.spec.containers[0].resources.requests.memory}')" = "256Mi"
+      test "$(kubectl get pod rapport -o jsonpath='{.status.phase}')" = "Running"
+
+  - title: "Répare « facture » sans toucher aux labels des nœuds : il doit tourner sur un nœud qui a un disque SSD."
+    hint: "kubectl describe pod facture : que dit le scheduler ? Compare le nodeSelector du Pod (kubectl get pod facture -o jsonpath='{.spec.nodeSelector}') avec les labels des nœuds (kubectl get nodes --show-labels). Corrige ~/facture.yaml, puis kubectl replace --force -f ~/facture.yaml."
+    solution: |
+      kubectl describe pod facture
+      # FailedScheduling … 1 node(s) didn't match Pod's node affinity/selector …
+      kubectl get nodes -L disk,disque      # node01 a disk=ssd, personne n'a « disque »
+      # Dans ~/facture.yaml : nodeSelector: { disk: ssd }
+      kubectl replace --force -f ~/facture.yaml
+    solve: |
+      sed -i 's/disque: ssd/disk: ssd/' ~/facture.yaml
+      kubectl delete pod facture --now
+      kubectl apply -f ~/facture.yaml
+    check: |
+      test "$(kubectl get pod facture -o jsonpath='{.spec.nodeSelector.disk}')" = "ssd"
+      test -z "$(kubectl get node node01 -o jsonpath='{.metadata.labels.disque}')"
+      test "$(kubectl get pod facture -o jsonpath='{.spec.nodeName}')" = "node01"
+      test "$(kubectl get pod facture -o jsonpath='{.status.phase}')" = "Running"
+
+  - title: "« sauvegarde » doit tourner sur le control plane. Fais-le démarrer là-bas, sans retirer la taint du control plane."
+    hint: "Lis son event FailedScheduling, puis kubectl describe node controlplane | grep Taints. Le Pod vise bien le control plane (nodeSelector), mais il lui manque une toleration de cette taint (operator: Exists suffit, la taint n'a pas de valeur)."
+    solution: |
+      kubectl describe pod sauvegarde
+      # 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s)
+      # Dans ~/sauvegarde.yaml, sous spec :
+      #   tolerations:
+      #     - key: node-role.kubernetes.io/control-plane
+      #       operator: Exists
+      #       effect: NoSchedule
+      kubectl replace --force -f ~/sauvegarde.yaml
+      kubectl get pod sauvegarde -o wide     # NODE : controlplane
+    solve: |
+      cat > ~/sauvegarde.yaml <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: sauvegarde
+        labels:
+          app: sauvegarde
+      spec:
+        nodeSelector:
+          node-role.kubernetes.io/control-plane: ""
+        tolerations:
+          - key: node-role.kubernetes.io/control-plane
+            operator: Exists
+            effect: NoSchedule
+        containers:
+          - name: sauvegarde
+            image: busybox:1.37
+            command: ["sh", "-c", "echo sauvegarde prête; sleep 3600"]
+            resources:
+              requests:
+                cpu: 50m
+                memory: 16Mi
+      YAML
+      kubectl delete pod sauvegarde --now
+      kubectl apply -f ~/sauvegarde.yaml
+    check: |
+      grep -qx 'node-role.kubernetes.io/control-plane:NoSchedule' <<<"$(kubectl get node controlplane -o jsonpath='{range .spec.taints[*]}{.key}:{.effect}{"\n"}{end}')"
+      test "$(kubectl get pod sauvegarde -o jsonpath='{.spec.nodeName}')" = "controlplane"
+      test "$(kubectl get pod sauvegarde -o jsonpath='{.status.phase}')" = "Running"
+
+  - title: "Le Deployment « veille » n'a qu'un réplica sur deux. Fais tourner les 2 réplicas, en gardant une anti-affinité, mais souple : les Pods doivent s'éloigner quand c'est possible, sans jamais bloquer."
+    hint: "kubectl describe sur le Pod Pending : didn't match pod anti-affinity rules. Avec un seul worker, une règle required ne peut placer qu'un Pod. Dans ~/veille.yaml, remplace requiredDuringScheduling… par preferredDuringSchedulingIgnoredDuringExecution : chaque entrée a un weight (1 à 100) et un podAffinityTerm qui contient le labelSelector et la topologyKey. Attention, l'anti-affinité est symétrique : tant que l'ancien Pod (règle required) tourne, il repousse les nouveaux Pods veille de son nœud, et la mise à jour reste bloquée. Supprime donc l'ancien Deployment avant de recréer le nouveau : kubectl delete -f ~/veille.yaml, puis kubectl apply -f ~/veille.yaml."
+    solution: |
+      # Dans ~/veille.yaml :
+      #       affinity:
+      #         podAntiAffinity:
+      #           preferredDuringSchedulingIgnoredDuringExecution:
+      #             - weight: 100
+      #               podAffinityTerm:
+      #                 labelSelector:
+      #                   matchLabels:
+      #                     app: veille
+      #                 topologyKey: kubernetes.io/hostname
+      # Un simple apply ne suffit pas : l'ancien Pod, avec sa règle required, repousse
+      # les nouveaux Pods veille de node01 (l'anti-affinité est symétrique).
+      kubectl delete -f ~/veille.yaml
+      kubectl apply -f ~/veille.yaml
+      kubectl rollout status deployment/veille
+      kubectl get pods -l app=veille -o wide   # les deux sur node01
+    solve: |
+      cat > ~/veille.yaml <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: veille
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: veille
+        template:
+          metadata:
+            labels:
+              app: veille
+          spec:
+            affinity:
+              podAntiAffinity:
+                preferredDuringSchedulingIgnoredDuringExecution:
+                  - weight: 100
+                    podAffinityTerm:
+                      labelSelector:
+                        matchLabels:
+                          app: veille
+                      topologyKey: kubernetes.io/hostname
+            containers:
+              - name: veille
+                image: busybox:1.37
+                command: ["sh", "-c", "while true; do date; sleep 30; done"]
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 16Mi
+      YAML
+      kubectl delete deployment veille --wait=true
+      kubectl apply -f ~/veille.yaml
+    check: |
+      test -n "$(kubectl get deploy veille -o jsonpath='{.spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution}')"
+      test -z "$(kubectl get deploy veille -o jsonpath='{.spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution}')"
+      test "$(kubectl get deploy veille -o jsonpath='{.spec.replicas}')" = "2"
+      test "$(kubectl get deploy veille -o jsonpath='{.status.readyReplicas}')" = "2"
+      test "$(kubectl get deploy veille -o jsonpath='{.status.replicas}')" = "2"
+
+  - type: choice
+    title: Le Pod « archive » est Pending, et kubectl describe n'affiche aucun event. Pourquoi ?
+    hint: "Aucun event, c'est qu'aucun scheduler ne s'en est occupé. Regarde son spec.schedulerName, et compare avec celui d'un Pod qui tourne."
+    options:
+      - Son schedulerName désigne un scheduler qui n'existe pas, personne ne le traite
+      - Le scheduler ne publie pas d'event pour un manque de mémoire
+      - node01 est plein
+      - Il attend que son image soit téléchargée
+    answer: Son schedulerName désigne un scheduler qui n'existe pas, personne ne le traite
+    solution: |
+      kubectl describe pod archive            # Events: <none>
+      kubectl get pod archive -o jsonpath='{.spec.schedulerName}'   # default
+      kubectl get pod facture -o jsonpath='{.spec.schedulerName}'   # default-scheduler
+
+  - title: "Répare « archive » : il doit tourner (Running)."
+    hint: "Le nom du scheduler par défaut est default-scheduler. Le plus simple : supprime la ligne schedulerName de ~/archive.yaml (la valeur par défaut sera mise), puis kubectl replace --force -f ~/archive.yaml."
+    solution: |
+      # Dans ~/archive.yaml : supprime la ligne « schedulerName: default »
+      kubectl replace --force -f ~/archive.yaml
+      kubectl describe pod archive      # Scheduled … Successfully assigned default/archive to node01
+    solve: |
+      sed -i '/schedulerName:/d' ~/archive.yaml
+      kubectl delete pod archive --now
+      kubectl apply -f ~/archive.yaml
+    check: |
+      test "$(kubectl get pod archive -o jsonpath='{.spec.schedulerName}')" = "default-scheduler"
+      test "$(kubectl get pod archive -o jsonpath='{.status.phase}')" = "Running"
