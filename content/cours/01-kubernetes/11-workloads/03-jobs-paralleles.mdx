@@ -1,0 +1,404 @@
+---
+title: Jobs parallèles et indexés
+description: Partager un gros travail entre plusieurs Pods — file de travail, mode Indexed et JOB_COMPLETION_INDEX — puis régler finement les échecs avec backoffLimitPerIndex, podFailurePolicy et successPolicy.
+duration: 15
+---
+
+Dans la leçon précédente, le Job `compte` lançait cinq Pods, deux à la fois. Mais ces cinq Pods faisaient **exactement la même chose** : aucun ne savait s'il était le premier ou le cinquième. C'est bien pour répéter un test, inutile pour partager un vrai travail.
+
+Prends un cas concret : générer les prévisions météo de 1 000 villes, ou redimensionner 10 000 images, ou traiter un an de logs, mois par mois. Un seul Pod mettrait des heures. Dix Pods iraient dix fois plus vite… à condition que chacun sache **quelle part** du travail lui revient. Sinon, ils traitent tous la même chose.
+
+Il y a trois façons classiques de découper le travail :
+
+| Méthode | Comment chaque Pod sait quoi faire | Quand l'utiliser |
+| --- | --- | --- |
+| **Un Job par morceau** | chaque Job reçoit son morceau dans sa commande | peu de morceaux, connus à l'avance |
+| **File de travail** | les Pods piochent les tâches dans une file (Redis, RabbitMQ…) jusqu'à ce qu'elle soit vide | beaucoup de tâches, nombre inconnu à l'avance |
+| **Job indexé** (`Indexed`) | chaque Pod reçoit un **numéro**, de 0 à N-1 | un nombre fixe de morceaux, sans infrastructure en plus |
+
+## Un Job par morceau
+
+La plus simple : on fabrique autant de Jobs que de morceaux, à partir d'un modèle. Par exemple, avec un manifeste qui contient le mot `MOIS` :
+
+```bash
+$ for m in janvier fevrier mars; do sed "s/MOIS/$m/g" job-modele.yaml | kubectl apply -f -; done
+job.batch/logs-janvier created
+job.batch/logs-fevrier created
+job.batch/logs-mars created
+```
+
+C'est lisible et chaque morceau a son propre Job, donc ses propres logs, essais et état. Mais au-delà de quelques dizaines de Jobs, ça devient lourd à suivre, et tu dois gérer le parallélisme toi-même. Les outils comme Helm (chapitre 16) automatisent ce genre de génération.
+
+## La file de travail
+
+Ici, les morceaux sont rangés dans une **file d'attente** : un programme à part (Redis, RabbitMQ, une table de base de données…) qui distribue les tâches une par une. Chaque Pod répète la même boucle : prendre une tâche, la traiter, recommencer. Quand la file est vide, il s'arrête avec le code `0`.
+
+Côté Job, on fixe **`parallelism`** mais **pas `completions`** :
+
+```yaml title="file.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: file
+spec:
+  parallelism: 3          # trois Pods piochent dans la file en même temps
+  # pas de completions : le Job est fini quand un Pod a réussi
+  # et que tous les autres se sont arrêtés
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: worker
+          image: busybox:1.37
+          command: ["sh", "-c", "echo 'je vide la file'; sleep $((RANDOM % 5 + 3)); echo 'file vide, je termine'"]
+```
+
+(La commande simule le travail : un vrai Pod lirait la file.) Sans `completions`, le Job suit une autre règle : dès qu'**un** Pod a réussi, il ne lance plus de nouveau Pod, et il est `Complete` quand tous ceux qui tournaient se sont arrêtés.
+
+```bash
+$ kubectl get pods -l job-name=file
+NAME         READY   STATUS      RESTARTS   AGE
+file-bt2jl   0/1     Completed   0          71s
+file-fmssj   0/1     Completed   0          71s
+file-pm24k   0/1     Completed   0          71s
+$ kubectl get job file
+NAME   STATUS     COMPLETIONS   DURATION   AGE
+file   Complete   3/1 of 3      8s         71s
+```
+
+La colonne `COMPLETIONS` s'adapte : `3/1 of 3` se lit « 3 réussites, alors qu'une seule suffisait, sur 3 Pods lancés ». Le premier Pod qui a fini a signalé que la file était vide, et le Job a laissé les deux autres terminer leur dernière tâche.
+
+L'avantage : la file s'adapte à n'importe quel nombre de tâches, et un Pod rapide en traite simplement plus qu'un lent. L'inconvénient : il faut faire tourner la file, et le programme doit savoir lire une file. On rencontre ce modèle dans les outils de traitement de données.
+
+## Le Job indexé
+
+Le mode **Indexed** est la solution intégrée à Kubernetes. Avec `completionMode: Indexed`, chaque Pod reçoit un **numéro d'index**, de `0` à `completions - 1`. Le Job est fini quand **chaque index** a réussi une fois.
+
+```yaml title="morceaux.yaml" {7}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: morceaux
+spec:
+  completions: 4
+  parallelism: 2
+  completionMode: Indexed       # NonIndexed par défaut
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: worker
+          image: busybox:1.37
+          command: ["sh", "-c", "echo \"je traite le morceau $JOB_COMPLETION_INDEX\"; sleep 2"]
+```
+
+Le numéro arrive dans le conteneur par la variable d'environnement **`JOB_COMPLETION_INDEX`**. Kubernetes l'ajoute tout seul à chaque conteneur, et l'inscrit aussi dans une annotation et un label du Pod (`batch.kubernetes.io/job-completion-index`). Il apparaît même dans le nom du Pod :
+
+```bash
+$ kubectl get pods -l job-name=morceaux
+NAME               READY   STATUS      RESTARTS   AGE
+morceaux-0-89pb9   0/1     Completed   0          12s
+morceaux-1-zn45t   0/1     Completed   0          12s
+morceaux-2-tlkkr   0/1     Completed   0          7s
+morceaux-3-q87hr   0/1     Completed   0          7s
+$ for p in $(kubectl get pods -l job-name=morceaux -o name); do kubectl logs $p; done
+je traite le morceau 0
+je traite le morceau 1
+je traite le morceau 2
+je traite le morceau 3
+```
+
+`morceaux-0-…`, `morceaux-1-…` : le nom du Job, l'index, puis les caractères au hasard. `kubectl describe job` ajoute une ligne qui dit quels index ont réussi :
+
+```bash
+$ kubectl describe job morceaux
+…
+Parallelism:        2
+Completions:        4
+Completion Mode:    Indexed
+…
+Pods Statuses:      0 Active (0 Ready) / 4 Succeeded / 0 Failed
+Completed Indexes:  0-3
+```
+
+`0-3` veut dire « de 0 à 3 ». Si l'index 2 manquait, tu lirais `0,1,3`.
+
+### Transformer un numéro en travail
+
+Un numéro seul ne sert à rien : il faut que le programme s'en serve pour choisir son morceau. Les façons habituelles :
+
+- **une ligne d'un fichier** : l'index 0 lit la première ligne, l'index 1 la deuxième… ;
+- **un décalage** : l'index 3 traite les lignes 3 000 à 3 999 d'une base ;
+- **un nom de fichier** : `image-$JOB_COMPLETION_INDEX.png`.
+
+Exemple complet, avec une liste de villes rangée dans une ConfigMap (chapitre 7) et montée comme fichier :
+
+```yaml title="meteo.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: villes
+data:
+  villes.txt: |
+    Paris
+    Lyon
+    Marseille
+    Toulouse
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: meteo
+spec:
+  completions: 4
+  parallelism: 4
+  completionMode: Indexed
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: meteo
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              VILLE=$(sed -n "$((JOB_COMPLETION_INDEX + 1))p" /config/villes.txt)
+              echo "Pod $JOB_COMPLETION_INDEX : prévisions pour $VILLE"
+          volumeMounts:
+            - name: config
+              mountPath: /config
+      volumes:
+        - name: config
+          configMap:
+            name: villes
+```
+
+`sed -n "3p"` affiche la troisième ligne d'un fichier ; on ajoute 1 parce que les index commencent à 0.
+
+```bash
+$ kubectl get pods -l job-name=meteo
+NAME            READY   STATUS      RESTARTS   AGE
+meteo-0-htmt7   0/1     Completed   0          71s
+meteo-1-hxnjd   0/1     Completed   0          71s
+meteo-2-hj9nv   0/1     Completed   0          71s
+meteo-3-zcb5m   0/1     Completed   0          70s
+$ kubectl logs -l job-name=meteo
+Pod 2 : prévisions pour Marseille
+Pod 3 : prévisions pour Toulouse
+Pod 0 : prévisions pour Paris
+Pod 1 : prévisions pour Lyon
+```
+
+Chaque Pod a pris **sa** ville. Les logs arrivent dans le désordre parce que les quatre Pods tournaient en même temps (`parallelism: 4`).
+
+Si un Pod échoue, le Job relance **le même index** : la ville manquante sera retraitée, pas une autre. C'est la grande différence avec un Job non indexé, où un Pod de remplacement ne « reprend » rien de précis.
+
+<Encadre type="info" title="Des Pods qui se parlent">
+Chaque Pod d'un Job indexé reçoit aussi un nom d'hôte fixe, `<job>-<index>` (par exemple `meteo-2`). Avec un Service headless (chapitre 6) et le champ `subdomain` dans le modèle de Pod, les Pods peuvent se joindre par ces noms. C'est ce qu'utilisent les calculs distribués (entraînement de modèles d'IA, calcul scientifique), où les Pods doivent échanger entre eux. Tu retrouveras ce mécanisme de nom DNS par Pod avec les StatefulSets.
+</Encadre>
+
+## Des essais par index : backoffLimitPerIndex
+
+Avec un Job indexé ordinaire, `backoffLimit` compte **tous** les échecs, tous index confondus. Une seule ville corrompue qui échoue sept fois fait échouer **tout** le Job, y compris les 999 autres villes. Pour éviter ça, **`backoffLimitPerIndex`** donne un nombre d'essais **à chaque index** :
+
+```yaml title="par-index.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: par-index
+spec:
+  completions: 4
+  parallelism: 4
+  completionMode: Indexed
+  backoffLimitPerIndex: 1     # chaque index a droit à 1 nouvel essai
+  maxFailedIndexes: 2         # au-delà de 2 index en échec, on arrête tout
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: worker
+          image: busybox:1.37
+          command: ["sh", "-c", "if [ $JOB_COMPLETION_INDEX = 2 ]; then echo 'morceau 2 corrompu'; exit 1; fi; echo ok $JOB_COMPLETION_INDEX"]
+```
+
+L'index 2 échoue toujours :
+
+```bash
+$ kubectl get pods -l job-name=par-index
+NAME                READY   STATUS      RESTARTS   AGE
+par-index-0-ktq5m   0/1     Completed   0          23s
+par-index-1-748df   0/1     Completed   0          23s
+par-index-2-bh5vq   0/1     Error       0          23s
+par-index-2-gbl6w   0/1     Error       0          12s
+par-index-3-vffxv   0/1     Completed   0          23s
+$ kubectl describe job par-index
+…
+Pods Statuses:      0 Active (0 Ready) / 3 Succeeded / 2 Failed
+Completed Indexes:  0,1,3
+…
+Events:
+  …
+  Normal   SuccessfulCreate  12s   job-controller  Created pod: par-index-2-gbl6w
+  Warning  FailedIndexes     10s   job-controller  Job has failed indexes
+```
+
+L'index 2 a eu ses deux essais (le premier plus un), puis il est marqué en échec. Les autres index ont continué et réussi. À la fin, le Job est `Failed` avec la raison **`FailedIndexes`**, mais le travail des index 0, 1 et 3 est fait, et le statut dit précisément ce qui manque : `"failedIndexes":"2"` dans `kubectl get job par-index -o jsonpath='{.status}'`. Tu n'auras qu'à relancer l'index 2.
+
+`maxFailedIndexes` sert de coupe-circuit : si trop d'index échouent (signe que le problème n'est pas une ville corrompue mais le programme lui-même), le Job s'arrête tout de suite au lieu de gaspiller le cluster.
+
+## Décider selon la cause : podFailurePolicy
+
+Tous les échecs ne se valent pas :
+
+- un programme qui sort avec un code qui veut dire « la configuration est fausse » échouera **à chaque fois**. Réessayer six fois ne sert à rien ;
+- à l'inverse, un Pod tué parce que son nœud a été vidé pour maintenance (`kubectl drain`, chapitre 15) ou parce qu'un Pod plus prioritaire a pris sa place (préemption, chapitre 9) n'a rien fait de mal. Ce n'est pas un vrai échec.
+
+**`podFailurePolicy`** permet de décider quoi faire selon la cause, avec une liste de règles lues dans l'ordre :
+
+```yaml title="politique.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: politique
+spec:
+  backoffLimit: 6
+  podFailurePolicy:
+    rules:
+      - action: FailJob             # code 42 : inutile de réessayer
+        onExitCodes:
+          containerName: verif
+          operator: In
+          values: [42]
+      - action: Ignore              # Pod chassé par Kubernetes : ne compte pas
+        onPodConditions:
+          - type: DisruptionTarget
+  template:
+    spec:
+      restartPolicy: Never          # obligatoire avec podFailurePolicy
+      containers:
+        - name: verif
+          image: busybox:1.37
+          command: ["sh", "-c", "echo 'configuration invalide'; exit 42"]
+```
+
+| Action | Effet |
+| --- | --- |
+| `FailJob` | le Job échoue tout de suite, sans autre essai |
+| `Ignore` | l'échec ne compte pas dans `backoffLimit` ; le Pod est remplacé |
+| `Count` | l'échec compte normalement (le comportement par défaut) |
+| `FailIndex` | (Job indexé, avec `backoffLimitPerIndex`) cet index échoue tout de suite, les autres continuent |
+
+Les conditions possibles : **`onExitCodes`** (le code de sortie d'un conteneur, avec `In` ou `NotIn`) et **`onPodConditions`** (une condition du Pod ; `DisruptionTarget` est posée par Kubernetes quand il chasse un Pod : éviction, préemption, drain).
+
+Malgré `backoffLimit: 6`, il n'y a qu'**un** Pod :
+
+```bash
+$ kubectl get pods -l job-name=politique
+NAME              READY   STATUS   RESTARTS   AGE
+politique-s9475   0/1     Error    0          23s
+$ kubectl describe job politique
+…
+Events:
+  Type     Reason            Age   From            Message
+  ----     ------            ----  ----            -------
+  Normal   SuccessfulCreate  23s   job-controller  Created pod: politique-s9475
+  Warning  PodFailurePolicy  20s   job-controller  Container verif for pod default/politique-s9475 failed with exit code 42 matching FailJob rule at index 0
+```
+
+« Le conteneur verif a échoué avec le code 42, qui correspond à la règle FailJob numéro 0 » (les règles sont numérotées à partir de 0). La même phrase est la raison de l'échec du Job : sa condition `Failed` porte `"reason":"PodFailurePolicy"`.
+
+Deux contraintes : `podFailurePolicy` exige `restartPolicy: Never` (avec `OnFailure`, le Pod ne finit jamais en échec, il redémarre), et le programme doit utiliser des codes de sortie qui ont un sens. C'est une bonne pratique à demander aux développeurs : un code par grande famille d'erreur.
+
+## Réussir avant la fin : successPolicy
+
+Dernier cas : parfois, il n'est pas nécessaire que **tous** les index réussissent. Trois Pods cherchent une solution par trois méthodes différentes, et le premier qui trouve suffit. Ou un calcul distribué où seul le Pod « chef » (l'index 0) compte. **`successPolicy`** (réservé aux Jobs indexés) déclare le Job réussi plus tôt :
+
+```yaml title="premier-gagne.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: premier-gagne
+spec:
+  completions: 3
+  parallelism: 3
+  completionMode: Indexed
+  successPolicy:
+    rules:
+      - succeededCount: 1           # une seule réussite suffit
+      # ou : succeededIndexes: "0"  # il faut que l'index 0 réussisse
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: worker
+          image: busybox:1.37
+          command: ["sh", "-c", "sleep $((5 + JOB_COMPLETION_INDEX * 20)); echo trouvé par $JOB_COMPLETION_INDEX"]
+```
+
+L'index 0 finit en 5 secondes. Le Job s'arrête alors et supprime les deux autres Pods :
+
+```bash
+$ kubectl get job premier-gagne
+NAME            STATUS               COMPLETIONS   DURATION   AGE
+premier-gagne   SuccessCriteriaMet   1/3           38s        38s
+$ kubectl get pods -l job-name=premier-gagne
+NAME                    READY   STATUS        RESTARTS   AGE
+premier-gagne-0-66vq4   0/1     Completed     0          38s
+premier-gagne-2-mvrrg   1/1     Terminating   0          38s
+```
+
+Tu retrouves le `SuccessCriteriaMet` de la leçon précédente : « le critère de réussite est atteint », le temps que les Pods restants s'arrêtent (ici, `sleep` ignore `SIGTERM` et attend son délai de grâce). Ensuite, `STATUS` passe à `Complete`, avec `COMPLETIONS 1/3` : une réussite sur trois a suffi.
+
+## Le récapitulatif
+
+| Besoin | Réglage |
+| --- | --- |
+| N Pods identiques | `completions` + `parallelism` |
+| Des Pods qui vident une file | `parallelism` seul, sans `completions` |
+| Chaque Pod traite son morceau | `completionMode: Indexed` + `JOB_COMPLETION_INDEX` |
+| Un morceau raté ne fait pas tout échouer | `backoffLimitPerIndex` (+ `maxFailedIndexes`) |
+| Ne pas réessayer une erreur définitive | `podFailurePolicy` + `FailJob` (ou `FailIndex`) |
+| Ne pas compter un Pod chassé par Kubernetes | `podFailurePolicy` + `Ignore` sur `DisruptionTarget` |
+| Une réussite suffit | `successPolicy` |
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), copie les manifestes de cette page.
+
+<Etapes>
+<Etape title="Quatre villes, quatre Pods">
+Applique `meteo.yaml`, puis `kubectl get pods -l job-name=meteo` et `kubectl logs -l job-name=meteo --prefix`.
+
+**À observer :** l'index dans le nom de chaque Pod, et une ville différente dans chaque log. Ajoute une ville à la ConfigMap, passe `completions` à 5 dans un nouveau Job (`kubectl replace --force -f meteo.yaml`) : un cinquième Pod traite la nouvelle ville.
+</Etape>
+<Etape title="Un index qui échoue">
+Applique `par-index.yaml` et suis `kubectl get pods -l job-name=par-index -w`.
+
+**À observer :** deux Pods `par-index-2-…` en `Error`, les autres `Completed`, puis `kubectl describe job par-index` : `Completed Indexes: 0,1,3` et l'event `FailedIndexes`.
+</Etape>
+<Etape title="Une erreur définitive">
+Applique `politique.yaml`.
+
+**À observer :** un seul Pod malgré `backoffLimit: 6`, et l'event `PodFailurePolicy`. Change le code de sortie en `1` et recrée le Job : cette fois, il réessaie jusqu'à `BackoffLimitExceeded`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Tous les Pods traitent la même chose | `completions` sans mode `Indexed` : les Pods ne savent pas lequel ils sont |
+| `JOB_COMPLETION_INDEX` vide dans le conteneur | le Job n'est pas en `completionMode: Indexed` |
+| `spec.template.spec.restartPolicy: Invalid value: "OnFailure": only "Never" is supported when podFailurePolicy is specified` | `podFailurePolicy` exige `restartPolicy: Never` |
+| `Job has failed indexes` (`FailedIndexes`) | des index ont épuisé `backoffLimitPerIndex` ; la liste est dans `status.failedIndexes` |
+| `matching FailJob rule at index 0` | une règle de `podFailurePolicy` a arrêté le Job ; le numéro est celui de la règle, pas de l'index du Pod |
+| `spec.successPolicy: Invalid value: …: requires indexed completion mode` | `successPolicy` ne marche qu'avec un Job indexé |
+
+## À retenir
+
+- Pour partager un travail : un Job par morceau, une **file de travail** (`parallelism` sans `completions`), ou un **Job indexé**.
+- En mode **`Indexed`**, chaque Pod reçoit un numéro de 0 à `completions - 1` dans **`JOB_COMPLETION_INDEX`** ; le Job est fini quand chaque index a réussi. Un Pod relancé reprend **le même index**.
+- **`backoffLimitPerIndex`** donne des essais à chaque index : un morceau raté n'arrête pas les autres. `maxFailedIndexes` coupe tout si trop d'index échouent.
+- **`podFailurePolicy`** décide selon le code de sortie ou la condition du Pod : `FailJob`, `FailIndex`, `Ignore`, `Count`. Il exige `restartPolicy: Never`.
+- **`successPolicy`** déclare un Job indexé réussi avant que tous les index aient fini.

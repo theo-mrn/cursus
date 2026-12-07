@@ -1,0 +1,151 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# - import       : Job qui échoue (exit 1), backoffLimit 1 → 2 Pods en Error, BackoffLimitExceeded
+# - rapport-nuit : CronJob à 3 h du matin, qu'on lance à la main (create job --from)
+# - purge        : CronJob lancée chaque minute par erreur ; elle doit tourner à 2 h 30, heure de Paris, sans chevauchement
+# - miniatures.yaml, estimation.yaml : Jobs à compléter (completions/parallelism ; activeDeadlineSeconds/TTL)
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl apply -f - <<'EOF'
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: import
+  spec:
+    backoffLimit: 1
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: import
+            image: busybox:1.37
+            command: ["sh", "-c", "echo 'import des clients…'; echo 'erreur : /data/clients.csv introuvable'; exit 1"]
+  ---
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: rapport-nuit
+  spec:
+    schedule: "0 3 * * *"
+    jobTemplate:
+      spec:
+        template:
+          spec:
+            restartPolicy: OnFailure
+            containers:
+              - name: rapport
+                image: busybox:1.37
+                command: ["sh", "-c", "echo \"rapport généré le $(date)\""]
+  ---
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: purge
+  spec:
+    schedule: "* * * * *"
+    successfulJobsHistoryLimit: 2
+    jobTemplate:
+      spec:
+        template:
+          spec:
+            restartPolicy: OnFailure
+            containers:
+              - name: purge
+                image: busybox:1.37
+                command: ["sh", "-c", "echo 'purge des fichiers temporaires'; sleep 5"]
+  EOF
+  kubectl wait --for=condition=Failed job/import --timeout=150s
+
+tasks:
+  - title: "Crée un Job « bonjour » (image busybox:1.37) qui affiche « Bonjour depuis un Job », et vérifie qu'il se termine."
+    hint: "kubectl create job <nom> --image=<image> -- <commande>. Tout ce qui suit -- est la commande du conteneur. Puis kubectl get job bonjour et kubectl logs job/bonjour."
+    solution: |
+      kubectl create job bonjour --image=busybox:1.37 -- echo "Bonjour depuis un Job"
+      kubectl wait --for=condition=Complete job/bonjour --timeout=60s
+      kubectl logs job/bonjour
+    check: |
+      test "$(kubectl get job bonjour -o jsonpath='{.status.succeeded}')" = "1"
+      grep -q "Bonjour depuis un Job" <<<"$(kubectl logs job/bonjour)"
+
+  - type: choice
+    title: Le Job « import » a échoué. Pourquoi Kubernetes a-t-il arrêté de le relancer ?
+    hint: "kubectl get job import, kubectl get pods -l job-name=import, puis kubectl describe job import : lis Pods Statuses, la section Events et la raison de l'échec."
+    options:
+      - "Ses 2 Pods ont échoué : la limite backoffLimit (1 nouvel essai) est atteinte, raison BackoffLimitExceeded"
+      - "Il a dépassé son délai activeDeadlineSeconds, raison DeadlineExceeded"
+      - "L'image busybox:1.37 ne peut pas être téléchargée"
+      - "Avec restartPolicy: Never, un Job n'a jamais droit à un second essai"
+    answer: "Ses 2 Pods ont échoué : la limite backoffLimit (1 nouvel essai) est atteinte, raison BackoffLimitExceeded"
+    solution: |
+      kubectl get job import                    # STATUS Failed, COMPLETIONS 0/1
+      kubectl get pods -l job-name=import       # deux Pods en Error
+      kubectl describe job import               # Pods Statuses: 0 Active / 0 Succeeded / 2 Failed
+                                                # BackoffLimitExceeded  Job has reached the specified backoff limit
+      kubectl logs -l job-name=import           # erreur : /data/clients.csv introuvable
+
+  - title: "Le Job « miniatures » doit produire 6 réussites, avec 3 Pods au maximum en même temps. Complète ~/miniatures.yaml, crée le Job et laisse-le se terminer."
+    hint: "Deux champs sous spec (au même niveau que template) : completions (le nombre de réussites voulues) et parallelism (le nombre de Pods en même temps). Puis kubectl apply -f ~/miniatures.yaml et kubectl get job miniatures -w."
+    solution: |
+      # Dans ~/miniatures.yaml, sous spec :
+      #   completions: 6
+      #   parallelism: 3
+      kubectl apply -f ~/miniatures.yaml
+      kubectl get pods -l job-name=miniatures -w     # 3 Pods, puis 3 autres
+    solve: |
+      sed -i 's/^spec:$/spec:\n  completions: 6\n  parallelism: 3/' ~/miniatures.yaml
+      kubectl apply -f ~/miniatures.yaml
+    check: |
+      test "$(kubectl get job miniatures -o jsonpath='{.spec.completions}')" = "6"
+      test "$(kubectl get job miniatures -o jsonpath='{.spec.parallelism}')" = "3"
+      test "$(kubectl get job miniatures -o jsonpath='{.status.succeeded}')" = "6"
+
+  - title: "Le calcul « estimation » peut tourner des heures. Complète ~/estimation.yaml : le Job doit être arrêté au bout de 30 secondes au maximum, et supprimé automatiquement 10 minutes après sa fin. Puis crée-le."
+    hint: "Deux champs sous spec : activeDeadlineSeconds (une durée maximale, en secondes, pour tout le Job) et ttlSecondsAfterFinished (le délai avant suppression, une fois le Job fini). kubectl explain job.spec.activeDeadlineSeconds pour les détails."
+    solution: |
+      # Dans ~/estimation.yaml, sous spec :
+      #   activeDeadlineSeconds: 30
+      #   ttlSecondsAfterFinished: 600
+      kubectl apply -f ~/estimation.yaml
+    solve: |
+      sed -i 's/^spec:$/spec:\n  activeDeadlineSeconds: 30\n  ttlSecondsAfterFinished: 600/' ~/estimation.yaml
+      kubectl apply -f ~/estimation.yaml
+    check: |
+      test "$(kubectl get job estimation -o jsonpath='{.spec.activeDeadlineSeconds}')" = "30"
+      test "$(kubectl get job estimation -o jsonpath='{.spec.ttlSecondsAfterFinished}')" = "600"
+
+  - type: input
+    title: "Attends une trentaine de secondes : le Job « estimation » s'arrête en échec. Quelle raison (Reason) Kubernetes donne-t-il ?"
+    hint: "kubectl get job estimation (STATUS), puis kubectl describe job estimation : la raison apparaît dans les Events, et dans la condition Failed (kubectl get job estimation -o yaml, section status.conditions)."
+    answer: DeadlineExceeded
+    solution: |
+      kubectl get job estimation                 # STATUS Failed
+      kubectl describe job estimation            # DeadlineExceeded  Job was active longer than specified deadline
+      kubectl get job estimation -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}'
+
+  - title: "Lance tout de suite le rapport de la CronJob « rapport-nuit », sans attendre 3 h du matin : crée à partir d'elle un Job nommé « rapport-manuel »."
+    hint: "kubectl create job <nom> --from=cronjob/<nom de la CronJob> copie le modèle de Job de la CronJob. Vérifie ensuite kubectl logs job/rapport-manuel."
+    solution: |
+      kubectl create job rapport-manuel --from=cronjob/rapport-nuit
+      kubectl wait --for=condition=Complete job/rapport-manuel --timeout=60s
+      kubectl logs job/rapport-manuel
+    check: |
+      test "$(kubectl get job rapport-manuel -o jsonpath='{.metadata.annotations.cronjob\.kubernetes\.io/instantiate}')" = "manual"
+      test "$(kubectl get job rapport-manuel -o jsonpath='{.status.succeeded}')" = "1"
+
+  - title: "La CronJob « purge » se lance chaque minute, par erreur. Corrige-la : une fois par nuit à 2 h 30, heure de Paris (fuseau Europe/Paris), et jamais deux exécutions en même temps."
+    hint: "Trois champs de la CronJob, sous spec : schedule (minute heure jour mois jour-de-semaine), timeZone et concurrencyPolicy (Allow, Forbid ou Replace). kubectl edit cronjob purge, ou kubectl patch."
+    solution: |
+      kubectl edit cronjob purge
+      #   schedule: "30 2 * * *"
+      #   timeZone: Europe/Paris
+      #   concurrencyPolicy: Forbid
+      kubectl get cronjob purge
+    solve: |
+      kubectl patch cronjob purge -p '{"spec":{"schedule":"30 2 * * *","timeZone":"Europe/Paris","concurrencyPolicy":"Forbid"}}'
+    check: |
+      test "$(kubectl get cronjob purge -o jsonpath='{.spec.schedule}')" = "30 2 * * *"
+      test "$(kubectl get cronjob purge -o jsonpath='{.spec.timeZone}')" = "Europe/Paris"
+      test "$(kubectl get cronjob purge -o jsonpath='{.spec.concurrencyPolicy}')" = "Forbid"

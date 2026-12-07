@@ -1,0 +1,312 @@
+---
+title: "DaemonSets : un Pod par nœud"
+description: Faire tourner exactement un Pod sur chaque nœud avec un DaemonSet — comment il suit l'arrivée et le départ des nœuds, pourquoi il évite le control plane et comment l'y inviter, comment le limiter à certains nœuds et comment il se met à jour.
+duration: 15
+---
+
+Certains programmes ne travaillent pas pour une application, mais pour **une machine** :
+
+- un **agent de logs** (Fluent Bit, Vector…) lit les fichiers de logs des conteneurs, rangés sur le disque du nœud, et les envoie vers un stockage central ;
+- un **agent de métriques** (node-exporter de Prometheus) mesure le CPU, la mémoire et le disque du nœud ;
+- le **plugin réseau** (CNI, chapitre 6) configure le réseau des Pods sur chaque nœud ;
+- **kube-proxy** traduit les Services en règles réseau, sur chaque nœud ;
+- un **pilote de stockage** (CSI, chapitre 8) monte les disques sur le nœud où tourne le Pod qui les demande.
+
+Tous ont la même exigence : **un exemplaire sur chaque nœud**, ni plus ni moins, y compris sur les nœuds qui arriveront demain. La leçon « Au-delà des Deployments » a montré qu'un Deployment ne sait pas garantir ça. Le contrôleur fait pour, c'est le **DaemonSet** (le mot *daemon* désigne, sous Linux, un programme qui tourne en arrière-plan sur une machine).
+
+## Le manifeste
+
+Un DaemonSet s'écrit presque comme un Deployment, sans `replicas` :
+
+```yaml title="agent.yaml"
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: agent
+spec:
+  selector:
+    matchLabels:
+      app: agent
+  template:
+    metadata:
+      labels:
+        app: agent
+    spec:
+      containers:
+        - name: agent
+          image: busybox:1.37
+          command: ["sh", "-c", "trap 'exit 0' TERM; echo agent démarré sur $NODE; while true; do sleep 5; done"]
+          env:
+            - name: NODE
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName     # le nom du nœud (Downward API, chapitre 7)
+```
+
+Le nombre de Pods n'est pas une valeur que tu choisis : c'est **le nombre de nœuds** qui conviennent. Comme pour le Deployment, le `selector` doit correspondre aux labels du modèle.
+
+`kubectl create` sait fabriquer un Deployment, un Job ou une CronJob, mais pas un DaemonSet :
+
+```bash
+$ kubectl create daemonset x --image=busybox
+error: unknown flag: --image
+See 'kubectl create --help' for usage.
+```
+
+L'astuce habituelle : générer un Deployment, puis le transformer.
+
+```bash
+$ kubectl create deployment agent --image=busybox:1.37 --dry-run=client -o yaml > agent.yaml
+```
+
+Dans le fichier, remplace `kind: Deployment` par `kind: DaemonSet`, et supprime `replicas`, `strategy` et `status`. C'est un geste classique de la certification CKA.
+
+## Un Pod par nœud… presque
+
+Applique-le sur un cluster à trois nœuds (un control plane, deux workers) :
+
+```bash
+$ kubectl apply -f agent.yaml
+daemonset.apps/agent created
+$ kubectl get ds agent
+NAME    DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE
+agent   2         2         2       2            2           <none>          10s
+$ kubectl get pods -l app=agent -o wide
+NAME          READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+agent-bz9gj   1/1     Running   0          10s   10.244.2.24   node01   <none>           <none>
+agent-dgmlg   1/1     Running   0          10s   10.244.1.26   node02   <none>           <none>
+```
+
+Les colonnes de `kubectl get ds` :
+
+| Colonne | Ce qu'elle dit |
+| --- | --- |
+| `DESIRED` | le nombre de nœuds qui doivent avoir un Pod |
+| `CURRENT` | le nombre de nœuds qui en ont un |
+| `READY` | … dont le Pod est prêt |
+| `UP-TO-DATE` | … dont le Pod suit la dernière version du modèle |
+| `AVAILABLE` | … dont le Pod est prêt depuis au moins `minReadySeconds` |
+| `NODE SELECTOR` | le `nodeSelector` du modèle, s'il y en a un |
+
+Deux Pods, pas trois : rien sur `controlplane`. La raison est une vieille connaissance du chapitre 9, la **taint** du control plane :
+
+```bash
+$ kubectl describe node controlplane | grep -i taint
+Taints:             node-role.kubernetes.io/control-plane:NoSchedule
+```
+
+`NoSchedule` : aucun Pod ne s'y installe sans la **toleration** correspondante. Les Pods d'un DaemonSet ne font pas exception… en partie. Regarde les tolerations que Kubernetes leur ajoute tout seul :
+
+```bash
+$ kubectl get pod agent-bz9gj -o jsonpath='{.spec.tolerations}'
+[{"effect":"NoExecute","key":"node.kubernetes.io/not-ready","operator":"Exists"},
+ {"effect":"NoExecute","key":"node.kubernetes.io/unreachable","operator":"Exists"},
+ {"effect":"NoSchedule","key":"node.kubernetes.io/disk-pressure","operator":"Exists"},
+ {"effect":"NoSchedule","key":"node.kubernetes.io/memory-pressure","operator":"Exists"},
+ {"effect":"NoSchedule","key":"node.kubernetes.io/pid-pressure","operator":"Exists"},
+ {"effect":"NoSchedule","key":"node.kubernetes.io/unschedulable","operator":"Exists"}]
+```
+
+(Sortie remise en forme, une toleration par ligne.) Ce sont les taints que Kubernetes pose **automatiquement** sur un nœud en difficulté (chapitre 9) : pas prêt, injoignable, à court de disque, de mémoire ou de processus, ou marqué non planifiable par `kubectl cordon`. Un agent de logs ou un plugin réseau doit **rester** sur un nœud malade, c'est même là qu'on en a le plus besoin. Avec ces tolerations, un Pod de DaemonSet n'est jamais chassé d'un nœud qui va mal, ni bloqué par un `cordon`.
+
+Mais la taint `node-role.kubernetes.io/control-plane` n'est pas dans la liste : c'est une taint posée par l'administrateur (ici, par kubeadm), pas par Kubernetes en cas de problème. Le DaemonSet la respecte.
+
+## Aller sur le control plane
+
+Pour un agent qui doit surveiller **tous** les nœuds, control plane compris, ajoute la toleration dans le modèle de Pod :
+
+```yaml title="agent.yaml (extrait)" {4-7}
+  template:
+    spec:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: agent
+          …
+```
+
+```bash
+$ kubectl apply -f agent.yaml
+daemonset.apps/agent configured
+$ kubectl rollout status ds/agent
+Waiting for daemon set "agent" rollout to finish: 1 out of 3 new pods have been updated...
+Waiting for daemon set "agent" rollout to finish: 2 out of 3 new pods have been updated...
+Waiting for daemon set "agent" rollout to finish: 2 of 3 updated pods are available...
+daemon set "agent" successfully rolled out
+$ kubectl get pods -l app=agent -o wide
+NAME          READY   STATUS    RESTARTS   AGE   IP            NODE           NOMINATED NODE   READINESS GATES
+agent-7n2m6   1/1     Running   0          11s   10.244.0.5    controlplane   <none>           <none>
+agent-lrbf2   1/1     Running   0          1s    10.244.2.25   node01         <none>           <none>
+agent-pvbfv   1/1     Running   0          6s    10.244.1.27   node02         <none>           <none>
+```
+
+`DESIRED 3` : un Pod par nœud. C'est exactement ce que font `kube-proxy` et `kindnet` dans les labs :
+
+```bash
+$ kubectl get ds -n kube-system
+NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kindnet      3         3         3       3            3           kubernetes.io/os=linux   5m35s
+kube-proxy   3         3         3       3            3           kubernetes.io/os=linux   5m36s
+```
+
+Ils tolèrent **toutes** les taints (une toleration `operator: Exists` sans clé), parce que le réseau doit marcher partout. Lis-les avec `kubectl get ds kube-proxy -n kube-system -o yaml`.
+
+Remarque aussi que tous les Pods ont été **remplacés** (leurs `AGE` sont récents) : modifier le modèle déclenche une mise à jour, comme pour un Deployment. On y revient plus bas.
+
+## Comment le DaemonSet place ses Pods
+
+Pendant longtemps, le DaemonSet plaçait lui-même ses Pods, sans passer par le scheduler. Ce n'est plus le cas : il crée chaque Pod avec une **affinité de nœud** (chapitre 9) qui vise **un nœud par son nom**, et c'est le scheduler qui le place.
+
+```bash
+$ kubectl get pod agent-bz9gj -o jsonpath='{.spec.affinity}'
+{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchFields":[{"key":"metadata.name","operator":"In","values":["node01"]}]}]}}}
+```
+
+« Ce Pod doit aller sur le nœud dont le **nom** (`metadata.name`, d'où `matchFields` au lieu de `matchExpressions`) est `node01` ». Conséquences :
+
+- le Pod passe par toutes les règles du scheduler : s'il demande plus de CPU ou de mémoire que ce qui reste sur le nœud (chapitre 9), il reste `Pending`, et l'event `FailedScheduling` l'explique. Il ne va **pas** ailleurs, puisque son affinité ne vise qu'un nœud ;
+- le Pod peut **préempter** (chasser) des Pods moins prioritaires pour se faire une place, si on lui donne une `priorityClassName` élevée. Les DaemonSets du système utilisent `system-node-critical` (chapitre 9, « nodeName, PriorityClass et préemption ») ;
+- chaque Pod appartient au DaemonSet par ses `ownerReferences`, comme d'habitude.
+
+Le DaemonSet surveille aussi les **nœuds** : un nœud qui rejoint le cluster reçoit son Pod en quelques secondes, et un nœud supprimé emporte le sien. Tu n'as rien à faire.
+
+## Seulement certains nœuds
+
+Parfois, « chaque nœud » est trop. Un agent de surveillance des cartes graphiques n'a de sens que sur les nœuds qui en ont ; un pilote de disque, sur les nœuds de stockage. Le modèle de Pod accepte les mêmes règles de placement qu'un Pod ordinaire, et le DaemonSet n'ajoute un Pod **que sur les nœuds qui les respectent** :
+
+- **`nodeSelector`** : les nœuds qui portent un label ;
+- **affinité de nœud** (`affinity.nodeAffinity`) : des règles plus riches (chapitre 9) ;
+- **tolerations** : pour accepter des nœuds avec des taints.
+
+Exemple : seulement les nœuds avec des disques SSD.
+
+```bash
+$ kubectl label node node01 disque=ssd
+node/node01 labeled
+$ kubectl patch ds agent -p '{"spec":{"template":{"spec":{"nodeSelector":{"disque":"ssd"}}}}}'
+daemonset.apps/agent patched
+$ kubectl get ds agent
+NAME    DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE
+agent   1         1         1       1            1           disque=ssd      36s
+$ kubectl get pods -l app=agent -o wide
+NAME          READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+agent-99rpw   1/1     Running   0          5s    10.244.2.26   node01   <none>           <none>
+```
+
+`DESIRED 1` : un seul nœud porte le label. Les Pods de `controlplane` et `node02` ont été supprimés. Pose maintenant le label sur un autre nœud :
+
+```bash
+$ kubectl label node node02 disque=ssd
+node/node02 labeled
+$ kubectl get ds agent
+NAME    DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE
+agent   2         2         2       2            2           disque=ssd      44s
+```
+
+Un Pod est apparu sur `node02` sans que tu touches au DaemonSet. Retirer le label (`kubectl label node node02 disque-`) le supprimerait. Les labels des nœuds pilotent directement le DaemonSet.
+
+## Les mises à jour
+
+Comme un Deployment, un DaemonSet se met à jour quand son modèle change. Mais il ne peut pas « ajouter des Pods en plus » de la même façon : il n'y a qu'**une place** par nœud. Deux stratégies existent, dans `spec.updateStrategy` :
+
+```bash
+$ kubectl get ds agent -o yaml | grep -A4 updateStrategy
+  updateStrategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+```
+
+### RollingUpdate (par défaut)
+
+Le DaemonSet remplace les Pods **nœud par nœud** : il supprime l'ancien Pod d'un nœud, attend que le nouveau soit prêt, puis passe au nœud suivant. Deux réglages, que tu connais depuis le chapitre 5 :
+
+- **`maxUnavailable`** (1 par défaut) : combien de nœuds peuvent être sans Pod prêt en même temps. Sur 100 nœuds, `maxUnavailable: 10%` met à jour 10 nœuds à la fois ;
+- **`maxSurge`** (0 par défaut) : si tu le passes à 1 (et `maxUnavailable` à 0), le nouveau Pod démarre **à côté** de l'ancien sur le nœud, et l'ancien n'est supprimé qu'une fois le nouveau prêt. Aucune coupure, au prix d'un instant avec deux agents sur le nœud. Impossible si le Pod réserve un port du nœud (`hostPort`) : deux Pods ne peuvent pas prendre le même.
+
+Les commandes `rollout` du chapitre 5 marchent aussi :
+
+```bash
+$ kubectl rollout history ds/agent
+daemonset.apps/agent 
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+$ kubectl rollout undo ds/agent
+```
+
+### OnDelete
+
+Avec `type: OnDelete`, le DaemonSet ne remplace **rien** tout seul : le nouveau modèle ne s'applique qu'aux Pods que tu supprimes toi-même. Tu choisis ainsi l'ordre et le moment, nœud par nœud, par exemple pour un composant réseau délicat qu'on veut tester sur un seul nœud d'abord.
+
+## Ce que font vraiment les agents
+
+Notre agent ne fait rien d'utile. Un vrai agent a besoin d'accéder **au nœud**, pas seulement à son conteneur. C'est pour lui que les volumes **`hostPath`** existent (chapitre 8, « hostPath et volumes de config ») :
+
+```yaml title="Un agent de logs (extrait)"
+    spec:
+      containers:
+        - name: collecteur
+          image: fluent/fluent-bit:4.0
+          volumeMounts:
+            - name: logs
+              mountPath: /var/log
+              readOnly: true
+      volumes:
+        - name: logs
+          hostPath:
+            path: /var/log          # les logs du nœud, dont /var/log/pods
+```
+
+D'autres utilisent `hostNetwork: true` (le Pod partage le réseau du nœud), ou des droits étendus (`privileged`, chapitre 13). C'est pour ça que les DaemonSets sont surtout l'affaire des **administrateurs** : ils touchent aux nœuds eux-mêmes. Une application ordinaire n'en a presque jamais besoin.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes) (trois nœuds).
+
+<Etapes>
+<Etape title="Deux Pods sur trois nœuds">
+Applique `agent.yaml` (sans toleration), puis `kubectl get ds agent` et `kubectl get pods -l app=agent -o wide`.
+
+**À observer :** `DESIRED 2`, rien sur `controlplane`. `kubectl logs` d'un Pod affiche le nom de son nœud.
+</Etape>
+<Etape title="Le control plane">
+Ajoute la toleration du control plane, réapplique, et suis `kubectl rollout status ds/agent`.
+
+**À observer :** trois Pods, un par nœud, et des Pods remplacés un par un.
+</Etape>
+<Etape title="Piloté par les labels">
+Ajoute `nodeSelector: {disque: ssd}` au modèle. Puis pose et retire le label sur les nœuds (`kubectl label node node01 disque=ssd`, `kubectl label node node01 disque-`), en regardant `kubectl get ds agent -w` dans un second terminal.
+
+**À observer :** `DESIRED` suit exactement le nombre de nœuds qui portent le label.
+</Etape>
+<Etape title="Les DaemonSets du système">
+`kubectl get ds -n kube-system`, puis `kubectl get ds kube-proxy -n kube-system -o jsonpath='{.spec.template.spec.tolerations}'`.
+
+**À observer :** une toleration sans clé, `operator: Exists` : kube-proxy accepte toutes les taints.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `DESIRED` plus petit que le nombre de nœuds | un nœud a une taint non tolérée (souvent le control plane), ou ne respecte pas le `nodeSelector` / l'affinité |
+| `error: unknown flag: --image` avec `kubectl create daemonset` | `kubectl create` ne fabrique pas de DaemonSet : pars d'un Deployment en `--dry-run=client -o yaml` |
+| `unknown field "spec.replicas"` (`strict decoding error`) | un DaemonSet n'a pas de `replicas` : supprime la ligne |
+| Un Pod de DaemonSet `Pending`, event `FailedScheduling … Insufficient cpu` | le nœud visé n'a plus de place ; le Pod n'ira pas ailleurs. Baisse ses requests, ou donne-lui une priorité élevée |
+| `kubectl drain` refuse : `cannot delete DaemonSet-managed Pods` | ajoute `--ignore-daemonsets` : ces Pods ne se déplacent pas, ils sont propres au nœud (chapitre 15) |
+| `Number of Nodes Misscheduled` non nul dans `kubectl describe ds` | des Pods tournent sur des nœuds qui ne correspondent plus (label retiré…) ; le DaemonSet les supprime |
+
+## À retenir
+
+- Un **DaemonSet** fait tourner **un Pod sur chaque nœud** qui convient, et suit l'arrivée et le départ des nœuds. Il n'a pas de `replicas`.
+- Ses Pods tolèrent automatiquement les taints d'un nœud en difficulté (`not-ready`, `unreachable`, `*-pressure`, `unschedulable`), mais **pas** celle du control plane : ajoute une toleration `node-role.kubernetes.io/control-plane` pour y aller.
+- Chaque Pod reçoit une affinité vers **un** nœud (`matchFields metadata.name`) ; le scheduler le place, ou le laisse `Pending`.
+- **`nodeSelector`**, affinité et tolerations du modèle limitent les nœuds visés ; changer les labels d'un nœud ajoute ou retire son Pod.
+- Mises à jour : **`RollingUpdate`** nœud par nœud (`maxUnavailable: 1`, `maxSurge: 0` par défaut) ou **`OnDelete`**.
+- `kubectl create` ne sait pas en faire : transforme un Deployment généré en `--dry-run=client -o yaml`.
+- Exemples : kube-proxy, le CNI, les agents de logs et de métriques, les pilotes CSI.

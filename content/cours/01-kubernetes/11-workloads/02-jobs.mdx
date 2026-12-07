@@ -1,0 +1,480 @@
+---
+title: "Jobs : un travail qui se termine"
+description: Lancer un traitement qui va jusqu'au bout avec un Job, lire son état (STATUS, COMPLETIONS, conditions), le répéter avec completions et parallelism, gérer les échecs avec restartPolicy et backoffLimit, borner sa durée avec activeDeadlineSeconds et le faire disparaître avec ttlSecondsAfterFinished.
+duration: 18
+---
+
+La leçon précédente l'a montré : un traitement qui se termine n'a rien à faire dans un Deployment, qui le relance sans fin. Pour une migration de base, un import de fichier, un calcul, l'envoi d'une newsletter ou une sauvegarde, il faut un contrôleur qui comprend le mot **fini**. C'est le **Job**.
+
+Sa règle tient en une phrase : **faire tourner des Pods jusqu'à obtenir le nombre de réussites demandé**. Une réussite, c'est un Pod dont le conteneur s'est arrêté avec le code de sortie `0`. Un échec, c'est un code différent de `0` (chapitre 2, leçon « Redémarrages »). Le Job relance après un échec, s'arrête après la dernière réussite, et abandonne s'il a trop échoué.
+
+## Ton premier Job
+
+La façon la plus rapide d'en créer un : `kubectl create job`, avec la commande après `--`, comme pour `kubectl run` :
+
+```bash
+$ kubectl create job bonjour --image=busybox:1.37 -- echo Bonjour
+job.batch/bonjour created
+$ kubectl get jobs
+NAME      STATUS    COMPLETIONS   DURATION   AGE
+bonjour   Running   0/1           0s         0s
+```
+
+Quelques secondes plus tard (le temps de télécharger l'image et de lancer le conteneur) :
+
+```bash
+$ kubectl get jobs
+NAME      STATUS     COMPLETIONS   DURATION   AGE
+bonjour   Complete   1/1           12s        32s
+$ kubectl get pods
+NAME            READY   STATUS      RESTARTS   AGE
+bonjour-rq6w8   0/1     Completed   0          32s
+$ kubectl logs job/bonjour
+Bonjour
+```
+
+Les colonnes de `kubectl get jobs` :
+
+| Colonne | Ce qu'elle dit |
+| --- | --- |
+| `STATUS` | l'état du Job : `Running`, `Complete`, `Failed`, `Suspended`… (détails plus bas) |
+| `COMPLETIONS` | réussites obtenues / réussites demandées |
+| `DURATION` | le temps entre le début et la fin du Job (ou jusqu'à maintenant, s'il tourne encore) |
+| `AGE` | l'âge de l'objet Job |
+
+Deux choses à remarquer :
+
+- le Pod s'appelle `bonjour-rq6w8` : le nom du Job plus cinq caractères au hasard ;
+- une fois fini, il **reste là**, en `Completed`. Kubernetes le garde pour que tu puisses lire ses logs. Il ne consomme plus ni CPU ni mémoire (son conteneur est arrêté), mais l'objet existe toujours. On verra plus bas comment faire le ménage.
+
+`kubectl logs job/bonjour` lit les logs d'un Pod du Job, sans que tu aies à chercher son nom. S'il y en a plusieurs, kubectl en choisit un et le dit (`Found 3 pods, using pod/…`). Pour tous les voir : `kubectl logs -l job-name=bonjour`.
+
+## Le manifeste d'un Job
+
+Voici le même Job, écrit en YAML, avec les réglages qu'on va découvrir dans cette leçon :
+
+```yaml title="bonjour.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bonjour
+spec:
+  completions: 1                  # réussites voulues (1 par défaut)
+  parallelism: 1                  # Pods en même temps, au plus (1 par défaut)
+  backoffLimit: 6                 # échecs tolérés avant d'abandonner (6 par défaut)
+  activeDeadlineSeconds: 600      # durée maximale du Job (aucune par défaut)
+  ttlSecondsAfterFinished: 3600   # suppression automatique après la fin (jamais par défaut)
+  template:                       # le modèle de Pod, comme dans un Deployment
+    spec:
+      restartPolicy: Never        # obligatoire : Never ou OnFailure
+      containers:
+        - name: bonjour
+          image: busybox:1.37
+          command: ["echo", "Bonjour"]
+```
+
+Par rapport à un Deployment :
+
+- `apiVersion: batch/v1` : les Jobs sont dans le groupe d'API `batch` ;
+- **pas de `selector`** à écrire, ni de labels dans le modèle : le Job les fabrique lui-même, à partir de son identifiant unique (`uid`). Tu les vois dans `kubectl describe job` : `batch.kubernetes.io/job-name=bonjour`, `batch.kubernetes.io/controller-uid=…`, et les anciennes versions `job-name` et `controller-uid`. C'est grâce à eux que `kubectl get pods -l job-name=bonjour` liste les Pods d'un Job ;
+- **`restartPolicy` est obligatoire**, et elle ne peut pas valoir `Always` :
+
+```bash
+$ kubectl apply -f always.yaml
+The Job "always" is invalid: spec.template.spec.restartPolicy: Required value: valid values: "OnFailure", "Never"
+```
+
+C'est logique : avec `Always`, un conteneur qui a fini serait relancé, et le Job ne pourrait jamais se terminer.
+
+## Ce qui se passe, pas à pas
+
+Le **job-controller**, une des boucles du controller manager (chapitre 1), fait le travail :
+
+1. il voit un Job qui n'a ni assez de réussites, ni assez de Pods actifs ;
+2. il crée un Pod à partir du modèle (event `SuccessfulCreate`). Le scheduler le place, le kubelet le lance ;
+3. le conteneur s'arrête. Code `0` : le Pod passe `Succeeded` (affiché `Completed`) et le Job compte une réussite. Code différent de `0` : le Pod passe `Failed` (affiché `Error`) et le Job compte un échec ;
+4. quand les réussites atteignent `completions`, le Job reçoit la condition **`Complete`** (event `Completed`). Il ne crée plus rien.
+
+`kubectl describe job` résume tout ça :
+
+```bash
+$ kubectl describe job compte
+Name:             compte
+Namespace:        default
+Selector:         batch.kubernetes.io/controller-uid=f961ab2b-01a2-4a42-9d58-2e230b2bdd05
+…
+Parallelism:      2
+Completions:      5
+Completion Mode:  NonIndexed
+Suspend:          false
+Backoff Limit:    6
+Start Time:       Sat, 05 Dec 2026 23:23:46 +0100
+Completed At:     Sat, 05 Dec 2026 23:24:05 +0100
+Duration:         19s
+Pods Statuses:    0 Active (0 Ready) / 5 Succeeded / 0 Failed
+…
+Events:
+  Type    Reason            Age   From            Message
+  ----    ------            ----  ----            -------
+  Normal  SuccessfulCreate  24s   job-controller  Created pod: compte-r5q5t
+  Normal  SuccessfulCreate  24s   job-controller  Created pod: compte-hz4mr
+  Normal  SuccessfulCreate  17s   job-controller  Created pod: compte-rqztx
+  Normal  SuccessfulCreate  14s   job-controller  Created pod: compte-ddj8p
+  Normal  SuccessfulCreate  11s   job-controller  Created pod: compte-plnwd
+  Normal  Completed         5s    job-controller  Job completed
+```
+
+La ligne la plus utile : **`Pods Statuses`**, qui compte les Pods actifs (dont ceux qui sont prêts), réussis et échoués. Ce Job-là en voulait 5, deux à la fois : c'est la partie suivante.
+
+## Répéter : completions et parallelism
+
+Deux champs règlent le volume de travail :
+
+- **`completions`** : combien de réussites il faut pour que le Job soit fini ;
+- **`parallelism`** : combien de Pods peuvent tourner **en même temps**, au maximum.
+
+```yaml title="compte.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: compte
+spec:
+  completions: 5
+  parallelism: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: compte
+          image: busybox:1.37
+          command: ["sh", "-c", "echo traitement sur $(hostname); sleep 3"]
+```
+
+Suis les Pods pendant que le Job travaille :
+
+```bash
+$ kubectl get pods -l job-name=compte
+NAME           READY   STATUS              RESTARTS   AGE
+compte-hz4mr   0/1     ContainerCreating   0          0s
+compte-r5q5t   0/1     ContainerCreating   0          0s
+$ kubectl get pods -l job-name=compte
+NAME           READY   STATUS      RESTARTS   AGE
+compte-hz4mr   0/1     Completed   0          10s
+compte-r5q5t   0/1     Completed   0          10s
+compte-rqztx   1/1     Running     0          3s
+$ kubectl get job compte
+NAME     STATUS     COMPLETIONS   DURATION   AGE
+compte   Complete   5/5           19s        24s
+```
+
+Deux Pods démarrent ensemble. Chaque fois qu'un Pod réussit, le Job en lance un autre, sans jamais dépasser deux actifs, jusqu'à la cinquième réussite. À la fin, cinq Pods `Completed`, chacun avec son nom.
+
+Les combinaisons utiles :
+
+| `completions` | `parallelism` | Comportement | Exemple |
+| --- | --- | --- | --- |
+| 1 | 1 | un seul Pod (le cas par défaut) | une migration |
+| 5 | 1 | cinq Pods, l'un après l'autre | cinq essais d'un test, à la suite |
+| 5 | 2 | cinq réussites, deux Pods à la fois | traiter cinq lots sans saturer la base |
+| 5 | 5 | cinq Pods d'un coup | aller vite, si le cluster a la place |
+
+Ici, les cinq Pods font **exactement la même chose** : ils ne savent pas lequel des cinq ils sont. Pour un vrai découpage du travail (le Pod 0 traite le premier lot, le Pod 1 le deuxième…), il faut le mode **Indexed**, sujet de la leçon suivante.
+
+`parallelism` peut se changer pendant que le Job tourne (`kubectl scale` ne marche pas sur un Job, mais `kubectl patch` ou `kubectl edit` oui). `completions`, lui, est figé :
+
+```bash
+$ kubectl patch job bonjour -p '{"spec":{"completions":3}}'
+The Job "bonjour" is invalid: spec.completions: Invalid value: 3: field is immutable
+```
+
+## Quand ça échoue
+
+Un import qui ne trouve pas son fichier :
+
+```yaml title="echec.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: echec
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: import
+          image: busybox:1.37
+          command: ["sh", "-c", "echo 'fichier introuvable : /data/clients.csv'; exit 1"]
+```
+
+### restartPolicy: Never — un nouveau Pod à chaque essai
+
+Avec `Never`, le kubelet ne relance jamais le conteneur. C'est donc le **Job** qui réessaie, en créant un **nouveau Pod** :
+
+```bash
+$ kubectl get pods -l job-name=echec
+NAME          READY   STATUS   RESTARTS   AGE
+echec-9xwvq   0/1     Error    0          26s
+echec-g4k5w   0/1     Error    0          37s
+echec-vl6p2   0/1     Error    0          6s
+$ kubectl get job echec
+NAME    STATUS   COMPLETIONS   DURATION   AGE
+echec   Failed   0/1           37s        37s
+```
+
+Trois Pods en `Error` : le premier essai, plus deux nouveaux essais. C'est le sens de **`backoffLimit: 2`** : le Job accepte jusqu'à 2 échecs, et **abandonne au-delà**, donc au troisième échec. La valeur par défaut est `6`, soit sept essais en tout.
+
+Entre deux essais, le Job attend de plus en plus longtemps : 10 secondes, puis 20, puis 40… jusqu'à 6 minutes au maximum. C'est le même principe que le `CrashLoopBackOff` (le mot *backoff* désigne cette attente croissante). Regarde les heures de création dans les events :
+
+```bash
+$ kubectl describe job echec
+…
+Backoff Limit:    2
+Start Time:       Sat, 05 Dec 2026 23:24:10 +0100
+Pods Statuses:    0 Active (0 Ready) / 0 Succeeded / 3 Failed
+…
+Events:
+  Type     Reason                Age   From            Message
+  ----     ------                ----  ----            -------
+  Normal   SuccessfulCreate      49s   job-controller  Created pod: echec-g4k5w
+  Normal   SuccessfulCreate      38s   job-controller  Created pod: echec-9xwvq
+  Normal   SuccessfulCreate      18s   job-controller  Created pod: echec-vl6p2
+  Warning  BackoffLimitExceeded  16s   job-controller  Job has reached the specified backoff limit
+```
+
+Onze secondes entre le premier et le deuxième Pod, vingt entre le deuxième et le troisième. Puis l'event **`BackoffLimitExceeded`** : « le Job a atteint la limite d'essais fixée ». Le grand avantage de `Never` : **chaque essai garde son Pod**, donc ses logs.
+
+```bash
+$ kubectl logs job/echec
+Found 3 pods, using pod/echec-g4k5w
+fichier introuvable : /data/clients.csv
+```
+
+### restartPolicy: OnFailure — on relance dans le même Pod
+
+Avec `OnFailure`, c'est le **kubelet** qui relance le conteneur, dans le même Pod (sa colonne `RESTARTS` grimpe). Le Job compte chaque redémarrage comme un échec :
+
+```bash
+$ kubectl get pods -l job-name=echec-onfailure
+NAME                    READY   STATUS   RESTARTS      AGE
+echec-onfailure-jcw2v   0/1     Error    1 (6s ago)    7s
+```
+
+Et quand la limite est atteinte, le Job **supprime le Pod** :
+
+```bash
+$ kubectl describe job echec-onfailure
+…
+Pods Statuses:    0 Active (0 Ready) / 0 Succeeded / 1 Failed
+…
+Events:
+  Type     Reason                Age   From            Message
+  ----     ------                ----  ----            -------
+  Normal   SuccessfulCreate      49s   job-controller  Created pod: echec-onfailure-jcw2v
+  Normal   SuccessfulDelete      33s   job-controller  Deleted pod: echec-onfailure-jcw2v
+  Warning  BackoffLimitExceeded  32s   job-controller  Job has reached the specified backoff limit
+```
+
+Le Pod a disparu, et ses logs avec lui. D'où le conseil habituel :
+
+| | `Never` | `OnFailure` |
+| --- | --- | --- |
+| Qui réessaie | le Job, avec un **nouveau Pod** | le kubelet, dans **le même Pod** |
+| Après l'échec final | tous les Pods restent, en `Error` | le Pod est supprimé |
+| Logs des essais | tous disponibles | perdus |
+| Pour quoi | **le choix par défaut**, pour pouvoir déboguer | économiser des Pods quand on n'a pas besoin des logs |
+
+### Les états d'un Job qui échoue
+
+Les conditions du Job racontent la fin, en deux temps :
+
+```bash
+$ kubectl get job echec -o jsonpath='{.status.conditions}'
+[{"lastProbeTime":"2026-12-05T22:24:43Z","lastTransitionTime":"2026-12-05T22:24:43Z","message":"Job has reached the specified backoff limit","reason":"BackoffLimitExceeded","status":"True","type":"FailureTarget"},{"lastProbeTime":"2026-12-05T22:24:43Z","lastTransitionTime":"2026-12-05T22:24:43Z","message":"Job has reached the specified backoff limit","reason":"BackoffLimitExceeded","status":"True","type":"Failed"}]
+```
+
+- **`FailureTarget`** : le Job a **décidé** d'échouer. Il arrête les Pods qui tournent encore ;
+- **`Failed`** : tous ses Pods sont arrêtés, l'échec est **définitif**.
+
+Ici, il n'y avait plus de Pod actif : les deux conditions arrivent à la même seconde. Mais si un Pod met du temps à s'arrêter, le Job reste un moment en `FailureTarget`, et c'est ce que montre la colonne `STATUS`. Pareil pour la réussite : `SuccessCriteriaMet` (« c'est gagné ») puis `Complete`. La raison (`reason`) dit **pourquoi** : `BackoffLimitExceeded` ici, `DeadlineExceeded` dans la partie suivante.
+
+## Borner la durée : activeDeadlineSeconds
+
+Un calcul qui boucle, un téléchargement bloqué : sans limite, un Job peut tourner des jours. **`activeDeadlineSeconds`** fixe une durée maximale pour **tout le Job**, essais compris, comptée depuis son démarrage :
+
+```yaml title="trop-long.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trop-long
+spec:
+  activeDeadlineSeconds: 15
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: calcul
+          image: busybox:1.37
+          command: ["sleep", "3600"]
+```
+
+Au bout de 15 secondes, le Job arrête ses Pods et échoue :
+
+```bash
+$ kubectl get jobs trop-long
+NAME        STATUS          COMPLETIONS   DURATION   AGE
+trop-long   FailureTarget   0/1           19s        19s
+$ kubectl get pods -l job-name=trop-long
+NAME              READY   STATUS        RESTARTS   AGE
+trop-long-7stll   1/1     Terminating   0          19s
+```
+
+Le voilà, ce `FailureTarget` qui dure : `sleep` ignore le signal `SIGTERM` (c'est le processus principal du conteneur, chapitre 10), le Pod attend donc la fin de son délai de grâce de 30 secondes avant d'être tué. Ensuite seulement, le Job passe `Failed` :
+
+```bash
+$ kubectl describe job trop-long
+…
+Active Deadline Seconds:  15s
+Pods Statuses:            0 Active (0 Ready) / 0 Succeeded / 1 Failed
+…
+Events:
+  Type     Reason            Age   From            Message
+  ----     ------            ----  ----            -------
+  Normal   SuccessfulCreate  50s   job-controller  Created pod: trop-long-7stll
+  Normal   SuccessfulDelete  35s   job-controller  Deleted pod: trop-long-7stll
+  Warning  DeadlineExceeded  4s    job-controller  Job was active longer than specified deadline
+```
+
+« Le Job a été actif plus longtemps que le délai fixé » : raison **`DeadlineExceeded`**.
+
+<Encadre type="attention" title="activeDeadlineSeconds passe avant backoffLimit">
+Les deux limites jouent ensemble, et la première atteinte gagne. Un Job avec `backoffLimit: 6` et `activeDeadlineSeconds: 60` s'arrête à 60 secondes, même s'il n'a fait que deux essais. Ne confonds pas non plus avec le champ du même nom dans **la spec du Pod** (`spec.template.spec.activeDeadlineSeconds`) : celui-là limite chaque Pod, pas le Job.
+</Encadre>
+
+## Faire le ménage : ttlSecondsAfterFinished
+
+Un Job fini et ses Pods restent dans le cluster, indéfiniment. Sur un cluster qui lance des centaines de Jobs, ça s'accumule. Trois façons de nettoyer :
+
+- **à la main** : `kubectl delete job bonjour`. Supprimer un Job supprime aussi ses Pods (ils lui appartiennent, par leurs `ownerReferences`) ;
+- **automatiquement**, avec **`ttlSecondsAfterFinished`** : le Job (et ses Pods) est supprimé ce nombre de secondes après sa fin, qu'il ait réussi ou échoué ;
+- pour les Jobs créés par une CronJob, l'historique est limité automatiquement (leçon « CronJobs »).
+
+```yaml title="ephemere.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ephemere
+spec:
+  ttlSecondsAfterFinished: 20
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: ok
+          image: busybox:1.37
+          command: ["sh", "-c", "echo fini"]
+```
+
+```bash
+$ kubectl get job ephemere
+NAME       STATUS     COMPLETIONS   DURATION   AGE
+ephemere   Complete   1/1           3s         6s
+$ kubectl get job ephemere
+Error from server (NotFound): jobs.batch "ephemere" not found
+```
+
+Trente secondes plus tard, il n'existe plus. C'est le **contrôleur TTL** du controller manager qui s'en charge. Choisis une valeur qui laisse le temps de lire les logs : `ttlSecondsAfterFinished: 0` supprime le Job dès qu'il est fini, et tu ne sauras jamais ce qu'il a affiché. Contrairement à `completions`, ce champ peut être modifié après la création.
+
+## Le modèle ne se modifie pas
+
+Comme pour un Pod, le modèle d'un Job (`spec.template`) est **immuable** une fois le Job créé. Essaie de changer l'image :
+
+```bash
+$ kubectl set image job/bonjour bonjour=busybox:1.36
+error: failed to patch image update to pod template: Job.batch "bonjour" is invalid: spec.template: Invalid value: {…}: field is immutable
+```
+
+(Le message complet recopie tout le modèle ; seule la fin compte : `field is immutable`.) Un Job n'a pas de mise à jour progressive : il décrit **un** travail. Pour relancer avec un autre modèle, corrige le fichier, puis supprime et recrée le Job en une commande :
+
+```bash
+$ kubectl replace --force -f bonjour.yaml
+job.batch "bonjour" deleted from default namespace
+job.batch/bonjour replaced
+```
+
+Utilise **ton** fichier, pas une copie récupérée avec `kubectl get job bonjour -o yaml` : celle-ci contient le `selector` et les labels fabriqués par le Job (avec son `uid`), et la recréation est refusée avec `` `selector` not auto-generated ``. Supprime ces champs, ou repars du fichier d'origine.
+
+Même chose pour **relancer un Job qui a réussi** : un Job `Complete` ne repart jamais tout seul. On le supprime et on le recrée.
+
+## Mettre en pause : suspend
+
+Dernier champ utile : **`suspend: true`** crée un Job sans lancer de Pod. Il s'affiche `Suspended` :
+
+```bash
+$ kubectl get job en-pause
+NAME       STATUS      COMPLETIONS   DURATION   AGE
+en-pause   Suspended   0/1                      50s
+$ kubectl patch job en-pause -p '{"spec":{"suspend":false}}'
+job.batch/en-pause patched
+$ kubectl get job en-pause
+NAME       STATUS     COMPLETIONS   DURATION   AGE
+en-pause   Complete   1/1           3s         56s
+```
+
+Remettre `suspend: true` sur un Job qui tourne arrête ses Pods actifs ; le Job repartira quand on enlèvera la pause. C'est utile pour préparer un traitement à l'avance, ou pour des outils qui gèrent une file d'attente de Jobs.
+
+## Un Job avec un sidecar
+
+Si le Pod d'un Job a besoin d'un conteneur d'appoint (un agent de logs, un proxy), déclare-le comme **sidecar natif** (un init container avec `restartPolicy: Always`) : Kubernetes l'arrête quand le conteneur principal a fini, et le Job peut se terminer. Un sidecar déclaré dans `containers`, lui, ne s'arrête jamais, et le Job reste `Running` pour toujours. Tout est dans la leçon « Sidecars natifs » du chapitre 10.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), copie les manifestes de cette page.
+
+<Etapes>
+<Etape title="Un Job qui réussit">
+`kubectl create job bonjour --image=busybox:1.37 -- echo Bonjour`, puis `kubectl get job,pods` et `kubectl logs job/bonjour`.
+
+**À observer :** `Complete`, `1/1`, et un Pod `Completed` qui reste après la fin.
+</Etape>
+<Etape title="Cinq réussites, deux à la fois">
+Applique `compte.yaml` et lance aussitôt `kubectl get pods -l job-name=compte -w`.
+
+**À observer :** jamais plus de deux Pods `Running` en même temps, et cinq Pods `Completed` à la fin.
+</Etape>
+<Etape title="Never contre OnFailure">
+Applique `echec.yaml`, puis une copie avec `restartPolicy: OnFailure` (change aussi le nom). Suis les deux avec `kubectl get pods -w`.
+
+**À observer :** trois Pods `Error` pour le premier, un seul Pod avec des `RESTARTS` pour le second, qui disparaît à la fin. Compare les events des deux avec `kubectl describe job`.
+</Etape>
+<Etape title="Trop long">
+Applique `trop-long.yaml` et suis `kubectl get job trop-long -w`.
+
+**À observer :** `Running`, puis `FailureTarget` à 15 secondes, puis `Failed` une trentaine de secondes plus tard. Ajoute `trap 'exit 0' TERM;` devant la commande (`sh -c "trap 'exit 0' TERM; sleep 3600 & wait"`), recrée le Job : il passe `Failed` presque aussitôt après les 15 secondes.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `spec.template.spec.restartPolicy: Required value: valid values: "OnFailure", "Never"` | la `restartPolicy` manque ou vaut `Always` : un Job n'accepte que `Never` ou `OnFailure` |
+| `BackoffLimitExceeded` · `Job has reached the specified backoff limit` | trop d'échecs : lis les logs des Pods en `Error` (`kubectl logs -l job-name=<nom>`) |
+| `DeadlineExceeded` · `Job was active longer than specified deadline` | le Job a dépassé `activeDeadlineSeconds`, quel que soit le nombre d'essais |
+| `STATUS FailureTarget` qui dure | le Job a échoué mais attend l'arrêt de ses Pods (un processus qui ignore `SIGTERM` les fait attendre tout le délai de grâce) |
+| `spec.template: Invalid value: … field is immutable` | le modèle d'un Job ne se modifie pas : `kubectl replace --force -f` |
+| Un Job `Running` pour toujours, son Pod `1/2 NotReady` | un conteneur d'appoint déclaré dans `containers` ne s'arrête pas : passe-le en sidecar natif |
+| `jobs.batch "x" not found` alors qu'il existait | supprimé par `ttlSecondsAfterFinished` (ou par l'historique d'une CronJob) |
+| `jobs.batch "bonjour" already exists` | un Job fini ne se relance pas : supprime-le (ou `replace --force`) avant de le recréer |
+| `` spec.selector: Invalid value: … `selector` not auto-generated `` | tu recrées un Job à partir d'un `kubectl get job -o yaml` : retire `selector` et les labels `controller-uid` |
+| `the server could not find the requested resource` avec `kubectl scale job` | un Job ne se met pas à l'échelle : change `parallelism` avec `kubectl patch` ou `kubectl edit` |
+
+## À retenir
+
+- Un **Job** fait tourner des Pods jusqu'à obtenir **`completions`** réussites (code de sortie `0`), avec au plus **`parallelism`** Pods à la fois.
+- `restartPolicy` est **obligatoire** : `Never` (un nouveau Pod par essai, logs gardés, le bon choix par défaut) ou `OnFailure` (relance dans le même Pod, supprimé à la fin).
+- **`backoffLimit`** (6 par défaut) : au-delà, le Job échoue avec `BackoffLimitExceeded`. Les essais sont espacés de 10 s, 20 s, 40 s…
+- **`activeDeadlineSeconds`** borne la durée totale du Job (`DeadlineExceeded`) et passe avant `backoffLimit`.
+- `STATUS` : `Running`, `Complete`, `Failed`, `Suspended`, et les étapes intermédiaires `SuccessCriteriaMet` et `FailureTarget`.
+- Les Pods d'un Job restent après la fin. **`ttlSecondsAfterFinished`** supprime le Job et ses Pods automatiquement ; `kubectl delete job` aussi.
+- Le modèle est immuable et un Job ne se relance pas : corrige le fichier et `kubectl replace --force -f`.

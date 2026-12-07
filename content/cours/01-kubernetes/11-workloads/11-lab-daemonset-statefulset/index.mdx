@@ -1,0 +1,47 @@
+---
+title: "Lab : un agent sur chaque nœud et une base répliquée"
+description: Transformer un Deployment en DaemonSet et l'étendre au control plane, puis donner à un StatefulSet Redis son Service headless, le passer à trois réplicas, observer l'identité stable d'un Pod recréé et mettre à jour un seul Pod avec une partition.
+duration: 20
+---
+
+Le cluster a trois nœuds : `controlplane`, `node01` et `node02`. Dans ton dossier (onglet **éditeur**) : `~/agent.yaml`, un agent de surveillance écrit par erreur comme un Deployment, et `~/base.yaml`, le StatefulSet Redis `base`, déjà créé avec un réplica.
+
+## DaemonSet
+
+Un DaemonSet ressemble à un Deployment sans `replicas` : il crée un Pod sur **chaque nœud** qui convient. `kubectl create` ne sait pas en fabriquer, on l'écrit en YAML.
+
+| Pour… | Commande |
+| --- | --- |
+| voir où il tourne | `kubectl get ds <nom>` (`DESIRED`, `READY`), `kubectl get pods -l app=<label> -o wide` |
+| lire les taints d'un nœud | `kubectl describe node <nœud> \| grep Taints` |
+| suivre une mise à jour | `kubectl rollout status ds/<nom>` |
+
+Le control plane porte la taint `node-role.kubernetes.io/control-plane:NoSchedule`. Pour qu'un Pod y aille, il lui faut une toleration (chapitre 9) :
+
+```yaml
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+```
+
+## StatefulSet
+
+| Ce qu'il donne | Exemple |
+| --- | --- |
+| un nom stable et numéroté par Pod | `base-0`, `base-1`, `base-2` |
+| un ordre : création de 0 à N-1, suppression de N-1 à 0 | `base-1` attend que `base-0` soit prêt |
+| un PVC par Pod, gardé quand le Pod est recréé | `data-base-0` (modèle `data` + nom du Pod) |
+| un nom DNS par Pod, grâce au Service headless de `serviceName` | `base-0.base` |
+
+Un Service headless a `clusterIP: None`. Pour tester un nom DNS depuis le cluster :
+
+```bash
+$ kubectl run test --rm -it --image=busybox:1.37 --restart=Never -- nslookup base-0.base.default.svc.cluster.local
+```
+
+Mise à jour par partition : avec `updateStrategy.type: RollingUpdate` (la valeur par défaut), seuls les Pods dont le **numéro est supérieur ou égal** à `rollingUpdate.partition` reçoivent le nouveau modèle.
+
+```bash
+$ kubectl get pods -l app=base -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+```
