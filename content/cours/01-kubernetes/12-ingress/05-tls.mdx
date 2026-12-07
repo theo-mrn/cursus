@@ -1,0 +1,291 @@
+---
+title: "HTTPS : certificats, Secret TLS, terminaison TLS sur l'Ingress (cert-manager en aperçu)"
+description: "Servir une appli en HTTPS par l'Ingress : ce qu'est un certificat, SNI, la terminaison TLS au contrôleur, le Secret kubernetes.io/tls, la redirection HTTP vers HTTPS, et l'automatisation avec cert-manager."
+duration: 15
+---
+
+Tout ce qu'on a fait jusqu'ici passait en **HTTP**, en clair. N'importe quel équipement sur le chemin (le Wi-Fi d'un café, un routeur, un fournisseur d'accès) peut lire les mots de passe et les cookies qui passent, ou modifier les pages. Les navigateurs affichent « Non sécurisé » sur ces sites, et beaucoup de fonctions modernes (HTTP/2, géolocalisation, service workers) exigent le **HTTPS**.
+
+Le HTTPS, c'est du HTTP transporté dans une connexion chiffrée **TLS**. Faire du TLS dans chaque appli serait pénible : chaque équipe devrait gérer ses certificats. Le point d'entrée unique de ce chapitre est l'endroit idéal pour le faire **une fois pour toutes**. Cette leçon montre comment, avec un Ingress et un Secret.
+
+## Ce qu'il faut savoir du TLS
+
+Pas besoin d'être expert, mais quatre notions reviennent sans cesse.
+
+**Le certificat et sa clé privée.** Un serveur HTTPS possède une **clé privée** (secrète, elle ne quitte jamais le serveur) et un **certificat** (public) qui dit : « cette clé appartient au site `boutique.exemple.fr` ». Le certificat est envoyé à chaque client ; la clé sert à prouver qu'on est bien son propriétaire. Tu as déjà rangé cette paire dans un Secret de type `kubernetes.io/tls` au chapitre 7.
+
+**L'autorité de certification (CA).** N'importe qui peut fabriquer un certificat qui dit « je suis `banque.fr` ». Ce qui compte, c'est **qui l'a signé**. Les navigateurs et les systèmes font confiance à une liste d'**autorités de certification** (Let's Encrypt, DigiCert…). Un certificat signé par l'une d'elles est accepté ; un certificat **auto-signé** (signé par lui-même) est refusé, sauf si tu dis explicitement au client de lui faire confiance.
+
+**Les noms du certificat (SAN).** Un certificat liste les noms d'hôtes pour lesquels il est valable, dans son extension *Subject Alternative Name* (SAN). Un client qui demande `boutique.local` refuse un certificat qui ne contient pas ce nom.
+
+**SNI.** Problème : plusieurs sites partagent la même IP et le même port 443, chacun avec son certificat. Comment le serveur sait-il lequel envoyer, alors que la connexion chiffrée n'a pas encore commencé et qu'il ne peut pas lire l'en-tête `Host` ? Grâce au **SNI** (*Server Name Indication*) : dès son premier message, le client annonce en clair le nom du site qu'il veut. Le serveur choisit le bon certificat d'après ce nom.
+
+## La terminaison TLS
+
+Avec un Ingress, c'est le **contrôleur** qui gère le TLS. On parle de **terminaison TLS** : la connexion chiffrée du client s'arrête (se « termine ») au contrôleur. Ensuite :
+
+<Etapes>
+<Etape title="Client → contrôleur : HTTPS">
+Le client se connecte en TLS, annonce `boutique.local` par SNI. Le contrôleur présente le certificat de `boutique.local`, déchiffre la requête et lit son hôte et son chemin, comme avant.
+</Etape>
+<Etape title="Contrôleur → Pod : HTTP">
+Le contrôleur transmet la requête **en clair** au Pod, à l'intérieur du cluster. Il ajoute l'en-tête `X-Forwarded-Proto: https` pour que l'appli sache que le client, lui, était en HTTPS.
+</Etape>
+</Etapes>
+
+L'appli n'a rien à changer : elle continue de parler HTTP sur son port 80. Les certificats sont tous au même endroit. C'est le cas le plus courant.
+
+Deux variantes existent, pour des besoins plus stricts : la **ré-encryption** (le contrôleur rouvre une connexion TLS vers le Pod ; annotation `nginx.org/ssl-services` chez NGINX), et le **passthrough** (le contrôleur ne déchiffre rien et transmet le flux TLS tel quel au Pod, en choisissant la destination par SNI). Le passthrough ne se fait pas avec l'objet Ingress ; Gateway API le permet avec ses `TLSRoute`.
+
+## Étape 1 : un certificat
+
+En production, le certificat vient d'une autorité (souvent Let's Encrypt, gratuite et automatique, voir cert-manager plus bas). Pour apprendre, un certificat **auto-signé** suffit. `openssl` le fabrique en une commande :
+
+```bash
+$ mkdir tls && cd tls
+$ openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout tls.key -out tls.crt -subj '/CN=boutique.local' -addext 'subjectAltName=DNS:boutique.local'
+$ ls
+tls.crt  tls.key
+```
+
+| Option | Sens |
+| --- | --- |
+| `req -x509` | fabrique directement un certificat auto-signé (au lieu d'une demande de signature) |
+| `-newkey rsa:2048 -nodes` | génère une nouvelle clé RSA de 2048 bits, sans mot de passe (`-nodes`) : le contrôleur doit pouvoir la lire seul |
+| `-days 365` | valable un an |
+| `-keyout` / `-out` | où écrire la clé privée et le certificat |
+| `-subj '/CN=boutique.local'` | le nom principal (*Common Name*) |
+| `-addext 'subjectAltName=DNS:boutique.local'` | le nom dans le SAN : **c'est lui que les clients vérifient** |
+
+`openssl x509` relit le certificat :
+
+```bash
+$ openssl x509 -in tls.crt -noout -subject -issuer -dates -ext subjectAltName
+subject=CN=boutique.local
+issuer=CN=boutique.local
+notBefore=Dec  5 22:50:31 2026 GMT
+notAfter=Dec  5 22:50:31 2027 GMT
+X509v3 Subject Alternative Name:
+    DNS:boutique.local
+```
+
+`subject` et `issuer` sont identiques : c'est la signature d'un certificat auto-signé.
+
+## Étape 2 : le Secret TLS
+
+Le contrôleur ne lit pas de fichiers sur ton poste : il lit des **Secrets**. Le type `kubernetes.io/tls` (chapitre 7) attend exactement deux clés, `tls.crt` et `tls.key` :
+
+```bash
+$ kubectl create secret tls boutique-tls --cert=tls.crt --key=tls.key
+secret/boutique-tls created
+$ kubectl get secret boutique-tls
+NAME           TYPE                DATA   AGE
+boutique-tls   kubernetes.io/tls   2      0s
+```
+
+Le Secret doit être dans le **même namespace** que l'Ingress qui l'utilise.
+
+## Étape 3 : la section tls de l'Ingress
+
+On ajoute à l'Ingress une section `spec.tls` : une liste d'hôtes, et le Secret qui contient leur certificat.
+
+```yaml title="boutique-tls.yaml" {7-10}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: boutique
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - boutique.local          # doit correspondre au host de la règle…
+      secretName: boutique-tls    # … et aux noms (SAN) du certificat
+  rules:
+    - host: boutique.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: boutique
+                port:
+                  number: 80
+```
+
+```bash
+$ kubectl apply -f boutique-tls.yaml
+ingress.networking.k8s.io/boutique created
+$ kubectl get ingress boutique
+NAME       CLASS   HOSTS            ADDRESS   PORTS     AGE
+boutique   nginx   boutique.local             80, 443   3s
+$ kubectl describe ingress boutique | sed -n '/TLS/,/Rules/p'
+TLS:
+  boutique-tls terminates boutique.local
+Rules:
+```
+
+`PORTS 80, 443` et la ligne `boutique-tls terminates boutique.local` : le contrôleur termine maintenant le TLS pour cet hôte. Les trois noms doivent concorder : le `host` de la règle, l'entrée de `tls.hosts`, et le SAN du certificat.
+
+## Tester le HTTPS
+
+Le contrôleur écoute en HTTPS sur le NodePort **30443**. Le poste de ce test a une ligne `boutique.local` dans `/etc/hosts` (leçon *Ingress*), car le SNI et la vérification du certificat utilisent le **nom** de l'URL : pour le HTTPS, `curl -H 'Host: …'` ne suffit plus.
+
+```bash
+$ curl -sS https://boutique.local:30443/
+curl: (60) SSL certificate problem: self-signed certificate
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the webpage mentioned above.
+```
+
+C'est le comportement attendu : curl ne fait pas confiance à un certificat auto-signé. Deux façons de passer outre :
+
+```bash
+$ curl -s --cacert tls/tls.crt https://boutique.local:30443/ | grep -E '^(Name|Host:|X-Forwarded-Proto)'
+Name: boutique
+Host: boutique.local
+X-Forwarded-Proto: https
+$ curl -sk https://boutique.local:30443/ | head -1
+Name: boutique
+```
+
+- `--cacert tls/tls.crt` dit à curl : « fais confiance à ce certificat ». La vérification complète a lieu (nom, dates, signature) : c'est la bonne façon de tester.
+- `-k` (`--insecure`) désactive **toute** vérification. Pratique pour un test rapide, à ne jamais mettre dans un script de production.
+
+La réponse confirme la terminaison : la boutique a reçu `X-Forwarded-Proto: https`, alors qu'elle n'a elle-même parlé qu'en HTTP.
+
+Pour voir le certificat présenté, `openssl s_client` se connecte en TLS en annonçant un nom par SNI (`-servername`) :
+
+```bash
+$ echo | openssl s_client -connect node01:30443 -servername boutique.local 2>/dev/null | grep -E '^(subject|issuer)=|Verify return'
+subject=CN=boutique.local
+issuer=CN=boutique.local
+Verify return code: 18 (self-signed certificate)
+```
+
+Et sans nom connu ? Le contrôleur n'a aucun certificat à présenter, il refuse la négociation :
+
+```bash
+$ curl -sSk https://node01:30443/
+curl: (35) TLS connect error: error:0A000458:SSL routines::tlsv1 unrecognized name
+```
+
+`unrecognized name` : le nom annoncé par SNI (`node01`) ne correspond à aucun hôte TLS déclaré dans un Ingress.
+
+## La redirection HTTP → HTTPS
+
+Une fois le TLS configuré pour un hôte, NGINX Ingress Controller **redirige automatiquement** le HTTP vers le HTTPS :
+
+```bash
+$ curl -si http://boutique.local:30080/panier | head -4
+HTTP/1.1 301 Moved Permanently
+Server: nginx/1.31.10
+Date: Sat, 05 Dec 2026 22:50:34 GMT
+Content-Type: text/html
+```
+
+L'en-tête `Location` de cette réponse vaut `https://boutique.local:443/panier` : le chemin est conservé, mais le port est le 443 standard, celui sur lequel NGINX écoute. En production, derrière un load balancer sur le port 443, c'est exactement ce qu'on veut. Dans nos labs, où le HTTPS est sur le NodePort 30443, un navigateur qui suivrait la redirection échouerait : appelle directement `https://boutique.local:30443`.
+
+Pour garder un hôte joignable en HTTP malgré le TLS (rare), l'annotation `ingress.kubernetes.io/ssl-redirect: "false"` désactive la redirection. À l'inverse, `nginx.org/hsts: "true"` ajoute l'en-tête **HSTS**, qui demande au navigateur de n'utiliser que le HTTPS pour ce site pendant une durée donnée.
+
+## cert-manager : des certificats automatiques (aperçu)
+
+Fabriquer des certificats à la main a deux défauts : il faut une autorité reconnue pour que les navigateurs les acceptent, et ils **expirent** (90 jours chez Let's Encrypt). Oublier un renouvellement, c'est un site en panne avec un gros avertissement rouge.
+
+**cert-manager** est un contrôleur, très répandu, qui automatise tout ça. Il ajoute des objets à l'API :
+
+| Objet | Rôle |
+| --- | --- |
+| `Issuer` / `ClusterIssuer` | une autorité à laquelle demander des certificats (Let's Encrypt, une CA interne…) |
+| `Certificate` | « je veux un certificat pour ces noms, rangé dans ce Secret » |
+
+Le plus simple : une seule annotation sur l'Ingress.
+
+```yaml title="avec-cert-manager.yaml (extrait)" {4-5}
+metadata:
+  name: boutique
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+spec:
+  tls:
+    - hosts:
+        - boutique.exemple.fr
+      secretName: boutique-tls     # cert-manager crée et renouvelle ce Secret
+```
+
+cert-manager voit l'annotation, demande un certificat pour `boutique.exemple.fr` à l'autorité `letsencrypt`, prouve à Let's Encrypt qu'il contrôle bien ce domaine (en répondant à un « défi » HTTP servi par… l'Ingress), puis écrit le Secret `boutique-tls`. Il le renouvelle tout seul avant l'expiration. Le contrôleur Ingress, lui, ne voit qu'un Secret TLS ordinaire.
+
+Let's Encrypt doit pouvoir joindre ton site depuis Internet avec un vrai nom de domaine : impossible dans les labs, d'où le certificat auto-signé. Retiens surtout le principe : **en production, personne ne gère ses certificats à la main**.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), avec le contrôleur (et son NodePort 30443) et le Service `boutique` des leçons précédentes :
+
+<Etapes>
+<Etape title="Fabrique le certificat et le Secret">
+
+```bash
+$ mkdir -p ~/tls && cd ~/tls
+$ openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout tls.key -out tls.crt -subj '/CN=boutique.local' -addext 'subjectAltName=DNS:boutique.local'
+$ kubectl create secret tls boutique-tls --cert=tls.crt --key=tls.key
+$ cd ~
+```
+</Etape>
+<Etape title="Un Ingress en HTTPS">
+
+```bash
+$ kubectl create ingress boutique --class=nginx --rule='boutique.local/*=boutique:80,tls=boutique-tls'
+$ kubectl get ingress boutique
+```
+
+`,tls=boutique-tls` ajoute la section `tls` à la règle. Vérifie la colonne `PORTS : 80, 443`.
+</Etape>
+<Etape title="Teste">
+
+```bash
+$ echo "$(getent hosts node01 | cut -d' ' -f1) boutique.local" >> /etc/hosts
+$ curl -sS https://boutique.local:30443/ | head -1
+$ curl -s --cacert ~/tls/tls.crt https://boutique.local:30443/ | grep -E '^(Name|X-Forwarded-Proto)'
+$ curl -si http://boutique.local:30080/ | grep -E '^(HTTP|Location)'
+```
+
+Tu dois voir l'erreur (60) du certificat auto-signé, puis la réponse de la boutique avec `X-Forwarded-Proto: https`, puis la redirection 301 vers `https://boutique.local:443/`.
+</Etape>
+<Etape title="Un mauvais nom">
+
+```bash
+$ curl -sS --cacert ~/tls/tls.crt --resolve autre.local:30443:$(getent hosts node01 | cut -d' ' -f1) https://autre.local:30443/
+```
+
+`--resolve` fait pointer `autre.local` vers node01 le temps d'une commande. Aucun Ingress ne déclare ce nom en TLS : `unrecognized name`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **`curl: (60) SSL certificate problem: self-signed certificate`** : normal avec un certificat auto-signé. Teste avec `--cacert`, ou `-k` pour un test rapide.
+- **`curl: (60) SSL: no alternative certificate subject name matches target host name`** : le certificat ne contient pas le nom demandé. Refais-le avec le bon `subjectAltName`.
+- **`tlsv1 unrecognized name`** : aucun hôte TLS ne correspond au nom annoncé. Tu as appelé une IP ou un nom de nœud au lieu du nom du site, ou `tls.hosts` ne contient pas ce nom.
+- **Le Secret n'existe pas** (faute de frappe, autre namespace) : le contrôleur le signale dans les événements de l'Ingress.
+
+  ```text
+  Warning  AddedOrUpdatedWithWarning  3s  nginx-ingress-controller  Configuration for default/admin was added or updated with warning(s): TLS secret admin-tls is invalid: secret default/admin-tls doesn't exist
+  ```
+
+- **`error: tls: failed to find any PEM data in key input`** avec `kubectl create secret tls` : le fichier donné à `--key` n'est pas une clé (inversion `--cert`/`--key`, mauvais fichier).
+- **La redirection mène à `https://…:443/` et échoue** dans les labs : c'est la redirection automatique, qui vise le port standard. Utilise directement le NodePort 30443.
+- **Le certificat a expiré** : `curl` répond `certificate has expired`. D'où cert-manager en production.
+
+## À retenir
+
+- Le HTTPS, c'est du HTTP dans du **TLS**. Le serveur présente un **certificat** (public) et prouve qu'il détient la **clé privée**. Le client vérifie la **signature** (autorité de confiance) et le **nom** (SAN).
+- **SNI** : le client annonce le nom voulu avant le chiffrement, ce qui permet plusieurs certificats sur une seule IP.
+- **Terminaison TLS** : le contrôleur déchiffre, puis parle HTTP au Pod, avec `X-Forwarded-Proto: https`. L'appli ne change pas.
+- Trois étapes : un certificat (`openssl` pour tester), un **Secret `kubernetes.io/tls`** dans le namespace de l'Ingress (`kubectl create secret tls`), une section **`spec.tls`** (hôtes + `secretName`).
+- Le `host` de la règle, `tls.hosts` et le SAN du certificat doivent concorder.
+- NGINX Ingress Controller **redirige** le HTTP vers le HTTPS dès qu'un hôte a du TLS (`ingress.kubernetes.io/ssl-redirect: "false"` pour l'éviter).
+- Pour tester : `curl --cacert tls.crt https://hôte:30443/` ; `-k` saute toute vérification.
+- En production, **cert-manager** obtient et renouvelle les certificats (Let's Encrypt), à partir d'une simple annotation.

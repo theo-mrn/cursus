@@ -1,0 +1,376 @@
+---
+title: "Gateway API : GatewayClass, Gateway, HTTPRoute"
+description: "Le successeur de l'Ingress : pourquoi il existe, ses trois objets et qui les écrit, l'installation de NGINX Gateway Fabric, puis une première Gateway et une première HTTPRoute sur un vrai cluster, statut compris."
+duration: 18
+---
+
+L'Ingress fait bien son travail de base, et il restera longtemps partout. Mais tu as vu ses limites dans les leçons précédentes : dès qu'on sort du « tel hôte, tel chemin, tel Service », tout passe par des **annotations**, différentes pour chaque contrôleur et ignorées en silence par les autres. Et un seul objet mélange des décisions qui ne relèvent pas des mêmes personnes.
+
+**Gateway API** est la réponse de la communauté Kubernetes à ces limites. C'est aujourd'hui la façon recommandée de décrire le trafic entrant pour les nouveaux projets. Cette leçon présente son modèle, l'installe avec **NGINX Gateway Fabric**, et refait avec elle ce que tu sais déjà faire avec un Ingress.
+
+## Ce qui coince avec l'Ingress
+
+Reprends l'Ingress `site` de la leçon *Ingress* et pose-toi la question : **qui** l'écrit ?
+
+- Le choix du contrôleur (`ingressClassName`), les ports, le certificat TLS de l'entreprise : ce sont des décisions de l'**équipe plateforme**, celle qui gère le cluster.
+- Les chemins et les Services de la boutique : ce sont des décisions de l'**équipe de la boutique**.
+
+Avec un Ingress, tout est dans le même objet. Soit l'équipe plateforme écrit les Ingress de tout le monde (et devient un goulot d'étranglement), soit chaque équipe écrit le sien et peut, par erreur, déclarer le même hôte qu'une autre ou toucher au TLS.
+
+Les autres limites, tu les as croisées :
+
+| Limite de l'Ingress | Conséquence |
+| --- | --- |
+| La spécification ne prévoit que hôte, chemin, TLS | réécritures, délais, redirections… passent par des **annotations non portables** |
+| Pas de partage du trafic en pourcentages | un canary fin (chapitre 5) est impossible sans extension propre au contrôleur |
+| Pas de routage par en-tête, par méthode, par paramètre d'URL | idem |
+| Backend dans le même namespace uniquement | pas de point d'entrée commun à plusieurs équipes |
+| HTTP et HTTPS seulement | pas de routage TCP, UDP ou gRPC |
+
+L'API Ingress est **gelée** : aucune de ces limites ne sera levée. Gateway API a été conçue à partir de 2019 pour repartir sur de bonnes bases. Sa version 1.0 (stable) date d'octobre 2023 ; la version actuelle est la **1.7** (octobre 2026).
+
+## Trois objets, trois rôles
+
+Gateway API découpe en trois objets ce que l'Ingress mettait dans un seul, chacun pour un rôle différent :
+
+| Objet | Portée | Qui l'écrit | Ce qu'il décrit |
+| --- | --- | --- | --- |
+| **GatewayClass** | cluster | le fournisseur de l'infrastructure (souvent installé avec le contrôleur) | un **type** de point d'entrée, et le contrôleur qui le gère. L'équivalent de l'IngressClass |
+| **Gateway** | namespace | l'équipe plateforme | un **point d'entrée concret** : ses ports, ses protocoles, ses noms d'hôtes, ses certificats TLS, et quelles routes ont le droit de s'y attacher |
+| **HTTPRoute** | namespace | l'équipe de l'appli | les **règles de routage** : quels hôtes et chemins, vers quels Services, avec quels filtres |
+
+Reprends l'analogie de l'accueil d'un immeuble (leçon *Le problème*) : la **GatewayClass**, c'est l'entreprise de gardiennage avec laquelle l'immeuble a un contrat ; la **Gateway**, c'est l'accueil lui-même, avec ses portes ouvertes (le port 80, le port 443) et ses règles de sécurité, géré par le syndic ; les **HTTPRoute**, ce sont les lignes que chaque société du bâtiment fait ajouter au tableau de l'accueil : « les visiteurs de Boutique SA, au 3e étage ».
+
+Les objets se relient par des **références**, toujours du plus précis vers le plus général :
+
+```text
+HTTPRoute boutique ──parentRefs──▶ Gateway principale ──gatewayClassName──▶ GatewayClass nginx
+      │                                                                          │
+      └──backendRefs──▶ Service boutique                       controllerName: gateway.nginx.org/…
+```
+
+Une HTTPRoute choisit à quelle Gateway elle s'attache ; la Gateway, elle, décide si elle l'accepte. Les deux parties doivent être d'accord.
+
+## Pas livré avec Kubernetes : CRD et contrôleur
+
+Contrairement à l'Ingress, les objets de Gateway API ne sont **pas** dans Kubernetes lui-même. Ce sont des **CRD** (*CustomResourceDefinitions*, des types d'objets ajoutés à l'API), publiées par le projet Gateway API en deux « canaux » :
+
+- **standard** : les objets et champs stables. C'est celui qu'on installe ;
+- **experimental** : des fonctions encore en test, qui peuvent changer.
+
+Puis, comme pour l'Ingress, il faut un **contrôleur** qui implémente ces objets. Plus de trente produits le font (Envoy Gateway, Istio, Cilium, Traefik, Kong, les clouds…). Ce cours utilise **NGINX Gateway Fabric** (NGF), le projet de l'équipe NGINX, version **2.9.1**, compatible Gateway API **1.7.0**.
+
+## Installer Gateway API et NGINX Gateway Fabric
+
+Voici ce que fait la préparation du lab Gateway API, dans l'ordre. D'abord les CRD du canal standard de Gateway API, puis celles propres à NGF :
+
+```bash
+$ kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+$ kubectl apply --server-side -f https://raw.githubusercontent.com/nginx/nginx-gateway-fabric/v2.9.1/deploy/crds.yaml
+```
+
+Le contrôleur, dans sa variante prévue pour un Service NodePort :
+
+```bash
+$ kubectl apply -f https://raw.githubusercontent.com/nginx/nginx-gateway-fabric/v2.9.1/deploy/nodeport/deploy.yaml
+$ kubectl -n nginx-gateway rollout status deployment/nginx-gateway
+deployment "nginx-gateway" successfully rolled out
+```
+
+Enfin, un réglage pour retrouver les ports des labs. NGF lit sa configuration de plan de données dans un objet `NginxProxy` ; on lui demande d'utiliser les NodePorts 30080 et 30443 pour les ports 80 et 443 des Gateways, et d'accepter le trafic sur tous les nœuds (`externalTrafficPolicy: Cluster`, chapitre 6) :
+
+```bash
+$ kubectl -n nginx-gateway patch nginxproxy nginx-gateway-proxy-config --type=merge -p '{"spec":{"kubernetes":{"service":{"externalTrafficPolicy":"Cluster","nodePorts":[{"port":30080,"listenerPort":80},{"port":30443,"listenerPort":443}]}}}}'
+nginxproxy.gateway.nginx.org/nginx-gateway-proxy-config patched
+```
+
+Voyons ce qui est installé :
+
+```bash
+$ kubectl api-resources --api-group=gateway.networking.k8s.io
+NAME                 SHORTNAMES   APIVERSION                     NAMESPACED   KIND
+backendtlspolicies   btlspolicy   gateway.networking.k8s.io/v1   true         BackendTLSPolicy
+gatewayclasses       gc           gateway.networking.k8s.io/v1   false        GatewayClass
+gateways             gtw          gateway.networking.k8s.io/v1   true         Gateway
+grpcroutes                        gateway.networking.k8s.io/v1   true         GRPCRoute
+httproutes                        gateway.networking.k8s.io/v1   true         HTTPRoute
+listenersets         lset         gateway.networking.k8s.io/v1   true         ListenerSet
+referencegrants      refgrant     gateway.networking.k8s.io/v1   true         ReferenceGrant
+tcproutes                         gateway.networking.k8s.io/v1   true         TCPRoute
+tlsroutes                         gateway.networking.k8s.io/v1   true         TLSRoute
+udproutes                         gateway.networking.k8s.io/v1   true         UDPRoute
+$ kubectl get gatewayclass
+NAME    CONTROLLER                                   ACCEPTED   AGE
+nginx   gateway.nginx.org/nginx-gateway-controller   True       84s
+```
+
+Tous les objets sont en version `v1`. Plusieurs types de routes existent (`HTTPRoute`, `GRPCRoute`, `TCPRoute`, `UDPRoute`, `TLSRoute`) : Gateway API ne se limite pas au HTTP. Ce chapitre se concentre sur `HTTPRoute`.
+
+La GatewayClass `nginx` a été créée par l'installation de NGF, et `ACCEPTED True` signifie que le contrôleur l'a prise en charge. Seul son `controllerName` compte pour le contrôleur, comme le `controller` d'une IngressClass.
+
+## Première Gateway
+
+La Gateway décrit le point d'entrée : ici, un seul **listener** (une « écoute »), en HTTP sur le port 80.
+
+```yaml title="gateway.yaml" {6,8-10}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: principale
+spec:
+  gatewayClassName: nginx     # la GatewayClass, donc le contrôleur
+  listeners:
+    - name: http              # un nom, pour que les routes puissent le viser
+      protocol: HTTP
+      port: 80
+```
+
+```bash
+$ kubectl apply -f gateway.yaml
+gateway.gateway.networking.k8s.io/principale created
+$ kubectl get gateway
+NAME         CLASS   ADDRESS         PROGRAMMED   AGE
+principale   nginx   10.96.190.136   True         1s
+```
+
+Il s'est passé quelque chose de nouveau. NGF ne se contente pas de configurer un proxy existant : pour **chaque Gateway**, il crée son propre plan de données, un Deployment NGINX et un Service, dans le namespace de la Gateway :
+
+```bash
+$ kubectl get pods,svc -l gateway.networking.k8s.io/gateway-name=principale
+NAME                                    READY   STATUS            RESTARTS   AGE
+pod/principale-nginx-7bd64f8d6f-d2mtc   0/1     PodInitializing   0          1s
+
+NAME                       TYPE       CLUSTER-IP      EXTERNAL-IP   PORT(S)        AGE
+service/principale-nginx   NodePort   10.96.190.136   <none>        80:30080/TCP   1s
+```
+
+L'`ADDRESS` de la Gateway est la ClusterIP de ce Service, et le port 80 du listener est publié sur le NodePort 30080, grâce au réglage `NginxProxy`. Si tu ajoutes un listener sur le port 443, le Service gagne un port 443. Ces objets appartiennent à la Gateway (leurs `ownerReferences`, vues avec les ReplicaSets au chapitre 5) : supprimer la Gateway supprime son plan de données.
+
+```bash
+$ kubectl get deploy principale-nginx -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}'
+Gateway/principale
+```
+
+Attention : `PROGRAMMED True` arrive tout de suite, mais le Pod NGINX doit encore télécharger son image (une trentaine de secondes la première fois). Attends qu'il soit prêt :
+
+```bash
+$ kubectl rollout status deploy/principale-nginx --timeout=120s
+Waiting for deployment "principale-nginx" rollout to finish: 0 of 1 updated replicas are available...
+deployment "principale-nginx" successfully rolled out
+$ curl -si http://boutique.local:30080/ | head -1
+HTTP/1.1 404 Not Found
+```
+
+Le point d'entrée répond, mais n'a encore aucune route : 404.
+
+## Première HTTPRoute
+
+C'est maintenant à l'équipe de la boutique d'écrire sa route. Le poste a les noms `boutique.local` et `blog.local` dans `/etc/hosts` (leçon *Ingress*).
+
+```yaml title="route.yaml" {6-7,8-9,11-14,15-17}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: boutique
+spec:
+  parentRefs:                 # à quelle(s) Gateway(s) s'attacher
+    - name: principale
+  hostnames:                  # pour quels hôtes
+    - boutique.local
+  rules:
+    - matches:                # quelles requêtes…
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:            # … vers quel(s) Service(s)
+        - name: boutique
+          port: 80
+```
+
+| Champ | Équivalent Ingress | Rôle |
+| --- | --- | --- |
+| `parentRefs` | `ingressClassName` (en mieux) | la Gateway visée (et éventuellement un listener précis avec `sectionName`) |
+| `hostnames` | `rules[].host` | les hôtes concernés, pour toute la route |
+| `rules[].matches` | `paths[]` | les conditions : chemin (`PathPrefix`, `Exact`, `RegularExpression`), mais aussi en-têtes, paramètres d'URL, méthode |
+| `rules[].backendRefs` | `backend.service` | un ou **plusieurs** Services, avec un poids |
+
+Sans `matches`, une règle attrape toutes les requêtes de ses hôtes : le `matches` de l'exemple pourrait être omis.
+
+```bash
+$ kubectl apply -f route.yaml
+httproute.gateway.networking.k8s.io/boutique created
+$ kubectl get httproute
+NAME       HOSTNAMES            AGE
+boutique   ["boutique.local"]   3s
+$ curl -s http://boutique.local:30080/ | head -2
+Name: boutique
+Hostname: boutique-5946ccc445-4zkp4
+$ curl -s -o /dev/null -w '%{http_code}\n' http://blog.local:30080/
+404
+```
+
+La boutique répond sur son hôte ; le blog, qui n'a pas encore de route, reçoit un 404.
+
+## Lire le statut : la clé du dépannage
+
+Chaque objet de Gateway API a un **statut** riche, écrit par le contrôleur. C'est la grande amélioration par rapport à l'Ingress, qui n'avait que des événements. Pour une HTTPRoute, le statut dit, **pour chaque Gateway visée**, si la route est acceptée et si ses références sont résolues :
+
+```bash
+$ kubectl describe httproute boutique | sed -n '/^Status/,$p'
+Status:
+  Parents:
+    Conditions:
+      Last Transition Time:  2026-12-05T22:51:47Z
+      Message:               The Route is accepted
+      Observed Generation:   1
+      Reason:                Accepted
+      Status:                True
+      Type:                  Accepted
+      Last Transition Time:  2026-12-05T22:51:47Z
+      Message:               All references are resolved
+      Observed Generation:   1
+      Reason:                ResolvedRefs
+      Status:                True
+      Type:                  ResolvedRefs
+    Controller Name:         gateway.nginx.org/nginx-gateway-controller
+    Parent Ref:
+      Group:         gateway.networking.k8s.io
+      Kind:          Gateway
+      Name:          principale
+      Namespace:     default
+      Section Name:  http
+Events:              <none>
+```
+
+Deux conditions à connaître par cœur :
+
+| Condition | `True` veut dire | `False` : raisons courantes |
+| --- | --- | --- |
+| `Accepted` | la Gateway accepte la route | `NotAllowedByListeners` (la Gateway n'accepte pas les routes de ce namespace), `NoMatchingListenerHostname` (aucun listener pour cet hôte) |
+| `ResolvedRefs` | tous les Services visés existent et sont autorisés | `BackendNotFound` (Service inexistant), `RefNotPermitted` (Service d'un autre namespace sans autorisation) |
+
+La Gateway, de son côté, compte les routes attachées à chacun de ses listeners :
+
+```bash
+$ kubectl get gateway principale -o jsonpath='{range .status.listeners[*]}{.name}: {.attachedRoutes} route(s){"\n"}{end}'
+http: 1 route(s)
+```
+
+Voici deux erreurs typiques, et leur statut. Une route pour le blog, avec deux fautes de frappe : la Gateway s'appelle `principal` (sans `e`) et le Service `blogue`.
+
+```yaml title="blog-route.yaml" {7,13}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: blog
+spec:
+  parentRefs:
+    - name: principal
+  hostnames:
+    - blog.local
+  rules:
+    - backendRefs:
+        - name: blogue
+          port: 80
+```
+
+```bash
+$ kubectl apply -f blog-route.yaml
+httproute.gateway.networking.k8s.io/blog created
+$ kubectl get httproute blog -o jsonpath='{.status}'
+
+```
+
+La commande n'affiche **rien** : le statut est vide. Aucun contrôleur ne s'est reconnu dans `parentRefs`, puisque la Gateway `principal` n'existe pas. C'est l'équivalent du « pas d'événement » de l'Ingress. On corrige la Gateway (`principale`) :
+
+```bash
+$ kubectl get httproute blog -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+Accepted=True Accepted: The Route is accepted
+ResolvedRefs=False BackendNotFound: spec.rules[0].backendRefs[0].name: Not found: "blogue"
+$ curl -si http://blog.local:30080/ | head -1
+HTTP/1.1 500 Internal Server Error
+```
+
+La route est acceptée, mais son Service n'existe pas : `BackendNotFound`, avec le champ fautif. Le client reçoit une erreur **500**. Une fois `blogue` corrigé en `blog`, tout rentre dans l'ordre et la Gateway compte deux routes.
+
+## Ingress et Gateway API côte à côte
+
+| Ingress | Gateway API |
+| --- | --- |
+| IngressClass | GatewayClass |
+| le contrôleur et son Service (installés une fois) | **Gateway** : un point d'entrée décrit par un objet, ses listeners, son TLS |
+| Ingress (règles + TLS + annotations) | **HTTPRoute** (règles et filtres), le TLS restant sur la Gateway |
+| `rules[].host` | `hostnames` |
+| `paths[]` avec `pathType` `Prefix` / `Exact` | `matches[].path` avec `PathPrefix` / `Exact` / `RegularExpression` |
+| `backend.service` (un seul) | `backendRefs` (plusieurs, avec `weight`) |
+| annotations du contrôleur | **filtres** standard (redirection, réécriture, en-têtes), voir la leçon suivante |
+| événements | **statut** détaillé (`Accepted`, `ResolvedRefs`, `Programmed`) |
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes). Si NGINX Ingress Controller y est installé avec son Service sur le NodePort 30080, supprime d'abord ce Service (`kubectl delete svc nginx-ingress -n nginx-ingress`) : un NodePort ne peut servir qu'une fois.
+
+<Etapes>
+<Etape title="Installe Gateway API et NGF">
+Joue les quatre commandes de la section *Installer Gateway API et NGINX Gateway Fabric* (deux `apply --server-side`, le `deploy.yaml`, le `patch`), puis vérifie :
+
+```bash
+$ kubectl get gatewayclass
+$ kubectl get pods -n nginx-gateway
+```
+</Etape>
+<Etape title="Crée la Gateway">
+Applique `gateway.yaml`, puis observe la naissance du plan de données :
+
+```bash
+$ kubectl get gateway
+$ kubectl get pods,svc -l gateway.networking.k8s.io/gateway-name=principale
+$ kubectl rollout status deploy/principale-nginx
+```
+</Etape>
+<Etape title="Crée la route">
+Avec le Service `boutique` des leçons précédentes, applique `route.yaml`, puis :
+
+```bash
+$ curl -s -H 'Host: boutique.local' http://node01:30080/ | head -1
+$ kubectl get gateway principale -o jsonpath='{.status.listeners[0].attachedRoutes}'
+```
+</Etape>
+<Etape title="Casse et lis le statut">
+Applique `blog-route.yaml` avec ses deux fautes, lis `kubectl get httproute blog -o yaml` (section `status`), corrige une faute à la fois et relis le statut à chaque fois.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Les CRD de Gateway API ne sont pas installées.** Elles ne font pas partie de Kubernetes, et `kubectl apply` refuse un type inconnu :
+
+  ```text
+  error: resource mapping not found for name: "principale" namespace: "" from "gateway.yaml": no matches for kind "Gateway" in version "gateway.networking.k8s.io/v1"
+  ensure CRDs are installed first
+  ```
+
+- **Le Pod `nginx-gateway` reste en `ContainerCreating`** juste après l'installation, avec cet événement :
+
+  ```text
+  Warning  FailedMount  MountVolume.SetUp failed for volume "nginx-agent-tls" : secret "server-tls" not found
+  ```
+
+  Le contrôleur attend le certificat interne (pour parler à ses plans de données) que fabrique le Job `nginx-gateway-cert-generator`. Le kubelet réessaie le montage de plus en plus espacé : le Pod finit par démarrer seul, une à deux minutes plus tard. Pour aller plus vite, supprime le Pod une fois le Job terminé : `kubectl -n nginx-gateway delete pod -l app.kubernetes.io/name=nginx-gateway`.
+- **La GatewayClass reste `ACCEPTED Unknown`** : aucun contrôleur ne porte ce `controllerName`. Le contrôleur n'est pas démarré, ou la classe vise un autre produit.
+- **Statut de la route vide** (`kubectl get httproute <nom> -o jsonpath='{.status}'` n'affiche rien) : `parentRefs` vise une Gateway qui n'existe pas, ou qui est dans un autre namespace (ajoute `namespace:` dans `parentRefs`).
+- **`ResolvedRefs=False BackendNotFound`** et des réponses **500** : le Service de `backendRefs` n'existe pas (nom, namespace).
+- **`Accepted=False NotAllowedByListeners`** : la Gateway n'accepte pas les routes de ce namespace. Voir `allowedRoutes`, leçon suivante.
+- **`PROGRAMMED True` mais connexion refusée** quelques secondes : le Pod NGINX de la Gateway démarre encore. `kubectl get pods -l gateway.networking.k8s.io/gateway-name=<gateway>`.
+- **Le Service de la Gateway n'a pas le NodePort attendu** : un autre Service occupe déjà ce port, ou `NginxProxy` n'a pas été réglé.
+
+## À retenir
+
+- Gateway API est le **successeur** de l'Ingress : routage riche en standard, statut détaillé, plusieurs protocoles, et un modèle **par rôles**.
+- **GatewayClass** (le type de point d'entrée, son contrôleur), **Gateway** (un point d'entrée : listeners, ports, TLS ; équipe plateforme), **HTTPRoute** (les règles : hôtes, `matches`, `backendRefs` ; équipe de l'appli).
+- Les objets ne sont **pas** dans Kubernetes : on installe les **CRD** (canal standard, ici v1.7.0), puis un contrôleur (ici **NGINX Gateway Fabric 2.9.1**, GatewayClass `nginx`).
+- NGF crée un **Deployment et un Service `<gateway>-nginx`** pour chaque Gateway, dans son namespace.
+- Une HTTPRoute s'attache à une Gateway par `parentRefs` ; la Gateway peut refuser.
+- Dépannage : lis le **statut**. `Accepted` (la Gateway accepte la route), `ResolvedRefs` (les Services existent et sont autorisés). Statut vide = mauvaise `parentRefs`.
+
+<Schema src="/schemas/kubernetes/gateway-api.png" alt="Trois objets et trois rôles : la GatewayClass nginx (fournisseur de l'infrastructure), la Gateway principale avec ses listeners (équipe plateforme), et deux HTTPRoute boutique et blog (équipes des applis) qui s'y attachent et envoient vers leurs Services." />

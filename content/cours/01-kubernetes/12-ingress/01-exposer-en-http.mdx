@@ -1,0 +1,233 @@
+---
+title: "Le problème : exposer plusieurs applis HTTP sans un LoadBalancer par appli"
+description: Pourquoi NodePort et LoadBalancer ne suffisent plus dès qu'on a plusieurs sites web, ce que le HTTP apporte (l'hôte, le chemin), et comment un reverse proxy unique règle le problème.
+duration: 12
+---
+
+Au chapitre 6, tu as appris à sortir une appli du cluster : un Service **NodePort** ouvre un port sur chaque nœud, un Service **LoadBalancer** demande en plus un load balancer au fournisseur cloud. Ça marche très bien… pour **une** appli.
+
+Mais une entreprise n'a presque jamais une seule appli web. Elle a une boutique, un blog, une API, un back-office, une page de statut. Chacun doit être joignable à une belle adresse (`boutique.exemple.fr`, `exemple.fr/blog`), en HTTPS, sans numéro de port bizarre. Cette leçon montre pourquoi les Services du chapitre 6 coincent dès qu'on passe à plusieurs sites, ce que le protocole HTTP permet de faire en plus, et l'idée qui règle tout : **un seul point d'entrée, qui lit les requêtes et les aiguille**.
+
+## Deux applis, deux NodePorts
+
+Partons d'un cas concret : deux applis, `boutique` et `blog`. Ce sont des Pods `traefik/whoami`, un petit serveur web qui répond en affichant des informations sur la requête reçue. La variable `WHOAMI_NAME` lui fait afficher son nom sur la première ligne, pour savoir qui répond.
+
+```bash
+$ kubectl create deployment boutique --image=traefik/whoami:v1.11.0 --replicas=2
+deployment.apps/boutique created
+$ kubectl set env deployment/boutique WHOAMI_NAME=boutique
+deployment.apps/boutique env updated
+$ kubectl create deployment blog --image=traefik/whoami:v1.11.0
+deployment.apps/blog created
+$ kubectl set env deployment/blog WHOAMI_NAME=blog
+deployment.apps/blog env updated
+```
+
+Avec ce que tu sais déjà, chaque appli reçoit son Service NodePort :
+
+```bash
+$ kubectl expose deployment boutique --port=80 --type=NodePort
+service/boutique exposed
+$ kubectl expose deployment blog --port=80 --type=NodePort
+service/blog exposed
+$ kubectl get svc boutique blog
+NAME       TYPE       CLUSTER-IP      EXTERNAL-IP   PORT(S)        AGE
+boutique   NodePort   10.96.45.54     <none>        80:31327/TCP   4s
+blog       NodePort   10.96.170.234   <none>        80:31299/TCP   3s
+```
+
+La boutique répond sur le port 31327 des nœuds, le blog sur le port 31299. Techniquement, c'est gagné :
+
+```bash
+$ curl -s http://node01:31327/
+Name: boutique
+Hostname: boutique-5946ccc445-8kgbp
+IP: 127.0.0.1
+IP: ::1
+IP: 10.244.1.10
+IP: fe80::a08c:dcff:febc:c2fb
+RemoteAddr: 10.244.1.1:2631
+GET / HTTP/1.1
+Host: node01:31327
+User-Agent: curl/8.14.1
+Accept: */*
+```
+
+Mais imagine ça en production, avec dix applis :
+
+- **Les adresses sont impossibles à retenir.** Personne ne tape `http://51.15.20.4:31327`. Un utilisateur veut `https://boutique.exemple.fr`, sur le port standard 443.
+- **Chaque nouvelle appli ouvre un port de plus** sur tous les nœuds, donc une règle de pare-feu de plus.
+- **Le HTTPS est à refaire dans chaque appli** : chaque équipe doit gérer son certificat, son renouvellement, sa configuration TLS.
+- **Rien n'est partagé** : la limite de taille des envois, les redirections vers HTTPS, les journaux d'accès… chaque appli le fait à sa façon, ou ne le fait pas.
+
+## Un LoadBalancer par appli ? Cher et toujours bas niveau
+
+Passer les Services en type `LoadBalancer` règle le problème du port : chaque appli reçoit une IP publique et écoute sur le port 80. Mais la facture suit. Chez un fournisseur cloud, **chaque** Service LoadBalancer crée un vrai load balancer, facturé à l'heure, avec sa propre adresse IP publique. Dix applis, dix load balancers, dix IP à faire pointer dans le DNS.
+
+Et surtout, un load balancer de ce type travaille au niveau **TCP** (on parle de couche 4, ou « L4 »). Il voit une connexion arriver sur une IP et un port, et la transmet. Il ne lit pas ce qu'il y a dedans. Il ne sait donc pas faire la différence entre une requête pour la boutique et une requête pour le blog : il faut bien une IP par appli.
+
+C'est exactement la limite d'un Service Kubernetes, quel que soit son type. Rappelle-toi la leçon sur kube-proxy : un Service n'est qu'une règle « paquet vers telle IP et tel port → un des Pods ». kube-proxy ne regarde **jamais** le contenu des requêtes.
+
+## Ce que le HTTP permet en plus
+
+Regarde à nouveau la réponse de `whoami` plus haut : elle affiche la requête que le serveur a reçue. Une requête HTTP, c'est du texte, et ce texte contient bien plus qu'une IP et un port. `curl -v` montre les lignes envoyées (préfixées par `>`) :
+
+```bash
+$ curl -sv http://node01:31327/ 2>&1 | grep '^>'
+> GET / HTTP/1.1
+> Host: node01:31327
+> User-Agent: curl/8.14.1
+> Accept: */*
+>
+```
+
+Deux informations comptent pour nous :
+
+| Élément | Où il est | Exemple |
+| --- | --- | --- |
+| Le **chemin** (path) | sur la première ligne, après la méthode `GET` | `/`, `/blog/article-42`, `/api/produits` |
+| L'**hôte** (host) | l'en-tête `Host:` | `boutique.exemple.fr`, `blog.exemple.fr` |
+
+L'en-tête `Host` contient le nom que le client a tapé dans son URL. C'est lui qui permet d'héberger plusieurs sites sur **une seule adresse IP** : `boutique.exemple.fr` et `blog.exemple.fr` peuvent pointer vers la même IP dans le DNS ; c'est le serveur qui lit `Host` et décide quel site servir. Les hébergeurs web le font depuis les années 1990 (on parle d'**hôtes virtuels**, ou *virtual hosts*).
+
+Un Service, lui, ignore totalement cet en-tête. La preuve : envoie au NodePort de la boutique une requête qui prétend viser le blog, avec l'option `-H` de curl, qui remplace un en-tête :
+
+```bash
+$ curl -s -H 'Host: blog.exemple.fr' http://node01:31327/ | grep -E '^(Name|Host):'
+Name: boutique
+Host: blog.exemple.fr
+```
+
+La requête dit « je veux le blog », et c'est la boutique qui répond : le Service a juste transmis la connexion au seul endroit qu'il connaît. Pour router selon l'hôte ou le chemin, il faut un programme qui **lit** la requête HTTP. On parle de routage de **couche 7** (L7), la couche « application ».
+
+## L'idée : un reverse proxy devant toutes les applis
+
+Ce programme existe depuis longtemps : c'est un **reverse proxy** (proxy inverse). Il reçoit les requêtes des clients à leur place, lit l'hôte et le chemin, puis les transmet au bon serveur, et renvoie la réponse au client. NGINX, HAProxy, Traefik, Envoy ou Caddy sont des reverse proxies très répandus.
+
+Une analogie : l'**accueil d'un immeuble de bureaux**. Les visiteurs entrent tous par la même porte (une seule adresse). À l'accueil, quelqu'un lit le nom de l'entreprise demandée et le service (« Société Boutique, comptabilité »), puis oriente vers le bon étage. Les entreprises n'ont pas chacune leur porte sur la rue. Et c'est aussi l'accueil qui vérifie les badges : un seul endroit pour la sécurité.
+
+Appliqué à Kubernetes, ça donne :
+
+<Etapes>
+<Etape title="Un reverse proxy tourne dans le cluster">
+Il tourne dans des Pods, comme n'importe quelle appli.
+</Etape>
+<Etape title="Il est exposé une seule fois">
+Un seul Service LoadBalancer (ou NodePort) le rend joignable de l'extérieur. Tous les noms de domaine pointent vers cette unique adresse.
+</Etape>
+<Etape title="Il lit chaque requête">
+Selon `Host` et le chemin, il choisit l'appli : `boutique.exemple.fr` vers la boutique, `exemple.fr/blog` vers le blog.
+</Etape>
+<Etape title="Il transmet au Service ClusterIP de l'appli">
+Les applis n'ont plus besoin d'être exposées : de simples Services ClusterIP suffisent.
+</Etape>
+</Etapes>
+
+Au passage, ce point d'entrée unique devient l'endroit naturel pour tout ce qui est commun : **le HTTPS** (un seul endroit où mettre les certificats), les redirections, les limites de taille, les journaux d'accès.
+
+## Kubernetes standardise les règles : Ingress, puis Gateway API
+
+Tu pourrais installer un NGINX dans le cluster et écrire sa configuration à la main. Mais à chaque nouvelle appli, il faudrait modifier ce fichier, et chaque équipe y toucherait. Kubernetes propose mieux : **décrire les règles de routage avec des objets de l'API**, comme le reste. Deux générations existent.
+
+**L'Ingress** (objet `Ingress`, groupe `networking.k8s.io/v1`). Un objet qui dit « pour l'hôte `boutique.exemple.fr`, envoie vers le Service `boutique` ; pour le chemin `/blog`, vers le Service `blog` ». Il existe depuis 2015 et il est stable depuis Kubernetes 1.19. C'est encore aujourd'hui la façon la plus répandue d'exposer des applis web. Son API est **gelée** : elle ne recevra plus de nouveautés.
+
+**Gateway API** (groupe `gateway.networking.k8s.io`). Son successeur, stable depuis 2023, qui découpe le travail en plusieurs objets (`GatewayClass`, `Gateway`, `HTTPRoute`…). Il sait faire nativement ce que l'Ingress ne fait qu'avec des extensions propres à chaque produit : partage du trafic en pourcentages, routage selon un en-tête, réécritures… La suite de ce chapitre le présente après l'Ingress.
+
+Dans les deux cas, un point est capital : **l'objet ne fait rien tout seul.** Un Ingress n'est qu'une description. Il faut un programme qui lit ces objets et configure un vrai reverse proxy : le **contrôleur**. Kubernetes n'en installe **aucun** par défaut. Sans contrôleur, tu peux créer autant d'Ingress que tu veux : aucune requête ne sera routée, et aucune erreur ne te préviendra. La leçon *Le contrôleur Ingress* y revient en détail.
+
+| | Service NodePort / LoadBalancer | Ingress / Gateway API |
+| --- | --- | --- |
+| Couche | 4 (TCP/UDP) | 7 (HTTP/HTTPS) |
+| Ce qu'il lit | IP et port | hôte, chemin, en-têtes… |
+| Adresses pour 10 applis | 10 ports ou 10 IP | 1 seule |
+| HTTPS | à faire dans chaque appli | centralisé au point d'entrée |
+| Composant nécessaire | kube-proxy (toujours là) | un contrôleur (à installer) |
+
+## Le contrôleur choisi dans ce cours
+
+Le contrôleur Ingress le plus utilisé pendant des années s'appelait **ingress-nginx**, un projet communautaire de Kubernetes. Il a été **arrêté en mars 2026** : plus de nouvelles versions, plus de correctifs de sécurité. Son dépôt GitHub est archivé. Tu le croiseras encore longtemps dans des tutoriels et dans des clusters existants, mais il ne faut plus l'installer.
+
+Ce cours utilise donc deux projets maintenus par l'équipe NGINX (F5) :
+
+| Projet | Sert à | Dépôt |
+| --- | --- | --- |
+| **NGINX Ingress Controller** | les objets **Ingress** | `github.com/nginx/kubernetes-ingress` |
+| **NGINX Gateway Fabric** | les objets **Gateway API** | `github.com/nginx/nginx-gateway-fabric` |
+
+<Encadre type="attention" title="ingress-nginx n'est pas NGINX Ingress Controller">
+Les deux noms se ressemblent, mais ce sont deux logiciels différents, avec des réglages différents. Les annotations d'ingress-nginx commencent par `nginx.ingress.kubernetes.io/` ; celles de NGINX Ingress Controller par `nginx.org/`. Un tutoriel qui utilise `nginx.ingress.kubernetes.io/rewrite-target` parle de l'ancien contrôleur : sur celui de ce cours, l'annotation est **ignorée, sans erreur**. La leçon sur les annotations montre l'équivalent.
+</Encadre>
+
+Dans les labs, le contrôleur est déjà installé par la préparation du lab. Comme les clusters des labs n'ont pas de fournisseur cloud (donc pas de LoadBalancer, voir la leçon *NodePort et LoadBalancer*), le contrôleur y est exposé par un Service **NodePort** : le port **30080** pour le HTTP et **30443** pour le HTTPS, sur chaque nœud. C'est le seul port à retenir : toutes les applis passent par lui.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), reproduis la situation de départ :
+
+<Etapes>
+<Etape title="Deux applis, deux NodePorts">
+
+```bash
+$ kubectl create deployment boutique --image=traefik/whoami:v1.11.0
+$ kubectl set env deployment/boutique WHOAMI_NAME=boutique
+$ kubectl create deployment blog --image=traefik/whoami:v1.11.0
+$ kubectl set env deployment/blog WHOAMI_NAME=blog
+$ kubectl expose deployment boutique --port=80 --type=NodePort
+$ kubectl expose deployment blog --port=80 --type=NodePort
+$ kubectl get svc
+```
+
+Note les deux NodePorts. Il y a déjà deux ports à retenir pour deux applis.
+</Etape>
+<Etape title="Regarde la requête HTTP">
+
+```bash
+$ curl -sv http://node01:<port de boutique>/ 2>&1 | grep '^>'
+```
+
+Repère la ligne `Host:` : elle contient exactement ce que tu as tapé après `http://`.
+</Etape>
+<Etape title="Mens sur l'hôte">
+
+```bash
+$ curl -s -H 'Host: blog.exemple.fr' http://node01:<port de boutique>/ | head -1
+```
+
+C'est toujours `Name: boutique` qui répond : le Service ne lit pas l'en-tête `Host`.
+</Etape>
+<Etape title="Cherche un contrôleur">
+
+```bash
+$ kubectl get ingressclass
+$ kubectl get pods -A
+```
+
+`No resources found` : aucun contrôleur Ingress n'est installé dans le playground. La leçon *Le contrôleur Ingress* montre comment l'installer.
+</Etape>
+</Etapes>
+
+Garde ces deux Deployments : la leçon suivante s'en sert. Supprime seulement les Services NodePort et remplace-les par des ClusterIP :
+
+```bash
+$ kubectl delete svc boutique blog
+$ kubectl expose deployment boutique --port=80
+$ kubectl expose deployment blog --port=80
+```
+
+## Les erreurs fréquentes
+
+- **Croire qu'un Ingress suffit.** Sans contrôleur installé, un Ingress est accepté par l'API, apparaît dans `kubectl get ingress`… et ne fait strictement rien. Premier réflexe : `kubectl get ingressclass`.
+- **Suivre un tutoriel ingress-nginx avec NGINX Ingress Controller.** Les annotations `nginx.ingress.kubernetes.io/...` sont ignorées en silence. Vérifie toujours de quel contrôleur parle une documentation.
+- **Vouloir exposer une base de données avec un Ingress.** L'Ingress ne connaît que HTTP et HTTPS. Pour du TCP brut (PostgreSQL, Redis…), on reste sur un Service NodePort ou LoadBalancer, ou on passe par les routes TCP de Gateway API.
+- **Oublier l'en-tête `Host` dans les tests.** `curl http://node01:30080/` envoie `Host: node01:30080`. Si tes règles attendent `boutique.local`, le point d'entrée répond 404. Avec curl, ajoute `-H 'Host: boutique.local'`.
+
+## À retenir
+
+- Un Service (même LoadBalancer) travaille en **couche 4** : il ne voit qu'une IP et un port, il ne peut pas distinguer deux sites.
+- Une requête HTTP porte un **hôte** (en-tête `Host`) et un **chemin** : de quoi router plusieurs sites derrière **une seule adresse**.
+- La solution : un **reverse proxy** unique dans le cluster, exposé une fois, qui aiguille vers les Services ClusterIP des applis et centralise le HTTPS.
+- Kubernetes décrit ces règles avec l'objet **Ingress** (gelé, très répandu) ou avec **Gateway API** (son successeur).
+- Les objets ne font rien sans **contrôleur**. Ce cours utilise **NGINX Ingress Controller** (annotations `nginx.org/`) et **NGINX Gateway Fabric**. L'ancien **ingress-nginx** est arrêté depuis mars 2026.
+- Dans les labs : le contrôleur écoute sur les NodePorts **30080** (HTTP) et **30443** (HTTPS).
+
+<Schema src="/schemas/kubernetes/exposer-en-http.png" alt="À gauche, trois applis exposées chacune par son propre load balancer et sa propre adresse IP. À droite, une seule adresse : un reverse proxy dans le cluster lit l'hôte de chaque requête et l'envoie au Service de la boutique, du blog ou de l'API." />
