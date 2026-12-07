@@ -1,0 +1,220 @@
+---
+title: Les classes QoS et l'ordre d'éviction
+description: Guaranteed, Burstable ou BestEffort ; comment Kubernetes range chaque Pod d'après ses requests et ses limits, et pourquoi ce rang décide qui survit quand un nœud manque de mémoire.
+duration: 12
+---
+
+À la leçon précédente, le kubelet devait choisir quels Pods expulser d'un nœud à court de mémoire, et le noyau quel conteneur tuer quand il était trop tard. Les deux se posent la même question : **qui sacrifier en premier ?** Kubernetes y répond par une étiquette posée sur chaque Pod, calculée à partir de ses requests et de ses limits : sa **classe de QoS**.
+
+QoS veut dire *Quality of Service*, « qualité de service ». Il en existe trois, de la plus protégée à la plus exposée : **Guaranteed**, **Burstable** et **BestEffort**. Tu ne la choisis pas directement : tu écris des requests et des limits, et Kubernetes en déduit la classe. Mais en connaissant les règles, tu peux viser celle que tu veux.
+
+Une analogie : les classes d'un avion surbooké. La première classe (**Guaranteed**) a payé sa place exacte, elle ne sera jamais débarquée. La classe éco (**Burstable**) a un billet, mais peut-être pas pour tout ce qu'elle emporte. Les passagers en liste d'attente (**BestEffort**) montent s'il reste de la place, et descendent les premiers s'il en manque.
+
+## Les trois règles
+
+La classe se calcule à partir des requests et des limits de **CPU et de mémoire** de **tous** les conteneurs du Pod (y compris les init containers du chapitre 10). L'`ephemeral-storage` n'entre pas en compte.
+
+| Classe | Condition | Exemple |
+| --- | --- | --- |
+| **Guaranteed** | **Chaque** conteneur a une request et une limit de CPU **et** de mémoire, et pour chacune, request = limit | `requests: {cpu: 100m, memory: 64Mi}` et `limits: {cpu: 100m, memory: 64Mi}` |
+| **Burstable** | Le Pod n'est pas Guaranteed, mais **au moins un** conteneur a au moins une request ou une limit | une request de CPU seule, ou des requests plus petites que les limits |
+| **BestEffort** | **Aucun** conteneur n'a la moindre request ni limit de CPU ou de mémoire | pas de bloc `resources` du tout |
+
+Le nom des classes décrit bien leur comportement :
+
+- **Guaranteed** (« garanti ») : le Pod a exactement ce qu'il a réservé, ni plus ni moins. Il ne peut pas dépasser ses requests, puisqu'elles sont égales à ses limits.
+- **Burstable** (« qui peut déborder ») : le Pod a une réservation, mais peut consommer davantage quand le nœud a de la place, par à-coups (*bursts*).
+- **BestEffort** (« au mieux ») : aucune réservation. Il prend ce qui reste, sans aucune garantie.
+
+## Cinq Pods, cinq cas
+
+Voici cinq Pods, et la classe que Kubernetes leur donne. Lis-les en essayant de deviner avant de regarder le résultat.
+
+```yaml title="qos.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: garanti
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests: { cpu: 100m, memory: 64Mi }
+        limits: { cpu: 100m, memory: 64Mi }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: extensible
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests: { cpu: 100m, memory: 64Mi }
+        limits: { memory: 128Mi }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: au-mieux
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: limites-seules
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        limits: { cpu: 100m, memory: 64Mi }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deux-conteneurs
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests: { cpu: 100m, memory: 64Mi }
+        limits: { cpu: 100m, memory: 64Mi }
+    - name: sidecar                       # aucune ressource
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+La classe est enregistrée dans le **statut** du Pod, au champ `status.qosClass`. Des colonnes personnalisées (leçon « Field selectors et tris ») les affichent toutes d'un coup :
+
+```bash
+$ kubectl apply -f qos.yaml
+pod/garanti created
+pod/extensible created
+pod/au-mieux created
+pod/limites-seules created
+pod/deux-conteneurs created
+$ kubectl get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass
+NAME              QOS
+au-mieux          BestEffort
+deux-conteneurs   Burstable
+extensible        Burstable
+garanti           Guaranteed
+limites-seules    Guaranteed
+```
+
+- **garanti** : requests = limits, CPU et mémoire. Guaranteed, sans surprise.
+- **extensible** : des requests, une limit de mémoire plus grande, pas de limit de CPU. Burstable.
+- **au-mieux** : rien du tout. BestEffort.
+- **limites-seules** : seulement des limits… mais tu sais depuis la leçon « Requests et limits » que Kubernetes copie alors les limits dans les requests. Requests = limits : **Guaranteed**. Le raccourci le plus court pour obtenir cette classe.
+- **deux-conteneurs** : le premier conteneur serait Guaranteed, mais le sidecar n'a rien. La règle demande que **chaque** conteneur remplisse les conditions : Burstable. C'est le piège classique, celui qui fait perdre la classe Guaranteed à une base de données le jour où on lui ajoute un petit sidecar d'export de métriques sans ressources.
+
+Tu retrouves aussi la classe en bas de `kubectl describe pod`, sur la ligne `QoS Class`, ou seule avec `kubectl get pod garanti -o jsonpath='{.status.qosClass}'`.
+
+## Ce que la classe change vraiment
+
+### Face à l'OOM killer du noyau
+
+Quand le **nœud entier** manque de mémoire, plus vite que le kubelet ne peut réagir, c'est le noyau qui tue un processus. Il choisit celui qui a le plus haut **score OOM**, un nombre que chaque processus porte et qu'on peut ajuster entre −1000 (« ne jamais me tuer ») et 1000 (« tue-moi en premier »). Le kubelet règle cet ajustement d'après la classe de QoS. On le lit dans `/proc/1/oom_score_adj`, le fichier du processus principal du conteneur :
+
+```bash
+$ kubectl exec garanti -- cat /proc/1/oom_score_adj
+-997
+$ kubectl exec extensible -- cat /proc/1/oom_score_adj
+992
+$ kubectl exec au-mieux -- cat /proc/1/oom_score_adj
+1000
+```
+
+| Classe | `oom_score_adj` | Conséquence |
+| --- | --- | --- |
+| Guaranteed | `-997` | presque intouchable, juste après le kubelet et le runtime (`-999`) |
+| Burstable | entre `2` et `999` | d'autant plus protégé que sa request de mémoire est grosse par rapport à la mémoire du nœud |
+| BestEffort | `1000` | tué en premier |
+
+Notre `extensible` demande 64 Mio sur un nœud de 7,7 Gio : sa request ne pèse presque rien, d'où `992`, à peine mieux qu'un BestEffort. Un Pod Burstable qui demanderait la moitié de la mémoire du nœud aurait environ `500`.
+
+### Face à l'éviction par le kubelet
+
+La leçon précédente donnait l'ordre d'éviction du kubelet : d'abord les Pods qui **consomment plus que leurs requests**, puis par priorité, puis par taille du dépassement. Le kubelet ne lit pas directement la classe de QoS, mais le résultat y correspond presque toujours :
+
+1. **BestEffort** : sa request est 0, il dépasse donc dès qu'il consomme un octet. Il fait toujours partie des premiers candidats.
+2. **Burstable qui dépasse sa request** : candidat, lui aussi, d'autant plus qu'il dépasse beaucoup.
+3. **Burstable qui reste dans sa request**, et **Guaranteed** : un Guaranteed ne peut pas dépasser sa request, puisqu'elle est égale à sa limit (au-delà, il serait OOMKilled par son propre cgroup). Ces Pods ne sont expulsés qu'en tout dernier recours, quand il n'y a plus rien d'autre à libérer.
+
+### Pour le CPU
+
+Pour le CPU, la classe change peu de chose : le partage se fait selon les requests (leçon précédente), et un BestEffort reçoit un poids minimal. Une seule différence notable : sur des nœuds configurés pour (la politique `static` du *CPU manager* du kubelet), un Pod **Guaranteed** qui demande un nombre **entier** de CPU obtient des cœurs **rien que pour lui**. C'est utile pour des applis très sensibles aux délais ; ce n'est pas activé par défaut.
+
+## La classe ne change jamais
+
+La classe est calculée **une fois**, à la création du Pod, et ne bouge plus. Même un redimensionnement sur place (leçon « Requests et limits ») n'a pas le droit de la modifier :
+
+```bash
+$ kubectl patch pod extensible --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"limits":{"cpu":"100m","memory":"64Mi"}}}]}}'
+The Pod "extensible" is invalid: spec: Forbidden: Pod QOS Class may not change as a result of resizing
+```
+
+Pour changer de classe, il faut un nouveau Pod : modifier le template du Deployment, qui remplacera les Pods.
+
+## Quelle classe pour quelle appli ?
+
+| Classe | Pour qui | Le prix à payer |
+| --- | --- | --- |
+| **Guaranteed** | bases de données, files de messages, composants critiques, tout ce qui ne doit pas être tué au hasard | tu réserves la valeur maximale en permanence : pas de débordement possible, et des ressources qui dorment souvent |
+| **Burstable** | la grande majorité des applis : des API, des sites web, des workers | il faut régler les requests sur la consommation habituelle, sinon tu es exposé dès que tu dépasses |
+| **BestEffort** | des tâches sans importance, des essais, des traitements qu'on peut relancer | sacrifié au premier manque, et placé à l'aveugle par le scheduler |
+
+En production, **évite BestEffort**. Un Pod BestEffort n'est pas seulement le premier sacrifié : il est aussi invisible pour le scheduler, qui peut empiler des dizaines de ces Pods sur un même nœud. Les quotas et LimitRanges de la leçon suivante servent justement à interdire ou corriger ces Pods sans ressources.
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**.
+
+<Etapes>
+<Etape title="Deviner, puis vérifier">
+Applique `qos.yaml`. Avant de regarder, note la classe que tu attends pour chaque Pod. Puis lance la commande `custom-columns` ci-dessus.
+
+**À observer :** `limites-seules` est Guaranteed, `deux-conteneurs` est Burstable.
+</Etape>
+<Etape title="Le score OOM">
+Lis `/proc/1/oom_score_adj` dans `garanti`, `extensible` et `au-mieux`.
+
+**À observer :** `-997`, une valeur proche de 1000, et `1000`.
+</Etape>
+<Etape title="Rendre extensible Guaranteed">
+Essaie le `kubectl patch … --subresource resize` ci-dessus, et lis le refus. Puis supprime `extensible`, corrige son manifeste (requests = limits, CPU et mémoire) et recrée-le.
+
+**À observer :** `QoS Class: Guaranteed` dans `describe`, et un `oom_score_adj` à `-997`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `Burstable` alors que tu visais `Guaranteed` | Un conteneur (souvent un sidecar ou un init container) n'a pas de ressources, ou une request diffère de sa limit, ou il manque la limit de CPU. |
+| `Guaranteed` alors que tu n'as écrit que des limits | Normal : les requests ont été copiées depuis les limits. |
+| `Pod QOS Class may not change as a result of resizing` | Un redimensionnement qui ferait changer de classe. Recrée le Pod (ou modifie le template du Deployment). |
+| Des Pods BestEffort expulsés en série sur un nœud chargé | Ils sont les premiers candidats à l'éviction. Donne-leur au moins des requests. |
+
+## À retenir
+
+- Chaque Pod reçoit une **classe de QoS**, déduite des requests et limits de CPU et de mémoire de **tous** ses conteneurs. Elle est dans `status.qosClass`.
+- **Guaranteed** : requests = limits, CPU et mémoire, partout. **Burstable** : au moins une request ou une limit. **BestEffort** : rien du tout.
+- Une limit seule rend la request égale : c'est le chemin le plus court vers Guaranteed. Un seul conteneur sans ressources fait tomber le Pod en Burstable.
+- La classe règle le **score OOM** du noyau (`-997`, de `2` à `999`, `1000`) et correspond, en pratique, à l'**ordre d'éviction** du kubelet : BestEffort d'abord, Guaranteed en dernier.
+- La classe ne change jamais, même avec un redimensionnement sur place.
+
+<Schema src="/schemas/kubernetes/classes-qos.png" alt="Les trois classes de QoS, de la plus exposée à la plus protégée : BestEffort (aucune ressource, sacrifié en premier, oom_score_adj 1000), Burstable (au moins une request ou une limit, oom_score_adj entre 2 et 999), Guaranteed (requests égales aux limits partout, sacrifié en dernier, oom_score_adj -997)." />

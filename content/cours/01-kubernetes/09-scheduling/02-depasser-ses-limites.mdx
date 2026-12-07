@@ -1,0 +1,362 @@
+---
+title: "Dépasser ses limites : OOMKilled, throttling, éviction"
+description: Ce qui arrive vraiment à un conteneur qui atteint sa limit de CPU ou de mémoire, et à un nœud entier qui sature, jusqu'à l'éviction de Pods par le kubelet.
+duration: 15
+---
+
+La leçon précédente a posé deux plafonds : la limit de CPU et la limit de mémoire. Elle a aussi annoncé que les deux ne réagissent pas du tout pareil quand on les atteint. Cette leçon le montre en vrai, avec trois expériences :
+
+1. un conteneur qui calcule sans arrêt contre sa limit de CPU ;
+2. un conteneur qui avale de la mémoire jusqu'à sa limit ;
+3. un nœud qui manque de ressources, et le kubelet qui doit choisir qui sacrifier.
+
+À chaque fois, l'objectif est le même : savoir **reconnaître** ce qui se passe, parce que les symptômes sont trompeurs. Un conteneur freiné ne laisse aucune trace dans les events. Un conteneur tué pour manque de mémoire n'écrit rien dans ses logs. Et un Pod expulsé d'un nœud ne revient jamais.
+
+## Le CPU : freiné, jamais tué
+
+### Le mécanisme
+
+Le noyau Linux partage le temps des processeurs entre les processus, par petites tranches. Pour un conteneur qui a une limit de CPU, il découpe le temps en **périodes** de 100 millisecondes, et lui accorde un **quota** de temps de calcul par période :
+
+> quota = limit × période
+
+Avec `limits.cpu: 200m`, le quota est de 0,2 × 100 ms = **20 ms par période**. Tant que le conteneur n'a pas utilisé ses 20 ms, il calcule normalement. Dès qu'il les a consommées, le noyau le met en pause jusqu'au début de la période suivante. C'est le **throttling** (« étranglement »).
+
+Prends une analogie : un forfait de 20 minutes d'appel par heure. Tu peux appeler quand tu veux, mais une fois les 20 minutes passées, la ligne est coupée jusqu'à l'heure suivante. Tu n'es pas puni, tu attends.
+
+### L'expérience
+
+Un conteneur qui tourne en boucle, sans rien faire d'autre que calculer :
+
+```yaml title="calcul.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: calcul
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do :; done"]   # une boucle infinie
+      resources:
+        requests:
+          cpu: 100m
+          memory: 16Mi
+        limits:
+          cpu: 200m
+          memory: 32Mi
+```
+
+Sans limit, il occuperait un cœur entier à 100 %. Avec sa limit de `200m`, regardons ce que dit le cgroup du conteneur (le groupe de contrôle du noyau qui porte ses plafonds, leçon précédente) au bout de quelques secondes :
+
+```bash
+$ kubectl apply -f calcul.yaml
+pod/calcul created
+$ kubectl exec calcul -- cat /sys/fs/cgroup/cpu.max
+20000 100000
+$ kubectl exec calcul -- cat /sys/fs/cgroup/cpu.stat
+usage_usec 3186017
+user_usec 3135768
+system_usec 50249
+nice_usec 0
+nr_periods 159
+nr_throttled 159
+throttled_usec 8286951
+nr_bursts 0
+burst_usec 0
+```
+
+- `cpu.max` : 20 000 µs de quota par période de 100 000 µs. C'est notre `200m`.
+- `nr_periods 159` : le conteneur a voulu calculer pendant 159 périodes (16 secondes environ).
+- `nr_throttled 159` : il a été mis en pause dans **chacune** d'entre elles. Il épuise son quota à chaque fois.
+- `usage_usec` : en 16 secondes, il n'a calculé que 3,2 secondes, soit 20 % du temps : exactement sa limit de `200m`.
+- `throttled_usec` : le temps cumulé passé à attendre la période suivante, ici plus de 8 secondes.
+
+Et pourtant, du côté de Kubernetes, tout va bien :
+
+```bash
+$ kubectl get pod calcul
+NAME     READY   STATUS    RESTARTS   AGE
+calcul   1/1     Running   0          18s
+```
+
+Aucun redémarrage, aucun event, aucun message. C'est ce qui rend le throttling sournois : le seul symptôme est une appli **lente**. Des requêtes HTTP qui prennent 300 ms au lieu de 30, des délais d'attente dépassés, une liveness probe (chapitre 10) qui échoue parce que l'appli met trop longtemps à répondre.
+
+<Encadre type="attention" title="Le piège des applis multi-threads">
+Le quota se partage entre **tous** les threads du conteneur. Une appli Java ou Go qui lance 8 threads en même temps, avec une limit de `500m`, consomme ses 50 ms de quota en un peu plus de 6 ms… puis attend 94 ms. Même si elle n'utilise que 10 % du CPU en moyenne, chaque pic de travail est découpé en morceaux. C'est la raison principale pour laquelle beaucoup d'équipes ne mettent **pas** de limit de CPU, et se contentent d'une request.
+</Encadre>
+
+### Et la request de CPU, à quoi sert-elle pendant l'exécution ?
+
+Elle sert à **partager** quand les processeurs sont pleins. Le kubelet la traduit en **poids** dans le cgroup (`cpu.weight`). Tant que le nœud a du CPU libre, les poids ne changent rien : chacun prend ce qu'il veut (jusqu'à sa limit). Mais quand plusieurs conteneurs se disputent les processeurs, le noyau répartit le temps **au prorata des poids**, donc des requests.
+
+Notre `calcul`, avec sa request de `100m`, a un poids de 17 (`cat /sys/fs/cgroup/cpu.weight`) ; un conteneur qui demanderait 1 CPU aurait un poids dix fois plus gros environ. Un conteneur qui demande `1` CPU recevra donc toujours, au minimum, l'équivalent d'un cœur, même si ses voisins s'emballent. C'est pour ça qu'une request de CPU suffit souvent : elle garantit une part, sans plafonner les moments où le nœud est calme.
+
+## La mémoire : tuée sans sommation
+
+### Le mécanisme
+
+La mémoire ne se partage pas dans le temps. Une page de mémoire donnée à un processus lui appartient jusqu'à ce qu'il la rende ; le noyau ne peut pas la lui reprendre pour la lui rendre plus tard. Quand un conteneur atteint sa limit de mémoire (`memory.max` dans son cgroup), le noyau essaie d'abord de récupérer ce qui peut l'être (le cache de fichiers), puis, s'il n'y a plus rien à libérer, il appelle l'**OOM killer** (*Out Of Memory killer*, le « tueur en cas de manque de mémoire ») qui tue le conteneur avec le signal `SIGKILL`. Le programme n'est pas prévenu, il ne peut rien enregistrer ni écrire.
+
+Sur les nœuds récents (cgroups v2), Kubernetes demande au noyau de tuer **tout le conteneur** d'un coup, et pas seulement le processus le plus gros : un conteneur à moitié mort serait pire qu'un conteneur relancé proprement.
+
+### L'expérience
+
+Un conteneur qui consomme de la mémoire sans jamais s'arrêter. `tail /dev/zero` lit des zéros à l'infini, en attendant une fin de ligne qui ne vient jamais, et garde tout en mémoire :
+
+```yaml title="gourmand.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gourmand
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["tail", "/dev/zero"]
+      resources:
+        requests:
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+```
+
+```bash
+$ kubectl apply -f gourmand.yaml
+pod/gourmand created
+$ kubectl get pod gourmand
+NAME       READY   STATUS      RESTARTS   AGE
+gourmand   0/1     OOMKilled   0          5s
+$ kubectl get pod gourmand
+NAME       READY   STATUS             RESTARTS     AGE
+gourmand   0/1     CrashLoopBackOff   1 (5s ago)   10s
+```
+
+Le conteneur atteint ses 64 Mio en une fraction de seconde, il est tué, le kubelet le relance (la `restartPolicy` par défaut est `Always`, leçon « Redémarrages »), il est tué à nouveau… et le Pod finit en `CrashLoopBackOff`. La colonne `STATUS` n'affiche `OOMKilled` que quelques secondes, entre deux relances. La vraie raison est dans `describe` :
+
+```bash
+$ kubectl describe pod gourmand
+…
+    Command:
+      tail
+      /dev/zero
+    State:          Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+      Started:      Sat, 05 Dec 2026 22:29:07 +0100
+      Finished:     Sat, 05 Dec 2026 22:29:07 +0100
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+      Started:      Sat, 05 Dec 2026 22:28:45 +0100
+      Finished:     Sat, 05 Dec 2026 22:28:45 +0100
+    Ready:          False
+    Restart Count:  3
+    Limits:
+      memory:  64Mi
+    Requests:
+      memory:     32Mi
+…
+```
+
+- `State` (l'exécution qui vient de finir) et `Last State` (la précédente) : `Terminated`, `Reason: OOMKilled`. Selon le moment où tu regardes, `State` affiche aussi `Waiting` avec `CrashLoopBackOff`, pendant l'attente avant la relance suivante.
+- `Exit Code: 137` : 128 + 9, le numéro du signal `SIGKILL` (leçon « Redémarrages : restartPolicy, codes de sortie »).
+- `Started` et `Finished` dans la même seconde : il n'a pas tenu une seconde.
+- Dans les events, aucune ligne ne dit « OOM » : seulement des `Created`, `Started` et `BackOff` qui se répètent.
+
+Et les logs ? Rien : le programme a été tué au milieu de son travail, sans pouvoir écrire de message d'erreur (et `kubectl logs gourmand --previous` répond parfois `unable to retrieve container logs`, le conteneur précédent ayant déjà été nettoyé). **Un OOMKilled ne se lit jamais dans les logs**, uniquement dans `describe` (ou `-o jsonpath='{.status.containerStatuses[0].lastState}'`).
+
+### Que faire face à un OOMKilled ?
+
+Deux situations, à distinguer en regardant la consommation de l'appli (chapitre 14, `kubectl top`) :
+
+- **La limit est trop basse** pour une appli saine : une JVM configurée pour 512 Mio dans un conteneur limité à 256 Mio, un traitement qui charge un gros fichier. On augmente la limit (et souvent la request).
+- **L'appli fuit** : sa mémoire monte sans arrêt, quelle que soit la limit. Augmenter la limit ne fait que retarder le prochain OOMKilled. Il faut corriger le programme ; la limit, elle, protège les voisins en attendant.
+
+<Encadre type="info" title="Et la request de mémoire, pendant l'exécution ?">
+Contrairement à celle du CPU, la request de mémoire ne change presque rien pendant que le conteneur tourne : le noyau ne réserve pas de mémoire pour lui. Elle sert au placement (leçon précédente), puis à décider **qui sacrifier** quand le nœud entier manque de mémoire. C'est la suite de cette leçon.
+</Encadre>
+
+## Quand c'est le nœud qui sature
+
+Jusqu'ici, chaque conteneur se heurtait à **son** plafond. Mais le scheduler ne place les Pods que d'après leurs **requests**. Or un conteneur peut consommer plus que sa request (jusqu'à sa limit, ou sans fin s'il n'a pas de limit). Si plusieurs Pods d'un même nœud dépassent leurs requests en même temps, la somme des consommations peut dépasser ce que le nœud possède. On dit que le nœud est en **surengagement** (*overcommit*) : c'est la phrase `Total limits may be over 100 percent, i.e., overcommitted` de `kubectl describe node`.
+
+Pour le CPU, ce n'est pas grave : tout le monde ralentit, au prorata des requests. Pour la mémoire, et pour le disque, c'est dangereux : si le nœud tombe vraiment à court, le noyau tuera des processus au hasard, peut-être le kubelet ou le runtime lui-même. Le kubelet ne laisse donc pas faire. Il surveille le nœud, et agit **avant** la catastrophe : c'est l'**éviction** (*node-pressure eviction*, « expulsion pour pression sur le nœud »).
+
+### Les seuils
+
+Le kubelet compare régulièrement des **signaux** à des **seuils d'éviction** fixés dans sa configuration. Les valeurs par défaut sur Linux :
+
+| Signal | Ce qu'il mesure | Seuil dur par défaut |
+| --- | --- | --- |
+| `memory.available` | la mémoire libre du nœud | moins de `100Mi` |
+| `nodefs.available` | l'espace libre du disque principal (`/var/lib/kubelet`, les logs) | moins de `10%` |
+| `imagefs.available` | l'espace libre du disque des images de conteneurs | moins de `15%` |
+| `nodefs.inodesFree` | les inodes libres (le nombre de fichiers possibles) | moins de `5%` |
+| `pid.available` | les numéros de processus disponibles | pas de seuil par défaut |
+
+Ces seuils font partie de la configuration du kubelet, qu'on peut lire par l'API :
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node01/proxy/configz | grep -o '"evictionHard":{[^}]*}'
+"evictionHard":{"imagefs.available":"0%","nodefs.available":"0%","nodefs.inodesFree":"0%"}
+```
+
+Les nœuds des labs sont des conteneurs qui partagent le disque de la machine hôte : leurs seuils de disque sont mis à 0 % pour éviter des évictions sans rapport avec ton travail. Et comme cette liste remplace celle par défaut, ils n'ont pas non plus de seuil de mémoire : sur ces nœuds, c'est directement le noyau qui tranche. Sur un vrai cluster, garde les valeurs par défaut, ou des seuils adaptés à tes machines.
+
+Quand un seuil est franchi, le kubelet :
+
+1. passe une **condition** du nœud à `True` : `MemoryPressure`, `DiskPressure` ou `PIDPressure`. Tu les vois dans `kubectl describe node`, section `Conditions` ;
+2. fait poser une **taint** sur le nœud (`node.kubernetes.io/memory-pressure:NoSchedule`, par exemple) pour que le scheduler n'y envoie plus de nouveaux Pods (leçon « Taints et tolerations ») ;
+3. essaie de libérer de la place sans toucher aux Pods : pour le disque, il supprime les conteneurs arrêtés et les images inutilisées ;
+4. si ça ne suffit pas, il **expulse des Pods**, un par un, jusqu'à repasser sous le seuil.
+
+```bash
+$ kubectl describe node node01
+…
+Conditions:
+  Type             Status  LastHeartbeatTime                 LastTransitionTime                Reason                       Message
+  ----             ------  -----------------                 ------------------                ------                       -------
+  MemoryPressure   False   Sat, 05 Dec 2026 22:44:31 +0100   Sat, 05 Dec 2026 22:30:02 +0100   KubeletHasSufficientMemory   kubelet has sufficient memory available
+  DiskPressure     False   Sat, 05 Dec 2026 22:44:31 +0100   Sat, 05 Dec 2026 22:30:02 +0100   KubeletHasNoDiskPressure     kubelet has no disk pressure
+  PIDPressure      False   Sat, 05 Dec 2026 22:44:31 +0100   Sat, 05 Dec 2026 22:30:02 +0100   KubeletHasSufficientPID      kubelet has sufficient PID available
+  Ready            True    Sat, 05 Dec 2026 22:44:31 +0100   Sat, 05 Dec 2026 22:30:21 +0100   KubeletReady                 kubelet is posting ready status
+…
+```
+
+### Qui part en premier ?
+
+Pour la mémoire, le kubelet classe les Pods du nœud selon trois critères, dans cet ordre :
+
+1. **Le Pod consomme-t-il plus que ses requests ?** Ceux qui dépassent passent avant ceux qui restent dans leur réservation. Un Pod sans aucune request dépasse forcément.
+2. **Sa priorité** : à égalité, le moins prioritaire part d'abord (les PriorityClass de la leçon « nodeName, PriorityClass et préemption »).
+3. **De combien il dépasse** : le plus gros dépassement d'abord.
+
+Autrement dit, **un Pod qui reste dans ses requests est le dernier menacé**. C'est la vraie garantie qu'offre une request de mémoire. La leçon suivante, « Les classes QoS », donne un nom à ces catégories de Pods.
+
+### À quoi ressemble un Pod expulsé
+
+Une saturation de mémoire est difficile à provoquer proprement sur les nœuds des labs. Mais il existe une éviction qu'on peut déclencher à coup sûr : celle d'un conteneur qui dépasse sa limit d'**`ephemeral-storage`**, l'espace disque local. Le kubelet la traite exactement comme une éviction pour pression : il expulse le Pod entier.
+
+```yaml title="disque.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: disque
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      # écrit un fichier de 60 Mio, puis attend
+      command: ["sh", "-c", "dd if=/dev/zero of=/tmp/gros bs=1M count=60; sleep 3600"]
+      resources:
+        requests:
+          ephemeral-storage: 10Mi
+        limits:
+          ephemeral-storage: 20Mi
+```
+
+```bash
+$ kubectl apply -f disque.yaml
+pod/disque created
+$ kubectl get pod disque
+NAME     READY   STATUS   RESTARTS   AGE
+disque   0/1     Error    0          21s
+$ kubectl describe pod disque
+Name:             disque
+…
+Status:           Failed
+Reason:           Evicted
+Message:          Pod ephemeral local storage usage exceeds the total limit of containers 20Mi.
+…
+Events:
+  Type     Reason     Age   From               Message
+  ----     ------     ----  ----               -------
+  Normal   Scheduled  21s   default-scheduler  Successfully assigned default/disque to node02
+  Normal   Pulled     20s   kubelet            spec.containers{app}: Container image "busybox:1.37" already present on machine and can be accessed by the pod
+  Normal   Created    20s   kubelet            spec.containers{app}: Container created
+  Normal   Started    20s   kubelet            spec.containers{app}: Container started
+  Warning  Evicted    3s    kubelet            Pod ephemeral local storage usage exceeds the total limit of containers 20Mi.
+  Normal   Killing    3s    kubelet            spec.containers{app}: Stopping container app
+```
+
+Retiens la forme, c'est la même pour une éviction pour manque de mémoire :
+
+- la **phase** du Pod passe à `Failed`, avec `Reason: Evicted` et un message qui dit quelle ressource manquait ;
+- le Pod **n'est pas relancé** : la `restartPolicy` ne s'applique qu'aux conteneurs d'un Pod qui reste sur son nœud. Un Pod expulsé est terminé, définitivement ;
+- s'il appartient à un Deployment, son ReplicaSet le **remplace** par un nouveau Pod, que le scheduler place ailleurs si possible ;
+- l'ancien Pod **reste affiché** en `Failed` (ou `Error`, ou `ContainerStatusUnknown`) dans `kubectl get pods`, pour qu'on puisse lire ce qui s'est passé.
+
+Pour une vraie pression de mémoire sur le nœud, le message ressemble à ceci :
+
+```text
+The node was low on resource: memory. Threshold quantity: 100Mi, available: 91240Ki.
+Container app was using 1546288Ki, request is 0, has larger consumption of memory.
+```
+
+Il dit tout : la ressource en cause, le seuil, ce qui restait, et pourquoi ce Pod a été choisi (il consommait 1,5 Gio pour une request de 0).
+
+Pour faire le ménage des Pods expulsés, une seule commande suffit :
+
+```bash
+$ kubectl delete pods --field-selector=status.phase=Failed
+pod "disque" deleted from default namespace
+```
+
+## OOMKilled ou Evicted : ne pas confondre
+
+Les deux mots reviennent souvent ensemble, mais ce ne sont ni les mêmes acteurs, ni les mêmes conséquences.
+
+| | OOMKilled | Evicted |
+| --- | --- | --- |
+| Qui agit | le noyau Linux | le kubelet |
+| Pourquoi | le conteneur a atteint **sa propre** limit de mémoire (ou le nœud est à court, trop tard pour le kubelet) | le **nœud** franchit un seuil (mémoire, disque, PID), ou un conteneur dépasse sa limit d'`ephemeral-storage` |
+| Qui est touché | un conteneur | un Pod entier |
+| Ensuite | le conteneur est relancé sur place, selon la `restartPolicy` | le Pod est terminé (`Failed`). Son contrôleur en crée un nouveau, ailleurs |
+| Où le lire | `Last State: Terminated`, `Reason: OOMKilled`, `Exit Code: 137` | `Status: Failed`, `Reason: Evicted`, et un event `Evicted` |
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**.
+
+<Etapes>
+<Etape title="Freiner un conteneur">
+Applique `calcul.yaml`. Attends une vingtaine de secondes, puis lis `cpu.max` et `cpu.stat` dans le conteneur.
+
+**À observer :** `nr_throttled` presque égal à `nr_periods`, et un `STATUS` qui reste `Running` sans le moindre event.
+</Etape>
+<Etape title="Le même, sans limit">
+Supprime `calcul`, retire le bloc `limits` du fichier et recrée-le. Relis `cpu.max`.
+
+**À observer :** `max 100000` : plus de quota. `nr_throttled` reste à 0.
+</Etape>
+<Etape title="Provoquer un OOMKilled">
+Applique `gourmand.yaml` et suis-le avec `kubectl get pod gourmand -w` (Ctrl+C pour arrêter). Puis `kubectl describe pod gourmand` et `kubectl logs gourmand --previous`.
+
+**À observer :** `OOMKilled` puis `CrashLoopBackOff`, `Exit Code: 137`, et des logs vides.
+</Etape>
+<Etape title="Se faire expulser">
+Applique `disque.yaml`, attends une trentaine de secondes, puis `kubectl describe pod disque`.
+
+**À observer :** `Status: Failed`, `Reason: Evicted`, et aucune relance. Fais le ménage avec `--field-selector=status.phase=Failed`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Appli lente, timeouts, mais `Running` sans redémarrage ni event | Peut-être du throttling : lis `nr_throttled` dans `/sys/fs/cgroup/cpu.stat`. Augmente ou retire la limit de CPU. |
+| `STATUS` alterne entre `OOMKilled` et `CrashLoopBackOff` | Limit de mémoire trop basse, ou fuite mémoire. `describe` : `Reason: OOMKilled`, `Exit Code: 137`. |
+| `Exit Code: 137` sans `OOMKilled` | Le conteneur a reçu `SIGKILL` pour une autre raison : arrêt forcé après le délai de grâce, probe en échec (chapitre 10)… |
+| `Status: Failed`, `Reason: Evicted` | Le kubelet a expulsé le Pod. Le message dit pourquoi : nœud à court de mémoire ou de disque, ou limit d'`ephemeral-storage` dépassée. |
+| Des dizaines de Pods `Evicted` ou `Error` qui traînent | Les Pods expulsés restent listés. `kubectl delete pods --field-selector=status.phase=Failed`. |
+| Un nœud avec `MemoryPressure True` qui ne reçoit plus de Pods | Il porte la taint `node.kubernetes.io/memory-pressure`. Elle disparaît d'elle-même quand la mémoire redescend. |
+
+## À retenir
+
+- Le **CPU** est compressible : au-delà de sa limit, un conteneur est **freiné** (throttling), par périodes de 100 ms. Aucun event, juste de la lenteur : la preuve est dans `cpu.stat`.
+- La **request de CPU** garantit une part du processeur quand le nœud est plein, au prorata des requests.
+- La **mémoire** est incompressible : au-delà de sa limit, le conteneur est **tué** (`OOMKilled`, code 137), puis relancé selon la `restartPolicy`. Rien dans les logs, tout dans `describe`.
+- Quand le **nœud** franchit un seuil (`memory.available < 100Mi` par défaut), le kubelet pose une condition et une taint, puis **expulse** des Pods : d'abord ceux qui dépassent leurs requests, les moins prioritaires, les plus gros consommateurs.
+- Un Pod **Evicted** est terminé (`Failed`), jamais relancé. Son contrôleur le remplace ailleurs.

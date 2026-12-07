@@ -1,0 +1,386 @@
+---
+title: "Hooks postStart et preStop, et l'arrêt propre d'un conteneur"
+description: Lancer une action juste après le démarrage ou juste avant l'arrêt d'un conteneur, comprendre la séquence d'arrêt (preStop, SIGTERM, délai de grâce, SIGKILL) et ne plus perdre de requêtes pendant les mises à jour.
+duration: 18
+---
+
+Un Pod ne vit pas éternellement. Une mise à jour progressive le remplace, un `kubectl scale` le supprime, une maintenance vide son nœud. À chaque fois, ses conteneurs sont arrêtés. Si cet arrêt est brutal, des requêtes en cours sont coupées, des fichiers restent à moitié écrits, des utilisateurs voient des erreurs **à chaque déploiement**.
+
+Au chapitre 2, tu as vu la version simple de l'arrêt (leçon [Le cycle de vie d'un Pod](/parcours/kubernetes/pods/cycle-de-vie-pod)) : `SIGTERM`, un délai de grâce de 30 secondes, puis `SIGKILL`. Cette leçon complète le tableau : les **hooks** (des actions que Kubernetes lance à des moments précis de la vie d'un conteneur), l'ordre exact des étapes de l'arrêt, vérifié sur un vrai cluster, et les réglages qui permettent de ne plus perdre de requêtes.
+
+## Le problème : des requêtes perdues à chaque déploiement
+
+Voici ce qui se passe, sans précaution, quand un Pod derrière un Service est supprimé :
+
+1. le Pod passe `Terminating` ;
+2. en même temps, deux choses démarrent **chacune de son côté** : le kubelet arrête le conteneur, et le contrôleur des EndpointSlices retire le Pod des endpoints prêts du Service, puis kube-proxy met à jour ses règles **sur chaque nœud** (chapitre 6, leçon [kube-proxy](/parcours/kubernetes/services/kube-proxy)) ;
+3. ces deux chemins ne sont pas synchronisés. Si l'appli s'arrête **avant** que tous les kube-proxy aient mis leurs règles à jour, des requêtes lui sont encore envoyées… et tombent sur un port fermé : `connection refused`.
+
+L'écart dure souvent moins d'une seconde, parfois plusieurs sur un gros cluster. Mais sur un site qui reçoit des centaines de requêtes par seconde, c'est une poignée d'erreurs à chaque Pod remplacé, donc à chaque déploiement. Pour l'éviter, il faut que l'appli **continue de servir quelques secondes** après le début de l'arrêt. C'est le rôle classique du hook `preStop`.
+
+## Les deux hooks
+
+Kubernetes propose deux hooks par conteneur, dans `lifecycle` :
+
+| Hook | Quand il s'exécute | Usage typique |
+| --- | --- | --- |
+| `postStart` | juste après la création du conteneur | préparer quelque chose qui dépend du conteneur lancé (enregistrer l'instance, écrire un fichier) |
+| `preStop` | juste avant l'arrêt du conteneur, quand Kubernetes l'arrête (suppression, liveness ou startup en échec, éviction, préemption) | attendre quelques secondes, demander à l'appli de s'arrêter proprement |
+
+Chaque hook a un **gestionnaire** (*handler*), qui ressemble à un mécanisme de probe :
+
+| Gestionnaire | Ce qu'il fait |
+| --- | --- |
+| `exec` | lance une commande dans le conteneur |
+| `httpGet` | envoie une requête HTTP au conteneur |
+| `sleep` | attend un nombre de secondes, **sans** avoir besoin d'un programme `sleep` dans l'image |
+
+`kubectl explain` les liste, avec un quatrième, `tcpSocket`, que tu croiseras peut-être dans de vieux manifestes : il est **déprécié** et ne fonctionne pas comme hook.
+
+```bash
+$ kubectl explain pod.spec.containers.lifecycle.preStop | grep -A3 -E '^  [a-zA-Z]'
+  exec	<ExecAction>
+    Exec specifies a command to execute in the container.
+
+  httpGet	<HTTPGetAction>
+    HTTPGet specifies an HTTP GET request to perform.
+
+  sleep	<SleepAction>
+    Sleep represents a duration that the container should sleep.
+
+  tcpSocket	<TCPSocketAction>
+    Deprecated. TCPSocket is NOT supported as a LifecycleHandler and kept for
+    backward compatibility. There is no validation of this field and lifecycle
+    hooks will fail at runtime when it is specified.
+```
+
+## postStart : juste après le démarrage
+
+```yaml title="poststart.yaml" {9-12}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: poststart
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27
+      lifecycle:
+        postStart:
+          exec:
+            command: ["sh", "-c", "echo \"démarré le $(date)\" > /usr/share/nginx/html/demarrage.txt"]
+```
+
+```bash
+$ kubectl apply -f poststart.yaml
+pod/poststart created
+$ kubectl exec poststart -- cat /usr/share/nginx/html/demarrage.txt
+démarré le Sat Dec  5 21:41:14 UTC 2026
+```
+
+Trois choses à savoir sur `postStart` :
+
+- il s'exécute **en même temps** que le programme principal du conteneur, pas avant. Rien ne garantit que le hook passe avant que l'appli ait démarré ;
+- tant qu'il n'a pas fini, le conteneur n'est pas considéré comme démarré : le Pod reste en `ContainerCreating`, et les probes n'ont pas commencé ;
+- s'il **échoue**, le conteneur est tué, puis relancé selon la `restartPolicy`.
+
+Voici un `postStart` qui copie un fichier qui n'existe pas (`cp /config/site.conf /etc/nginx/conf.d/`) :
+
+```bash
+$ kubectl get pod poststart-ko
+NAME           READY   STATUS             RESTARTS     AGE
+poststart-ko   0/1     CrashLoopBackOff   2 (9s ago)   54s
+$ kubectl describe pod poststart-ko
+…
+Events:
+  Type     Reason               Age                From               Message
+  ----     ------               ----               ----               -------
+  Normal   Scheduled            54s                default-scheduler  Successfully assigned default/poststart-ko to node01
+  Normal   Pulled               39s (x3 over 53s)  kubelet            spec.containers{web}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal   Created              39s (x3 over 53s)  kubelet            spec.containers{web}: Container created
+  Normal   Started              39s (x3 over 53s)  kubelet            spec.containers{web}: Container started
+  Warning  FailedPostStartHook  39s (x3 over 53s)  kubelet            spec.containers{web}: PostStartHook failed
+  Normal   Killing              39s (x3 over 53s)  kubelet            spec.containers{web}: FailedPostStartHook
+  Warning  BackOff              8s (x4 over 51s)   kubelet            spec.containers{web}: Back-off restarting failed container web in pod poststart-ko_default(c7516b2d-0b34-4f04-b2d5-457893e9c271)
+```
+
+En pratique, `postStart` sert peu. Pour préparer quelque chose **avant** l'appli, un init container (leçon [Init containers](/parcours/kubernetes/sante/init-containers)) est plus fiable : lui, il passe vraiment avant.
+
+## preStop : juste avant l'arrêt
+
+`preStop` est bien plus utile. Il s'exécute quand Kubernetes décide d'arrêter le conteneur, **avant** de lui envoyer le signal d'arrêt. Il ne s'exécute pas si le conteneur s'arrête tout seul (plantage, fin normale) : il n'y a alors rien à prévenir.
+
+Pour voir l'ordre exact des étapes, ce Pod écrit l'heure dans ses logs à chaque événement. Son processus principal est un shell qui « attrape » `SIGTERM` avec `trap` : à la réception du signal, il annonce qu'il termine ses requêtes, attend 3 secondes, puis s'arrête proprement. Son hook `preStop` écrit aussi dans les logs (en écrivant dans `/proc/1/fd/1`, la sortie du processus principal), puis attend 5 secondes.
+
+```yaml title="arret.yaml" {11-14}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: arret
+spec:
+  terminationGracePeriodSeconds: 30
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "trap 'echo \"$(date +%T) app: SIGTERM reçu, je termine mes requêtes\"; sleep 3; echo \"$(date +%T) app: fin propre\"; exit 0' TERM; echo \"$(date +%T) app: démarrée\"; while true; do sleep 1; done"]
+      lifecycle:
+        preStop:
+          exec:
+            command: ["sh", "-c", "echo \"$(date +%T) preStop: début\" > /proc/1/fd/1; sleep 5; echo \"$(date +%T) preStop: fin\" > /proc/1/fd/1"]
+```
+
+Dans un premier terminal, suis les logs ; dans un second, supprime le Pod en mesurant le temps :
+
+```bash
+$ kubectl logs -f arret
+21:41:14 app: démarrée
+21:41:16 preStop: début
+21:41:21 preStop: fin
+21:41:22 app: SIGTERM reçu, je termine mes requêtes
+21:41:25 app: fin propre
+```
+
+```bash
+$ time kubectl delete pod arret
+pod "arret" deleted from default namespace
+
+real	0m8.817s
+user	0m0.050s
+sys	0m0.027s
+```
+
+La suppression a commencé à 21:41:16. Le hook `preStop` s'exécute **en premier**, pendant 5 secondes. **Ensuite seulement**, le conteneur reçoit `SIGTERM` (la seconde d'écart vient du shell : il exécute son `trap` une fois fini le `sleep 1` en cours). L'appli termine en 3 secondes, et le Pod disparaît au bout de 9 secondes environ, bien avant la fin du délai de grâce de 30 secondes.
+
+## La séquence complète de l'arrêt
+
+<Etapes>
+<Etape title="Le Pod passe Terminating">
+L'API server pose `metadata.deletionTimestamp` et `deletionGracePeriodSeconds` sur l'objet. **Le délai de grâce commence à courir maintenant.** En parallèle, le contrôleur des EndpointSlices marque le Pod comme `terminating` et non prêt, et kube-proxy, sur chaque nœud, retire son adresse de ses règles.
+</Etape>
+<Etape title="Le hook preStop s'exécute">
+S'il y en a un, le kubelet le lance et **attend qu'il se termine** (ou que le délai de grâce soit écoulé).
+</Etape>
+<Etape title="Le conteneur reçoit SIGTERM">
+Le kubelet demande au runtime d'envoyer le signal d'arrêt au processus principal (le PID 1) du conteneur. C'est `SIGTERM`, sauf si l'image en définit un autre (on y revient plus bas). Une appli bien écrite termine ses requêtes en cours, ferme ses connexions et sort.
+</Etape>
+<Etape title="SIGKILL si le délai est écoulé">
+Si le processus tourne encore à la fin du délai de grâce (`terminationGracePeriodSeconds`, **compté depuis la première étape**, preStop compris), le kubelet envoie `SIGKILL`, qui ne peut pas être ignoré.
+</Etape>
+<Etape title="L'objet disparaît">
+Une fois tous les conteneurs arrêtés, le Pod est effacé.
+</Etape>
+</Etapes>
+
+Le point qui piège tout le monde : **le délai de grâce inclut le preStop**. Un preStop de 10 secondes avec un délai de 30 secondes ne laisse que 20 secondes à l'appli après `SIGTERM`.
+
+Vérifions-le avec un Pod dont l'appli **ignore** `SIGTERM` (son `trap` ne fait qu'afficher un message), avec un preStop de 5 secondes et un délai de grâce de 12 secondes :
+
+```bash
+$ kubectl logs -f arret-kill
+21:41:14 app: démarrée
+21:41:28 preStop: début
+21:41:33 preStop: fin
+21:41:34 app: SIGTERM ignoré
+```
+
+```bash
+$ time kubectl delete pod arret-kill
+pod "arret-kill" deleted from default namespace
+
+real	0m12.971s
+user	0m0.043s
+sys	0m0.023s
+```
+
+Le Pod a disparu au bout de **12 secondes**, pas 17 : 5 secondes de preStop, puis 7 secondes d'attente après `SIGTERM`, puis `SIGKILL`. Le délai est bien compté depuis le début.
+
+Et si le preStop lui-même dure plus longtemps que le délai de grâce ? Il est interrompu. Avec un preStop de 60 secondes et un délai de 10 secondes :
+
+```bash
+$ kubectl logs -f arret-long
+21:41:14 app: démarrée
+21:41:44 preStop: début (60 s)
+21:41:55 app: SIGTERM
+```
+
+```bash
+$ time kubectl delete pod arret-long
+pod "arret-long" deleted from default namespace
+
+real	0m10.985s
+user	0m0.051s
+sys	0m0.026s
+$ kubectl get events --field-selector involvedObject.name=arret-long -o custom-columns=TIME:.lastTimestamp,TYPE:.type,REASON:.reason,MSG:.message
+TIME                   TYPE      REASON              MSG
+…
+2026-12-05T21:41:44Z   Normal    Killing             Stopping container app
+2026-12-05T21:41:55Z   Warning   FailedPreStopHook   PreStopHook failed
+```
+
+Le kubelet a coupé le hook à la fin du délai de grâce, l'a signalé en échec (`FailedPreStopHook`), puis a envoyé `SIGTERM`. Ici l'appli s'est arrêtée aussitôt ; sinon, le kubelet ne lui accorde qu'un très court sursis (2 secondes) avant `SIGKILL`. Règle simple : **le délai de grâce doit toujours être plus long que le preStop**, avec de la marge pour que l'appli finisse son travail.
+
+<Schema src="/schemas/kubernetes/hooks-et-arret.png" alt="La séquence d'arrêt d'un conteneur : kubectl delete pod fait passer le Pod en Terminating, et en parallèle le retire des endpoints. Puis le hook preStop s'exécute, puis SIGTERM, puis SIGKILL s'il tourne encore à la fin du délai de grâce (terminationGracePeriodSeconds, 30 s par défaut, compté dès le début). Arrêt propre : code 0 ou 143. Arrêt forcé : code 137." />
+
+## Le preStop qui évite les requêtes perdues
+
+Revenons au problème du début : l'appli ne doit pas s'arrêter avant que kube-proxy ait cessé de lui envoyer du trafic. La solution la plus répandue est d'une simplicité désarmante : **un preStop qui attend quelques secondes**.
+
+```yaml title="extrait d'un Deployment"
+      containers:
+        - name: web
+          image: nginx:1.27
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+```
+
+Pendant ces 5 secondes, le Pod est déjà retiré des endpoints, mais nginx tourne toujours et sert les dernières requêtes qui arrivent encore. Puis il reçoit son signal d'arrêt, termine ce qui est en cours, et sort. Le gestionnaire `sleep` a l'avantage de ne pas dépendre de l'image : pas besoin d'un programme `sleep` dedans. Avant lui, on écrivait `exec: {command: ["sleep", "5"]}`, ce qui échoue dans les images minimales qui n'ont pas de `sleep`.
+
+On peut le constater sur un Deployment `shop` de deux réplicas, dont le preStop attend 15 secondes. Trois secondes après la suppression d'un Pod, il est toujours là, mais déjà sorti du trafic :
+
+```bash
+$ kubectl delete pod shop-bfff55b49-5gwk8 --wait=false
+pod "shop-bfff55b49-5gwk8" deleted from default namespace
+$ kubectl get endpointslices -l kubernetes.io/service-name=shop -o yaml
+…
+  - addresses:
+    - 10.244.1.37
+    conditions:
+      ready: false
+      serving: true
+      terminating: true
+    nodeName: node01
+    targetRef:
+      kind: Pod
+      name: shop-bfff55b49-5gwk8
+      namespace: default
+…
+$ kubectl get pod shop-bfff55b49-5gwk8 -o jsonpath='{.metadata.deletionTimestamp} {.metadata.deletionGracePeriodSeconds}'
+2026-12-05T21:42:47Z 30
+```
+
+`terminating: true` et `ready: false` : kube-proxy ne lui envoie plus de nouvelles connexions. `serving: true` : le conteneur répond toujours à sa readiness probe pendant le preStop. Et `deletionTimestamp` montre l'heure limite : la suppression a été demandée à 21:42:17, plus 30 secondes de délai de grâce. La leçon [Readiness et trafic](/parcours/kubernetes/sante/readiness-et-trafic) détaille ces trois conditions.
+
+## Le signal d'arrêt et le piège du PID 1
+
+Le signal d'arrêt est envoyé **au processus principal** du conteneur, celui qui porte le numéro 1 (le PID 1). C'est une source de problèmes classique.
+
+**Quel signal ?** `SIGTERM` par défaut. Mais une image peut en déclarer un autre (l'instruction `STOPSIGNAL` de son Dockerfile). L'image officielle nginx déclare `SIGQUIT`, qui demande à nginx un arrêt **gracieux** : il finit de servir les requêtes en cours avant de sortir (avec `SIGTERM`, nginx s'arrêterait tout de suite). `kubectl explain` montre aussi un champ `lifecycle.stopSignal`, pour choisir le signal dans le manifeste. Mais il dépend d'une fonctionnalité encore désactivée par défaut en 1.36 : sur un cluster standard, l'API server l'efface sans rien dire. Pour l'instant, c'est l'image qui décide.
+
+**Qui le reçoit ?** Seulement le PID 1. Et le PID 1 a une particularité sous Linux : un signal qu'il n'a **pas prévu de gérer** est simplement **ignoré**. Pour un programme normal, `SIGTERM` sans gestionnaire veut dire « meurs » ; pour un PID 1, ça ne veut rien dire. Il faut donc que le PID 1 du conteneur soit un programme qui gère `SIGTERM` (la plupart des serveurs le font : nginx, les applis Java, Node.js, Go…).
+
+Deux situations tombent dans le piège :
+
+- **le PID 1 est un programme qui ne gère pas les signaux**, comme `sleep`, un petit outil, ou le `httpd` de busybox (tu l'as vu tué avec le code `137` dans la leçon [Les pièges des probes](/parcours/kubernetes/sante/pieges-des-probes)) ;
+- **le PID 1 est un shell qui a lancé l'appli comme enfant**, typiquement un script de démarrage (`/start.sh`) dont la dernière ligne lance le serveur. Le shell ignore `SIGTERM` et ne le transmet pas : le serveur ne sait même pas qu'on veut l'arrêter.
+
+Dans les deux cas, le conteneur attend tout le délai de grâce, puis il est tué par `SIGKILL`. Comparons deux Pods nginx qui ne diffèrent que d'un mot :
+
+```yaml title="sans-exec.yaml et avec-exec.yaml (extraits)"
+# sans-exec : le shell lance nginx comme enfant, puis attend qu'il finisse
+      command: ["sh", "-c", "echo démarrage; nginx -g 'daemon off;'; echo fin"]
+# avec-exec : le shell se remplace par nginx
+      command: ["sh", "-c", "echo démarrage; exec nginx -g 'daemon off;'"]
+```
+
+L'image nginx n'a pas de `ps`, mais on peut lire la commande du PID 1 dans `/proc/1/cmdline` (les arguments y sont séparés par des caractères nuls, que `tr` remplace par des espaces) :
+
+```bash
+$ kubectl exec sans-exec -- cat /proc/1/cmdline | tr '\0' ' '
+sh -c echo démarrage; nginx -g 'daemon off;'; echo fin
+$ kubectl exec avec-exec -- cat /proc/1/cmdline | tr '\0' ' '
+nginx: master process nginx -g daemon off;
+$ time kubectl delete pod sans-exec
+pod "sans-exec" deleted from default namespace
+
+real	0m31.855s
+$ time kubectl delete pod avec-exec
+pod "avec-exec" deleted from default namespace
+
+real	0m1.001s
+```
+
+Dans `sans-exec`, le PID 1 est le shell : il ignore le signal, nginx ne le reçoit jamais, et il faut attendre les 30 secondes du délai de grâce, puis `SIGKILL`. Dans `avec-exec`, le PID 1 est nginx lui-même : il reçoit son signal (`SIGQUIT`), finit proprement et sort en une seconde.
+
+Même résultat avec un programme qui ne gère pas les signaux (`sleep 3600` en PID 1), ou avec un script lancé depuis un fichier, où le shell reste le PID 1 et la commande finale tourne comme enfant :
+
+```bash
+$ kubectl exec script -- ps
+PID   USER     TIME  COMMAND
+    1 root      0:00 {start.sh} /bin/sh /start.sh
+   12 root      0:00 sleep 3600
+   13 root      0:00 ps
+$ time kubectl delete pod script
+pod "script" deleted from default namespace
+
+real	0m31.140s
+```
+
+La correction est souvent ce simple mot : **`exec`** devant la commande finale d'un script de démarrage (`exec mon-serveur`). `exec` remplace le shell par le serveur, qui devient lui-même le PID 1 et reçoit le signal. Pour les cas plus compliqués (plusieurs processus, un programme qui ne gère pas les signaux), on place en PID 1 un petit programme d'init comme `tini`, qui gère les signaux et les transmet.
+
+<Encadre type="info" title="Le shell fait parfois exec tout seul">
+Avec `sh -c "une seule commande"`, et même `sh -c "echo début; sleep 3600"`, la plupart des shells (dont celui de busybox) remplacent d'eux-mêmes le shell par la **dernière** commande. Ils ne le font pas pour un script dans un fichier, ni quand une autre commande suit (`…; echo fin`). Dans le doute, regarde le PID 1 : `kubectl exec <pod> -- ps` si l'image a `ps`, sinon `kubectl exec <pod> -- cat /proc/1/cmdline`.
+</Encadre>
+
+## Choisir son délai de grâce
+
+`terminationGracePeriodSeconds` se règle au niveau du Pod (`spec`), 30 secondes par défaut. Le bon réglage :
+
+- **plus long que le preStop + le temps d'arrêt normal de l'appli**. Une appli qui finit ses requêtes en 10 secondes avec un preStop de 5 secondes a besoin d'au moins 15 secondes, mettons 25 ;
+- **pas démesuré** : un Pod qui ne s'arrête pas bloque les mises à jour et les maintenances de nœud pendant tout ce temps. Les traitements longs (un export, un calcul) doivent plutôt savoir reprendre où ils en étaient.
+
+On peut aussi changer le délai au moment de la suppression : `kubectl delete pod web --grace-period=5`. Et `--grace-period=0 --force` supprime l'objet sans attendre ; à réserver aux Pods coincés sur un nœud injoignable, car le conteneur peut continuer à tourner un moment.
+
+Les codes de sortie confirment comment le conteneur s'est arrêté (chapitre 2, leçon [Redémarrages](/parcours/kubernetes/pods/redemarrages-et-crashloop)) :
+
+| Code | Ce qui s'est passé |
+| --- | --- |
+| `0` | l'appli a attrapé le signal et s'est arrêtée proprement |
+| `143` | l'appli a été arrêtée par `SIGTERM` (128 + 15), sans le gérer elle-même |
+| `137` | l'appli a été tuée par `SIGKILL` (128 + 9) à la fin du délai de grâce |
+
+Un `137` à chaque mise à jour est le signe d'une appli qui n'entend pas son signal d'arrêt.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), copie `arret.yaml` depuis cette page.
+
+<Etapes>
+<Etape title="Observe l'ordre">
+Applique `arret.yaml`. Dans un terminal, `kubectl logs -f arret`. Dans un autre, `time kubectl delete pod arret`.
+
+**À observer :** `preStop: début`, `preStop: fin` 5 secondes plus tard, puis seulement `SIGTERM reçu`, et `fin propre` 3 secondes après. La suppression prend environ 8 secondes.
+</Etape>
+<Etape title="Un délai de grâce trop court">
+Remplace `terminationGracePeriodSeconds: 30` par `6`, et réapplique. Recommence l'observation.
+
+**À observer :** `preStop: fin` à 5 secondes, `SIGTERM reçu` juste après… mais pas de `fin propre` : à 6 secondes, `SIGKILL` coupe l'appli au milieu de son arrêt.
+</Etape>
+<Etape title="Le piège du PID 1">
+Copie `sans-exec.yaml` et `avec-exec.yaml` (deux Pods nginx complets, avec les commandes de cette leçon), applique-les, puis `time kubectl delete pod sans-exec` et `time kubectl delete pod avec-exec`.
+
+**À observer :** environ 30 secondes pour `sans-exec` (le shell en PID 1 ignore le signal), moins d'une seconde pour `avec-exec`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | La cause probable |
+| --- | --- |
+| Un Pod `Terminating` pendant 30 secondes à chaque suppression | le PID 1 ignore le signal d'arrêt : un shell qui a lancé l'appli comme enfant (`exec` dans la commande), ou un programme qui ne gère pas les signaux |
+| Code de sortie `137` à chaque déploiement | l'appli est tuée par `SIGKILL` : elle n'entend pas le signal, ou le délai de grâce est trop court |
+| Quelques erreurs `502` ou `connection refused` à chaque déploiement | l'appli s'arrête avant que kube-proxy ait retiré le Pod : un preStop `sleep` de quelques secondes |
+| `FailedPreStopHook` | le hook a échoué (programme absent dans l'image, erreur) ou a été coupé par le délai de grâce |
+| `FailedPostStartHook`, puis `CrashLoopBackOff` | le hook `postStart` échoue, et chaque échec tue le conteneur |
+| Le preStop ne s'exécute pas | normal si le conteneur s'est arrêté tout seul (plantage, fin) : le hook ne sert qu'aux arrêts décidés par Kubernetes |
+| `exec: "sleep": executable file not found` dans un preStop | l'image n'a pas de `sleep` : utilise le gestionnaire `sleep` |
+
+## À retenir
+
+- Deux hooks : `postStart` (juste après la création, en parallèle de l'appli ; un échec tue le conteneur) et `preStop` (juste avant l'arrêt décidé par Kubernetes). Gestionnaires : `exec`, `httpGet`, `sleep`.
+- L'ordre d'arrêt : le Pod passe `Terminating` et sort des endpoints **en parallèle**, puis **preStop**, puis **SIGTERM**, puis **SIGKILL** si le délai de grâce est écoulé.
+- `terminationGracePeriodSeconds` (30 s par défaut) est **compté depuis le début, preStop compris**.
+- Un `preStop` qui attend quelques secondes (`sleep: {seconds: 5}`) évite les requêtes perdues pendant les mises à jour.
+- Le signal va au **PID 1**, qui ignore tout signal qu'il ne gère pas : un shell ou `sleep` en PID 1 attendent le `SIGKILL`. `exec` devant la commande finale met le vrai serveur en PID 1.
+- Codes de sortie : `0` ou `143` arrêt propre, `137` tué par `SIGKILL`.

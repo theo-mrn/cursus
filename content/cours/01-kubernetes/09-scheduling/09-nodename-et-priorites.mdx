@@ -1,0 +1,300 @@
+---
+title: nodeName, PriorityClass et préemption
+description: Contourner le scheduler avec nodeName (et ce qu'on y perd), puis donner des priorités aux Pods pour que les plus importants passent devant, quitte à expulser les autres.
+duration: 12
+---
+
+Cette dernière leçon du chapitre traite de deux sujets qui sortent du placement ordinaire, chacun à un bout :
+
+- **`nodeName`** : et si on se passait complètement du scheduler, en écrivant soi-même le nœud dans le Pod ?
+- **les priorités** : et quand le cluster est plein, qui passe en premier ? Faut-il laisser une appli critique attendre derrière un traitement sans importance ?
+
+## nodeName : se passer du scheduler
+
+La leçon précédente l'a montré : le scheduler ne fait qu'une chose, remplir le champ `spec.nodeName` du Pod. Rien n'empêche de le remplir soi-même, dès le manifeste :
+
+```yaml title="force.yaml" {6}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: force
+spec:
+  nodeName: controlplane
+  containers:
+    - name: force
+      image: nginx:1.27
+```
+
+```bash
+$ kubectl apply -f force.yaml
+pod/force created
+$ kubectl get pod force -o wide
+NAME    READY   STATUS              RESTARTS   AGE   IP       NODE           NOMINATED NODE   READINESS GATES
+force   0/1     ContainerCreating   0          8s    <none>   controlplane   <none>           <none>
+$ kubectl describe pod force
+…
+Events:
+  Type    Reason   Age   From     Message
+  ----    ------   ----  ----     -------
+  Normal  Pulling  7s    kubelet  spec.containers{force}: Pulling image "nginx:1.27"
+```
+
+Le temps de télécharger l'image, le Pod passe en `Running`.
+
+Deux choses étonnantes :
+
+- **Pas d'event `Scheduled`.** Le premier event vient directement du `kubelet`. Le scheduler n'a jamais vu ce Pod : il ne traite que les Pods dont `nodeName` est vide. Le kubelet de `controlplane` l'a trouvé directement à son nom, et l'a démarré.
+- **Il tourne sur le control plane**, malgré la taint `node-role.kubernetes.io/control-plane:NoSchedule`. Les taints `NoSchedule` sont une affaire de **scheduler** : en le contournant, on les contourne aussi. Il en va de même du `nodeSelector` vu par le scheduler, des affinités, de la répartition.
+
+### Ce que le kubelet vérifie quand même
+
+Le kubelet ne prend pas n'importe quel Pod les yeux fermés. Avant de démarrer un Pod, il fait ses propres vérifications, et la principale est celle des **ressources** : les requests doivent rentrer dans ce qui reste de son allocatable. Sinon, il **rejette** le Pod :
+
+```yaml title="force-gros.yaml (extrait)"
+spec:
+  nodeName: node01
+  containers:
+    - name: app
+      image: nginx:1.27
+      resources:
+        requests:
+          cpu: "20"
+```
+
+```bash
+$ kubectl apply -f force-gros.yaml
+pod/force-gros created
+$ kubectl get pod force-gros -o wide
+NAME         READY   STATUS     RESTARTS   AGE   IP       NODE     NOMINATED NODE   READINESS GATES
+force-gros   0/1     OutOfcpu   0          6s    <none>   node01   <none>           <none>
+$ kubectl get pod force-gros -o jsonpath='{.status.phase} {.status.reason} {.status.message}'
+Failed OutOfcpu Pod was rejected: Node didn't have enough resource: cpu, requested: 20000, used: 100, capacity: 10000
+$ kubectl describe pod force-gros
+…
+Events:
+  Type     Reason    Age   From     Message
+  ----     ------    ----  ----     -------
+  Warning  OutOfcpu  7s    kubelet  Node didn't have enough resource: cpu, requested: 20000, used: 100, capacity: 10000
+```
+
+Le Pod est `Failed`, avec la raison `OutOfcpu` (ou `OutOfmemory`). Il ne sera jamais relancé, et aucun autre nœud ne sera essayé : personne ne cherche d'alternative, puisque le scheduler n'est pas dans le coup. Les chiffres sont en millièmes de CPU : 20 000 demandés, 100 déjà réservés (le Pod réseau `kindnet`), 10 000 au total.
+
+### Un nœud qui n'existe pas
+
+Une faute de frappe dans `nodeName`, et le Pod attend un kubelet qui ne viendra jamais :
+
+```bash
+$ kubectl run fantome --image=nginx:1.27 --overrides='{"spec":{"nodeName":"node09"}}'
+pod/fantome created
+$ kubectl get pod fantome -o wide
+NAME      READY   STATUS    RESTARTS   AGE   IP       NODE     NOMINATED NODE   READINESS GATES
+fantome   0/1     Pending   0          5s    <none>   node09   <none>           <none>
+$ kubectl describe pod fantome
+…
+Events:                      <none>
+```
+
+`Pending`, la colonne `NODE` remplie… et aucun event, puisque ni le scheduler ni un kubelet ne s'en occupent. C'est l'autre cause de Pod `Pending` sans event, avec le `schedulerName` inconnu de la leçon précédente. Le controller-manager finit d'ailleurs par supprimer ce Pod orphelin, rattaché à un nœud qui n'existe pas.
+
+### On ne change pas de nœud
+
+Une fois rempli, `nodeName` ne se modifie plus :
+
+```bash
+$ kubectl patch pod force -p '{"spec":{"nodeName":"node01"}}'
+The Pod "force" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)
+…
+```
+
+Pour « déplacer » un Pod, il faut le supprimer et le recréer.
+
+### Alors, à quoi ça sert ?
+
+Presque à rien en production. `nodeName` est utile pour **dépanner** (lancer un Pod de diagnostic sur un nœud précis, même s'il est tainté) ou pour **comprendre** le rôle du scheduler. Pour placer des applis, préfère toujours un `nodeSelector` sur `kubernetes.io/hostname` ou une affinité : ils passent par le scheduler, qui vérifie toutes les règles et choisit un autre nœud si besoin.
+
+<Encadre type="info" title="Et les Pods du control plane ?">
+L'API server, etcd ou le scheduler ne passent pas par le scheduler non plus : ce sont des **Pods statiques**, lancés par le kubelet à partir de fichiers sur le disque du nœud (chapitre 11). Les DaemonSets, eux, passent bien par le scheduler, avec une affinité de nœud qui vise chaque nœud par son nom.
+</Encadre>
+
+## Les priorités : qui passe en premier ?
+
+Le cluster est plein. Les nœuds n'ont plus de place réservable, et deux Pods attendent : un traitement de nuit qui peut patienter, et le Pod de remplacement de ton API de paiement, dont le nœud vient de tomber. Par défaut, Kubernetes ne fait aucune différence : tous les Pods ont la même priorité, `0`. Il faut lui dire ce qui compte.
+
+### PriorityClass
+
+Une **PriorityClass** donne un **nom** à un niveau de priorité. C'est un objet sans namespace, valable pour tout le cluster :
+
+```yaml title="priorites.yaml"
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: critique
+value: 100000                   # plus c'est grand, plus c'est prioritaire
+globalDefault: false            # true : donnée aux Pods qui n'en demandent aucune
+description: Applis de production qui passent avant le reste.
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: basse
+value: 10
+preemptionPolicy: Never         # passe devant dans la file, mais n'expulse personne
+description: Traitements qui peuvent attendre.
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `value` | la priorité, un entier. Pour tes propres classes : au plus `1000000000` (un milliard) |
+| `globalDefault` | si `true`, cette classe est donnée aux Pods qui n'en précisent aucune (une seule classe par cluster) |
+| `preemptionPolicy` | `PreemptLowerPriority` (par défaut) : le Pod peut expulser des Pods moins prioritaires. `Never` : il n'expulse jamais personne |
+| `description` | un texte libre, pour les humains |
+
+```bash
+$ kubectl apply -f priorites.yaml
+priorityclass.scheduling.k8s.io/critique created
+priorityclass.scheduling.k8s.io/basse created
+$ kubectl get priorityclasses
+NAME                      VALUE        GLOBAL-DEFAULT   AGE   PREEMPTIONPOLICY
+basse                     10           false            0s      Never
+critique                  100000       false            0s      PreemptLowerPriority
+system-cluster-critical   2000000000   false            6m54s   PreemptLowerPriority
+system-node-critical      2000001000   false            6m54s   PreemptLowerPriority
+```
+
+Deux classes existent déjà dans tout cluster, au-dessus d'un milliard, pour les composants vitaux : `system-node-critical` (les composants indispensables à un nœud, comme `kube-proxy` ou les Pods statiques du control plane) et `system-cluster-critical` (les composants indispensables au cluster, comme CoreDNS). Les valeurs au-dessus d'un milliard leur sont réservées :
+
+```bash
+$ kubectl apply -f trop.yaml
+The PriorityClass "trop" is invalid: value: Forbidden: maximum allowed value of a user defined priority is 1000000000
+```
+
+Un Pod choisit sa classe par son nom, dans `priorityClassName` (dans le template, pour un Deployment). À la création, l'API server traduit ce nom en nombre, rangé dans `spec.priority` :
+
+```yaml
+spec:
+  priorityClassName: critique
+```
+
+```bash
+$ kubectl get pod urgent -o jsonpath='{.spec.priority} {.spec.preemptionPolicy}'
+100000 PreemptLowerPriority
+$ kubectl run x --image=nginx:1.27 --overrides='{"spec":{"priorityClassName":"inexistante"}}'
+Error from server (Forbidden): pods "x" is forbidden: no PriorityClass with name inexistante was found
+```
+
+### Premier effet : la file d'attente
+
+La file d'attente du scheduler est triée par priorité (leçon précédente). Quand plusieurs Pods attendent, les plus prioritaires sont examinés en premier, et prennent donc la place qui se libère avant les autres. Même une classe en `preemptionPolicy: Never` profite de cet effet.
+
+### Second effet : la préemption
+
+Quand un Pod prioritaire ne trouve **aucun** nœud, le scheduler ne s'arrête pas au filtrage : il cherche un nœud où **expulser des Pods moins prioritaires** libérerait assez de place. C'est la **préemption** (« le droit de passer avant »), la partie `preemption: …` des messages `FailedScheduling`.
+
+Démonstration. Un Deployment `remplissage`, sans classe (priorité 0), occupe les deux workers : 4 Pods qui demandent chacun 4 CPU, sur des nœuds de 10 CPU. Il reste un peu moins de 2 CPU libres par worker. Arrive le Pod `urgent`, de classe `critique`, qui demande lui aussi 4 CPU :
+
+```bash
+$ kubectl get pods -l app=remplissage -o wide
+NAME                           READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+remplissage-76769c6cc7-77jkx   1/1     Running   0          10s   10.244.2.34   node01   <none>           <none>
+remplissage-76769c6cc7-8nl8k   1/1     Running   0          10s   10.244.1.24   node02   <none>           <none>
+remplissage-76769c6cc7-cjv7v   1/1     Running   0          10s   10.244.2.35   node01   <none>           <none>
+remplissage-76769c6cc7-tmvgp   1/1     Running   0          10s   10.244.1.25   node02   <none>           <none>
+$ kubectl apply -f urgent.yaml
+pod/urgent created
+$ kubectl get pods -o wide
+NAME                           READY   STATUS        RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+remplissage-76769c6cc7-77jkx   1/1     Running       0          12s   10.244.2.34   node01   <none>           <none>
+remplissage-76769c6cc7-8nl8k   1/1     Running       0          12s   10.244.1.24   node02   <none>           <none>
+remplissage-76769c6cc7-cjv7v   1/1     Running       0          12s   10.244.2.35   node01   <none>           <none>
+remplissage-76769c6cc7-tmvgp   1/1     Terminating   0          12s   10.244.1.25   node02   <none>           <none>
+remplissage-76769c6cc7-xgrbt   0/1     Pending       0          2s    <none>        <none>   <none>           <none>
+urgent                         0/1     Pending       0          2s    <none>        <none>   node02           <none>
+```
+
+Voici ce qui se passe :
+
+1. `urgent` ne rentre nulle part : `Insufficient cpu`.
+2. Le scheduler essaie la préemption : sur `node02`, supprimer **un** Pod `remplissage` (priorité 0 < 100 000) libère 4 CPU. Ce Pod est choisi comme **victime**.
+3. La victime est supprimée proprement, comme par un `kubectl delete`, avec son délai de grâce : elle est `Terminating`. Pendant ce temps, `urgent` affiche `node02` dans sa colonne `NOMINATED NODE` : le nœud lui est promis.
+4. Dès que la victime a disparu (ici une trentaine de secondes, son délai de grâce), `urgent` est placé sur `node02`.
+5. Le ReplicaSet de `remplissage` a aussitôt recréé un Pod pour remplacer la victime… qui ne trouve plus de place, et reste `Pending`. Lui ne peut rien préempter : il est moins prioritaire que tout le monde.
+
+Les events racontent la scène :
+
+```bash
+$ kubectl describe pod urgent
+…
+Priority:             100000
+Priority Class Name:  critique
+…
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  13s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu.
+$ kubectl get events --sort-by=.lastTimestamp | grep -E 'urgent|Preempted|xgrbt'
+13s   Warning   FailedScheduling   pod/urgent                         0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu.
+13s   Normal    Preempted          pod/remplissage-76769c6cc7-tmvgp   Preempted by pod 34bad171-0513-4cd4-8048-d642d622c260 on node node02
+13s   Warning   FailedScheduling   pod/remplissage-76769c6cc7-xgrbt   0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. no new claims to deallocate, preemption: 0/3 nodes are available: 1 Preemption is not helpful for scheduling, 2 No preemption victims found for incoming pod.
+```
+
+- Le `FailedScheduling` de `urgent` n'a **pas** de partie `preemption: …` : la préemption a réussi, il attend juste que la place se libère.
+- L'event `Preempted` est posé sur la **victime**, avec l'identifiant (`uid`) du Pod qui l'a délogée.
+- Le remplaçant de la victime, lui, a bien une partie `preemption` : `No preemption victims found`, aucun Pod moins prioritaire que lui à expulser.
+
+<Encadre type="attention" title="La préemption, avec prudence">
+Un Pod très prioritaire mal dimensionné peut expulser des applis entières. Et une classe `globalDefault` trop haute rend tous les Pods prioritaires… donc aucun. Quelques règles :
+
+- peu de classes (trois ou quatre suffisent : système, production, normal, traitements) ;
+- `preemptionPolicy: Never` pour ce qui doit passer devant sans rien casser ;
+- le scheduler essaie de respecter les **PodDisruptionBudgets** (un objet qui dit « pas plus de N Pods de cette appli arrêtés à la fois », chapitre 15), mais sans garantie : la préemption peut passer outre s'il n'y a pas d'autre solution.
+</Encadre>
+
+### Priorité et éviction
+
+La priorité sert aussi au kubelet quand un nœud manque de mémoire (leçon « Dépasser ses limites ») : parmi les Pods qui dépassent leurs requests, les moins prioritaires sont expulsés d'abord. Les composants en `system-node-critical` sont ainsi protégés jusqu'au bout.
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**.
+
+<Etapes>
+<Etape title="Contourner le scheduler">
+Applique `force.yaml` et vérifie avec `kubectl get pod force -o wide` qu'il tourne sur `controlplane`.
+
+**À observer :** aucun event `Scheduled` dans `describe`.
+</Etape>
+<Etape title="Se faire rejeter">
+Applique `force-gros.yaml` (avec une request supérieure à la capacity du nœud).
+
+**À observer :** `OutOfcpu`, phase `Failed`, et le message du kubelet avec les chiffres.
+</Etape>
+<Etape title="Des priorités">
+Applique `priorites.yaml`, puis `kubectl get priorityclasses`. Regarde les classes des Pods système : `kubectl get pods -n kube-system -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priorityClassName`.
+
+**À observer :** `system-node-critical` pour les Pods du control plane et `kube-proxy`, `system-cluster-critical` pour CoreDNS.
+</Etape>
+<Etape title="Provoquer une préemption">
+Regarde la capacity CPU de tes workers (`kubectl describe node node01`). Crée un Deployment `remplissage` de 4 réplicas qui demandent chacun 40 % de cette capacity (4 CPU pour des nœuds de 10), puis un Pod `urgent` de classe `critique` avec la même request.
+
+**À observer :** un Pod `remplissage` disparaît, `urgent` prend sa place, et son remplaçant reste `Pending`. Cherche l'event `Preempted`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Un Pod sur le control plane malgré sa taint | Il a un `nodeName` : le scheduler, et donc les taints `NoSchedule`, ont été contournés. |
+| `OutOfcpu` ou `OutOfmemory`, phase `Failed` | Un Pod avec `nodeName` dont les requests ne rentrent pas : le kubelet l'a rejeté. |
+| `Pending`, `NODE` rempli, aucun event | `nodeName` vers un nœud qui n'existe pas (ou dont le kubelet est arrêté). |
+| `no PriorityClass with name … was found` | La classe demandée n'existe pas. `kubectl get priorityclasses`. |
+| `maximum allowed value of a user defined priority is 1000000000` | Valeur réservée au système : reste sous un milliard. |
+| Des Pods supprimés sans raison apparente, event `Preempted` | Un Pod plus prioritaire a pris leur place. |
+
+## À retenir
+
+- **`nodeName`** contourne le scheduler : pas de filtrage, ni taints `NoSchedule`, ni affinités. Le kubelet vérifie seulement les ressources (`OutOfcpu`, `OutOfmemory`). À réserver au dépannage.
+- Une **PriorityClass** nomme un niveau de priorité (`value`, au plus un milliard pour les tiennes). Le Pod la choisit avec `priorityClassName`, traduit en `spec.priority`.
+- La priorité ordonne la **file d'attente** du scheduler, et permet la **préemption** : expulser des Pods moins prioritaires pour faire de la place. `preemptionPolicy: Never` garde le premier effet sans le second.
+- Les victimes reçoivent un event `Preempted`. Le Pod prioritaire affiche son nœud promis dans `NOMINATED NODE`.
+- `system-node-critical` et `system-cluster-critical` protègent les composants vitaux du cluster.

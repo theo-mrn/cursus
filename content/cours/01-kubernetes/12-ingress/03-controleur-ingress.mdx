@@ -1,0 +1,328 @@
+---
+title: "Le contrôleur Ingress (NGINX Ingress Controller, IngressClass, installation)"
+description: "Qui lit les Ingress et route vraiment le trafic : le rôle du contrôleur, l'IngressClass qui le désigne, l'installation de NGINX Ingress Controller, ce qu'il tourne et comment il transforme un Ingress en configuration NGINX."
+duration: 15
+---
+
+Dans la leçon précédente, un Ingress de vingt lignes a suffi à servir deux applis derrière une seule adresse. On a admis qu'un « contrôleur » faisait le travail. Il est temps d'ouvrir la boîte : qu'est-ce qui tourne vraiment, comment s'installe-t-il, et comment sait-il qu'un Ingress le concerne ?
+
+C'est important pour deux raisons. D'abord, **Kubernetes n'installe aucun contrôleur Ingress** : sur un cluster neuf, les Ingress ne font rien. Ensuite, la plupart des pannes d'Ingress se diagnostiquent en regardant le contrôleur : ses Pods, son IngressClass, ses journaux.
+
+## Un objet ne fait rien : il faut un contrôleur
+
+Tu connais déjà le principe, vu avec les Deployments au chapitre 5 : un **contrôleur** est un programme qui surveille des objets dans l'API et agit pour que la réalité corresponde à ce qu'ils décrivent. Le contrôleur des Deployments crée des ReplicaSets ; celui des ReplicaSets crée des Pods. Ces contrôleurs-là sont livrés avec Kubernetes, dans le `kube-controller-manager`.
+
+Le contrôleur Ingress suit la même boucle, avec une différence : il n'est **pas** livré avec Kubernetes. Kubernetes définit seulement le format de l'objet Ingress. Le reste est laissé au choix de chacun, parce que le « bon » point d'entrée dépend de l'endroit où tourne le cluster. Il existe donc des dizaines de contrôleurs :
+
+| Contrôleur | Proxy utilisé | Remarque |
+| --- | --- | --- |
+| **NGINX Ingress Controller** (F5) | NGINX | celui de ce cours |
+| Traefik | Traefik | très courant avec k3s |
+| HAProxy Ingress | HAProxy | |
+| Contour, Emissary | Envoy | |
+| AWS Load Balancer Controller, GKE Ingress | load balancers du cloud | crée un load balancer managé par Ingress |
+| ~~ingress-nginx~~ (communauté Kubernetes) | NGINX | **arrêté en mars 2026**, à ne plus installer |
+
+Un contrôleur Ingress fait en général deux métiers à la fois, souvent dans le même Pod :
+
+- **la boucle de contrôle** : il surveille les Ingress, les Services, les EndpointSlices et les Secrets via l'API ;
+- **le reverse proxy** (le « plan de données ») : il reçoit le vrai trafic HTTP et le transmet aux Pods.
+
+Chaque fois qu'un Ingress change (ou qu'un Pod derrière un Service apparaît ou disparaît), la boucle réécrit la configuration du proxy et la recharge.
+
+## L'IngressClass : « cet Ingress est pour moi »
+
+Un cluster peut faire tourner **plusieurs** contrôleurs Ingress : par exemple un NGINX public pour les clients et un autre interne pour les outils d'administration. Il faut donc dire à quel contrôleur s'adresse chaque Ingress. C'est le rôle de l'**IngressClass**, un petit objet **sans namespace** (il vaut pour tout le cluster, chapitre 4) :
+
+```bash
+$ kubectl get ingressclass
+NAME    CONTROLLER                     PARAMETERS   AGE
+nginx   nginx.org/ingress-controller   <none>       3m
+$ kubectl get ingressclass nginx -o yaml
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+spec:
+  controller: nginx.org/ingress-controller
+```
+
+La chaîne se lit dans les deux sens :
+
+<Etapes>
+<Etape title="L'Ingress nomme une classe">
+`spec.ingressClassName: nginx` dans l'Ingress.
+</Etape>
+<Etape title="La classe nomme un contrôleur">
+L'IngressClass `nginx` a `spec.controller: nginx.org/ingress-controller`. C'est un identifiant, pas une adresse : chaque produit a le sien.
+</Etape>
+<Etape title="Le contrôleur reconnaît son identifiant">
+Au démarrage, NGINX Ingress Controller cherche l'IngressClass dont le `controller` est `nginx.org/ingress-controller`. Il ne traite que les Ingress de cette classe, et ignore tous les autres.
+</Etape>
+</Etapes>
+
+### Et un Ingress sans classe ?
+
+Sans `ingressClassName`, aucun contrôleur ne se sent concerné. L'Ingress est accepté, il apparaît dans la liste… et ne route rien, sans aucun événement pour te prévenir :
+
+```bash
+$ kubectl create ingress sans-classe --rule='orphelin.local/*=blog:80'
+ingress.networking.k8s.io/sans-classe created
+$ kubectl get ingress sans-classe
+NAME          CLASS    HOSTS            ADDRESS   PORTS   AGE
+sans-classe   <none>   orphelin.local             80      2s
+$ kubectl describe ingress sans-classe | tail -2
+Annotations:  <none>
+Events:       <none>
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: orphelin.local' http://node01:30080/
+404
+```
+
+`CLASS <none>` et `Events: <none>` : les deux indices à reconnaître.
+
+On peut marquer **une** IngressClass comme classe par défaut, avec l'annotation `ingressclass.kubernetes.io/is-default-class: "true"`. Kubernetes remplit alors `ingressClassName` automatiquement **à la création** des Ingress qui n'en ont pas. Les Ingress déjà créés sans classe ne sont pas modifiés : il faut les corriger à la main.
+
+```bash
+$ kubectl annotate ingressclass nginx ingressclass.kubernetes.io/is-default-class=true
+ingressclass.networking.k8s.io/nginx annotated
+$ kubectl get ingressclass
+NAME              CONTROLLER                     PARAMETERS   AGE
+nginx (default)   nginx.org/ingress-controller   <none>       6m16s
+```
+
+Dans les labs de ce chapitre, la classe `nginx` n'est **pas** par défaut : écris toujours `ingressClassName: nginx`. C'est la bonne habitude, car tu ne sais jamais comment est configuré le cluster suivant.
+
+<Encadre type="info" title="L'ancienne annotation kubernetes.io/ingress.class">
+Avant Kubernetes 1.18, la classe se donnait par l'annotation `kubernetes.io/ingress.class: nginx`. Tu la verras dans de vieux manifestes. Elle est dépréciée : utilise le champ `spec.ingressClassName`.
+</Encadre>
+
+## Installer NGINX Ingress Controller
+
+Le projet publie ses manifestes d'installation dans son dépôt GitHub, une version par étiquette. Ce cours utilise la version **5.8.1** (novembre 2026). Une version **figée** compte : une installation qui pointe vers « la dernière version » peut changer d'un jour à l'autre et casser sans prévenir.
+
+Voici ce que fait la préparation des labs, que tu peux rejouer dans le playground. D'abord les définitions de ressources propres à NGINX (les CRD, des types d'objets en plus comme `VirtualServer`, que ce cours n'utilise pas mais que le contrôleur s'attend à trouver) :
+
+```bash
+$ NIC=https://raw.githubusercontent.com/nginx/kubernetes-ingress/v5.8.1
+$ kubectl apply --server-side -f $NIC/deploy/crds.yaml
+customresourcedefinition.apiextensions.k8s.io/dnsendpoints.externaldns.nginx.org serverside-applied
+customresourcedefinition.apiextensions.k8s.io/globalconfigurations.k8s.nginx.org serverside-applied
+customresourcedefinition.apiextensions.k8s.io/policies.k8s.nginx.org serverside-applied
+customresourcedefinition.apiextensions.k8s.io/transportservers.k8s.nginx.org serverside-applied
+customresourcedefinition.apiextensions.k8s.io/virtualserverroutes.k8s.nginx.org serverside-applied
+customresourcedefinition.apiextensions.k8s.io/virtualservers.k8s.nginx.org serverside-applied
+```
+
+`--server-side` fait appliquer le fichier par l'API server lui-même (chapitre 3) : ces définitions sont trop longues pour l'annotation que `kubectl apply` classique ajoute à chaque objet.
+
+Puis le contrôleur lui-même :
+
+```bash
+$ kubectl apply -f $NIC/deployments/common/ns-and-sa.yaml -f $NIC/deployments/rbac/rbac.yaml -f $NIC/deployments/common/nginx-config.yaml -f $NIC/deployments/common/ingress-class.yaml -f $NIC/deployments/deployment/nginx-ingress.yaml
+namespace/nginx-ingress created
+serviceaccount/nginx-ingress created
+clusterrole.rbac.authorization.k8s.io/nginx-ingress created
+clusterrolebinding.rbac.authorization.k8s.io/nginx-ingress created
+configmap/nginx-config created
+ingressclass.networking.k8s.io/nginx created
+deployment.apps/nginx-ingress created
+```
+
+Chaque fichier a son rôle :
+
+| Fichier | Crée | Pourquoi |
+| --- | --- | --- |
+| `ns-and-sa.yaml` | le namespace `nginx-ingress` et un ServiceAccount | le contrôleur vit à part, avec sa propre identité |
+| `rbac.yaml` | un ClusterRole et son binding | le droit de **lire** Ingress, Services, EndpointSlices, Secrets dans tout le cluster, et d'écrire le statut des Ingress (RBAC, chapitre 13) |
+| `nginx-config.yaml` | la ConfigMap `nginx-config` | les réglages globaux de NGINX (vide au départ) |
+| `ingress-class.yaml` | l'IngressClass `nginx` | le nom que les Ingress utiliseront |
+| `nginx-ingress.yaml` | le Deployment `nginx-ingress` | le contrôleur, image `nginx/nginx-ingress:5.8.1` |
+
+Reste à rendre le contrôleur joignable de l'extérieur. Le projet fournit un Service NodePort (`deployments/service/nodeport.yaml`) dont les ports sont tirés au hasard. Pour avoir les mêmes ports que dans les labs, écris plutôt ce Service :
+
+```yaml title="nginx-ingress-svc.yaml" {7,13,17}
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-ingress
+  namespace: nginx-ingress
+spec:
+  type: NodePort
+  selector:
+    app: nginx-ingress       # le label des Pods du contrôleur
+  ports:
+    - name: http
+      port: 80
+      nodePort: 30080
+    - name: https
+      port: 443
+      nodePort: 30443
+```
+
+```bash
+$ kubectl apply -f nginx-ingress-svc.yaml
+service/nginx-ingress created
+$ kubectl -n nginx-ingress rollout status deployment/nginx-ingress
+Waiting for deployment "nginx-ingress" rollout to finish: 0 of 1 updated replicas are available...
+deployment "nginx-ingress" successfully rolled out
+```
+
+Compte une petite minute : l'image fait environ 115 Mo. En production, on installe plutôt avec **Helm** (chapitre 16), qui assemble les mêmes objets à partir de quelques réglages, et on expose le contrôleur avec un Service **LoadBalancer** : le DNS de tous les sites pointe alors vers l'IP de ce load balancer.
+
+## Ce qui tourne
+
+```bash
+$ kubectl get all -n nginx-ingress
+NAME                                 READY   STATUS    RESTARTS   AGE
+pod/nginx-ingress-797b697785-vh6vk   1/1     Running   0          6m21s
+
+NAME                    TYPE       CLUSTER-IP      EXTERNAL-IP   PORT(S)                      AGE
+service/nginx-ingress   NodePort   10.96.225.116   <none>        80:30080/TCP,443:30443/TCP   6m21s
+
+NAME                            READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/nginx-ingress   1/1     1            1           6m21s
+
+NAME                                       DESIRED   CURRENT   READY   AGE
+replicaset.apps/nginx-ingress-797b697785   1         1         1       6m21s
+```
+
+Rien d'exotique : un Deployment, un ReplicaSet, un Pod, un Service NodePort. Le contrôleur Ingress est une appli Kubernetes comme les autres. Ses premiers journaux disent qui il est :
+
+```bash
+$ kubectl -n nginx-ingress logs deploy/nginx-ingress | head -4
+NGINX Ingress Controller Version=5.8.1 Commit=a799baf8f500e99c4f94464b6608bd46b0b31ec6 Date=2026-11-20T16:44:42Z DirtyState=false Arch=linux/arm64 Go=go1.27.4
+I20261205 22:17:06.140425   1 flags.go:360] Starting with flags: ["-nginx-configmaps=nginx-ingress/nginx-config" "-report-ingress-status" "-external-service=nginx-ingress"]
+I20261205 22:17:06.144406   1 main.go:512] Kubernetes version: 1.36.4
+I20261205 22:17:06.150148   1 main.go:691] Using nginx version: nginx/1.31.10
+```
+
+Le Pod contient à la fois le programme du contrôleur (écrit en Go) et un vrai serveur **NGINX** (version 1.31.10), que le contrôleur pilote.
+
+## D'un Ingress à une configuration NGINX
+
+Que fait le contrôleur quand tu crées l'Ingress `site` de la leçon précédente ? Il écrit un fichier de configuration NGINX par Ingress, nommé `<namespace>-<nom>.conf`, puis recharge NGINX. Tu peux aller le lire dans le Pod :
+
+```bash
+$ kubectl -n nginx-ingress exec deploy/nginx-ingress -- ls /etc/nginx/conf.d
+_default-server.conf
+default-app.conf
+default-site.conf
+```
+
+Voici l'essentiel de `default-site.conf`, pour l'hôte `boutique.local` (raccourci) :
+
+```text title="/etc/nginx/conf.d/default-site.conf (extrait)"
+upstream default-site-boutique.local-boutique-80 {
+	zone default-site-boutique.local-boutique-80 256k;
+	random two least_conn;
+	server 10.244.1.10:80 max_fails=1 fail_timeout=10s max_conns=0;
+	server 10.244.1.13:80 max_fails=1 fail_timeout=10s max_conns=0;
+}
+server {
+	listen 80;listen [::]:80;
+	server_name boutique.local;
+	location "/" {
+		set $service "boutique";
+		proxy_set_header Host $host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_pass http://default-site-boutique.local-boutique-80;
+	}
+}
+```
+
+Tout ce que tu as écrit dans l'Ingress s'y retrouve :
+
+| Dans l'Ingress | Dans NGINX |
+| --- | --- |
+| `host: boutique.local` | un bloc `server` avec `server_name boutique.local` |
+| `path: /` en `Prefix` | un bloc `location "/"` |
+| `backend: boutique:80` | un `upstream` qui liste **les IP des Pods** du Service |
+
+Le contrôleur ne passe donc pas par la ClusterIP : il lit les EndpointSlices du Service et écrit directement les adresses des Pods. Quand un Pod est remplacé, il met l'`upstream` à jour. Le fichier `_default-server.conf` est le serveur « attrape-tout » qui renvoie le 404 pour les hôtes inconnus.
+
+Tu n'auras jamais à écrire ces fichiers : c'est justement le travail du contrôleur. Mais savoir qu'ils existent aide énormément au dépannage. `nginx -T` dans le Pod affiche toute la configuration chargée.
+
+## Sans contrôleur, plus rien
+
+Le contrôleur est sur le chemin de **chaque** requête. S'il s'arrête, tous les sites tombent, même si les applis vont très bien :
+
+```bash
+$ kubectl scale deploy nginx-ingress -n nginx-ingress --replicas=0
+deployment.apps/nginx-ingress scaled
+$ curl -sS -m 3 http://boutique.local:30080/
+curl: (7) Failed to connect to boutique.local port 30080 after 0 ms: Could not connect to server
+$ kubectl scale deploy nginx-ingress -n nginx-ingress --replicas=1
+deployment.apps/nginx-ingress scaled
+```
+
+En production, on fait donc tourner **au moins deux réplicas** du contrôleur, sur des nœuds différents (chapitre 9). Un seul suffit dans les labs.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), installe le contrôleur et observe-le :
+
+<Etapes>
+<Etape title="Vérifie qu'il n'y a rien">
+
+```bash
+$ kubectl get ingressclass
+```
+
+`No resources found` : aucun contrôleur sur un cluster neuf.
+</Etape>
+<Etape title="Installe NGINX Ingress Controller">
+Joue les commandes de la section *Installer NGINX Ingress Controller* : les CRD, les cinq fichiers, puis le Service `nginx-ingress-svc.yaml` (crée le fichier dans l'éditeur). Attends la fin du `rollout status`.
+</Etape>
+<Etape title="Observe">
+
+```bash
+$ kubectl get ingressclass
+$ kubectl get all -n nginx-ingress
+$ kubectl -n nginx-ingress logs deploy/nginx-ingress | head -4
+$ curl -si http://node01:30080/ | head -1
+```
+
+L'IngressClass `nginx` est là, le Pod tourne, et le contrôleur répond déjà : `404 Not Found`, puisqu'aucun Ingress n'existe encore.
+</Etape>
+<Etape title="Regarde la configuration naître">
+Crée un Ingress (par exemple `kubectl create ingress site --class=nginx --rule='boutique.local/*=boutique:80'` avec la boutique de la leçon précédente), puis :
+
+```bash
+$ kubectl -n nginx-ingress exec deploy/nginx-ingress -- ls /etc/nginx/conf.d
+$ kubectl -n nginx-ingress exec deploy/nginx-ingress -- cat /etc/nginx/conf.d/default-site.conf
+```
+
+Retrouve le `server_name`, la `location` et les IP des Pods (compare avec `kubectl get pods -o wide`). Passe la boutique à 3 réplicas et relis le fichier : une ligne `server` de plus.
+</Etape>
+<Etape title="Un Ingress orphelin">
+
+```bash
+$ kubectl create ingress orphelin --rule='orphelin.local/*=boutique:80'
+$ kubectl describe ingress orphelin
+```
+
+Pas de classe, pas d'événement, et `curl -H 'Host: orphelin.local' http://node01:30080/` renvoie 404.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **`kubectl get ingressclass` ne renvoie rien.** Aucun contrôleur n'est installé : tous les Ingress du cluster sont inertes.
+- **L'Ingress affiche `CLASS <none>` et aucun événement.** Il manque `ingressClassName` et aucune classe n'est par défaut. Ajoute `ingressClassName: nginx` (`kubectl edit`, ou corrige le fichier et `kubectl apply`).
+- **`ingressClassName` désigne une classe qui n'existe pas** (`ngnix`, `nginx-public`…) : même symptôme. Compare avec `kubectl get ingressclass`.
+- **Le Pod du contrôleur reste en `ContainerCreating` ou `ErrImagePull`.** L'image n'a pas pu être téléchargée (réseau, nom d'image) : `kubectl describe pod -n nginx-ingress` montre l'événement (chapitre 2).
+- **`provided port is already allocated`** en créant le Service du contrôleur : un autre Service utilise déjà le NodePort 30080. Un NodePort est unique dans tout le cluster.
+- **Plus aucun site ne répond, connexion refusée sur 30080.** Le contrôleur est à l'arrêt ou n'est pas prêt : `kubectl get pods -n nginx-ingress`.
+
+## À retenir
+
+- Un **contrôleur Ingress** surveille les Ingress (et les Services, EndpointSlices, Secrets) et configure un reverse proxy. Kubernetes n'en installe **aucun**.
+- L'**IngressClass** (sans namespace) relie un nom (`nginx`) à un contrôleur (`nginx.org/ingress-controller`). Un Ingress la désigne par `spec.ingressClassName`.
+- Sans classe valide, un Ingress est **ignoré en silence** : `CLASS <none>`, `Events: <none>`. Une classe marquée par défaut ne s'applique qu'aux Ingress créés ensuite.
+- NGINX Ingress Controller 5.8.1 s'installe avec des manifestes versionnés (CRD, namespace, RBAC, ConfigMap, IngressClass, Deployment) et s'expose par un Service : LoadBalancer en production, NodePort 30080/30443 dans les labs.
+- Pour chaque Ingress, il écrit un fichier `/etc/nginx/conf.d/<namespace>-<nom>.conf` : un `server` par hôte, une `location` par chemin, un `upstream` avec les **IP des Pods**.
+- Le contrôleur est sur le chemin de toutes les requêtes : en production, au moins deux réplicas.
+
+<Schema src="/schemas/kubernetes/controleur-ingress.png" alt="Le contrôleur Ingress surveille les Ingress, les Services et les EndpointSlices dans l'API server, filtre ceux de sa classe nginx, et écrit la configuration de son NGINX : un server par hôte, une location par chemin, les IP des Pods." />

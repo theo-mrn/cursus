@@ -1,0 +1,373 @@
+---
+title: CronJobs
+description: Lancer un Job à heure fixe avec une CronJob — la syntaxe cron, le fuseau horaire avec timeZone, les exécutions qui se chevauchent (concurrencyPolicy), les exécutions manquées, l'historique, la pause et le lancement manuel.
+duration: 15
+---
+
+Une sauvegarde chaque nuit, un rapport chaque lundi matin, une purge des fichiers temporaires toutes les heures, un certificat à vérifier chaque jour : beaucoup de traitements reviennent **à heure fixe**. Tu sais maintenant écrire un Job pour chacun. Reste à le lancer au bon moment.
+
+Sur un serveur Linux, on utilise depuis des décennies `cron`, un programme qui lit une liste de commandes et d'horaires (la *crontab*) et lance chaque commande à son heure. Mais un `cron` sur une machine précise, c'est un point fragile : si la machine tombe, plus aucune sauvegarde, et personne ne s'en rend compte. La **CronJob** reprend l'idée de `cron`, mais dans le cluster : c'est un objet qui **crée un Job** selon un calendrier. Le **cronjob-controller**, une boucle du controller manager, regarde l'heure et crée les Jobs. Tant que le control plane tourne, les Jobs partent, quel que soit le nœud qui les exécute.
+
+## Ta première CronJob
+
+```bash
+$ kubectl create cronjob tick --image=busybox:1.37 --schedule="*/1 * * * *" -- date
+cronjob.batch/tick created
+$ kubectl get cronjobs
+NAME   SCHEDULE      TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+tick   */1 * * * *   <none>     False     0        <none>          0s
+```
+
+`*/1 * * * *` veut dire « toutes les minutes ». Attends deux ou trois minutes :
+
+```bash
+$ kubectl get cronjobs
+NAME   SCHEDULE      TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+tick   */1 * * * *   <none>     False     0        24s             3m46s
+$ kubectl get jobs
+NAME            STATUS     COMPLETIONS   DURATION   AGE
+tick-29941825   Complete   1/1           2s         2m24s
+tick-29941826   Complete   1/1           2s         84s
+tick-29941827   Complete   1/1           3s         24s
+$ kubectl logs job/tick-29941827
+Sat Dec  5 22:27:00 UTC 2026
+```
+
+| Colonne | Ce qu'elle dit |
+| --- | --- |
+| `SCHEDULE` | le calendrier, au format cron |
+| `TIMEZONE` | le fuseau horaire du calendrier (`<none>` : celui du control plane) |
+| `SUSPEND` | `True` si la CronJob est en pause |
+| `ACTIVE` | le nombre de ses Jobs qui tournent en ce moment |
+| `LAST SCHEDULE` | il y a combien de temps elle a lancé son dernier Job |
+
+Chaque minute, un Job `tick-<nombre>`. Le nombre n'est pas au hasard : c'est l'heure prévue, comptée en **minutes depuis le 1er janvier 1970** (29 941 827 minutes, c'est le 5 décembre 2026 à 22 h 27 UTC). Deux Jobs d'une même CronJob ont donc toujours des noms différents, et triés par nom, ils sont dans l'ordre chronologique.
+
+La chaîne de propriété est la même que pour un Deployment : la CronJob possède des Jobs, qui possèdent des Pods.
+
+```bash
+$ kubectl get jobs -o custom-columns=NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].name
+NAME            OWNER
+tick-29941826   tick
+tick-29941827   tick
+tick-29941828   tick
+```
+
+Supprimer la CronJob supprime ses Jobs et leurs Pods.
+
+## Le manifeste
+
+```yaml title="rapport.yaml"
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rapport
+spec:
+  schedule: "30 2 * * *"            # tous les jours à 2 h 30
+  timeZone: Europe/Paris            # … heure de Paris
+  concurrencyPolicy: Forbid         # jamais deux rapports en même temps
+  startingDeadlineSeconds: 600      # un lancement manqué de plus de 10 min est abandonné
+  successfulJobsHistoryLimit: 3     # garder les 3 derniers Jobs réussis
+  failedJobsHistoryLimit: 1         # … et le dernier en échec
+  suspend: false
+  jobTemplate:                      # le modèle de Job
+    spec:                           # la spec d'un Job : completions, backoffLimit…
+      backoffLimit: 2
+      template:                     # le modèle de Pod
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: rapport
+              image: busybox:1.37
+              command: ["sh", "-c", "date; echo rapport généré"]
+```
+
+Remarque les trois niveaux imbriqués : la **CronJob** (`schedule`…), puis le **modèle de Job** (`jobTemplate.spec` : tout ce que tu as vu dans les deux leçons précédentes), puis le **modèle de Pod** (`jobTemplate.spec.template.spec`). C'est la principale source d'erreurs d'indentation.
+
+## La syntaxe cron
+
+Le calendrier tient en **cinq champs**, séparés par des espaces :
+
+```
+┌───────────── minute (0 - 59)
+│ ┌─────────── heure (0 - 23)
+│ │ ┌───────── jour du mois (1 - 31)
+│ │ │ ┌─────── mois (1 - 12)
+│ │ │ │ ┌───── jour de la semaine (0 - 6, 0 = dimanche)
+│ │ │ │ │
+30 2 * * *
+```
+
+Dans chaque champ :
+
+| Écriture | Sens | Exemple dans le champ « heure » |
+| --- | --- | --- |
+| `*` | chaque valeur | toutes les heures |
+| `5` | une valeur précise | à 5 h |
+| `1,13` | une liste | à 1 h et à 13 h |
+| `9-17` | un intervalle | de 9 h à 17 h |
+| `*/6` | toutes les N unités | toutes les 6 heures (0 h, 6 h, 12 h, 18 h) |
+
+Des exemples à lire à voix haute :
+
+| `schedule` | Quand |
+| --- | --- |
+| `*/5 * * * *` | toutes les 5 minutes |
+| `0 * * * *` | toutes les heures, à l'heure pile |
+| `30 2 * * *` | tous les jours à 2 h 30 |
+| `0 8 * * 1` | tous les lundis à 8 h |
+| `0 9-18 * * 1-5` | toutes les heures de 9 h à 18 h, du lundi au vendredi |
+| `0 0 1 * *` | le 1er de chaque mois à minuit |
+| `@daily` | raccourci de `0 0 * * *` (existent aussi `@hourly`, `@weekly`, `@monthly`, `@yearly`) |
+
+Un calendrier invalide est refusé dès la création, avec un message clair :
+
+```bash
+$ kubectl create cronjob mauvais --image=busybox:1.37 --schedule="61 * * * *" -- date
+error: failed to create cronjob: CronJob.batch "mauvais" is invalid: spec.schedule: Invalid value: "61 * * * *": end of range (61) above maximum (59): 61
+$ kubectl create cronjob mauvais2 --image=busybox:1.37 --schedule="tous les jours" -- date
+error: failed to create cronjob: CronJob.batch "mauvais2" is invalid: spec.schedule: Invalid value: "tous les jours": expected exactly 5 fields, found 3: [tous les jours]
+```
+
+<Encadre type="astuce" title="Vérifier un calendrier">
+Un doute sur une expression ? Le site crontab.guru la traduit en phrase (en anglais) et donne les prochaines dates. Et pour tester une CronJob sans attendre, mets temporairement `* * * * *`, ou lance-la à la main (plus bas).
+</Encadre>
+
+## Le fuseau horaire : timeZone
+
+« 2 h 30 », mais 2 h 30 où ? Sans précision, la CronJob suit le fuseau du **controller manager**, qui est presque toujours **UTC** (le temps universel). Les logs de `tick` le montrent : `22:27:00 UTC`, alors qu'il était 23 h 27 à Paris. Une sauvegarde prévue « à 2 h 30 » partirait donc à 3 h 30 en hiver et à 4 h 30 en été, heure de Paris.
+
+Le champ **`timeZone`** règle ça, avec un nom de la base des fuseaux horaires (`Europe/Paris`, `America/Montreal`, `Africa/Dakar`…). Les changements d'heure été/hiver sont gérés automatiquement :
+
+```bash
+$ kubectl get cronjob rapport
+NAME      SCHEDULE     TIMEZONE       SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+rapport   30 2 * * *   Europe/Paris   False     0        <none>          1s
+```
+
+Un nom de fuseau inconnu est refusé, et l'ancienne astuce qui consistait à l'écrire dans le calendrier aussi :
+
+```bash
+$ kubectl apply -f rapport-tz.yaml
+The CronJob "rapport-tz" is invalid: spec.timeZone: Invalid value: "Europe/Pariss": unknown time zone Europe/Pariss
+$ kubectl apply -f tz-dans-schedule.yaml
+The CronJob "tz-dans-schedule" is invalid: spec.schedule: Invalid value: "CRON_TZ=Europe/Paris 30 2 * * *": cannot use TZ or CRON_TZ in schedule, use timeZone field instead
+```
+
+<Encadre type="attention" title="Les heures qui n'existent pas">
+La nuit du passage à l'heure d'été, l'horloge saute de 2 h à 3 h : un Job prévu à 2 h 30 n'a pas d'heure de départ, et il ne part pas cette nuit-là. La nuit du retour à l'heure d'hiver, 2 h 30 existe deux fois. Pour un traitement important, évite la plage de 1 h à 3 h, ou reste en UTC.
+</Encadre>
+
+## Quand les exécutions se chevauchent : concurrencyPolicy
+
+Une CronJob lancée chaque minute dont le Job dure 90 secondes : au moment de lancer le suivant, le précédent n'a pas fini. Que faire ? C'est le rôle de **`concurrencyPolicy`**, avec trois valeurs. Voici ce qu'elles donnent, avec trois CronJobs identiques (`* * * * *`, un `sleep 90`), observées pendant cinq minutes.
+
+### Allow : les Jobs s'empilent (par défaut)
+
+```bash
+$ kubectl get cronjob lent-allow
+NAME         SCHEDULE    TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+lent-allow   * * * * *   <none>     False     2        24s             3m46s
+$ kubectl get jobs
+NAME                    STATUS     COMPLETIONS   DURATION   AGE
+lent-allow-29941824     Complete   1/1           92s        3m24s
+lent-allow-29941825     Complete   1/1           93s        2m24s
+lent-allow-29941826     Running    0/1           84s        84s
+lent-allow-29941827     Running    0/1           24s        24s
+…
+```
+
+Deux Jobs `lent-allow` en même temps (`ACTIVE 2` dans `kubectl get cronjobs`). Si chaque Job dure plus longtemps que l'intervalle, ils s'accumulent sans fin. Sans danger pour un traitement qui supporte d'être lancé plusieurs fois, dangereux pour une sauvegarde qui écrit dans le même fichier.
+
+### Forbid : on attend que le précédent ait fini
+
+```bash
+$ kubectl describe cronjob lent-forbid
+…
+Concurrency Policy:            Forbid
+…
+Events:
+  Type    Reason            Age                    From                Message
+  ----    ------            ----                   ----                -------
+  Normal  SuccessfulCreate  4m55s                  cronjob-controller  Created job lent-forbid-29941824
+  Normal  SawCompletedJob   3m23s (x2 over 3m23s)  cronjob-controller  Saw completed job: lent-forbid-29941824, condition: Complete
+  Normal  SuccessfulCreate  3m23s                  cronjob-controller  Created job lent-forbid-29941825
+  Normal  SawCompletedJob   109s (x2 over 109s)    cronjob-controller  Saw completed job: lent-forbid-29941825, condition: Complete
+  Normal  SuccessfulCreate  109s                   cronjob-controller  Created job lent-forbid-29941827
+  Normal  JobAlreadyActive  16s (x10 over 3m55s)   cronjob-controller  Not starting job because prior execution is running and concurrency policy is Forbid
+…
+```
+
+Jamais deux Jobs à la fois. Quand l'heure arrive et qu'un Job tourne encore, la CronJob ne lance rien (event `JobAlreadyActive` : « je ne lance pas de Job parce que l'exécution précédente tourne et que la politique est Forbid »). Remarque deux détails :
+
+- le Job de 22 h 25 (`…825`) n'a pas été abandonné : il a été lancé **en retard**, dès la fin du précédent (`Created job` juste après `Saw completed job`). La CronJob rattrape la dernière exécution manquée ;
+- celui de 22 h 26 (`…826`) n'existe pas : pendant ce temps, l'exécution de 22 h 27 était plus récente. Seule la **plus récente** des exécutions manquées est rattrapée.
+
+C'est le bon choix pour une sauvegarde ou une synchronisation : jamais deux à la fois.
+
+### Replace : le nouveau remplace l'ancien
+
+```bash
+$ kubectl describe cronjob lent-replace
+…
+Events:
+  Type    Reason            Age    From                Message
+  ----    ------            ----   ----                -------
+  Normal  SuccessfulCreate  4m55s  cronjob-controller  Created job lent-replace-29941824
+  Normal  SuccessfulDelete  3m55s  cronjob-controller  Deleted job lent-replace-29941824
+  Normal  SuccessfulCreate  3m55s  cronjob-controller  Created job lent-replace-29941825
+  Normal  SuccessfulDelete  2m55s  cronjob-controller  Deleted job lent-replace-29941825
+  Normal  SuccessfulCreate  2m55s  cronjob-controller  Created job lent-replace-29941826
+…
+```
+
+À chaque minute, le Job en cours est **supprimé** (avec son Pod) et un nouveau part. Ici, aucun ne finit jamais, puisque chacun est tué au bout de 60 secondes ! `Replace` convient quand seule la donnée la plus fraîche compte : rafraîchir un cache, recalculer un tableau de bord.
+
+| `concurrencyPolicy` | Si le Job précédent tourne encore… | Pour |
+| --- | --- | --- |
+| `Allow` (défaut) | on en lance un de plus | des traitements indépendants les uns des autres |
+| `Forbid` | on attend sa fin (et on rattrape la dernière exécution manquée) | sauvegardes, synchronisations, tout ce qui ne doit pas se chevaucher |
+| `Replace` | on le supprime et on lance le nouveau | rafraîchir des données où seule la plus récente compte |
+
+<Schema src="/schemas/kubernetes/cronjobs.png" alt="Frise de quatre minutes pour une CronJob lancée chaque minute dont les Jobs durent 90 secondes. Allow : les Jobs se chevauchent sur deux lignes. Forbid : un seul Job à la fois ; à 22 h 25, JobAlreadyActive, et le Job 2 part en retard à la fin du Job 1. Replace : chaque Job est supprimé au bout d'une minute et remplacé par le suivant." />
+
+## Les exécutions manquées : startingDeadlineSeconds
+
+Une CronJob peut rater son heure : controller manager arrêté pendant une mise à jour du cluster, exécution bloquée par `Forbid`, CronJob en pause. Au retour, faut-il rattraper ? **`startingDeadlineSeconds`** fixe un délai : une exécution qui n'a pas pu partir dans ce délai après son heure prévue est **abandonnée**. Avec `startingDeadlineSeconds: 600`, un rapport de 2 h 30 peut partir jusqu'à 2 h 40, pas après. Sans ce champ, la CronJob rattrape la dernière exécution manquée, quel que soit le retard (comme `lent-forbid` ci-dessus).
+
+Deux conséquences à connaître :
+
+- une valeur trop petite (moins de 10 secondes) peut faire rater des exécutions, car le contrôleur ne vérifie l'heure que toutes les quelques secondes ;
+- si plus de 100 exécutions ont été manquées (une CronJob chaque minute, contrôleur arrêté pendant deux heures), le contrôleur le signale par un event d'avertissement (`TooManyMissedTimes`). Un `startingDeadlineSeconds` évite ce cas.
+
+## L'historique
+
+Une CronJob qui tourne chaque minute créerait 1 440 Jobs par jour. Elle ne garde donc que les derniers :
+
+- **`successfulJobsHistoryLimit`** : les Jobs réussis à garder (**3** par défaut) ;
+- **`failedJobsHistoryLimit`** : les Jobs en échec à garder (**1** par défaut).
+
+Les plus anciens sont supprimés automatiquement, avec leurs Pods (et donc leurs logs) :
+
+```bash
+$ kubectl describe cronjob tick
+…
+Successful Job History Limit:  3
+Failed Job History Limit:      1
+…
+Events:
+  …
+  Normal  SuccessfulCreate  115s   cronjob-controller  Created job tick-29941827
+  Normal  SuccessfulDelete  112s   cronjob-controller  Deleted job tick-29941824
+  Normal  SawCompletedJob   112s   cronjob-controller  Saw completed job: tick-29941827, condition: Complete
+```
+
+Dès que `tick-29941827` est fini, il y a quatre Jobs réussis : le plus ancien, `tick-29941824`, est supprimé. Mets `0` pour ne rien garder, ou une valeur plus grande si tu veux pouvoir relire plus de logs. Pour un historique durable, il faut envoyer les logs ailleurs (chapitre 14).
+
+## Mettre en pause : suspend
+
+```bash
+$ kubectl patch cronjob rapport -p '{"spec":{"suspend":true}}'
+cronjob.batch/rapport patched
+$ kubectl get cronjob rapport
+NAME      SCHEDULE     TIMEZONE       SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+rapport   30 2 * * *   Europe/Paris   True      0        <none>          9s
+```
+
+Plus aucun Job ne sera créé, mais ceux qui tournent déjà continuent. C'est le geste à faire pendant une maintenance de la base, par exemple. Attention au retour : les exécutions manquées pendant la pause comptent comme manquées, et la dernière sera rattrapée à la reprise si `startingDeadlineSeconds` ne l'interdit pas.
+
+## Lancer tout de suite : create job --from
+
+Le rapport doit partir maintenant, pas cette nuit ? Inutile de recopier le modèle : crée un Job **à partir de la CronJob**.
+
+```bash
+$ kubectl create job rapport-manuel --from=cronjob/rapport
+job.batch/rapport-manuel created
+$ kubectl get job rapport-manuel
+NAME             STATUS     COMPLETIONS   DURATION   AGE
+rapport-manuel   Complete   1/1           2s         8s
+$ kubectl logs job/rapport-manuel
+Sat Dec  5 22:25:45 UTC 2026
+rapport généré
+```
+
+kubectl copie le `jobTemplate` de la CronJob, et marque le Job pour qu'on sache d'où il vient :
+
+```bash
+$ kubectl get job rapport-manuel -o yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  annotations:
+    cronjob.kubernetes.io/instantiate: manual
+  …
+  name: rapport-manuel
+  ownerReferences:
+  - apiVersion: batch/v1
+    controller: true
+    kind: CronJob
+    name: rapport
+    uid: b9aa30e5-bf65-4c62-9c91-dfbb22d14cef
+…
+```
+
+L'annotation `cronjob.kubernetes.io/instantiate: manual` dit « lancé à la main », et le Job appartient à la CronJob : il sera supprimé avec elle. La CronJob le remarque d'ailleurs, sans s'en inquiéter :
+
+```bash
+$ kubectl get events | grep rapport-manuel
+3m8s        Warning   UnexpectedJob             cronjob/rapport                   Saw a job that the controller did not create or forgot: rapport-manuel
+```
+
+C'est aussi la meilleure façon de **tester** une CronJob juste après l'avoir écrite, sans attendre son heure.
+
+## Ce qu'une CronJob ne garantit pas
+
+La documentation de Kubernetes le dit clairement : une CronJob crée « environ une fois » un Job par horaire. Dans de rares cas, il peut y en avoir **deux**, ou **aucun** (panne du controller manager au mauvais moment). Tes traitements doivent donc être **idempotents** : les lancer deux fois doit donner le même résultat qu'une fois (une sauvegarde qui écrase le fichier du jour, pas qui ajoute à la fin). Et un traitement critique doit être **surveillé** : si la sauvegarde de cette nuit n'a pas réussi, quelqu'un doit le savoir (champ `status.lastSuccessfulTime` de la CronJob, alertes au chapitre 14).
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes).
+
+<Etapes>
+<Etape title="Toutes les minutes">
+`kubectl create cronjob tick --image=busybox:1.37 --schedule="*/1 * * * *" -- date`, puis `kubectl get cronjobs,jobs` toutes les 30 secondes pendant 4 minutes.
+
+**À observer :** un nouveau Job par minute, et jamais plus de trois `tick-…` réussis à la fois. Compare l'heure affichée par `kubectl logs` avec ton heure locale.
+</Etape>
+<Etape title="Forbid">
+Crée une CronJob `lent` qui lance `sleep 90` chaque minute avec `concurrencyPolicy: Forbid`. Après 4 minutes, `kubectl describe cronjob lent`.
+
+**À observer :** `ACTIVE` ne dépasse jamais 1, les events `JobAlreadyActive`, et un Job créé juste après chaque `Saw completed job`.
+</Etape>
+<Etape title="Lancer à la main">
+`kubectl create cronjob rapport --image=busybox:1.37 --schedule="30 2 * * *" -- sh -c 'date; echo rapport généré'`, puis `kubectl create job rapport-manuel --from=cronjob/rapport`.
+
+**À observer :** le Job part tout de suite, avec l'annotation `cronjob.kubernetes.io/instantiate: manual`. Fais le ménage : `kubectl delete cronjob tick lent rapport` supprime aussi leurs Jobs.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `spec.schedule: Invalid value: …: expected exactly 5 fields` | le calendrier n'a pas cinq champs (ou un raccourci mal écrit) |
+| `end of range (61) above maximum (59)` | une valeur hors limites dans un champ |
+| `spec.timeZone: Invalid value: …: unknown time zone` | faute de frappe dans le fuseau : `Europe/Paris`, avec majuscules et barre oblique |
+| `cannot use TZ or CRON_TZ in schedule, use timeZone field instead` | le fuseau va dans `timeZone`, pas dans `schedule` |
+| Le Job part une ou deux heures trop tôt ou trop tard | pas de `timeZone` : le calendrier est en UTC |
+| `JobAlreadyActive` · `Not starting job because prior execution is running` | `Forbid` et un Job encore en cours : normal, mais vérifie qu'il n'est pas bloqué |
+| `ACTIVE` qui grimpe sans arrêt | `Allow` avec des Jobs plus longs que l'intervalle : ils s'empilent |
+| `UnexpectedJob` · `Saw a job that the controller did not create` | un Job lancé à la main avec `--from` : sans gravité |
+| Les logs d'hier ont disparu | l'historique ne garde que 3 Jobs réussis et 1 en échec |
+| `strict decoding error: unknown field "spec.template"` | le modèle de Pod va dans `jobTemplate.spec.template`, pas directement sous `spec` |
+
+## À retenir
+
+- Une **CronJob** crée un **Job** selon un calendrier cron : `minute heure jour-du-mois mois jour-de-la-semaine`. Ses Jobs s'appellent `<cronjob>-<heure prévue en minutes>`.
+- Trois niveaux : la CronJob, `jobTemplate.spec` (le Job), `jobTemplate.spec.template.spec` (le Pod).
+- Sans **`timeZone`**, le calendrier suit le fuseau du controller manager, en général UTC. Mets `timeZone: Europe/Paris`.
+- **`concurrencyPolicy`** : `Allow` (empiler, défaut), `Forbid` (attendre, puis rattraper la dernière exécution manquée), `Replace` (remplacer).
+- **`startingDeadlineSeconds`** abandonne une exécution trop en retard.
+- L'historique garde **3** Jobs réussis et **1** en échec. **`suspend: true`** met en pause.
+- **`kubectl create job <nom> --from=cronjob/<cronjob>`** lance tout de suite, pour un besoin urgent ou un test.
+- Une CronJob lance « environ une fois » : écris des traitements idempotents, et surveille ceux qui comptent.

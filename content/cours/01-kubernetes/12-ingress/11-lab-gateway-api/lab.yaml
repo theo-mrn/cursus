@@ -1,0 +1,186 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Gateway API 1.7.0 (canal standard) et NGINX Gateway Fabric 2.9.1 (manifestes officiels, versions
+# figées). NginxProxy réglé pour publier le port 80 des Gateways sur le NodePort 30080 de tous les nœuds.
+# L'image NGINX du plan de données est téléchargée d'avance sur node01 (Pod « prechargement »).
+# boutique (2 Pods) et boutique-v2 (1 Pod) : des whoami derrière leurs Services ClusterIP.
+# Le poste résout boutique.local vers node01 (/etc/hosts).
+setup: |
+  NGF=https://raw.githubusercontent.com/nginx/nginx-gateway-fabric/v2.9.1/deploy
+  kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml >/dev/null
+  kubectl apply --server-side -f $NGF/crds.yaml >/dev/null
+  kubectl apply -f $NGF/nodeport/deploy.yaml >/dev/null
+  kubectl run prechargement --image=ghcr.io/nginx/nginx-gateway-fabric/nginx:2.9.1 --restart=Never --command -- true >/dev/null
+  for app in boutique boutique-v2; do
+    replicas=1; [ "$app" = boutique ] && replicas=2
+    kubectl create deployment $app --image=traefik/whoami:v1.11.0 --replicas=$replicas --dry-run=client -o yaml | kubectl set env --local -f - WHOAMI_NAME=$app -o yaml | kubectl apply -f - >/dev/null
+    kubectl expose deployment $app --port=80 >/dev/null
+  done
+  echo "$(getent hosts node01 | awk '{print $1}') boutique.local" >> /etc/hosts
+  # Le Pod du contrôleur monte le Secret server-tls, écrit par le Job cert-generator : sans lui, le kubelet
+  # réessaie le montage de plus en plus lentement. On recrée le Pod dès que le Secret existe.
+  for i in $(seq 1 60); do kubectl -n nginx-gateway get secret server-tls >/dev/null 2>&1 && break; sleep 2; done
+  kubectl -n nginx-gateway delete pod -l app.kubernetes.io/name=nginx-gateway --wait=false >/dev/null
+  sleep 3
+  kubectl -n nginx-gateway rollout status deployment/nginx-gateway --timeout=120s
+  kubectl -n nginx-gateway patch nginxproxy nginx-gateway-proxy-config --type=merge -p '{"spec":{"kubernetes":{"service":{"externalTrafficPolicy":"Cluster","nodePorts":[{"port":30080,"listenerPort":80}]}}}}' >/dev/null
+  kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/prechargement --timeout=120s
+  kubectl delete pod prechargement --wait=false >/dev/null
+  kubectl rollout status deployment/boutique deployment/boutique-v2 --timeout=60s
+
+tasks:
+  - type: choice
+    title: NGINX Gateway Fabric est installé. Quelle GatewayClass est disponible, et quel contrôleur la gère ?
+    hint: kubectl get gatewayclass. La colonne ACCEPTED dit si le contrôleur l'a prise en charge.
+    options:
+      - nginx, gérée par gateway.nginx.org/nginx-gateway-controller
+      - nginx, gérée par nginx.org/ingress-controller
+      - gateway, gérée par kube-proxy
+      - default, gérée par le kube-controller-manager
+    answer: nginx, gérée par gateway.nginx.org/nginx-gateway-controller
+    solve: "true"
+    solution: |
+      kubectl get gatewayclass
+      # nginx   gateway.nginx.org/nginx-gateway-controller   True
+      # nginx.org/ingress-controller est l'identifiant de NGINX Ingress Controller, pour les Ingress.
+
+  - title: "Complète ~/gateway.yaml puis crée la Gateway « principale » : GatewayClass nginx, un listener nommé http, en HTTP sur le port 80. Attends que son Pod NGINX soit prêt."
+    hint: "Remplace les trois ??? (nginx, HTTP, 80), puis kubectl apply -f ~/gateway.yaml. kubectl get gateway doit afficher PROGRAMMED True, puis kubectl rollout status deploy/principale-nginx attend le plan de données. curl http://node01:30080/ doit alors répondre 404 (pas encore de route)."
+    solution: |
+      # dans ~/gateway.yaml : gatewayClassName: nginx, protocol: HTTP, port: 80
+      kubectl apply -f ~/gateway.yaml
+      kubectl get gateway
+      kubectl rollout status deploy/principale-nginx
+      curl -si http://node01:30080/ | head -1
+    solve: |
+      sed -i 's/gatewayClassName: ???/gatewayClassName: nginx/; s/protocol: ???/protocol: HTTP/; s/port: ???/port: 80/' ~/gateway.yaml
+      kubectl apply -f ~/gateway.yaml
+      for i in $(seq 1 30); do kubectl get deploy principale-nginx >/dev/null 2>&1 && break; sleep 2; done
+      kubectl rollout status deploy/principale-nginx --timeout=80s
+    check: |
+      test "$(kubectl get gateway principale -o jsonpath='{.spec.gatewayClassName} {.spec.listeners[0].protocol} {.spec.listeners[0].port}')" = "nginx HTTP 80"
+      test "$(kubectl get gateway principale -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}')" = "True"
+      test "$(kubectl get deploy principale-nginx -o jsonpath='{.status.readyReplicas}')" = "1"
+      test "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://node01:30080/)" = "404"
+
+  - type: choice
+    title: En créant la Gateway, NGINX Gateway Fabric a créé d'autres objets. Lesquels ?
+    hint: "kubectl get deploy,svc,pods -A | grep principale, ou kubectl get all -l gateway.networking.k8s.io/gateway-name=principale"
+    options:
+      - Un Deployment et un Service principale-nginx, dans le namespace default
+      - Un Ingress principale, dans le namespace nginx-gateway
+      - Rien, la Gateway reconfigure le Pod nginx-gateway existant
+      - Un Pod statique sur controlplane
+    answer: Un Deployment et un Service principale-nginx, dans le namespace default
+    solve: "true"
+    solution: |
+      kubectl get all -l gateway.networking.k8s.io/gateway-name=principale
+      # NGF crée, pour chaque Gateway, son plan de données : un Deployment NGINX et un Service
+      # (NodePort 30080 ici), dans le namespace de la Gateway.
+
+  - title: "Complète ~/route.yaml puis crée l'HTTPRoute « boutique » : attachée à la Gateway principale, pour l'hôte boutique.local, vers le Service boutique (port 80). http://boutique.local:30080 doit afficher la boutique."
+    hint: "Les trois ??? : principale, boutique.local, boutique. Après kubectl apply -f ~/route.yaml, lis le statut : kubectl describe httproute boutique (Accepted et ResolvedRefs à True)."
+    solution: |
+      # dans ~/route.yaml : parentRefs name: principale, hostnames: boutique.local, backendRefs name: boutique
+      kubectl apply -f ~/route.yaml
+      kubectl describe httproute boutique
+      curl -s http://boutique.local:30080/ | head -1
+    solve: |
+      sed -i 's/name: ??? *# la Gateway.*/name: principale/; s/- ??? *# l.hôte servi/- boutique.local/; s/name: ??? *# le Service/name: boutique/' ~/route.yaml
+      kubectl apply -f ~/route.yaml
+    check: |
+      test "$(kubectl get httproute boutique -o jsonpath='{.spec.parentRefs[0].name}')" = "principale"
+      test "$(kubectl get httproute boutique -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].status}')" = "True"
+      grep -q '^Name: boutique$' <<<"$(curl -s -m 5 http://boutique.local:30080/)"
+
+  - title: "Lance un canary : modifie la route « boutique » pour envoyer 80 % des requêtes au Service boutique et 20 % au Service boutique-v2."
+    hint: "Dans la règle, deux backendRefs avec un champ weight : boutique (weight: 80) et boutique-v2 (weight: 20). Compte ensuite : for i in $(seq 1 50); do curl -s http://boutique.local:30080/ | head -1; done | sort | uniq -c"
+    solution: |
+      # dans ~/route.yaml, la règle devient :
+      #   rules:
+      #     - backendRefs:
+      #         - name: boutique
+      #           port: 80
+      #           weight: 80
+      #         - name: boutique-v2
+      #           port: 80
+      #           weight: 20
+      kubectl apply -f ~/route.yaml
+      for i in $(seq 1 50); do curl -s http://boutique.local:30080/ | head -1; done | sort | uniq -c
+    solve: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: boutique
+      spec:
+        parentRefs:
+          - name: principale
+        hostnames:
+          - boutique.local
+        rules:
+          - backendRefs:
+              - name: boutique
+                port: 80
+                weight: 80
+              - name: boutique-v2
+                port: 80
+                weight: 20
+      YAML
+    check: |
+      w=$(kubectl get httproute boutique -o jsonpath='{range .spec.rules[*].backendRefs[*]}{.name}={.weight} {end}')
+      grep -qw 'boutique=80' <<<"$w"
+      grep -qw 'boutique-v2=20' <<<"$w"
+      v2=$(for i in $(seq 1 50); do curl -s -m 3 http://boutique.local:30080/ | head -1; done | grep -c '^Name: boutique-v2$' || true)
+      test "$v2" -ge 3 && test "$v2" -le 20
+
+  - title: "Les testeurs veulent voir la nouvelle version à coup sûr : les requêtes qui portent l'en-tête X-Version: v2 doivent toujours aller à boutique-v2, et les autres garder le partage 80/20."
+    hint: "Ajoute une règle (en plus de celle du canary) avec matches: - headers: - name: X-Version, value: v2, et un seul backendRefs vers boutique-v2. La règle la plus précise gagne, quel que soit l'ordre. Teste : curl -s -H 'X-Version: v2' http://boutique.local:30080/ | head -1"
+    solution: |
+      # dans ~/route.yaml, ajouter dans rules (avant ou après la règle du canary) :
+      #     - matches:
+      #         - headers:
+      #             - name: X-Version
+      #               value: v2
+      #       backendRefs:
+      #         - name: boutique-v2
+      #           port: 80
+      kubectl apply -f ~/route.yaml
+      for i in 1 2 3 4 5; do curl -s -H 'X-Version: v2' http://boutique.local:30080/ | head -1; done
+    solve: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: boutique
+      spec:
+        parentRefs:
+          - name: principale
+        hostnames:
+          - boutique.local
+        rules:
+          - matches:
+              - headers:
+                  - name: X-Version
+                    value: v2
+            backendRefs:
+              - name: boutique-v2
+                port: 80
+          - backendRefs:
+              - name: boutique
+                port: 80
+                weight: 80
+              - name: boutique-v2
+                port: 80
+                weight: 20
+      YAML
+    check: |
+      grep -qi 'x-version' <<<"$(kubectl get httproute boutique -o jsonpath='{.spec.rules[*].matches[*].headers[*].name}')"
+      # Avec l'en-tête : toujours la v2. Sans : encore du trafic vers la version stable.
+      v2=$(for i in $(seq 1 10); do curl -s -m 3 -H 'X-Version: v2' http://boutique.local:30080/ | head -1; done | grep -c '^Name: boutique-v2$' || true)
+      test "$v2" -eq 10
+      v1=$(for i in $(seq 1 20); do curl -s -m 3 http://boutique.local:30080/ | head -1; done | grep -c '^Name: boutique$' || true)
+      test "$v1" -ge 1

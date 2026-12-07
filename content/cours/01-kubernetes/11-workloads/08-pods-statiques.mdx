@@ -1,0 +1,281 @@
+---
+title: "Pods statiques : gérés par le kubelet"
+description: Trouver le dossier des Pods statiques d'un nœud, en créer un, comprendre son mirror pod (ce que kubectl peut et ne peut pas faire), le modifier et le réparer sur le nœud, connaître ses limites, et intervenir sans risque sur le control plane.
+duration: 12
+---
+
+Tu as croisé les **Pods statiques** dès le chapitre 1 : sur un cluster kubeadm, l'API server, etcd, le scheduler et le controller manager tournent dans des Pods que le kubelet du control plane lance lui-même, à partir des fichiers de `/etc/kubernetes/manifests` (leçon « Le control plane en détail »). Le chapitre 5 t'a montré que leur propriétaire est un `Node`. Cette leçon va plus loin : comment ça marche vraiment, ce que kubectl peut faire sur eux (presque rien), et comment les manipuler sans casser le cluster. C'est un sujet classique de la certification CKA.
+
+## Le problème de l'œuf et de la poule
+
+Tous les contrôleurs de ce chapitre reposent sur la même chaîne : un objet enregistré dans l'API server, un contrôleur du controller manager qui crée des Pods, le scheduler qui les place, le kubelet qui les lance. Pour démarrer **l'API server lui-même**, cette chaîne n'existe pas encore.
+
+La solution : le kubelet sait lancer des Pods **sans rien demander à personne**. Il surveille un dossier de son disque et lance un Pod pour chaque fichier YAML qu'il y trouve. Pas d'API server, pas de scheduler, pas de contrôleur. C'est ce qu'on appelle un **Pod statique** (*static Pod*) : statique parce qu'il est attaché à **un** nœud, celui dont le kubelet lit le fichier, et qu'il n'en bougera jamais.
+
+## Trouver le dossier
+
+Le dossier est un réglage du kubelet, **`staticPodPath`**. Sur un cluster kubeadm, c'est `/etc/kubernetes/manifests` sur **tous** les nœuds, workers compris (vide sur un worker). Mais un administrateur peut l'avoir changé, et c'est la première chose à vérifier quand on arrive sur un nœud inconnu. Deux étapes, dans l'onglet ssh du nœud :
+
+```bash
+$ ps aux | grep [k]ubelet
+root   245  1.8  1.0 2640340 83456 ?  Ssl  22:23   0:15 /usr/bin/kubelet --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf --config=/var/lib/kubelet/config.yaml …
+$ grep staticPodPath /var/lib/kubelet/config.yaml
+staticPodPath: /etc/kubernetes/manifests
+```
+
+1. La ligne de commande du kubelet donne son fichier de configuration : `--config=/var/lib/kubelet/config.yaml`. (Les crochets de `[k]ubelet` évitent que `grep` se trouve lui-même dans la liste.)
+2. Dans ce fichier, `staticPodPath` donne le dossier.
+
+Sur d'anciens clusters, le dossier était parfois passé en option directe, `--pod-manifest-path=…`, sur la ligne de commande : regarde les deux. Le kubelet peut aussi lire un manifeste à une adresse web (`staticPodURL`), mais c'est rare.
+
+Si tu changes `staticPodPath`, il faut redémarrer le kubelet (`systemctl restart kubelet`) pour qu'il le prenne en compte.
+
+## Créer un Pod statique
+
+Sur `node01`, un manifeste de Pod tout à fait ordinaire :
+
+```bash
+$ cat > /etc/kubernetes/manifests/statique-web.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: statique-web
+  labels:
+    app: statique-web
+spec:
+  containers:
+    - name: nginx
+      image: nginx:1.27
+      ports:
+        - containerPort: 80
+EOF
+```
+
+Rien d'autre à faire : pas de `kubectl apply`. Le kubelet surveille le dossier et lance le Pod dans les secondes qui suivent. Depuis ton poste :
+
+```bash
+$ kubectl get pods -o wide
+NAME                  READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+statique-web-node01   1/1     Running   0          2s    10.244.2.38   node01   <none>           <none>
+```
+
+Le Pod s'appelle **`statique-web-node01`** : le nom écrit dans `metadata.name` (pas le nom du fichier), suivi d'un tiret et du **nom du nœud**. Ce suffixe évite les collisions : le même manifeste posé sur trois nœuds donnerait trois Pods différents. C'est pour ça que tu vois `etcd-controlplane` et `kube-apiserver-controlplane`.
+
+## Le mirror pod
+
+Le Pod que tu vois avec kubectl n'est **pas** le Pod lui-même. Le vrai Pod existe sur le nœud, géré par le kubelet. Pour qu'on puisse le voir, le kubelet publie dans l'API server une **copie**, un **mirror pod** (un « Pod miroir », un reflet). Il le marque pour qu'on le reconnaisse :
+
+```bash
+$ kubectl describe pod statique-web-node01
+Name:         statique-web-node01
+Namespace:    default
+Priority:     0
+Node:         node01/172.21.0.4
+…
+Annotations:  kubernetes.io/config.hash: da8921709d54fc65fa0950d545c201fe
+              kubernetes.io/config.mirror: da8921709d54fc65fa0950d545c201fe
+              kubernetes.io/config.seen: 2026-12-05T22:36:56.091304709Z
+              kubernetes.io/config.source: file
+Status:       Running
+IP:           10.244.2.38
+Controlled By:  Node/node01
+…
+Tolerations:                  :NoExecute op=Exists
+Events:
+  Type    Reason   Age   From     Message
+  ----    ------   ----  ----     -------
+  Normal  Pulled   16s   kubelet  spec.containers{nginx}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Normal  Created  16s   kubelet  spec.containers{nginx}: Container created
+  Normal  Started  16s   kubelet  spec.containers{nginx}: Container started
+```
+
+Les indices qui ne trompent pas :
+
+| Indice | Ce qu'il dit |
+| --- | --- |
+| `kubernetes.io/config.source: file` | le Pod vient d'un **fichier** du nœud (et non de l'API, qui donnerait `api`) |
+| `kubernetes.io/config.mirror` | cet objet est un **mirror pod** ; la valeur est une empreinte du manifeste |
+| `Controlled By: Node/node01` | son propriétaire (`ownerReferences`) est le **nœud** |
+| le suffixe `-node01` | le nœud dont le kubelet lit le fichier |
+| aucun event du scheduler | personne ne l'a placé : il est né sur ce nœud |
+
+Pour retrouver tous les Pods statiques d'un cluster, la colonne des propriétaires du chapitre 5 suffit : ce sont ceux dont le propriétaire est un `Node`.
+
+### Ce que kubectl ne peut pas faire
+
+Le mirror pod est un reflet : agir dessus ne change pas le vrai Pod. Essaie de le supprimer :
+
+```bash
+$ kubectl delete pod statique-web-node01
+pod "statique-web-node01" deleted from default namespace
+$ kubectl get pods
+NAME                  READY   STATUS    RESTARTS   AGE
+statique-web-node01   0/1     Pending   0          0s
+```
+
+Il est revenu **aussitôt** (en quelques centièmes de seconde) : le kubelet a vu son reflet disparaître et l'a republié. Et sur le nœud, le conteneur n'a même pas été arrêté :
+
+```bash
+$ crictl ps --name nginx
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD
+5bd8fb811415d       7791402a0bf56       22 seconds ago      Running             nginx               0                   fe3dd3aeb8250       statique-web-node01
+```
+
+`crictl` (chapitre 1, « Les nœuds en détail ») parle directement au container runtime du nœud : le même conteneur tourne depuis 22 secondes. Le reflet republié reste un moment en `Pending`, sans IP (une trentaine de secondes dans cet essai), le temps que le kubelet y recopie l'état du vrai Pod, puis il repasse `Running`.
+
+Plus surprenant : essaie de **modifier** le mirror pod.
+
+```bash
+$ kubectl set image pod/statique-web-node01 nginx=nginx:1.28
+pod/statique-web-node01 image updated
+$ kubectl get pod statique-web-node01 -o jsonpath='{.spec.containers[0].image}'
+nginx:1.28
+$ crictl ps --name nginx
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD
+2895a4b16121a       7791402a0bf56       23 seconds ago      Running             nginx               0                   79101c404648d       statique-web-node01
+```
+
+L'API server a accepté la modification, et le reflet affiche maintenant `nginx:1.28`… mais sur le nœud, rien n'a bougé : le même conteneur tourne toujours, avec l'image d'origine. Le kubelet **ignore** les changements faits sur le mirror pod, qui ment désormais sur ce qui tourne. À la prochaine republication (après un `kubectl delete`, par exemple), le reflet redevient une copie fidèle du fichier, et ta modification disparaît. Même chose avec `kubectl edit` ou `kubectl patch`. C'est pour ça qu'on dit que le mirror pod est **en lecture seule** : l'API ne l'interdit pas toujours, mais modifier un reflet ne sert à rien.
+
+Retiens la règle : **un Pod statique se gère par son fichier, et seulement par son fichier.**
+
+## Modifier, réparer, supprimer
+
+Tout se passe dans le dossier, sur le nœud. Le kubelet relit les fichiers tout seul :
+
+| Tu fais, sur le nœud… | Le kubelet… |
+| --- | --- |
+| tu ajoutes un fichier | lance le Pod et publie son mirror pod |
+| tu modifies le fichier | arrête le Pod et le relance avec le nouveau manifeste |
+| tu retires le fichier (ou tu le déplaces ailleurs) | arrête le Pod et supprime son mirror pod |
+
+Change l'image dans le fichier :
+
+```bash
+$ sed -i 's/nginx:1.27/nginx:1.28/' /etc/kubernetes/manifests/statique-web.yaml
+```
+
+Le kubelet arrête l'ancien conteneur (event `Killing` : `Stopping container nginx`) et en lance un nouveau, avec `nginx:1.28`. Mets une image qui n'existe pas, et le mirror pod affiche le problème comme pour n'importe quel Pod :
+
+```bash
+$ sed -i 's/nginx:1.28/nginx:1.299/' /etc/kubernetes/manifests/statique-web.yaml
+$ kubectl get pods
+NAME                  READY   STATUS         RESTARTS   AGE
+statique-web-node01   0/1     ErrImagePull   0          21s
+```
+
+Le diagnostic se fait avec kubectl (`describe`, `logs`), la réparation dans le fichier.
+
+### Un fichier illisible
+
+Plus traître : un fichier YAML mal écrit (une indentation fausse, un crochet pas fermé). Le kubelet ne peut pas le lire, alors il ne lance **rien**, et le mirror pod **disparaît** :
+
+```bash
+$ echo "  - oops: [" >> /etc/kubernetes/manifests/statique-web.yaml
+$ kubectl get pods | grep statique
+$ crictl ps --name nginx
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD
+```
+
+Plus de mirror pod, et plus de conteneur non plus : pour le kubelet, un fichier illisible, c'est un Pod qui n'existe plus, et il arrête celui qui tournait.
+
+Pas d'erreur visible avec kubectl : le Pod n'existe tout simplement plus. Le seul endroit qui explique, ce sont les logs du kubelet, sur le nœud : `journalctl -u kubelet | grep "Could not process manifest file"` montre le fichier refusé et la raison. C'est exactement ce qui arrive quand on casse `kube-apiserver.yaml`, avec une conséquence de plus : sans API server, `kubectl` ne répond plus du tout.
+
+## Les limites d'un Pod statique
+
+Un Pod statique est un Pod sans le reste de Kubernetes. Ça a des conséquences :
+
+- **pas de scheduler** : il tourne sur le nœud où est le fichier, point. Les **taints sont ignorées** : un Pod statique posé sur `controlplane` y tourne malgré la taint `NoSchedule` (c'est bien le cas d'etcd et de l'API server). Les requests ne sont pas vérifiées par le scheduler ; seul le kubelet peut refuser le Pod s'il n'a vraiment pas la place ;
+- **pas de contrôleur** : si le nœud tombe, le Pod tombe avec lui, et personne ne le relance ailleurs. Le kubelet redémarre ses **conteneurs** (selon `restartPolicy`), comme pour tout Pod ;
+- **pas d'objets de l'API** : un Pod statique ne peut pas utiliser de ConfigMap, de Secret ou de ServiceAccount, qui vivent dans l'API server (que le kubelet ne peut pas supposer disponible). Le kubelet refuse un tel manifeste, et le dit dans ses logs :
+
+```bash
+$ journalctl -u kubelet | grep statique-cm
+… file.go:186] "Could not process manifest file" err="static pods may not reference configmaps" path="/etc/kubernetes/manifests/statique-cm.yaml"
+```
+
+Les composants du control plane lisent donc leur configuration et leurs certificats dans des fichiers du nœud, montés avec des volumes `hostPath` (chapitre 8) ;
+- **un namespace qui doit exister** : si le manifeste vise un namespace inexistant, le Pod **tourne** quand même sur le nœud, mais son mirror pod ne peut pas être créé. Il devient invisible pour kubectl :
+
+```bash
+$ journalctl -u kubelet | grep mirror
+… "Creating a mirror pod for static pod" pod="inexistant/statique-ns-node01"
+… "Failed creating a mirror pod" err="namespaces \"inexistant\" not found" pod="inexistant/statique-ns-node01"
+$ crictl pods --name statique-ns
+POD ID              CREATED             STATE               NAME                    NAMESPACE           ATTEMPT             RUNTIME
+5c3bac9e9644a       20 seconds ago      Ready               statique-ns-node01      inexistant          0                   (default)
+```
+
+C'est pour toutes ces raisons qu'on n'utilise pas de Pods statiques pour ses applications. Leur place : le control plane d'un cluster kubeadm, et quelques cas où un nœud doit faire tourner un programme même sans control plane.
+
+## Intervenir sur le control plane
+
+Le cas pratique le plus courant : changer une option d'un composant du control plane. Par exemple, ajouter une option à l'API server dans `/etc/kubernetes/manifests/kube-apiserver.yaml`. La méthode sûre :
+
+<Etapes>
+<Etape title="1. Une copie, hors du dossier">
+`cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/kube-apiserver.yaml.avant`
+
+**Hors du dossier**, pas à côté : le kubelet lit **tous** les fichiers du dossier (sauf ceux dont le nom commence par un point), quelle que soit leur extension. Une copie `kube-apiserver.yaml.bak` dans `manifests/` serait lue comme un second manifeste du même Pod, avec des effets imprévisibles.
+</Etape>
+<Etape title="2. Modifier le fichier">
+Avec `sed` ou en réécrivant le fichier. Pas besoin de redémarrer quoi que ce soit : le kubelet voit le changement et recrée le Pod.
+</Etape>
+<Etape title="3. Attendre, puis vérifier">
+L'API server redémarre : pendant 30 secondes à une minute, kubectl répond `The connection to the server controlplane:6443 was refused`. C'est normal. Ensuite : `kubectl get pods -n kube-system -l tier=control-plane`.
+</Etape>
+<Etape title="4. Si rien ne revient">
+Sur le nœud, cherche ce qui coince : `crictl ps -a --name kube-apiserver` (le conteneur démarre-t-il ? plante-t-il ?), `crictl logs <id>` (ses messages), `journalctl -u kubelet | tail` (le fichier est-il lisible ?). En dernier recours, remets la copie : `cp /root/kube-apiserver.yaml.avant /etc/kubernetes/manifests/kube-apiserver.yaml`.
+</Etape>
+</Etapes>
+
+Même méthode pour etcd, le scheduler ou le controller manager. Tu t'en serviras au chapitre 15 (sauvegarde d'etcd, certificats, mises à jour).
+
+<Schema src="/schemas/kubernetes/pods-statiques.png" alt="Sur node01, le fichier /etc/kubernetes/manifests/sonde.yaml est lu par le kubelet, qui lance le Pod sonde. Le kubelet publie dans l'API server un mirror pod sonde-node01, en lecture seule, dont le propriétaire est le Node node01. Retirer le fichier arrête le Pod, le modifier le recrée ; kubectl delete sur le mirror pod le fait revenir." />
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), ouvre l'onglet ssh de `node01`.
+
+<Etapes>
+<Etape title="Trouver le dossier">
+`ps aux | grep [k]ubelet`, puis `grep staticPodPath` dans le fichier donné par `--config`.
+
+**À observer :** `/etc/kubernetes/manifests`, vide sur un worker. Compare avec `controlplane` : quatre fichiers.
+</Etape>
+<Etape title="Créer et retrouver">
+Écris `statique-web.yaml` (ci-dessus) dans le dossier, puis, depuis le terminal du poste, `kubectl get pods -o wide` et `kubectl describe pod statique-web-node01`.
+
+**À observer :** le suffixe `-node01`, `Controlled By: Node/node01`, `config.source: file`.
+</Etape>
+<Etape title="Supprimer, deux fois">
+`kubectl delete pod statique-web-node01`, puis `kubectl get pods` et, sur le nœud, `crictl ps --name nginx`. Ensuite, sur le nœud, `mv /etc/kubernetes/manifests/statique-web.yaml /root/`.
+
+**À observer :** après `kubectl delete`, le Pod revient et le conteneur n'a pas bougé ; après le `mv`, il disparaît pour de bon.
+</Etape>
+<Etape title="Malgré la taint">
+Pose le même fichier sur `controlplane` (onglet ssh controlplane), puis `kubectl get pods -o wide`.
+
+**À observer :** `statique-web-controlplane` tourne sur le control plane, sans toleration. Retire le fichier ensuite.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Le Pod revient après `kubectl delete pod` | c'est un mirror pod : retire le fichier sur le nœud |
+| Le Pod statique a disparu de `kubectl get pods`, sans erreur | le fichier est illisible (YAML cassé) ou a été retiré : lis `journalctl -u kubelet` sur le nœud |
+| `Failed creating a mirror pod … namespaces "x" not found` (logs du kubelet) | le namespace du manifeste n'existe pas : le Pod tourne mais reste invisible |
+| Un Pod statique « en double » ou qui change sans cesse | une copie de sauvegarde laissée **dans** le dossier des manifestes |
+| `The connection to the server controlplane:6443 was refused` après une modification | l'API server redémarre (attends une minute) ou son manifeste est cassé (vérifie avec `crictl ps -a` et `journalctl`) |
+| Tu as créé le fichier, rien n'apparaît | mauvais dossier : vérifie `staticPodPath` dans la configuration du kubelet de **ce** nœud |
+
+## À retenir
+
+- Un **Pod statique** est lancé par le **kubelet** à partir d'un fichier du dossier **`staticPodPath`** (`/etc/kubernetes/manifests` avec kubeadm), sans API server, scheduler ni contrôleur.
+- Pour trouver le dossier : `ps aux | grep kubelet` (`--config=…`), puis `staticPodPath` dans ce fichier.
+- Le kubelet publie un **mirror pod** nommé **`<nom>-<nœud>`**, avec l'annotation `kubernetes.io/config.mirror` et le `Node` comme propriétaire.
+- On ne gère un Pod statique que **par son fichier** : l'ajouter le lance, le modifier le recrée, le retirer l'arrête. `kubectl delete` ne fait que supprimer le reflet, aussitôt republié.
+- Un Pod statique ignore les taints, n'est jamais déplacé, ne peut pas utiliser de ConfigMap, de Secret ni de ServiceAccount, et son namespace doit exister.
+- Avant de modifier un manifeste du control plane : une copie **hors du dossier**. En cas de panne : `crictl ps -a`, `crictl logs`, `journalctl -u kubelet`.

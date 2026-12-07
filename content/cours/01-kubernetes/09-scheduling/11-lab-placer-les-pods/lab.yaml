@@ -1,0 +1,189 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 2
+
+tasks:
+  - type: choice
+    title: Qu'est-ce qui empêche tes Pods d'être placés sur le nœud controlplane ?
+    hint: kubectl describe node controlplane, ligne Taints.
+    options:
+      - La taint node-role.kubernetes.io/control-plane:NoSchedule
+      - Le label node-role.kubernetes.io/control-plane
+      - Le control plane n'a pas de kubelet
+      - Le control plane n'a pas assez de CPU
+    answer: La taint node-role.kubernetes.io/control-plane:NoSchedule
+    solution: |
+      kubectl describe node controlplane | grep Taints
+      # Taints: node-role.kubernetes.io/control-plane:NoSchedule
+      # kubeadm la pose à l'installation : aucun Pod sans toleration n'y est placé.
+
+  - title: Pose le label disk=ssd sur le nœud node02.
+    hint: kubectl label node …
+    solution: kubectl label node node02 disk=ssd
+    check: |
+      test "$(kubectl get node node02 -o jsonpath='{.metadata.labels.disk}')" = "ssd"
+
+  - title: "Crée un Pod « rapide » (image nginx:1.27, requests de 100m de CPU et 64Mi de mémoire) qui ne peut tourner que sur un nœud disk=ssd."
+    hint: "Génère un manifeste avec kubectl run rapide --image=nginx:1.27 --dry-run=client -o yaml > rapide.yaml, puis ajoute nodeSelector (sous spec) et resources.requests (sous le conteneur)."
+    solution: |
+      cat > ~/rapide.yaml <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: rapide
+      spec:
+        nodeSelector:
+          disk: ssd
+        containers:
+          - name: rapide
+            image: nginx:1.27
+            resources:
+              requests:
+                cpu: 100m
+                memory: 64Mi
+      YAML
+      kubectl apply -f ~/rapide.yaml
+      kubectl get pod rapide -o wide    # NODE : node02
+    check: |
+      test "$(kubectl get pod rapide -o jsonpath='{.spec.nodeSelector.disk}')" = "ssd"
+      test "$(kubectl get pod rapide -o jsonpath='{.spec.containers[0].image}')" = "nginx:1.27"
+      test "$(kubectl get pod rapide -o jsonpath='{.spec.containers[0].resources.requests.cpu}')" = "100m"
+      test "$(kubectl get pod rapide -o jsonpath='{.spec.containers[0].resources.requests.memory}')" = "64Mi"
+      test "$(kubectl get pod rapide -o jsonpath='{.spec.nodeName}')" = "node02"
+      test "$(kubectl get pod rapide -o jsonpath='{.status.phase}')" = "Running"
+
+  - title: "Complète ~/web.yaml pour que les 2 réplicas du Deployment « web » ne soient jamais sur le même nœud, puis crée-le."
+    hint: "Sous spec du template (au même niveau que containers) : affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution, avec un labelSelector sur app: web et topologyKey: kubernetes.io/hostname. Vérifie avec kubectl get pods -l app=web -o wide."
+    solution: |
+      # dans ~/web.yaml, sous spec du template :
+      #       affinity:
+      #         podAntiAffinity:
+      #           requiredDuringSchedulingIgnoredDuringExecution:
+      #             - labelSelector:
+      #                 matchLabels:
+      #                   app: web
+      #               topologyKey: kubernetes.io/hostname
+      kubectl apply -f ~/web.yaml
+      kubectl get pods -l app=web -o wide   # un Pod sur node01, un sur node02
+    solve: |
+      cat > ~/web.yaml <<'YAML'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: web
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: web
+        template:
+          metadata:
+            labels:
+              app: web
+          spec:
+            affinity:
+              podAntiAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - labelSelector:
+                      matchLabels:
+                        app: web
+                    topologyKey: kubernetes.io/hostname
+            containers:
+              - name: web
+                image: nginx:1.27
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 32Mi
+      YAML
+      kubectl apply -f ~/web.yaml
+    check: |
+      test "$(kubectl get deploy web -o jsonpath='{.spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey}')" = "kubernetes.io/hostname"
+      ready="$(kubectl get deploy web -o jsonpath='{.status.readyReplicas}')"
+      test "${ready:-0}" -ge 2
+      nodes="$(kubectl get pods -l app=web --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u | grep -c .)"
+      test "$nodes" -ge 2
+
+  - type: choice
+    title: Si tu passais « web » à 3 réplicas, que deviendrait le troisième Pod ?
+    hint: "Essaie : kubectl scale deployment web --replicas=3, puis kubectl describe sur le nouveau Pod. Combien de nœuds peuvent l'accueillir ?"
+    options:
+      - Il resterait Pending, aucun nœud ne respecte l'anti-affinité
+      - Il irait sur le control plane
+      - Il irait sur node01 ou node02, à côté d'un autre Pod web
+      - Le Deployment refuserait de passer à 3 réplicas
+    answer: Il resterait Pending, aucun nœud ne respecte l'anti-affinité
+    solve: "true"
+    solution: |
+      kubectl scale deployment web --replicas=3
+      kubectl get pods -l app=web          # le troisième est Pending
+      kubectl describe pod -l app=web | grep FailedScheduling
+      # 0/3 nodes are available: 1 node(s) had untolerated taint(s),
+      # 2 node(s) didn't match pod anti-affinity rules. …
+      kubectl scale deployment web --replicas=2   # on revient à 2
+
+  - title: "Dédie node01 à l'équipe data : taint equipe=data:NoSchedule et label equipe=data sur node01. Puis complète ~/batch.yaml et crée le Pod « batch », qui doit tourner sur node01."
+    hint: "La taint repousse les autres Pods, le label sert à attirer batch. Dans ~/batch.yaml : nodeSelector (equipe: data) et une toleration (key: equipe, operator: Equal, value: data, effect: NoSchedule)."
+    solution: |
+      kubectl taint nodes node01 equipe=data:NoSchedule
+      kubectl label node node01 equipe=data
+      # dans ~/batch.yaml, sous spec :
+      #   nodeSelector:
+      #     equipe: data
+      #   tolerations:
+      #     - key: equipe
+      #       operator: Equal
+      #       value: data
+      #       effect: NoSchedule
+      kubectl apply -f ~/batch.yaml
+      kubectl get pod batch -o wide   # NODE : node01
+    solve: |
+      kubectl taint nodes node01 equipe=data:NoSchedule
+      kubectl label node node01 equipe=data
+      cat > ~/batch.yaml <<'YAML'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: batch
+      spec:
+        nodeSelector:
+          equipe: data
+        tolerations:
+          - key: equipe
+            operator: Equal
+            value: data
+            effect: NoSchedule
+        containers:
+          - name: batch
+            image: busybox:1.37
+            command: ["sh", "-c", "echo traitement en cours; sleep 3600"]
+            resources:
+              requests:
+                cpu: 50m
+                memory: 32Mi
+      YAML
+      kubectl apply -f ~/batch.yaml
+    check: |
+      grep -qx 'equipe=data:NoSchedule' <<<"$(kubectl get node node01 -o jsonpath='{range .spec.taints[*]}{.key}={.value}:{.effect}{"\n"}{end}')"
+      test "$(kubectl get node node01 -o jsonpath='{.metadata.labels.equipe}')" = "data"
+      grep -qw equipe <<<"$(kubectl get pod batch -o jsonpath='{.spec.tolerations[*].key}')"
+      test -n "$(kubectl get pod batch -o jsonpath='{.spec.nodeSelector}{.spec.affinity.nodeAffinity}')"
+      test "$(kubectl get pod batch -o jsonpath='{.spec.nodeName}')" = "node01"
+      test "$(kubectl get pod batch -o jsonpath='{.status.phase}')" = "Running"
+
+  - type: choice
+    title: Le Pod « web » qui tournait déjà sur node01 avant la taint, qu'est-il devenu ?
+    hint: kubectl get pods -l app=web -o wide. Que fait l'effet NoSchedule aux Pods déjà en place ?
+    options:
+      - Il tourne toujours sur node01, NoSchedule n'expulse pas les Pods en place
+      - Il a été expulsé, puis recréé sur node02
+      - Il a été expulsé, et son remplaçant est Pending
+      - Il a redémarré sur node01
+    answer: Il tourne toujours sur node01, NoSchedule n'expulse pas les Pods en place
+    solve: "true"
+    solution: |
+      kubectl get pods -l app=web -o wide
+      # Toujours Running sur node01 : NoSchedule ne concerne que les nouveaux Pods.
+      # Avec NoExecute, il aurait été expulsé, et son remplaçant serait resté Pending
+      # (node02 a déjà un Pod web, et l'anti-affinité l'interdit).

@@ -1,0 +1,249 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation (par des Pods privilégiés, qui agissent sur le disque des nœuds puis disparaissent) :
+# - controlplane : un Pod statique « ancien » dans /etc/kubernetes/manifests/ancien.yaml
+# - node01       : le kubelet lit ses Pods statiques dans /etc/kubelet.d (staticPodPath modifié, kubelet
+#                  redémarré), où un Pod statique « horloge » a une image qui n'existe pas (busybox:1.377)
+# Les vérifications passent par kubectl (mirror pods). Les « solve » écrivent sur les nœuds de la même façon.
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl apply -f - <<'EOF'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: prep-controlplane
+    namespace: kube-system
+  spec:
+    nodeName: controlplane
+    hostPID: true
+    restartPolicy: Never
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext:
+          privileged: true
+        command: ["nsenter", "-t", "1", "-m", "--", "sh", "-c"]
+        args:
+          - |
+            cat > /etc/kubernetes/manifests/ancien.yaml <<'Y'
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: ancien
+              labels:
+                app: ancien
+            spec:
+              containers:
+                - name: ancien
+                  image: busybox:1.37
+                  command: ["sh", "-c", "trap 'exit 0' TERM; echo 'ancienne version de la sonde'; while true; do sleep 5; done"]
+            Y
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: prep-node01
+    namespace: kube-system
+  spec:
+    nodeName: node01
+    hostPID: true
+    restartPolicy: Never
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext:
+          privileged: true
+        command: ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c"]
+        args:
+          - |
+            mkdir -p /etc/kubelet.d
+            cat > /etc/kubelet.d/horloge.yaml <<'Y'
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: horloge
+              labels:
+                app: horloge
+            spec:
+              containers:
+                - name: horloge
+                  image: busybox:1.377
+                  command: ["sh", "-c", "trap 'exit 0' TERM; while true; do date; sleep 10; done"]
+            Y
+            sed -i 's#^staticPodPath: .*#staticPodPath: /etc/kubelet.d#' /var/lib/kubelet/config.yaml
+            systemctl restart kubelet
+  EOF
+  kubectl wait -n kube-system --for=jsonpath='{.status.phase}'=Succeeded pod/prep-controlplane pod/prep-node01 --timeout=120s
+  kubectl delete pod -n kube-system prep-controlplane prep-node01 --now
+  kubectl wait --for=condition=Ready pod/ancien-controlplane --timeout=90s
+  until kubectl get pod horloge-node01 >/dev/null 2>&1; do sleep 2; done
+
+tasks:
+  - type: choice
+    title: "Dans le namespace default, un Pod s'appelle « ancien-controlplane ». Qui l'a créé ?"
+    hint: "Le suffixe du nom est un indice. Regarde ses ownerReferences (kubectl get pod ancien-controlplane -o jsonpath='{.metadata.ownerReferences}') et ses annotations (kubectl describe pod ancien-controlplane)."
+    options:
+      - "Le kubelet de controlplane, à partir d'un fichier sur son disque : c'est un Pod statique, et l'objet visible dans l'API est son mirror pod"
+      - "Un Deployment nommé ancien"
+      - "Un DaemonSet, qui place un Pod sur chaque nœud"
+      - "Quelqu'un a lancé kubectl run ancien-controlplane"
+    answer: "Le kubelet de controlplane, à partir d'un fichier sur son disque : c'est un Pod statique, et l'objet visible dans l'API est son mirror pod"
+    solution: |
+      kubectl get pod ancien-controlplane -o jsonpath='{.metadata.ownerReferences}'
+      # [{"apiVersion":"v1","controller":true,"kind":"Node","name":"controlplane",…}]
+      kubectl describe pod ancien-controlplane | grep -A4 Annotations
+      # kubernetes.io/config.mirror, kubernetes.io/config.source: file
+
+  - type: choice
+    title: "Essaie : kubectl delete pod ancien-controlplane, puis kubectl get pods à plusieurs reprises. Que se passe-t-il ?"
+    hint: "Lance kubectl get pods juste après la suppression, puis quelques secondes plus tard. Regarde la colonne AGE."
+    options:
+      - "Le Pod revient presque aussitôt : le kubelet recrée le mirror pod tant que le fichier est sur le disque"
+      - "Le Pod disparaît pour de bon"
+      - "kubectl refuse : on ne peut pas supprimer un Pod statique"
+      - "Le Pod revient sur un autre nœud"
+    answer: "Le Pod revient presque aussitôt : le kubelet recrée le mirror pod tant que le fichier est sur le disque"
+    solution: |
+      kubectl delete pod ancien-controlplane
+      kubectl get pods        # ancien-controlplane est déjà revenu (AGE de quelques secondes)
+
+  - title: "Supprime pour de bon le Pod statique « ancien » de controlplane."
+    hint: "Ouvre l'onglet « ssh controlplane ». Le fichier est dans le dossier des Pods statiques de ce nœud : ls /etc/kubernetes/manifests. Ne supprime surtout pas les quatre fichiers du control plane !"
+    solution: |
+      # Dans l'onglet ssh controlplane :
+      ls /etc/kubernetes/manifests
+      rm /etc/kubernetes/manifests/ancien.yaml
+      # Puis, depuis le terminal du lab : kubectl get pods (ancien-controlplane disparaît en quelques secondes)
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: solve-ancien
+        namespace: kube-system
+      spec:
+        nodeName: controlplane
+        restartPolicy: Never
+        tolerations:
+          - operator: Exists
+        containers:
+          - name: rm
+            image: busybox:1.37
+            command: ["rm", "-f", "/manifests/ancien.yaml"]
+            volumeMounts:
+              - name: manifests
+                mountPath: /manifests
+        volumes:
+          - name: manifests
+            hostPath:
+              path: /etc/kubernetes/manifests
+      EOF
+      kubectl wait -n kube-system --for=jsonpath='{.status.phase}'=Succeeded pod/solve-ancien --timeout=60s
+      kubectl delete pod -n kube-system solve-ancien --now
+    check: |
+      present() { kubectl get pod ancien-controlplane >/dev/null 2>&1 && [ -z "$(kubectl get pod ancien-controlplane -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null)" ]; }
+      for i in 1 2 3 4; do
+        if present; then exit 1; fi
+        sleep 4
+      done
+
+  - type: input
+    title: "Sur node01, le kubelet ne lit pas ses Pods statiques dans le dossier habituel. Dans quel dossier les cherche-t-il ?"
+    hint: "Onglet « ssh node01 ». Le kubelet tourne avec --config=… : ps aux | grep kubelet. Dans ce fichier de configuration, cherche le champ staticPodPath."
+    answer: /etc/kubelet.d
+    # Observation sur le nœud : rien à exécuter sur le poste pour l'auto-test.
+    solve: "true"
+    solution: |
+      # Dans l'onglet ssh node01 :
+      ps aux | grep [k]ubelet                         # … --config=/var/lib/kubelet/config.yaml …
+      grep staticPodPath /var/lib/kubelet/config.yaml # staticPodPath: /etc/kubelet.d
+
+  - title: "Le Pod statique « horloge-node01 » ne démarre pas. Répare-le : il doit tourner avec l'image busybox:1.37."
+    hint: "kubectl describe pod horloge-node01 montre l'erreur. Un mirror pod ne se modifie pas avec kubectl : corrige le fichier dans le dossier trouvé à la question précédente, sur node01. Le kubelet recrée le Pod tout seul."
+    solution: |
+      kubectl describe pod horloge-node01      # Failed to pull image "busybox:1.377"
+      # Dans l'onglet ssh node01 :
+      sed -i 's/busybox:1.377/busybox:1.37/' /etc/kubelet.d/horloge.yaml
+      # Puis : kubectl get pod horloge-node01 (Running après quelques secondes)
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: solve-horloge
+        namespace: kube-system
+      spec:
+        nodeName: node01
+        restartPolicy: Never
+        containers:
+          - name: sed
+            image: busybox:1.37
+            command: ["sed", "-i", "s/busybox:1.377/busybox:1.37/", "/manifests/horloge.yaml"]
+            volumeMounts:
+              - name: manifests
+                mountPath: /manifests
+        volumes:
+          - name: manifests
+            hostPath:
+              path: /etc/kubelet.d
+      EOF
+      kubectl wait -n kube-system --for=jsonpath='{.status.phase}'=Succeeded pod/solve-horloge --timeout=60s
+      kubectl delete pod -n kube-system solve-horloge --now
+    check: |
+      test "$(kubectl get pod horloge-node01 -o jsonpath='{.spec.containers[0].image}')" = "busybox:1.37"
+      test "$(kubectl get pod horloge-node01 -o jsonpath='{.status.phase}')" = "Running"
+
+  - title: "Crée sur node01 un Pod statique « sonde », avec un conteneur nommé « sonde » et l'image nginx:1.27. Le Pod doit apparaître dans kubectl get pods sous le nom sonde-node01."
+    hint: "Écris un manifeste de Pod tout simple (sans namespace : il ira dans default) dans le dossier des Pods statiques de node01. kubectl run sonde --image=nginx:1.27 --dry-run=client -o yaml te donne un modèle : copie-le dans le fichier, sur node01."
+    solution: |
+      # Dans le terminal du lab : un modèle
+      kubectl run sonde --image=nginx:1.27 --dry-run=client -o yaml
+      # Dans l'onglet ssh node01 :
+      cat > /etc/kubelet.d/sonde.yaml <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: sonde
+      spec:
+        containers:
+          - name: sonde
+            image: nginx:1.27
+      EOF
+      # Puis : kubectl get pods -o wide (sonde-node01, sur node01)
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: solve-sonde
+        namespace: kube-system
+      spec:
+        nodeName: node01
+        restartPolicy: Never
+        containers:
+          - name: write
+            image: busybox:1.37
+            command: ["sh", "-c", "printf 'apiVersion: v1\nkind: Pod\nmetadata:\n  name: sonde\nspec:\n  containers:\n    - name: sonde\n      image: nginx:1.27\n' > /manifests/sonde.yaml"]
+            volumeMounts:
+              - name: manifests
+                mountPath: /manifests
+        volumes:
+          - name: manifests
+            hostPath:
+              path: /etc/kubelet.d
+      EOF
+      kubectl wait -n kube-system --for=jsonpath='{.status.phase}'=Succeeded pod/solve-sonde --timeout=60s
+      kubectl delete pod -n kube-system solve-sonde --now
+    check: |
+      test "$(kubectl get pod sonde-node01 -o jsonpath='{.spec.nodeName}')" = "node01"
+      test "$(kubectl get pod sonde-node01 -o jsonpath='{.spec.containers[0].name}')" = "sonde"
+      test "$(kubectl get pod sonde-node01 -o jsonpath='{.spec.containers[0].image}')" = "nginx:1.27"
+      grep -q 'kubernetes.io/config.mirror' <<<"$(kubectl get pod sonde-node01 -o jsonpath='{.metadata.annotations}')"
+      test "$(kubectl get pod sonde-node01 -o jsonpath='{.status.phase}')" = "Running"

@@ -1,0 +1,133 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# Quatre Deployments aux probes cassées :
+# - panier    : liveness sur le port 8080, nginx écoute sur 80 → redémarrages en boucle
+# - paiement  : readiness sur /sante → 404, jamais prêt, le Service n'a aucun endpoint prêt
+# - catalogue : démarre en 30 s, liveness qui tue au bout de 15 s, pas de startup probe
+# - stock     : /cgi-bin/sante répond en 2 s, liveness avec timeoutSeconds: 1
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl apply -f /root/panier.yaml -f /root/paiement.yaml -f /root/catalogue.yaml -f /root/stock.yaml
+
+tasks:
+  - type: choice
+    title: Les Pods de « panier » redémarrent sans arrêt. Pourquoi ?
+    hint: "kubectl get pods -l app=panier, puis kubectl describe pod sur l'un d'eux : lis la section Events (lignes Unhealthy et Killing), et compare avec la ligne Liveness."
+    options:
+      - La liveness probe interroge le port 8080, où rien n'écoute
+      - L'image nginx:1.27 est introuvable
+      - Le conteneur dépasse sa limite de mémoire
+      - La readiness probe échoue, donc le kubelet redémarre le conteneur
+    answer: La liveness probe interroge le port 8080, où rien n'écoute
+    solution: |
+      kubectl get pods -l app=panier
+      kubectl describe pod -l app=panier | grep -E "Liveness:|Unhealthy|Killing"
+      # Liveness probe failed: Get "http://10.244.1.x:8080/": dial tcp 10.244.1.x:8080: connect: connection refused
+      # Container web failed liveness probe, will be restarted
+      # nginx écoute sur le port 80 : la probe frappe à la mauvaise porte.
+
+  - title: "Répare « panier » : garde sa liveness probe, mais qu'elle interroge le bon port. Les 2 réplicas doivent tourner sans redémarrer."
+    hint: "Dans ~/panier.yaml, remplace port: 8080 par port: 80 sous livenessProbe.httpGet, puis kubectl apply -f ~/panier.yaml. Le Deployment remplace ses Pods."
+    solution: |
+      # Dans ~/panier.yaml, sous livenessProbe.httpGet : port: 80
+      kubectl apply -f ~/panier.yaml
+      kubectl rollout status deployment/panier
+      kubectl get pods -l app=panier      # RESTARTS 0 sur les nouveaux Pods
+    solve: |
+      sed -i 's/port: 8080/port: 80/' ~/panier.yaml
+      kubectl apply -f ~/panier.yaml
+    check: |
+      test "$(kubectl get deploy panier -o jsonpath='{.spec.template.spec.containers[0].livenessProbe.httpGet.port}')" = "80"
+      kubectl rollout status deployment/panier --timeout=5s
+      test "$(kubectl get deploy panier -o jsonpath='{.status.readyReplicas}')" = "2"
+
+  - type: choice
+    title: Le Service « paiement » n'envoie le trafic à aucun Pod. Pourquoi ?
+    hint: "kubectl get pods -l app=paiement (colonne READY), kubectl get endpointslices -l kubernetes.io/service-name=paiement, puis kubectl describe pod sur un Pod de paiement."
+    options:
+      - "La readiness probe demande /sante, que nginx ne connaît pas : réponse 404, les Pods ne sont jamais prêts"
+      - Le sélecteur du Service ne correspond à aucun Pod
+      - Les Pods redémarrent en boucle à cause de leur liveness probe
+      - Le Service vise le mauvais port
+    answer: "La readiness probe demande /sante, que nginx ne connaît pas : réponse 404, les Pods ne sont jamais prêts"
+    solution: |
+      kubectl get pods -l app=paiement                 # READY 0/1, RESTARTS 0
+      kubectl get endpointslices -l kubernetes.io/service-name=paiement
+      kubectl describe pod -l app=paiement | grep -E "Readiness:|Unhealthy"
+      # Readiness probe failed: HTTP probe failed with statuscode: 404
+
+  - title: "Répare « paiement » : garde une readiness probe HTTP sur le port 80, mais vers un chemin qui répond. Le Service doit avoir 2 endpoints prêts."
+    hint: "nginx sert sa page d'accueil sur /. Dans ~/paiement.yaml, remplace path: /sante par path: /, puis kubectl apply -f ~/paiement.yaml."
+    solution: |
+      # Dans ~/paiement.yaml, sous readinessProbe.httpGet : path: /
+      kubectl apply -f ~/paiement.yaml
+      kubectl rollout status deployment/paiement
+      kubectl get endpointslices -l kubernetes.io/service-name=paiement
+    solve: |
+      sed -i 's#path: /sante#path: /#' ~/paiement.yaml
+      kubectl apply -f ~/paiement.yaml
+    check: |
+      test "$(kubectl get deploy paiement -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.httpGet.port}')" = "80"
+      test "$(kubectl get endpointslices -l kubernetes.io/service-name=paiement -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready}{"\n"}{end}' | grep -c true)" = "2"
+
+  - title: "Le catalogue met 30 secondes à démarrer, et sa liveness le tue avant. Sans toucher à la liveness probe, ajoute une startup probe qui lui laisse au moins 40 secondes. Les 2 réplicas doivent devenir prêts."
+    hint: "Une startup probe se déclare comme une liveness (startupProbe, au même niveau que livenessProbe). Son budget : initialDelaySeconds + failureThreshold × periodSeconds. Par exemple httpGet / sur le port 80, periodSeconds: 5, failureThreshold: 12 (60 s). Puis kubectl apply -f ~/catalogue.yaml : chaque nouveau Pod met une trentaine de secondes à être prêt."
+    solution: |
+      # Dans ~/catalogue.yaml, sous le conteneur web, au même niveau que livenessProbe :
+      #   startupProbe:
+      #     httpGet:
+      #       path: /
+      #       port: 80
+      #     periodSeconds: 5
+      #     failureThreshold: 12
+      kubectl apply -f ~/catalogue.yaml
+      kubectl rollout status deployment/catalogue
+    solve: |
+      kubectl patch deployment catalogue -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","startupProbe":{"httpGet":{"path":"/","port":80},"periodSeconds":5,"failureThreshold":12}}]}}}}'
+    check: |
+      c='{.spec.template.spec.containers[0]'
+      test -n "$(kubectl get deploy catalogue -o jsonpath="$c.startupProbe}")"
+      p=$(kubectl get deploy catalogue -o jsonpath="$c.startupProbe.periodSeconds}")
+      f=$(kubectl get deploy catalogue -o jsonpath="$c.startupProbe.failureThreshold}")
+      d=$(kubectl get deploy catalogue -o jsonpath="$c.startupProbe.initialDelaySeconds}")
+      test $(( ${d:-0} + p * f )) -ge 40
+      test "$(kubectl get deploy catalogue -o jsonpath="$c.livenessProbe.periodSeconds}")" = "5"
+      test "$(kubectl get deploy catalogue -o jsonpath="$c.livenessProbe.failureThreshold}")" = "3"
+      kubectl rollout status deployment/catalogue --timeout=5s
+      test "$(kubectl get deploy catalogue -o jsonpath='{.status.readyReplicas}')" = "2"
+
+  - type: input
+    title: "Combien de secondes, au maximum, ta startup probe laisse-t-elle au catalogue pour démarrer ? (un nombre)"
+    hint: "kubectl describe pod -l app=catalogue | grep Startup : delay + #failure × period."
+    answer_cmd: |
+      c='{.spec.template.spec.containers[0].startupProbe'
+      p=$(kubectl get deploy catalogue -o jsonpath="$c.periodSeconds}")
+      f=$(kubectl get deploy catalogue -o jsonpath="$c.failureThreshold}")
+      d=$(kubectl get deploy catalogue -o jsonpath="$c.initialDelaySeconds}")
+      echo $(( ${d:-0} + p * f ))
+    solution: |
+      kubectl describe pod -l app=catalogue | grep Startup
+      # Startup: http-get http://:80/ delay=0s timeout=1s period=5s #success=1 #failure=12
+      # 0 + 12 × 5 = 60 secondes
+
+  - title: "Les Pods de « stock » redémarrent eux aussi, alors que le service fonctionne (essaie : kubectl exec deploy/stock -- wget -qO- localhost:8080/cgi-bin/sante). Trouve pourquoi et répare sa liveness, sans changer le chemin testé."
+    hint: "Lis le message de l'event Unhealthy : « context deadline exceeded » veut dire que la réponse est arrivée trop tard. Combien de temps met /cgi-bin/sante à répondre, et combien la probe attend-elle (timeoutSeconds) ? Mets un timeoutSeconds d'au moins 3 dans ~/stock.yaml, puis apply."
+    solution: |
+      kubectl describe pod -l app=stock | grep -E "Liveness:|Unhealthy"
+      # Liveness probe failed: Get "http://10.244.1.x:8080/cgi-bin/sante": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+      # La page met 2 s à répondre, la probe n'attend que 1 s (timeout=1s).
+      # Dans ~/stock.yaml : timeoutSeconds: 4
+      kubectl apply -f ~/stock.yaml
+      kubectl rollout status deployment/stock
+    solve: |
+      sed -i 's/timeoutSeconds: 1$/timeoutSeconds: 4/' ~/stock.yaml
+      kubectl apply -f ~/stock.yaml
+    check: |
+      c='{.spec.template.spec.containers[0].livenessProbe'
+      test "$(kubectl get deploy stock -o jsonpath="$c.httpGet.path}")" = "/cgi-bin/sante"
+      test "$(kubectl get deploy stock -o jsonpath="$c.timeoutSeconds}")" -ge 3
+      kubectl rollout status deployment/stock --timeout=5s
+      test "$(kubectl get pods -l app=stock -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort -u)" = "0"

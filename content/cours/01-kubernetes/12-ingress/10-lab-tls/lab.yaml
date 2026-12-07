@@ -1,0 +1,123 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# NGINX Ingress Controller 5.8.1 (manifestes officiels, version figée), NodePort 30080 / 30443.
+# boutique : servie en HTTP par l'Ingress « boutique » (boutique.local).
+# admin : Ingress HTTPS dont le Secret admin-tls manque (certificat et clé fournis dans ~/admin/).
+# Le poste résout boutique.local et admin.local vers node01 (/etc/hosts).
+setup: |
+  NIC=https://raw.githubusercontent.com/nginx/kubernetes-ingress/v5.8.1
+  kubectl apply --server-side -f $NIC/deploy/crds.yaml >/dev/null
+  kubectl apply -f $NIC/deployments/common/ns-and-sa.yaml -f $NIC/deployments/rbac/rbac.yaml -f $NIC/deployments/common/nginx-config.yaml -f $NIC/deployments/common/ingress-class.yaml -f $NIC/deployments/deployment/nginx-ingress.yaml >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: nginx-ingress
+    namespace: nginx-ingress
+  spec:
+    type: NodePort
+    selector:
+      app: nginx-ingress
+    ports:
+      - name: http
+        port: 80
+        nodePort: 30080
+      - name: https
+        port: 443
+        nodePort: 30443
+  YAML
+  for app in boutique admin; do
+    kubectl create deployment $app --image=traefik/whoami:v1.11.0 --dry-run=client -o yaml | kubectl set env --local -f - WHOAMI_NAME=$app -o yaml | kubectl apply -f - >/dev/null
+    kubectl expose deployment $app --port=80 >/dev/null
+  done
+  kubectl create ingress boutique --class=nginx --rule='boutique.local/*=boutique:80' >/dev/null
+  kubectl create ingress admin --class=nginx --rule='admin.local/*=admin:80,tls=admin-tls' >/dev/null
+  echo "$(getent hosts node01 | awk '{print $1}') boutique.local admin.local" >> /etc/hosts
+  kubectl -n nginx-ingress rollout status deployment/nginx-ingress --timeout=150s
+  kubectl rollout status deployment/boutique deployment/admin --timeout=60s
+
+tasks:
+  - title: "Dans le dossier ~/tls, fabrique avec openssl un certificat auto-signé valable un an pour boutique.local (nom dans le SAN) : le certificat dans tls.crt, la clé privée sans mot de passe dans tls.key."
+    hint: "Une seule commande : openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout tls.key -out tls.crt -subj '/CN=boutique.local' -addext 'subjectAltName=DNS:boutique.local'. Vérifie avec openssl x509 -in tls.crt -noout -subject -ext subjectAltName."
+    solution: |
+      mkdir -p ~/tls && cd ~/tls
+      openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout tls.key -out tls.crt -subj '/CN=boutique.local' -addext 'subjectAltName=DNS:boutique.local'
+      openssl x509 -in tls.crt -noout -subject -ext subjectAltName
+    check: |
+      test -f /root/tls/tls.crt && test -f /root/tls/tls.key
+      grep -q 'DNS:boutique.local' <<<"$(openssl x509 -in /root/tls/tls.crt -noout -ext subjectAltName)"
+      # La clé correspond bien au certificat.
+      test "$(openssl x509 -in /root/tls/tls.crt -noout -pubkey)" = "$(openssl pkey -in /root/tls/tls.key -pubout)"
+
+  - title: Range ce certificat et sa clé dans un Secret TLS nommé « boutique-tls », dans le namespace default.
+    hint: kubectl create secret tls <nom> --cert=<fichier> --key=<fichier>. Le type affiché par kubectl get secret doit être kubernetes.io/tls.
+    solution: |
+      kubectl create secret tls boutique-tls --cert=$HOME/tls/tls.crt --key=$HOME/tls/tls.key
+      kubectl get secret boutique-tls
+    check: |
+      test "$(kubectl get secret boutique-tls -o jsonpath='{.type}')" = "kubernetes.io/tls"
+      test "$(kubectl get secret boutique-tls -o jsonpath='{.data.tls\.crt}' | base64 -d)" = "$(cat /root/tls/tls.crt)"
+
+  - title: "Passe l'Ingress « boutique » en HTTPS avec ce Secret, puis vérifie : curl --cacert ~/tls/tls.crt https://boutique.local:30443/ doit afficher la boutique."
+    hint: "Ajoute une section tls à l'Ingress (kubectl edit ingress boutique) : sous spec, « tls: » puis « - hosts: [boutique.local] » et « secretName: boutique-tls ». La colonne PORTS de kubectl get ingress doit passer à 80, 443."
+    solution: |
+      kubectl edit ingress boutique
+      # sous spec, ajouter :
+      #   tls:
+      #     - hosts:
+      #         - boutique.local
+      #       secretName: boutique-tls
+      kubectl get ingress boutique
+      curl -s --cacert ~/tls/tls.crt https://boutique.local:30443/ | head -1
+    solve: |
+      kubectl patch ingress boutique --type=merge -p '{"spec":{"tls":[{"hosts":["boutique.local"],"secretName":"boutique-tls"}]}}'
+    check: |
+      test "$(kubectl get ingress boutique -o jsonpath='{.spec.tls[0].secretName}')" = "boutique-tls"
+      grep -q 'boutique.local' <<<"$(kubectl get ingress boutique -o jsonpath='{.spec.tls[0].hosts}')"
+      grep -q '^Name: boutique$' <<<"$(curl -s -m 5 --cacert /root/tls/tls.crt https://boutique.local:30443/)"
+
+  - type: choice
+    title: "Sans option, curl https://boutique.local:30443/ échoue avec « SSL certificate problem: self-signed certificate ». Pourquoi ?"
+    hint: Compare le subject et l'issuer de ton certificat (openssl x509 -in ~/tls/tls.crt -noout -subject -issuer).
+    options:
+      - Le certificat est signé par lui-même, et curl ne fait confiance qu'aux autorités qu'il connaît
+      - Le Secret n'est pas encore chargé par le contrôleur
+      - Le port 30443 n'est pas le port standard du HTTPS
+      - Le certificat ne contient pas le nom boutique.local
+    answer: Le certificat est signé par lui-même, et curl ne fait confiance qu'aux autorités qu'il connaît
+    solve: "true"
+    solution: |
+      openssl x509 -in ~/tls/tls.crt -noout -subject -issuer
+      # subject = issuer : certificat auto-signé. --cacert ~/tls/tls.crt dit à curl de lui faire confiance ;
+      # -k désactive toute vérification (à éviter hors des tests).
+
+  - type: choice
+    title: Que répond maintenant http://boutique.local:30080/panier, en HTTP ?
+    hint: "curl -si http://boutique.local:30080/panier | grep -E '^(HTTP|Location)'"
+    options:
+      - Une redirection 301 vers https://boutique.local:443/panier
+      - La page de la boutique, en clair, comme avant
+      - Une erreur 404, car l'Ingress n'écoute plus qu'en HTTPS
+      - Une erreur de certificat
+    answer: Une redirection 301 vers https://boutique.local:443/panier
+    solve: "true"
+    solution: |
+      curl -si http://boutique.local:30080/panier | grep -E '^(HTTP|Location)'
+      # NGINX Ingress Controller redirige le HTTP vers le HTTPS dès qu'un hôte a une section tls.
+      # La redirection vise le port standard 443 (ici, le HTTPS est sur le NodePort 30443).
+
+  - title: "L'Ingress « admin » devrait servir admin.local en HTTPS, mais https://admin.local:30443/ refuse la connexion TLS. Trouve la cause dans ses événements et répare-la : le certificat et la clé d'admin.local sont dans ~/admin/."
+    hint: "kubectl describe ingress admin, en bas : l'événement Warning nomme le Secret qui manque. Crée-le avec kubectl create secret tls, à partir des fichiers de ~/admin/."
+    solution: |
+      kubectl describe ingress admin
+      # Warning … TLS secret admin-tls is invalid: secret default/admin-tls doesn't exist
+      kubectl create secret tls admin-tls --cert=$HOME/admin/tls.crt --key=$HOME/admin/tls.key
+      curl -s --cacert ~/admin/tls.crt https://admin.local:30443/ | head -1
+    solve: |
+      kubectl create secret tls admin-tls --cert=$HOME/admin/tls.crt --key=$HOME/admin/tls.key
+    check: |
+      test "$(kubectl get secret admin-tls -o jsonpath='{.type}')" = "kubernetes.io/tls"
+      grep -q '^Name: admin$' <<<"$(curl -s -m 5 --cacert /root/admin/tls.crt https://admin.local:30443/)"

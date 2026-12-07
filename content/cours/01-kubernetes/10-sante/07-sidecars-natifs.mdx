@@ -1,0 +1,358 @@
+---
+title: "Sidecars natifs : un init container qui reste en vie"
+description: Comment se comporte vraiment un sidecar natif (init container avec restartPolicy Always) en Kubernetes 1.36 — ordre de démarrage, probes, redémarrages, ordre d'arrêt, Jobs — et quand le préférer à un conteneur d'appoint classique.
+duration: 12
+---
+
+Au chapitre 2, tu as découvert les **sidecars natifs** (leçon [Sidecar, ambassador, adapter, et les sidecars natifs](/parcours/kubernetes/pods/patterns-multi-conteneurs)) : un conteneur d'appoint déclaré dans `initContainers` avec `restartPolicy: Always`, qui démarre avant l'appli et ne bloque pas la fin d'une tâche. Maintenant que tu connais les init containers et les probes, on peut regarder en détail ce que fait Kubernetes 1.36 avec ces conteneurs, à chaque moment de la vie du Pod. Tous les comportements de cette leçon ont été vérifiés sur un cluster 1.36.
+
+## Rappel : le problème des sidecars classiques
+
+Un sidecar « classique » est un conteneur de plus dans `containers`. Pour Kubernetes, rien ne le distingue de l'appli. D'où trois défauts :
+
+- **au démarrage**, tous les conteneurs de `containers` démarrent en même temps : l'appli peut démarrer avant le proxy dont elle a besoin ;
+- **à l'arrêt**, tous reçoivent leur signal en même temps : le proxy peut s'arrêter pendant que l'appli finit ses dernières requêtes ;
+- **dans une tâche** qui doit se terminer, le sidecar continue de tourner après la fin de l'appli, et le Pod ne se termine jamais.
+
+## La déclaration
+
+Un sidecar natif est un init container avec un champ `restartPolicy: Always` **sur le conteneur** :
+
+```yaml title="sc-ordre.yaml" {6-21}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sc-ordre
+spec:
+  initContainers:
+    - name: proxy                       # sidecar n°1, avec une startup probe
+      image: busybox:1.37
+      restartPolicy: Always
+      command: ["sh", "-c", "trap 'echo \"$(date +%T) proxy: SIGTERM\"; sleep 2; echo \"$(date +%T) proxy: fin\"; exit 0' TERM; echo \"$(date +%T) proxy: démarrage\"; sleep 8; touch /tmp/pret; echo \"$(date +%T) proxy: prêt\"; while true; do sleep 1; done"]
+      startupProbe:
+        exec:
+          command: ["test", "-f", "/tmp/pret"]
+        periodSeconds: 1
+        failureThreshold: 30
+    - name: logs                        # sidecar n°2
+      image: busybox:1.37
+      restartPolicy: Always
+      command: ["sh", "-c", "trap 'echo \"$(date +%T) logs: SIGTERM\"; sleep 2; echo \"$(date +%T) logs: fin\"; exit 0' TERM; echo \"$(date +%T) logs: démarrage\"; while true; do sleep 1; done"]
+  containers:
+    - name: app                         # l'appli
+      image: busybox:1.37
+      command: ["sh", "-c", "trap 'echo \"$(date +%T) app: SIGTERM\"; sleep 3; echo \"$(date +%T) app: fin\"; exit 0' TERM; echo \"$(date +%T) app: démarrage\"; while true; do sleep 1; done"]
+```
+
+<Encadre type="attention" title="restartPolicy sur un conteneur de containers">
+Au chapitre 2, on disait que `restartPolicy` au niveau d'un conteneur n'était accepté que pour les init containers. Kubernetes 1.36 l'accepte désormais aussi dans `containers` : il y remplace, pour ce seul conteneur, la `restartPolicy` du Pod. Mais ça n'en fait **pas** un sidecar : il démarre et s'arrête toujours en même temps que les autres. Seul un init container avec `restartPolicy: Always` est un sidecar natif.
+</Encadre>
+
+Les commandes sont longues, mais elles ne font qu'une chose : écrire l'heure dans les logs à chaque étape (démarrage, réception de `SIGTERM`, fin). Le sidecar `proxy` simule un proxy qui met 8 secondes à être prêt, et le signale avec une **startup probe**. On va s'en servir pour voir l'ordre exact des événements.
+
+## Le démarrage : dans l'ordre, et après la startup probe
+
+```bash
+$ kubectl apply -f sc-ordre.yaml
+pod/sc-ordre created
+$ kubectl get pod sc-ordre -w
+NAME       READY   STATUS            RESTARTS   AGE
+sc-ordre   0/3     Init:0/2          0          0s
+sc-ordre   0/3     Init:0/2          0          1s
+sc-ordre   1/3     Init:1/2          0          10s
+sc-ordre   2/3     PodInitializing   0          10s
+sc-ordre   3/3     Running           0          10s
+```
+
+Les logs de chaque conteneur donnent l'ordre exact :
+
+```bash
+$ kubectl logs sc-ordre -c proxy
+21:41:14 proxy: démarrage
+21:41:22 proxy: prêt
+$ kubectl logs sc-ordre -c logs
+21:41:23 logs: démarrage
+$ kubectl logs sc-ordre -c app
+21:41:23 app: démarrage
+```
+
+Le sidecar `logs` n'a démarré qu'à 21:41:23, **après** que la startup probe de `proxy` a réussi (le fichier `/tmp/pret` créé à 21:41:22). L'appli a démarré dans la même seconde : `logs` n'a pas de startup probe, il est considéré démarré dès que son processus tourne. `kubectl describe pod sc-ordre` montre les échecs de la startup probe pendant l'attente :
+
+```bash
+$ kubectl describe pod sc-ordre
+…
+Init Containers:
+  proxy:
+    …
+    State:          Running
+      Started:      Sat, 05 Dec 2026 22:41:14 +0100
+    Ready:          True
+    Restart Count:  0
+    Startup:        exec [test -f /tmp/pret] delay=0s timeout=1s period=1s #success=1 #failure=30
+…
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  …
+  Normal   Started    24s                kubelet            spec.initContainers{proxy}: Container started
+  Warning  Unhealthy  16s (x8 over 23s)  kubelet            spec.initContainers{proxy}: Startup probe failed:
+  Normal   Started    15s                kubelet            spec.initContainers{logs}: Container started
+  Normal   Started    15s                kubelet            spec.containers{app}: Container started
+```
+
+(Le message d'échec est vide : `test -f` échoue sans rien écrire.) La règle :
+
+- les init containers, sidecars compris, démarrent **dans l'ordre de la liste** ;
+- pour un init container classique, le suivant attend qu'il se **termine** ;
+- pour un sidecar, le suivant attend seulement qu'il ait **démarré**, c'est-à-dire que son processus tourne **et** que sa startup probe (s'il en a une) ait réussi.
+
+C'est ce qui permet de garantir qu'un proxy est vraiment prêt avant l'appli qui en a besoin : donne-lui une startup probe.
+
+La colonne `READY` compte les sidecars (`3/3` : deux sidecars et l'appli), et `STATUS` affiche `Init:1/2` pendant que les init containers démarrent, comme pour des init containers classiques.
+
+<Encadre type="astuce" title="L'ordre dans la liste compte">
+Un sidecar placé **avant** un init container classique tourne déjà quand celui-ci s'exécute. Exemple : un proxy de base de données déclaré en premier, puis un init container de migration qui passe par ce proxy. Dans l'autre sens, le sidecar ne démarrerait qu'après la migration.
+</Encadre>
+
+## Pendant la vie du Pod : probes et redémarrages
+
+Contrairement à un init container classique, un sidecar peut avoir les **trois probes**. Elles ont les effets habituels :
+
+- sa **readiness** compte dans la condition `Ready` du Pod. Un sidecar non prêt rend tout le Pod non prêt, donc retiré du Service :
+
+```bash
+$ kubectl get pod sc-ready
+NAME       READY   STATUS    RESTARTS   AGE
+sc-ready   1/2     Running   0          58s
+$ kubectl exec sc-ready -c agent -- touch /tmp/ok
+$ kubectl get pod sc-ready
+NAME       READY   STATUS    RESTARTS   AGE
+sc-ready   2/2     Running   0          63s
+```
+
+  Le sidecar `agent` de ce Pod (`sleep 3600`) a une readiness probe `exec` qui teste l'existence de `/tmp/ok` : tant que le fichier n'existe pas, le Pod affiche `1/2`, même si nginx, l'appli, est prête.
+
+- sa **liveness** le redémarre lui seul, sans toucher à l'appli.
+
+Et si un sidecar s'arrête, quelle qu'en soit la raison, il est **relancé**, seul, pendant que l'appli continue de tourner. C'est le sens de `restartPolicy: Always`, même quand la `restartPolicy` du Pod est `Never`. Voici un sidecar qui plante au bout de 10 secondes, à chaque fois :
+
+```yaml title="sc-crash.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sc-crash
+spec:
+  initContainers:
+    - name: agent
+      image: busybox:1.37
+      restartPolicy: Always
+      command: ["sh", "-c", "echo agent; sleep 10; exit 1"]
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "sleep 3600"]
+```
+
+```bash
+$ kubectl get pod sc-crash
+NAME       READY   STATUS       RESTARTS      AGE
+sc-crash   1/2     Init:Error   2 (37s ago)   58s
+$ kubectl describe pod sc-crash
+…
+Init Containers:
+  agent:
+    …
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Sat, 05 Dec 2026 22:41:49 +0100
+      Finished:     Sat, 05 Dec 2026 22:41:59 +0100
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Sat, 05 Dec 2026 22:41:24 +0100
+      Finished:     Sat, 05 Dec 2026 22:41:34 +0100
+    Ready:          False
+    Restart Count:  2
+…
+Containers:
+  app:
+    …
+    State:          Running
+      Started:      Sat, 05 Dec 2026 22:41:14 +0100
+    Ready:          True
+    Restart Count:  0
+…
+Events:
+  Type     Reason   Age                From     Message
+  ----     ------   ----               ----     -------
+  …
+  Warning  BackOff  12s (x2 over 36s)  kubelet  spec.initContainers{agent}: Back-off restarting failed container agent in pod sc-crash_default(1e82ca1c-fc40-4e68-a76e-107b756fffb8)
+```
+
+Plusieurs choses à remarquer :
+
+- l'appli n'a **jamais** été redémarrée (`Restart Count: 0`, démarrée à 22:41:14) ; le sidecar en est à son deuxième redémarrage ;
+- les redémarrages du sidecar suivent le même délai croissant que n'importe quel conteneur qui plante (event `BackOff`) ;
+- la colonne `STATUS` affiche **`Init:Error`** (puis `Init:CrashLoopBackOff`), comme si le Pod était encore en initialisation, alors que l'appli tourne. Ne te laisse pas tromper : c'est l'état du sidecar qui remonte ;
+- pendant que le sidecar est arrêté, il n'est pas prêt, donc le Pod non plus (`1/2`) : il sort du Service ;
+- la colonne `RESTARTS` additionne les redémarrages de tous les conteneurs du Pod, sidecars compris.
+
+## L'arrêt : l'appli d'abord, les sidecars ensuite
+
+Supprimons maintenant `sc-ordre`, en suivant les logs des trois conteneurs :
+
+```bash
+$ time kubectl delete pod sc-ordre
+pod "sc-ordre" deleted from default namespace
+
+real	0m8.644s
+user	0m0.046s
+sys	0m0.026s
+```
+
+Les logs des trois conteneurs, remis dans l'ordre chronologique :
+
+```bash
+21:41:41 app: SIGTERM
+21:41:44 app: fin
+21:41:45 logs: SIGTERM
+21:41:47 logs: fin
+21:41:47 proxy: SIGTERM
+21:41:49 proxy: fin
+```
+
+L'ordre est l'inverse du démarrage :
+
+1. les conteneurs de l'appli reçoivent leur signal d'arrêt en premier ;
+2. une fois **tous** arrêtés, les sidecars reçoivent le leur, **dans l'ordre inverse de leur déclaration** : `logs` (le dernier déclaré) avant `proxy` (le premier) ;
+3. chacun attend que le précédent soit arrêté.
+
+L'appli a donc son proxy et son agent de logs jusqu'à sa dernière requête. Tout cela tient dans le **même délai de grâce** que le reste du Pod (leçon [Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret)) : si l'appli met longtemps à s'arrêter, il reste moins de temps aux sidecars.
+
+## Dans un Job : le Pod se termine
+
+Un **Job** (chapitre 11) lance un Pod qui doit faire un travail puis se terminer. C'est là que le sidecar classique pose le plus de problèmes, et que le sidecar natif brille :
+
+```yaml title="sc-job.yaml" {10-14}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sc-job
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: agent
+          image: busybox:1.37
+          restartPolicy: Always
+          command: ["sh", "-c", "while true; do echo agent actif; sleep 1; done"]
+      containers:
+        - name: tache
+          image: busybox:1.37
+          command: ["sh", "-c", "echo calcul; sleep 5; echo fini"]
+```
+
+```bash
+$ kubectl get job sc-job
+NAME     STATUS     COMPLETIONS   DURATION   AGE
+sc-job   Complete   1/1           38s        64s
+$ kubectl get pods -l job-name=sc-job
+NAME           READY   STATUS      RESTARTS   AGE
+sc-job-bnx2q   0/2     Completed   0          64s
+$ kubectl describe pod -l job-name=sc-job
+…
+Status:           Succeeded
+…
+Init Containers:
+  agent:
+    …
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    137
+      Started:      Sat, 05 Dec 2026 22:41:14 +0100
+      Finished:     Sat, 05 Dec 2026 22:41:50 +0100
+…
+Containers:
+  tache:
+    …
+    State:          Terminated
+      Reason:       Completed
+      Exit Code:    0
+      Started:      Sat, 05 Dec 2026 22:41:14 +0100
+      Finished:     Sat, 05 Dec 2026 22:41:19 +0100
+…
+```
+
+Quand `tache` a fini, Kubernetes a arrêté `agent` tout seul, et le Job est passé `Complete`. Remarque la durée : 38 secondes pour une tâche de 5. `tache` a fini à 22:41:19, mais l'agent n'a été arrêté qu'à 22:41:50, avec le code `137` (tué par `SIGKILL`). C'est un `sh` en PID 1 qui ignore `SIGTERM` : le kubelet a attendu tout le délai de grâce (30 secondes) avant de le tuer. Le Pod est quand même `Succeeded` (le code de sortie d'un sidecar arrêté par Kubernetes ne fait pas échouer le Pod), mais le Job a perdu 30 secondes. Un sidecar doit, lui aussi, savoir s'arrêter sur `SIGTERM`.
+
+## Les ressources
+
+Côté réservation (les `requests` du chapitre 9), un sidecar tourne **en même temps** que l'appli : ses demandes s'**ajoutent** à celles des conteneurs de l'appli. Un init container classique, lui, tourne avant, et seule la plus grosse demande compte (leçon précédente).
+
+## Le tableau de comparaison
+
+| | Init container classique | Sidecar natif | Sidecar classique (`containers`) |
+| --- | --- | --- | --- |
+| Déclaré dans | `initContainers` | `initContainers` + `restartPolicy: Always` | `containers` |
+| Démarre | avant l'appli, dans l'ordre | avant l'appli, dans l'ordre | en même temps que l'appli |
+| Le suivant attend… | qu'il se **termine** (code 0) | qu'il ait **démarré** (et réussi sa startup probe) | — |
+| Pendant la vie du Pod | terminé | tourne, relancé s'il s'arrête | tourne, selon la `restartPolicy` du Pod |
+| Probes | aucune | les trois | les trois |
+| Compte dans `READY` | non | oui | oui |
+| À l'arrêt | — | **après** l'appli, ordre inverse | en même temps que l'appli |
+| Dans un Job | — | arrêté quand l'appli a fini | bloque la fin du Pod |
+| Requests | max avec l'appli | s'ajoutent à l'appli | s'ajoutent à l'appli |
+
+Quand choisir quoi ?
+
+- un travail **à faire avant** l'appli, puis terminé : **init container** ;
+- un conteneur d'appoint qui doit être **prêt avant** l'appli, rester **jusqu'à la fin**, ou tourner à côté d'une **tâche** qui se termine : **sidecar natif** ;
+- le sidecar classique reste très courant dans les manifestes existants et fonctionne bien pour un serveur qui tourne en continu, sans contrainte d'ordre. Il faut savoir le lire, mais pour un nouveau manifeste, préfère le sidecar natif.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), copie `sc-ordre.yaml` et `sc-job.yaml` depuis cette page.
+
+<Etapes>
+<Etape title="L'ordre de démarrage">
+Applique `sc-ordre.yaml` et suis-le avec `kubectl get pod sc-ordre -w`. Puis lis les logs des trois conteneurs (`-c proxy`, `-c logs`, `-c app`).
+
+**À observer :** `Init:0/2` pendant les 8 secondes du proxy, puis `logs` qui démarre juste après `proxy: prêt`, puis l'appli.
+</Etape>
+<Etape title="L'ordre d'arrêt">
+Ouvre trois terminaux avec `kubectl logs -f sc-ordre -c <conteneur>`, puis supprime le Pod.
+
+**À observer :** `app: SIGTERM` d'abord, puis `logs`, puis `proxy`, chacun après la fin du précédent.
+</Etape>
+<Etape title="Le Job qui se termine">
+Applique `sc-job.yaml` et suis `kubectl get job sc-job -w`.
+
+**À observer :** `Complete` au bout d'environ 35 secondes : 5 secondes de tâche, 30 secondes d'attente pour l'agent qui ignore `SIGTERM`. Ajoute `trap 'exit 0' TERM; ` au début de sa commande, recrée le Job (`kubectl replace --force -f sc-job.yaml`) : il se termine en quelques secondes.
+</Etape>
+</Etapes>
+
+Fais le ménage : `kubectl delete pod sc-ordre --now` et `kubectl delete job sc-job`.
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | La cause probable |
+| --- | --- |
+| `Init:0/1` pour toujours, avec un sidecar qui tourne | `restartPolicy: Always` oublié : c'est un init container classique qui ne se termine jamais |
+| `Init:0/2` qui ne bouge plus, sidecar `Running` mais non démarré | sa startup probe échoue : les conteneurs suivants attendent. `kubectl describe pod` montre `Startup probe failed` |
+| `Init:Error` ou `Init:CrashLoopBackOff` alors que l'appli tourne | un sidecar plante et redémarre en boucle : c'est son état qui remonte dans `STATUS`. Lis ses logs avec `-c` et `--previous` |
+| Le Pod est `1/2`, l'appli est prête | la readiness du sidecar échoue : tout le Pod est non prêt |
+| `may not be set for init containers without restartPolicy=Always` | une probe sur un init container classique |
+| Un Job qui met 30 secondes de trop à se terminer | le sidecar ignore `SIGTERM` : il attend le délai de grâce complet |
+| Le sidecar introuvable dans `containers` du YAML | normal : il est rangé dans `initContainers`. Avec `kubectl logs -c` ou `kubectl exec -c`, on le vise par son nom comme les autres |
+
+## À retenir
+
+- Un **sidecar natif** = un init container avec `restartPolicy: Always`.
+- Au **démarrage**, il démarre dans l'ordre de la liste ; le conteneur suivant attend qu'il ait démarré **et réussi sa startup probe**.
+- Pendant la vie du Pod, il peut avoir les **trois probes** ; sa readiness compte dans le `Ready` du Pod ; s'il s'arrête, il est **relancé seul**.
+- À l'**arrêt**, l'appli s'arrête d'abord, puis les sidecars **dans l'ordre inverse** de leur déclaration, dans le même délai de grâce.
+- Dans un **Job**, il est arrêté quand l'appli a fini : le Pod se termine.
+- Ses `requests` s'ajoutent à celles de l'appli.

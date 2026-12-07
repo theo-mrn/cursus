@@ -1,0 +1,133 @@
+# Vidéo de l'étape scheduling/scheduler (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/scheduler-filtrage-score
+# Déroulé fidèle au kube-scheduler : file d'attente, filtres (TaintToleration, NodeResourcesFit,
+# NodeAffinity), score des nœuds restants, binding (spec.nodeName), puis FailedScheduling.
+# Les nœuds et leurs chiffres sont inventés pour l'exemple (5 nœuds).
+kicker: "<b>kubernetes</b> · placer les pods"
+
+scenes:
+  - title: Un Pod sans nœud
+    beats:
+      - text: "On crée le Pod **web**. Son champ `spec.nodeName` est vide : il n'a pas encore de nœud."
+        show: [pod]
+        focus: [pod]
+      - text: "Le **kube-scheduler** surveille ces Pods sans nœud, et les range dans sa file d'attente."
+        show: [sched, l-pod-sched]
+        focus: [sched]
+        flow: [{ path: l-pod-sched, at: 0.5 }]
+      - text: "Cinq nœuds dans le cluster. Lequel choisir ?"
+        show: [n0, n1, n2, n3, n4]
+        focus: []
+
+  - title: "1 · Le filtrage"
+    beats:
+      - text: "Le Pod a deux exigences : **500m** de CPU réservés, et un nœud qui porte le label `disk=ssd`."
+        show: [tag-filter]
+        focus: [pod]
+        set: [{ id: pod-cpu, text: "<span class=\"amber\">500m</span>" }, { id: pod-sel, text: "<span class=\"amber\">disk=ssd</span>" }]
+      - text: "Chaque **filtre** élimine les nœuds où le Pod ne peut pas tourner. Un nœud doit passer tous les filtres."
+        focus: [n0, n1, n2, n3, n4]
+      - text: "controlplane porte une **taint** que le Pod ne tolère pas. Éliminé."
+        show: [v0]
+        focus: [n0]
+        cls: [{ id: n0, add: sp-out }]
+      - text: "node01 n'a plus que **300m** de CPU libres : la request de 500m ne rentre pas. Éliminé."
+        show: [v1]
+        focus: [n1]
+        cls: [{ id: n1, add: sp-out }]
+      - text: "node02 a de la place, mais pas le label `disk=ssd`. Éliminé."
+        show: [v2]
+        focus: [n2]
+        cls: [{ id: n2, add: sp-out }]
+      - text: "node03 et node04 passent tous les filtres. Il reste deux candidats."
+        show: [v3, v4]
+        focus: [n3, n4]
+        cls: [{ id: n3, add: sp-in }, { id: n4, add: sp-in }]
+
+  - title: "2 · Le score"
+    beats:
+      - text: "Le scheduler **note** les nœuds restants. Plusieurs critères donnent chacun des points."
+        hide: [tag-filter]
+        show: [tag-score]
+        focus: [n3, n4]
+      - text: "Le premier : la place libre. node03 a 2,5 CPU libres, node04 un seul. node03 gagne plus de points."
+        show: [s3, s4]
+        focus: [n3, n4]
+        set: [{ id: n3-free, text: "<span class=\"amber\">2,5 CPU</span>" }, { id: n4-free, text: "<span class=\"amber\">1 CPU</span>" }]
+      - text: "D'autres critères s'ajoutent : l'image déjà présente, les préférences `preferred`. En cas d'égalité, tirage au sort."
+        focus: [s3, s4]
+        set: [{ id: n3-free, text: "2,5 CPU" }, { id: n4-free, text: "1 CPU" }]
+
+  - title: "3 · Le binding"
+    beats:
+      - text: "Le meilleur nœud gagne : node03. Le scheduler écrit son nom dans `spec.nodeName`. C'est le **binding**."
+        hide: [tag-score]
+        show: [tag-bind, l-bind]
+        focus: [pod, n3]
+        flow: [{ path: l-bind, at: 0.5 }]
+        set: [{ id: pod-node, text: "<span class=\"ok\">node03</span>", at: 1.4 }]
+        cls: [{ id: n3, remove: sp-in, add: sp-win, at: 1.4 }]
+      - text: "Le scheduler ne démarre rien lui-même. Le **kubelet** de node03 voit le Pod qui lui est attribué, et le lance."
+        show: [term]
+        focus: [pod, term]
+        set:
+          - { id: tout, text: "<span class=\"k\">Normal</span>  Scheduled  default-scheduler\nSuccessfully assigned default/web to node03", at: 0.4 }
+          - { id: pod-status, text: ContainerCreating, at: 1.2 }
+          - { id: pod-status, text: Running, at: 2.6 }
+          - { id: sched-state, text: "file d'attente : vide", at: 0.4 }
+          - { id: n3-free, text: "2 CPU", at: 1.2 }
+        cls: [{ id: pod-status, remove: wait, add: ok, at: 2.6 }]
+      - text: "Un Pod placé ne bouge plus. Le scheduler ne revient jamais sur sa décision."
+        focus: [pod]
+
+  - title: Quand aucun nœud ne passe
+    beats:
+      - text: "Nouveau Pod : **gros**. Il demande 8 CPU, sans autre exigence."
+        hide: [tag-bind, l-bind, term, v0, v1, v2, v3, v4, s3, s4]
+        focus: [pod]
+        set:
+          - { id: pod-name, text: pod/gros }
+          - { id: pod-cpu, text: "<span class=\"amber\">8</span>" }
+          - { id: pod-sel, text: "—" }
+          - { id: pod-node, text: "(vide)" }
+          - { id: pod-status, text: Pending }
+          - { id: sched-state, text: "file d'attente : 1 Pod" }
+          - { id: tout, text: "" }
+        cls:
+          - { id: pod-status, remove: ok, add: wait }
+          - { id: n0, remove: sp-out }
+          - { id: n1, remove: sp-out }
+          - { id: n2, remove: sp-out }
+          - { id: n3, remove: sp-win }
+          - { id: n4, remove: sp-in }
+      - text: "Les filtres éliminent tout : la taint sur controlplane, pas assez de CPU partout ailleurs."
+        show: [v0, v1, v2, v3, v4]
+        focus: [n0, n1, n2, n3, n4]
+        set:
+          - { id: v2, text: Insufficient cpu }
+          - { id: v3, text: Insufficient cpu }
+          - { id: v4, text: Insufficient cpu }
+        cls:
+          - { id: v3, remove: ok, add: ko }
+          - { id: v4, remove: ok, add: ko }
+          - { id: n0, add: sp-out, at: 0.3 }
+          - { id: n1, add: sp-out, at: 0.6 }
+          - { id: n2, add: sp-out, at: 0.9 }
+          - { id: n3, add: sp-out, at: 1.2 }
+          - { id: n4, add: sp-out, at: 1.5 }
+      - text: "Il reste **Pending**. Le scheduler publie un event **FailedScheduling** : combien de nœuds, éliminés pour quelle raison."
+        show: [term]
+        focus: [term, pod]
+        set:
+          - { id: tout, text: "<span class=\"p\">Warning</span>  FailedScheduling  default-scheduler\n<span class=\"amber\">0/5 nodes are available</span>: 1 node(s) had untolerated\ntaint(s), 4 Insufficient cpu. …", at: 0.4 }
+      - text: "Le Pod n'est pas abandonné. Le scheduler le retente dès que le cluster change, par exemple quand de la place se libère."
+        show: [tag-retry]
+        focus: [sched]
+
+  - title: En résumé
+    beats:
+      - text: "Filtrer, noter, lier. Et quand aucun nœud ne passe : Pending, avec FailedScheduling."
+        hide: [term, tag-retry]
+        show: [recap]
+        focus: []
+        hold: 5

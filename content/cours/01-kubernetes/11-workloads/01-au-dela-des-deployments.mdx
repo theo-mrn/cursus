@@ -1,0 +1,191 @@
+---
+title: "Au-delà des Deployments : quel contrôleur pour quel besoin ?"
+description: Ce que le Deployment suppose sans le dire, les cinq besoins qu'il ne sait pas couvrir (un travail qui se termine, une heure fixe, un Pod par nœud, une identité stable, un Pod sans API server) et le contrôleur qui répond à chacun.
+duration: 12
+---
+
+Depuis le chapitre 5, tu lances tes applis avec un **Deployment**. Il garde N copies d'un Pod en vie, les remplace quand elles meurent, et les met à jour sans coupure. Pour un site web ou une API, c'est parfait. Mais un cluster fait tourner bien d'autres choses qu'un site web :
+
+- une **migration de base de données**, à lancer une fois avant une nouvelle version ;
+- une **sauvegarde**, chaque nuit à 2 h ;
+- un **agent de logs**, qui doit lire les fichiers de **chaque** machine du cluster ;
+- une **base de données répliquée**, où chaque copie a ses propres données et un rôle (principale, secondaire) ;
+- et le **control plane** lui-même, qui doit démarrer avant que l'API server existe.
+
+Essaie de faire entrer ces cas dans un Deployment, et ça coince à chaque fois. Cette leçon montre pourquoi, puis présente les contrôleurs que Kubernetes fournit pour chacun. Le reste du chapitre les étudie un par un.
+
+## Ce que le Deployment suppose sans le dire
+
+Un Deployment repose sur quatre hypothèses. Tant qu'elles sont vraies, tout va bien.
+
+1. **Le travail ne finit jamais.** Un serveur web tourne jusqu'à ce qu'on l'arrête. Si son processus s'arrête, c'est une panne, et il faut le relancer.
+2. **Les Pods sont interchangeables.** `web-7c9f8-abcde` et `web-7c9f8-xk2lp` font exactement la même chose. On peut en supprimer un au hasard, en ajouter un autre, il n'a pas de nom à garder.
+3. **Peu importe où ils tournent.** Le scheduler (chapitre 9) place chaque Pod sur le nœud qui lui convient le mieux. Deux copies peuvent finir sur le même nœud, aucune sur un autre.
+4. **L'API server est là.** Le Deployment est un objet de l'API, géré par un contrôleur du control plane. Sans control plane, pas de Deployment.
+
+On appelle ce genre d'appli **sans état** (*stateless*) : elle ne garde rien d'important en elle, ses données sont ailleurs (dans une base, un stockage objet…). Chacune des quatre hypothèses casse pour un des cas du début.
+
+## Besoin 1 : un travail qui se termine
+
+Une migration s'exécute, puis s'arrête avec le code `0` (« tout s'est bien passé », chapitre 2). Mets-la dans un Deployment :
+
+```bash
+$ kubectl create deployment migration --image=busybox:1.37 -- sh -c 'echo migration terminée'
+deployment.apps/migration created
+$ kubectl get pods
+NAME                         READY   STATUS      RESTARTS      AGE
+migration-797659cd4d-pjq7s   0/1     Completed   3 (28s ago)   43s
+$ kubectl logs deploy/migration
+migration terminée
+```
+
+Le travail est fait dès la première seconde, mais le conteneur est relancé sans fin : la colonne `RESTARTS` grimpe, avec des attentes de plus en plus longues entre deux relances. C'est le mécanisme du `CrashLoopBackOff` de la leçon « Redémarrages » du chapitre 2 (selon le moment où tu regardes, `STATUS` affiche `Completed` ou `CrashLoopBackOff`). La raison : dans un Deployment, la `restartPolicy` du Pod vaut **toujours** `Always`. Tu ne peux même pas la changer :
+
+```bash
+$ kubectl apply -f migration.yaml
+The Deployment "migration" is invalid: spec.template.spec.restartPolicy: Unsupported value: "Never": supported values: "Always"
+```
+
+Pour un Deployment, un processus qui s'arrête est une panne, même avec le code `0`. Il nous faut un contrôleur qui comprend l'idée de « **fini** », qui relance seulement en cas d'**échec**, et qui s'arrête quand le travail a réussi. C'est le **Job**.
+
+## Besoin 2 : à heure fixe
+
+La sauvegarde nocturne est un Job… qui doit être lancé chaque nuit. Tu pourrais programmer `kubectl create job` dans la crontab d'un serveur, mais ce serveur devient un point fragile, extérieur au cluster. Le **CronJob** crée un Job selon un calendrier, à la manière de `cron` sous Linux : `0 2 * * *` veut dire « tous les jours à 2 h 00 ».
+
+## Besoin 3 : un Pod sur chaque nœud
+
+Un agent de logs lit les fichiers de logs **du nœud** sur lequel il tourne. Il en faut donc exactement un par nœud. Avec un Deployment à 3 réplicas sur un cluster de 3 nœuds :
+
+- rien n'empêche le scheduler de mettre deux agents sur `node01` et aucun sur `node02` (tu pourrais l'interdire avec une anti-affinité, chapitre 9, mais ce n'est que le début) ;
+- ajoute un quatrième nœud : il n'aura pas d'agent tant que quelqu'un n'aura pas pensé à passer à 4 réplicas ;
+- retire un nœud : un agent part chercher une place ailleurs, où il fait doublon.
+
+Le **DaemonSet** règle tout ça : il crée **un Pod par nœud**, en ajoute un quand un nœud arrive et le retire quand le nœud part. Tu en as déjà croisé deux dans `kube-system` :
+
+```bash
+$ kubectl get daemonsets -n kube-system
+NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kindnet      2         2         2       2            2           kubernetes.io/os=linux   14m
+kube-proxy   2         2         2       2            2           kubernetes.io/os=linux   14m
+```
+
+`kube-proxy` (chapitre 6) programme les règles réseau des Services sur chaque nœud, et `kindnet` est le plugin réseau (CNI) des labs. L'un comme l'autre n'ont de sens que s'ils tournent **partout**. `DESIRED 2` sur un lab à un worker : un Pod sur `controlplane`, un sur `node01`.
+
+## Besoin 4 : une identité et des données à soi
+
+Une base répliquée, comme PostgreSQL avec une principale et deux secondaires, casse l'hypothèse « interchangeables » :
+
+- chaque instance a **ses propres données**. Un seul PVC partagé ne marche pas (un volume `ReadWriteOnce` ne se monte que sur un nœud, et deux bases qui écrivent dans les mêmes fichiers les corrompent, leçon « Les modes d'accès » du chapitre 8). Dans un Deployment, tous les Pods partagent le même modèle, donc le même PVC ;
+- les instances doivent **se trouver** par un nom fixe : la secondaire doit savoir joindre la principale. Or un Pod de Deployment s'appelle `db-7c9f8-xk2lp` aujourd'hui et `db-7c9f8-p4mzq` demain, avec une nouvelle IP ;
+- l'**ordre** compte : on démarre la principale d'abord, les secondaires ensuite.
+
+Le **StatefulSet** donne à chaque Pod un **nom stable et numéroté** (`db-0`, `db-1`, `db-2`), **son propre PVC** qui le suit quand il est recréé, un **nom DNS** à lui, et il les crée et les supprime **dans l'ordre**.
+
+## Besoin 5 : un Pod sans API server
+
+Dernier cas, le plus étrange : le control plane. Sur un cluster kubeadm, l'API server, etcd, le scheduler et le controller manager tournent dans des Pods (leçon « Le control plane en détail », chapitre 1). Mais qui crée le Pod de l'API server ? Pas un Deployment : il faudrait déjà un API server pour l'enregistrer, et un controller manager pour le gérer.
+
+La réponse : le **kubelet** du nœud lance lui-même ces Pods, à partir de fichiers posés sur son disque. Ce sont les **Pods statiques**. Ce n'est pas un contrôleur de l'API, mais un mécanisme du kubelet ; on le range dans ce chapitre parce que c'est, lui aussi, une façon de faire tourner des Pods.
+
+## Le tableau de choix
+
+| Ton besoin | Le bon outil | Les Pods s'appellent | Si le Pod meurt |
+| --- | --- | --- | --- |
+| Une appli qui tourne en continu, copies interchangeables | **Deployment** | `web-7c9f8-xk2lp` (hasard) | un autre le remplace, n'importe où |
+| Un traitement qui va jusqu'au bout, une fois | **Job** | `migration-x7k2p` | relancé seulement s'il a échoué |
+| Le même traitement, à heure fixe | **CronJob** | `sauvegarde-29411280-tq8zk` | c'est le Job créé qui gère |
+| Un Pod sur chaque nœud (ou certains nœuds) | **DaemonSet** | `agent-4kq9d` | recréé sur **le même** nœud |
+| Des copies avec un nom, un DNS et un stockage à elles | **StatefulSet** | `db-0`, `db-1`, `db-2` | recréé avec **le même nom et le même PVC** |
+| Un Pod indispensable avant l'API server, sur un nœud précis | **Pod statique** | `etcd-controlplane` | relancé par le kubelet du nœud |
+
+Pour choisir, pose-toi les questions dans cet ordre :
+
+1. Le processus doit-il **se terminer** ? Oui : Job (ou CronJob s'il revient à heure fixe).
+2. Faut-il **une copie par nœud** ? Oui : DaemonSet.
+3. Chaque copie a-t-elle **une identité ou des données à elle** ? Oui : StatefulSet.
+4. Sinon : Deployment. C'est le cas de loin le plus courant.
+
+<Schema src="/schemas/kubernetes/au-dela-des-deployments.png" alt="Arbre de décision : le travail se termine ? oui, Job (ou CronJob à heure fixe). Sinon, un Pod sur chaque nœud ? oui, DaemonSet. Sinon, chaque copie a son identité (nom, DNS, données) ? oui, StatefulSet. Sinon, Deployment, le cas le plus courant." />
+
+Les Pods statiques, eux, ne sont presque jamais un choix d'application : on les rencontre sur le control plane, et on les manipule en administrant un cluster (chapitre 15, et la certification CKA).
+
+## Ce qu'ils ont tous en commun
+
+La bonne nouvelle : tu connais déjà 80 % de chacun de ces objets. Tous les contrôleurs reprennent la mécanique du ReplicaSet (chapitre 5) :
+
+- un **`selector`** qui dit quels Pods leur appartiennent (sauf le Job, qui fabrique le sien tout seul) ;
+- un **`template`** : le modèle de Pod, exactement la même spec que tu écris depuis le chapitre 2 (conteneurs, probes, volumes, requests…) ;
+- des **`ownerReferences`** sur chaque Pod, qui désignent le propriétaire ;
+- une **boucle de réconciliation** qui compare l'état voulu à l'état réel.
+
+Seule la règle de réconciliation change : « N copies » pour le ReplicaSet, « N réussites » pour le Job, « une par nœud » pour le DaemonSet, « N copies numérotées, dans l'ordre » pour le StatefulSet. Les groupes d'API :
+
+```bash
+$ kubectl api-resources --api-group=batch
+NAME       SHORTNAMES   APIVERSION   NAMESPACED   KIND
+cronjobs   cj           batch/v1     true         CronJob
+jobs                    batch/v1     true         Job
+```
+
+Jobs et CronJobs sont dans le groupe `batch` (« traitement par lots »), DaemonSets et StatefulSets dans `apps`, avec les Deployments. Retiens les abréviations : `cj`, `ds`, `sts`.
+
+Et pour les reconnaître dans un cluster, la colonne des propriétaires du chapitre 5 suffit :
+
+```bash
+$ kubectl get pods -A -o custom-columns=NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].kind
+NAME                                         OWNER
+sauvegarde-29411280-tq8zk                    Job
+db-0                                         StatefulSet
+agent-4kq9d                                  DaemonSet
+web-7c9f8d6b5-xk2lp                          ReplicaSet
+coredns-589f44dc88-2sphd                     ReplicaSet
+etcd-controlplane                            Node
+kindnet-gz7zj                                DaemonSet
+kube-apiserver-controlplane                  Node
+kube-proxy-nzc79                             DaemonSet
+…
+```
+
+Le propriétaire d'un Pod de CronJob est un **Job** (lui-même possédé par la CronJob), comme celui d'un Pod de Deployment est un ReplicaSet. Et un Pod statique appartient à un **Node**.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes) (trois nœuds).
+
+<Etapes>
+<Etape title="Le travail fini, relancé sans fin">
+`kubectl create deployment migration --image=busybox:1.37 -- sh -c 'echo migration terminée'`, puis `kubectl get pods -w` pendant une minute (Ctrl+C pour arrêter).
+
+**À observer :** `Completed` (ou `CrashLoopBackOff`), et la colonne `RESTARTS` qui grimpe. Les logs (`kubectl logs deploy/migration`) montrent pourtant que le travail a réussi. Supprime le Deployment.
+</Etape>
+<Etape title="Le même travail, en Job">
+`kubectl create job migration --image=busybox:1.37 -- sh -c 'echo migration terminée'`, puis `kubectl get job,pods`.
+
+**À observer :** le Job affiche `Complete` et `1/1`, le Pod reste `Completed`, `RESTARTS 0`. Personne ne le relance : c'est fini.
+</Etape>
+<Etape title="Les contrôleurs du système">
+`kubectl get daemonsets,deployments -n kube-system`, puis la commande `custom-columns` ci-dessus.
+
+**À observer :** `kube-proxy` et `kindnet` ont `DESIRED 3` (un Pod par nœud, control plane compris), `coredns` est un Deployment, et les composants du control plane appartiennent au `Node`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Un Pod de Deployment `Completed` ou `CrashLoopBackOff`, `RESTARTS` qui grimpe, alors que ses logs montrent un succès | un traitement qui se termine a été mis dans un Deployment : utilise un Job |
+| `spec.template.spec.restartPolicy: Unsupported value: "Never": supported values: "Always"` | Deployment, DaemonSet et StatefulSet n'acceptent que `Always` : seul un Job accepte `Never` ou `OnFailure` |
+| Deux agents sur le même nœud, aucun sur un autre | un Deployment utilisé là où il fallait un DaemonSet |
+| Des réplicas de base qui écrivent dans le même volume, ou un deuxième Pod bloqué en `ContainerCreating` sur `Multi-Attach error` | un Deployment avec un PVC partagé là où il fallait un StatefulSet (un PVC par Pod) |
+| `error: unknown flag: --image` avec `kubectl create daemonset` | `kubectl create` sait créer un Deployment, un Job ou une CronJob, mais pas un DaemonSet ni un StatefulSet : on les écrit en YAML (leçons suivantes) |
+
+## À retenir
+
+- Le **Deployment** suppose un travail sans fin, des Pods interchangeables, placés n'importe où, et un API server disponible.
+- **Job** : un travail qui se termine ; relancé seulement en cas d'échec. **CronJob** : un Job à heure fixe.
+- **DaemonSet** : un Pod par nœud, qui suit l'arrivée et le départ des nœuds.
+- **StatefulSet** : des Pods numérotés (`db-0`, `db-1`), chacun avec son nom DNS et son PVC, créés dans l'ordre.
+- **Pod statique** : lancé par le kubelet à partir d'un fichier sur le nœud, sans contrôleur ni scheduler ; c'est ainsi que démarre le control plane.
+- Tous reprennent la même mécanique : un modèle de Pod, des `ownerReferences`, une boucle de réconciliation. Seule la règle change.
+- Dans le doute, demande-toi : ça se termine ? un par nœud ? une identité à soi ? Sinon, Deployment.

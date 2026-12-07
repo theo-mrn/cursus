@@ -1,0 +1,369 @@
+---
+title: nodeSelector et affinité de nœud
+description: Envoyer un Pod sur certains nœuds grâce à leurs labels, d'abord avec nodeSelector, puis avec l'affinité de nœud et ses règles obligatoires, ses préférences et ses opérateurs.
+duration: 18
+---
+
+Jusqu'ici, le scheduler plaçait tes Pods sur n'importe quel nœud qui avait la place. Dans un vrai cluster, les nœuds ne se valent pas tous :
+
+- certains ont des **disques SSD** rapides, d'autres des disques classiques ;
+- certains ont une **carte graphique** (GPU) pour l'intelligence artificielle, et coûtent dix fois plus cher ;
+- certains sont des machines **ARM**, d'autres **x86** (`amd64`), et une image construite pour l'un ne tourne pas sur l'autre ;
+- dans le cloud, ils sont répartis dans plusieurs **zones** (des centres de données distincts).
+
+Ta base de données veut un SSD, ton modèle d'IA un GPU, ton image n'existe qu'en `amd64`. Il faut pouvoir dire au scheduler : « ce Pod, seulement sur ce genre de nœud ». Kubernetes le fait avec un outil que tu connais depuis le chapitre 4 : les **labels**. Mais cette fois, on les pose sur les **nœuds**, et c'est le Pod qui les sélectionne.
+
+## Les labels des nœuds
+
+Un nœud est un objet Kubernetes comme un autre : il a des labels. Le kubelet en pose plusieurs à son inscription :
+
+```bash
+$ kubectl get nodes --show-labels
+NAME           STATUS   ROLES           AGE   VERSION   LABELS
+controlplane   Ready    control-plane   12m   v1.36.4   beta.kubernetes.io/arch=arm64,beta.kubernetes.io/os=linux,kubernetes.io/arch=arm64,kubernetes.io/hostname=controlplane,kubernetes.io/os=linux,node-role.kubernetes.io/control-plane=,node.kubernetes.io/exclude-from-external-load-balancers=
+node01         Ready    <none>          11m   v1.36.4   beta.kubernetes.io/arch=arm64,beta.kubernetes.io/os=linux,kubernetes.io/arch=arm64,kubernetes.io/hostname=node01,kubernetes.io/os=linux
+node02         Ready    <none>          11m   v1.36.4   beta.kubernetes.io/arch=arm64,beta.kubernetes.io/os=linux,kubernetes.io/arch=arm64,kubernetes.io/hostname=node02,kubernetes.io/os=linux
+```
+
+| Label | Ce qu'il dit |
+| --- | --- |
+| `kubernetes.io/hostname` | le nom du nœud |
+| `kubernetes.io/os` | le système : `linux` ou `windows` |
+| `kubernetes.io/arch` | l'architecture du processeur : `amd64` ou `arm64` (chez toi, peut-être l'un ou l'autre) |
+| `node-role.kubernetes.io/control-plane` | posé par kubeadm sur le control plane, sans valeur |
+| `topology.kubernetes.io/zone`, `topology.kubernetes.io/region` | la zone et la région, posées par les fournisseurs de cloud (leçon « Conventions de labels ») |
+| `beta.kubernetes.io/…` | d'anciens noms, gardés pour compatibilité : ne t'en sers pas |
+
+Et tu peux ajouter les tiens, avec la commande `kubectl label` du chapitre 4 :
+
+```bash
+$ kubectl label node node02 disk=ssd
+node/node02 labeled
+$ kubectl get nodes -L disk
+NAME           STATUS   ROLES           AGE   VERSION   DISK
+controlplane   Ready    control-plane   12m   v1.36.4
+node01         Ready    <none>          12m   v1.36.4
+node02         Ready    <none>          12m   v1.36.4   ssd
+$ kubectl get nodes -l disk=ssd
+NAME     STATUS   ROLES    AGE   VERSION
+node02   Ready    <none>   12m   v1.36.4
+```
+
+`-L disk` ajoute une colonne avec la valeur du label, `-l disk=ssd` filtre. Pour changer une valeur existante, il faut `--overwrite`, et pour retirer le label, le nom suivi d'un tiret :
+
+```bash
+$ kubectl label node node02 disk=hdd
+error: 'disk' already has a value (ssd), and --overwrite is false
+$ kubectl label node node02 disk=hdd --overwrite
+node/node02 labeled
+$ kubectl label node node02 disk-
+node/node02 unlabeled
+```
+
+<Encadre type="info" title="Qui pose les labels en vrai ?">
+Dans un cluster de production, on n'étiquette pas les nœuds à la main un par un. Les labels viennent de la configuration du kubelet (option `--node-labels`), de l'outil qui crée les machines, ou du fournisseur de cloud, qui pose la zone, la région et le type de machine (`node.kubernetes.io/instance-type`). Le principe reste le même : un label décrit une caractéristique du nœud, les Pods s'en servent pour choisir.
+</Encadre>
+
+## nodeSelector : le plus simple
+
+`nodeSelector` est un champ de la `spec` du Pod. Il contient des paires clé-valeur, et le Pod ne peut aller que sur un nœud qui porte **toutes** ces paires :
+
+```yaml title="db.yaml" {6-7}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db
+spec:
+  nodeSelector:
+    disk: ssd
+  containers:
+    - name: db
+      image: nginx:1.27
+```
+
+```bash
+$ kubectl label node node02 disk=ssd
+node/node02 labeled
+$ kubectl apply -f db.yaml
+pod/db created
+$ kubectl get pod db -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+db     1/1     Running   0          5s    10.244.1.11   node02   <none>           <none>
+```
+
+Le Pod est sur `node02`, le seul qui porte `disk=ssd`. Avec un Deployment, le `nodeSelector` va dans le template, sous `spec.template.spec` : tous les Pods du Deployment héritent de la règle.
+
+### Et si aucun nœud ne correspond ?
+
+Le Pod n'est pas refusé : il est créé, mais il reste `Pending`. Le scheduler l'explique :
+
+```yaml title="ia.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ia
+spec:
+  nodeSelector:
+    gpu: "true"
+  containers:
+    - name: ia
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+```bash
+$ kubectl apply -f ia.yaml
+pod/ia created
+$ kubectl get pod ia
+NAME   READY   STATUS    RESTARTS   AGE
+ia     0/1     Pending   0          4s
+$ kubectl describe pod ia
+…
+Node-Selectors:              gpu=true
+…
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  4s    default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match Pod's node affinity/selector. no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+`2 node(s) didn't match Pod's node affinity/selector` : les deux workers n'ont pas le label. Le troisième nœud, le control plane, est éliminé pour une autre raison (sa taint, leçon « Taints et tolerations »). Et `Preemption is not helpful` : expulser d'autres Pods n'y changerait rien (leçon « nodeName, PriorityClass et préemption »).
+
+Remarque les guillemets autour de `"true"` dans le manifeste : une valeur de label est toujours du texte. Sans guillemets, YAML lirait un booléen, et l'API refuserait le Pod.
+
+Il suffit maintenant de poser le label sur un nœud. Le scheduler réessaie tout seul, sans qu'on touche au Pod :
+
+```bash
+$ kubectl label node node01 gpu=true
+node/node01 labeled
+$ kubectl get pod ia -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+ia     1/1     Running   0          8s    10.244.2.9   node01   <none>           <none>
+$ kubectl describe pod ia
+…
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  8s    default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match Pod's node affinity/selector. no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+  Normal   Scheduled         4s    default-scheduler  Successfully assigned default/ia to node01
+  Normal   Pulled            4s    kubelet            spec.containers{ia}: Container image "busybox:1.37" already present on machine and can be accessed by the pod
+  Normal   Created           4s    kubelet            spec.containers{ia}: Container created
+  Normal   Started           4s    kubelet            spec.containers{ia}: Container started
+```
+
+### La règle ne compte qu'au placement
+
+Retire maintenant le label du nœud :
+
+```bash
+$ kubectl label node node01 gpu-
+node/node01 unlabeled
+$ kubectl get pod ia -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+ia     1/1     Running   0          40s   10.244.2.9   node01   <none>           <none>
+```
+
+Le Pod reste où il est. Le `nodeSelector` est vérifié **une seule fois**, au moment du placement ; ensuite, plus personne ne le regarde. Un Pod ne change jamais de nœud de lui-même : pour qu'il soit replacé, il faut le recréer.
+
+<Encadre type="attention" title="On ne modifie pas le nodeSelector d'un Pod">
+Comme la plupart des champs d'un Pod, `nodeSelector` ne se change pas sur un Pod existant. Corrige le fichier, puis `kubectl replace --force -f ia.yaml` (qui supprime et recrée le Pod), ou modifie le template du Deployment, qui remplacera ses Pods.
+</Encadre>
+
+## L'affinité de nœud : plus d'expressivité
+
+`nodeSelector` ne sait dire qu'une chose : « ce label doit valoir exactement cette valeur ». Impossible d'exprimer :
+
+- « `disk` vaut `ssd` **ou** `nvme` » ;
+- « surtout **pas** sur les nœuds `spot` (des machines bon marché qui peuvent disparaître) » ;
+- « **plutôt** sur un SSD, mais ailleurs si besoin ».
+
+L'**affinité de nœud** (`nodeAffinity`) répond à tout ça. Elle se range dans `spec.affinity` :
+
+```yaml title="api.yaml" {6-21}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+spec:
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:     # une règle obligatoire
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: generation
+                operator: Gt
+                values: ["4"]
+      preferredDuringSchedulingIgnoredDuringExecution:    # une préférence
+        - weight: 50
+          preference:
+            matchExpressions:
+              - key: disk
+                operator: In
+                values: [ssd]
+  containers:
+    - name: api
+      image: nginx:1.27
+```
+
+Les noms sont interminables, mais ils se décomposent bien :
+
+- **`requiredDuringScheduling`** : *obligatoire au moment du placement*. Un nœud qui ne respecte pas la règle est éliminé, exactement comme avec `nodeSelector`. Si aucun nœud ne la respecte, le Pod reste `Pending`.
+- **`preferredDuringScheduling`** : *préféré au moment du placement*. Un nœud qui respecte la règle gagne des points, un nœud qui ne la respecte pas reste possible.
+- **`IgnoredDuringExecution`** : *ignoré pendant l'exécution*. Comme pour `nodeSelector`, la règle ne compte qu'au placement. Si le label du nœud change ensuite, le Pod reste.
+
+### Les règles obligatoires
+
+La partie `required…` contient une liste `nodeSelectorTerms`. Chaque terme contient des `matchExpressions`, et chaque expression a trois champs :
+
+| Champ | Rôle |
+| --- | --- |
+| `key` | le nom du label du nœud |
+| `operator` | la comparaison |
+| `values` | la liste des valeurs (selon l'opérateur) |
+
+Les opérateurs :
+
+| Opérateur | Le nœud est retenu si… | `values` |
+| --- | --- | --- |
+| `In` | son label vaut l'une des valeurs | une ou plusieurs |
+| `NotIn` | son label ne vaut aucune des valeurs (ou il n'a pas ce label) | une ou plusieurs |
+| `Exists` | il a ce label, quelle que soit sa valeur | interdit |
+| `DoesNotExist` | il n'a pas ce label | interdit |
+| `Gt` | son label est un nombre **plus grand** que la valeur | exactement une, un entier |
+| `Lt` | son label est un nombre **plus petit** que la valeur | exactement une, un entier |
+
+`NotIn` et `DoesNotExist` servent à **éviter** des nœuds : c'est la seule façon de dire « pas là » avec l'affinité de nœud. `Gt` et `Lt` comparent des nombres écrits dans les labels, par exemple une génération de processeur.
+
+Dans notre exemple, `generation Gt 4` ne retient que les nœuds dont le label `generation` dépasse 4 :
+
+```bash
+$ kubectl label node node01 generation=3
+node/node01 labeled
+$ kubectl label node node02 generation=5
+node/node02 labeled
+$ kubectl apply -f api.yaml
+pod/api created
+$ kubectl get pod api -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+api    1/1     Running   0          4s    10.244.1.12   node02   <none>           <none>
+```
+
+### ET ou OU ?
+
+C'est la partie la plus piégeuse de la syntaxe. Regarde bien les niveaux d'indentation :
+
+```yaml
+nodeSelectorTerms:
+  - matchExpressions:                 # terme 1
+      - key: disk                     #   expression A
+        operator: In
+        values: [ssd, nvme]
+      - key: kubernetes.io/arch       #   expression B
+        operator: In
+        values: [amd64]
+  - matchExpressions:                 # terme 2
+      - key: generation               #   expression C
+        operator: Gt
+        values: ["6"]
+```
+
+- Les **expressions d'un même terme** s'additionnent : il faut **toutes** les respecter (A **et** B).
+- Les **termes** sont des alternatives : il suffit d'**un** (terme 1 **ou** terme 2).
+- Les **valeurs** d'une même expression `In` sont des alternatives (`ssd` **ou** `nvme`).
+
+Cette règle se lit donc : « (un disque SSD ou NVMe **et** une architecture amd64) **ou** une génération supérieure à 6 ».
+
+Et si le Pod a à la fois un `nodeSelector` et une affinité `required`, le nœud doit respecter **les deux**.
+
+### Les préférences
+
+La partie `preferred…` est une liste de préférences, chacune avec un **poids** (`weight`, de 1 à 100) et une `preference` qui s'écrit comme un terme (`matchExpressions`). Pour chaque nœud qui a passé les règles obligatoires, le scheduler additionne les poids des préférences respectées, et ce total entre dans la note du nœud (leçon « Comment le scheduler décide »).
+
+```yaml
+preferredDuringSchedulingIgnoredDuringExecution:
+  - weight: 80                        # surtout un SSD…
+    preference:
+      matchExpressions:
+        - key: disk
+          operator: In
+          values: [ssd]
+  - weight: 20                        # …et si possible la zone a
+    preference:
+      matchExpressions:
+        - key: topology.kubernetes.io/zone
+          operator: In
+          values: [zone-a]
+```
+
+Un nœud SSD dans la zone a gagne 100 points, un nœud SSD ailleurs 80, un nœud classique dans la zone a 20. Mais attention : ces points s'ajoutent aux autres critères du scheduler (place libre, équilibre…). Une préférence **augmente les chances**, elle ne garantit rien. Si tu as besoin d'une garantie, il faut une règle `required`.
+
+## Les erreurs de syntaxe
+
+L'API server vérifie la cohérence de l'affinité à la création, et refuse les erreurs avec un message précis :
+
+```bash
+$ kubectl apply -f invalide.yaml
+The Pod "invalide" is invalid:
+* spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values: Forbidden: may not be specified when `operator` is 'Exists' or 'DoesNotExist'
+* spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight: Invalid value: 0: must be in the range 1-100
+```
+
+Une erreur que l'API ne peut pas voir, en revanche : une **faute de frappe** dans une clé ou une valeur (`dsik`, `SSD` au lieu de `ssd`). La règle est valide, elle ne correspond simplement à aucun nœud, et le Pod reste `Pending` avec `didn't match Pod's node affinity/selector`. Compare toujours avec `kubectl get nodes --show-labels`.
+
+## Quand utiliser quoi
+
+| Besoin | Outil |
+| --- | --- |
+| Un label, une valeur, obligatoire | `nodeSelector`, le plus lisible |
+| Plusieurs valeurs possibles, des exclusions, des nombres | `nodeAffinity` `required` avec `In`, `NotIn`, `Exists`, `Gt`… |
+| « De préférence là, sinon ailleurs » | `nodeAffinity` `preferred`, avec des poids |
+| **Interdire** un nœud à tous les Pods sauf quelques-uns | ni l'un ni l'autre : c'est le rôle des **taints** (leçon « Taints et tolerations ») |
+
+Le dernier point est important. `nodeSelector` et l'affinité de nœud sont décidés **par le Pod** : ils attirent un Pod vers des nœuds. Ils n'empêchent pas les **autres** Pods d'aller sur ces nœuds. Si tu étiquettes un nœud `gpu=true`, les Pods qui veulent un GPU iront dessus… mais n'importe quel Pod sans règle aussi. Pour réserver un nœud, il faudra l'outil inverse, décidé par le nœud.
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**.
+
+<Etapes>
+<Etape title="Étiqueter">
+`kubectl label node node02 disk=ssd`, puis `kubectl get nodes -L disk`. Applique `db.yaml`.
+
+**À observer :** `db` sur `node02`, dans la colonne `NODE` de `kubectl get pod db -o wide`.
+</Etape>
+<Etape title="Un Pod qui attend son nœud">
+Applique `ia.yaml`. Lis son event `FailedScheduling`. Pose le label `gpu=true` sur `node01`, puis suis le Pod.
+
+**À observer :** le Pod démarre sans que tu le touches, et ses events montrent `FailedScheduling` puis `Scheduled`.
+</Etape>
+<Etape title="Retirer le label">
+`kubectl label node node01 gpu-`.
+
+**À observer :** `ia` continue de tourner sur `node01` : la règle ne compte qu'au placement.
+</Etape>
+<Etape title="Une affinité avec Gt">
+Pose `generation=3` sur `node01` et `generation=5` sur `node02`, puis applique `api.yaml`. Change la règle en `Gt 6`, recrée le Pod avec `kubectl replace --force -f api.yaml`.
+
+**À observer :** `node02` avec `Gt 4`, puis `Pending` avec `Gt 6`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `didn't match Pod's node affinity/selector` | Aucun nœud ne porte les labels demandés. Compare avec `kubectl get nodes --show-labels` : faute de frappe, majuscule, valeur différente ? |
+| `'disk' already has a value (ssd), and --overwrite is false` | Le label existe déjà sur le nœud : ajoute `--overwrite` pour le changer. |
+| `values: Forbidden: may not be specified when operator is 'Exists'` | `Exists` et `DoesNotExist` ne prennent pas de `values`. |
+| `weight: Invalid value: 0: must be in the range 1-100` | Le poids d'une préférence va de 1 à 100. |
+| Un Pod reste sur un nœud dont tu as retiré le label | Normal : `IgnoredDuringExecution`. Recrée le Pod pour qu'il soit replacé. |
+| Des Pods sans règle atterrissent sur ton nœud « spécial » | Un label attire, il ne repousse pas. Il faut une taint. |
+
+## À retenir
+
+- Les nœuds ont des **labels** : posés par le kubelet (`kubernetes.io/hostname`, `kubernetes.io/arch`…), par le cloud (`topology.kubernetes.io/zone`), ou par toi avec `kubectl label node`.
+- **`nodeSelector`** : le Pod ne va que sur un nœud qui porte **toutes** les paires demandées. Sinon il reste `Pending` (`didn't match Pod's node affinity/selector`), et démarre dès qu'un nœud convient.
+- **`nodeAffinity`** : des règles **`required`** (obligatoires) et des préférences **`preferred`** (avec un `weight` de 1 à 100), et des opérateurs `In`, `NotIn`, `Exists`, `DoesNotExist`, `Gt`, `Lt`.
+- Expressions d'un terme : **ET**. Termes entre eux : **OU**.
+- Tout est **`IgnoredDuringExecution`** : les règles ne comptent qu'au placement, un Pod placé ne bouge plus.
+- Ces outils **attirent** un Pod. Ils ne repoussent pas les autres.

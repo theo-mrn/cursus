@@ -1,0 +1,356 @@
+---
+title: "pathType, backend par défaut, réécritures et annotations"
+description: "Les réglages fins d'un Ingress : comment les chemins sont comparés (Exact, Prefix), qui gagne quand plusieurs correspondent, le backend par défaut, réécrire le chemin avant l'appli, et régler NGINX avec les annotations nginx.org."
+duration: 15
+---
+
+Router `boutique.local` vers la boutique, c'est facile. Les vraies applis posent vite des questions plus fines. `/blog` et `/blog/` sont-ils le même chemin ? Si deux règles correspondent, laquelle gagne ? Où vont les requêtes qui ne correspondent à rien ? Et si l'appli attend `/panier` alors que l'Ingress lui envoie `/boutique/panier` ? Et comment accepter un envoi de fichier de 5 Mo ?
+
+L'objet Ingress répond aux trois premières questions. Pour les autres, sa spécification s'arrête là, volontairement minimale : chaque contrôleur ajoute ses propres réglages, sous forme d'**annotations**. Cette leçon couvre les deux, avec NGINX Ingress Controller.
+
+Le décor est le même que dans les leçons précédentes : les Services `boutique` et `blog` (des `whoami` qui affichent `Name:` et la requête reçue), le contrôleur sur le NodePort 30080.
+
+## Comment les chemins sont comparés : pathType
+
+Chaque chemin d'un Ingress a un `pathType` obligatoire. Il y en a trois.
+
+| pathType | Règle | `path: /blog` reconnaît… |
+| --- | --- | --- |
+| `Exact` | le chemin doit être **identique**, au caractère près | `/blog` seulement. Ni `/blog/`, ni `/blog/article` |
+| `Prefix` | le chemin doit **commencer par** `path`, découpé en **éléments** séparés par `/` | `/blog`, `/blog/`, `/blog/article` |
+| `ImplementationSpecific` | c'est le contrôleur qui décide | dépend du contrôleur (ici : expressions régulières, voir plus bas) |
+
+Pour `Prefix`, la spécification de Kubernetes précise que la comparaison se fait **élément par élément** : `/blog` correspond à `/blog/article` (même premier élément `blog`) mais **pas** à `/blogueur` (élément différent). Un `/` final est ignoré : `/blog/` et `/blog` sont le même préfixe.
+
+Voici ce que donne un Ingress avec un `Prefix` sur `/boutique` et un `Exact` sur `/blog` :
+
+```yaml title="chemins.yaml"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: chemins
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: chemins.local
+      http:
+        paths:
+          - path: /boutique
+            pathType: Prefix
+            backend:
+              service:
+                name: boutique
+                port:
+                  number: 80
+          - path: /blog
+            pathType: Exact
+            backend:
+              service:
+                name: blog
+                port:
+                  number: 80
+```
+
+```bash
+$ kubectl apply -f chemins.yaml
+ingress.networking.k8s.io/chemins created
+$ for p in /boutique /boutique/ /boutique/panier /boutiques /blog /blog/ /blog/article /; do printf '%-18s' "$p"; curl -s -o /tmp/o -w '%{http_code} ' -H 'Host: chemins.local' "http://node01:30080$p"; grep '^Name' /tmp/o || echo; done
+/boutique         200 Name: boutique
+/boutique/        200 Name: boutique
+/boutique/panier  200 Name: boutique
+/boutiques        200 Name: boutique
+/blog             200 Name: blog
+/blog/            404
+/blog/article     404
+/                 404
+```
+
+Tout est conforme… sauf une ligne : `/boutiques` est arrivé à la boutique. La spécification dit que non, mais NGINX Ingress Controller traduit un `Prefix` en `location "/boutique"` de NGINX, qui compare **caractère par caractère** : `/boutiques` commence bien par les caractères `/boutique`. C'est un écart connu de ce contrôleur.
+
+<Encadre type="attention" title="Un écart propre au contrôleur">
+Avec NGINX Ingress Controller, un `Prefix` sur `/api` attrape aussi `/apidoc` ou `/api-v2`. En général c'est sans conséquence. Si deux applis ont des chemins qui se ressemblent (`/api` et `/api-v2`), déclare les deux : la règle la plus longue gagne (voir juste après). Gateway API, lui, respecte la comparaison par éléments.
+</Encadre>
+
+### Qui gagne quand plusieurs règles correspondent ?
+
+Une requête peut correspondre à plusieurs chemins : `/boutique/admin` commence par `/` **et** par `/boutique`. La règle de Kubernetes est simple :
+
+1. le chemin **le plus long** gagne (`/boutique` bat `/`) ;
+2. à longueur égale, `Exact` bat `Prefix`.
+
+L'ordre dans lequel tu écris les chemins dans le fichier ne compte donc **pas**. On peut sans risque mettre un `path: /` vers l'appli principale et des chemins plus précis vers d'autres applis : chaque requête va au plus précis.
+
+## Le backend par défaut
+
+Que deviennent les requêtes qui ne correspondent à aucun chemin ? Par défaut, le contrôleur répond 404 avec sa propre page. Un Ingress peut désigner un **backend par défaut** avec `spec.defaultBackend` : une appli qui reçoit tout ce qui n'est pas reconnu (une page d'accueil, une page d'erreur à tes couleurs…).
+
+```yaml title="defaut.yaml" {6-10}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: defaut
+spec:
+  ingressClassName: nginx
+  defaultBackend:
+    service:
+      name: erreurs
+      port:
+        number: 80
+  rules:
+    - host: shop.local
+      http:
+        paths:
+          - path: /panier
+            pathType: Prefix
+            backend:
+              service:
+                name: boutique
+                port:
+                  number: 80
+```
+
+Ici `erreurs` est un troisième `whoami`, nommé `erreurs`. Résultat :
+
+```bash
+$ kubectl apply -f defaut.yaml
+ingress.networking.k8s.io/defaut created
+$ for h in shop.local inconnu.local; do for p in / /panier /contact; do printf '%-14s %-9s' $h $p; curl -s -o /tmp/o -w '%{http_code} ' -H "Host: $h" "http://node01:30080$p"; grep '^Name' /tmp/o || echo; done; done
+shop.local     /        200 Name: erreurs
+shop.local     /panier  200 Name: boutique
+shop.local     /contact 200 Name: erreurs
+inconnu.local  /        404
+inconnu.local  /panier  404
+inconnu.local  /contact 404
+```
+
+Avec NGINX Ingress Controller, le backend par défaut d'un Ingress s'applique **aux hôtes de cet Ingress** : tout chemin non reconnu de `shop.local` part vers `erreurs`. Un hôte que personne ne déclare (`inconnu.local`) garde le 404 du contrôleur.
+
+La spécification permet aussi un Ingress **sans règles**, avec seulement un `defaultBackend`, censé attraper tout le trafic. NGINX Ingress Controller le refuse, et le dit dans les événements :
+
+```bash
+$ kubectl describe ingress seul | tail -4
+Events:
+  Type     Reason    Age   From                      Message
+  ----     ------    ----  ----                      -------
+  Warning  Rejected  2s    nginx-ingress-controller  spec.rules: Required value
+```
+
+L'objet a pourtant été accepté par l'API (pour Kubernetes, il est valide) : seul le contrôleur le rejette. D'où l'importance de **toujours lire les événements** d'un Ingress après l'avoir créé.
+
+## Les annotations : les réglages propres au contrôleur
+
+La spécification Ingress ne dit rien des délais d'attente, de la taille des envois, des redirections, des réécritures… Chaque contrôleur lit donc des **annotations** posées sur l'Ingress (les annotations, ce sont les informations libres de `metadata.annotations`, chapitre 4). Celles de NGINX Ingress Controller commencent toutes par **`nginx.org/`**.
+
+Quelques-unes parmi les plus utiles :
+
+| Annotation | Effet | Exemple |
+| --- | --- | --- |
+| `nginx.org/client-max-body-size` | taille maximale d'un envoi (1 Mo par défaut) | `"10m"` |
+| `nginx.org/proxy-read-timeout` | délai d'attente de la réponse de l'appli (60 s par défaut) | `"120s"` |
+| `nginx.org/proxy-connect-timeout` | délai pour se connecter au Pod | `"5s"` |
+| `nginx.org/rewrites` | réécrire le chemin avant l'appli | `"serviceName=boutique rewrite=/"` |
+| `nginx.org/redirect-to-https` | rediriger vers HTTPS quand le TLS est terminé plus en amont | `"true"` |
+| `ingress.kubernetes.io/ssl-redirect` | redirection automatique HTTP → HTTPS (active par défaut avec TLS) | `"false"` |
+| `nginx.org/path-regex` | interpréter les chemins comme des expressions régulières | `"case_sensitive"` |
+
+Elles s'appliquent à tout l'Ingress qui les porte. Pour un réglage valable pour **tous** les Ingress, on modifie plutôt la ConfigMap `nginx-config` du namespace `nginx-ingress`, avec des clés du même nom sans préfixe (`client-max-body-size: "10m"`).
+
+### Un exemple : la taille des envois
+
+Par défaut, NGINX refuse les corps de requête de plus de 1 Mo. Un formulaire qui envoie une photo de 2 Mo reçoit une erreur **413** :
+
+```bash
+$ head -c 2000000 /dev/zero > /tmp/gros
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: boutique.local' --data-binary @/tmp/gros http://node01:30080/
+413
+$ kubectl annotate ingress site nginx.org/client-max-body-size=10m
+ingress.networking.k8s.io/site annotated
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: boutique.local' --data-binary @/tmp/gros http://node01:30080/
+200
+```
+
+Le contrôleur a vu l'annotation changer, a réécrit `client_max_body_size 10m;` dans le fichier de l'Ingress et rechargé NGINX. Aucune appli n'a été redémarrée.
+
+Une valeur invalide n'est pas silencieuse : le contrôleur la signale dans les événements.
+
+```bash
+$ kubectl annotate ingress site nginx.org/proxy-read-timeout=abc --overwrite
+ingress.networking.k8s.io/site annotated
+$ kubectl describe ingress site | tail -3
+  Normal   AddedOrUpdated  100s               nginx-ingress-controller  Configuration for default/site was added or updated
+  Normal   AddedOrUpdated  66s (x2 over 85s)  nginx-ingress-controller  Configuration for default/site was added or updated
+  Warning  Rejected        3s                 nginx-ingress-controller  default/site was rejected: with error: annotations.nginx.org/proxy-read-timeout: Invalid value: "abc": must be a time
+```
+
+Tant que l'annotation est invalide, l'Ingress est **rejeté** par le contrôleur. Corrige-la (ou retire-la avec `kubectl annotate ingress site nginx.org/proxy-read-timeout-`) dès que tu vois ce `Warning`.
+
+Certaines annotations sont même désactivées par défaut. Les *snippets*, qui permettent d'injecter du texte de configuration NGINX brut, sont refusés tant que le contrôleur n'a pas été démarré avec l'option `-enable-snippets`, pour des raisons de sécurité :
+
+```text
+Warning  Rejected  3s  nginx-ingress-controller  default/site was rejected: with error: annotations.nginx.org/server-snippets: Forbidden: snippet specified but snippets feature is not enabled
+```
+
+## Réécrire le chemin
+
+Retour au routage par chemin de la leçon *Ingress* : `app.local/boutique/panier` arrive à la boutique avec le chemin **complet** `/boutique/panier`. Mais la boutique a été écrite pour vivre à la racine d'un site : elle connaît `/panier`, pas `/boutique/panier`, et répond 404. Il faut retirer le préfixe `/boutique` au passage : c'est une **réécriture** (*rewrite*).
+
+Avec NGINX Ingress Controller, c'est l'annotation `nginx.org/rewrites`, qui dit pour quel Service et par quoi remplacer le chemin de la règle :
+
+```yaml title="reecriture.yaml" {5-6,14}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: reecriture
+  annotations:
+    nginx.org/rewrites: "serviceName=boutique rewrite=/"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: api.local
+      http:
+        paths:
+          - path: /boutique/
+            pathType: Prefix
+            backend:
+              service:
+                name: boutique
+                port:
+                  number: 80
+```
+
+Le préfixe `/boutique/` du chemin est remplacé par `/` avant d'envoyer la requête :
+
+```bash
+$ kubectl apply -f reecriture.yaml
+ingress.networking.k8s.io/reecriture created
+$ for p in /boutique/ /boutique/panier /boutique/panier/12 /boutique; do printf '%-20s' "$p"; curl -s -o /tmp/o -D /tmp/h -w '%{http_code} ' -H 'Host: api.local' "http://node01:30080$p"; (grep '^GET' /tmp/o || grep -i '^Location' /tmp/h) | tr -d '\r'; done
+/boutique/          200 GET / HTTP/1.1
+/boutique/panier    200 GET /panier HTTP/1.1
+/boutique/panier/12 200 GET /panier/12 HTTP/1.1
+/boutique           301 Location: http://api.local/boutique/
+```
+
+La boutique reçoit bien `/panier`. Et `/boutique` sans `/` final ? NGINX répond lui-même par une redirection **301** vers `/boutique/` : c'est son comportement habituel pour un préfixe qui finit par `/`. Remarque que la redirection oublie le port 30080 : NGINX écrit le port **sur lequel il écoute** (80), ce qui est juste en production derrière un load balancer, mais pas avec notre NodePort.
+
+<Encadre type="attention" title="Le / final compte">
+Écris le chemin **avec** son `/` final (`/boutique/`) quand tu réécris vers `/`. Avec `path: /boutique` et `rewrite=/`, le préfixe `/boutique` est remplacé par `/`, et `/boutique/panier` devient `//panier` : un double `/` que beaucoup d'applis gèrent mal.
+</Encadre>
+
+Dans le fichier NGINX, la réécriture tient en une ligne : la `location` garde le chemin de l'Ingress, et le `proxy_pass` se termine par le chemin de remplacement.
+
+```bash
+$ kubectl -n nginx-ingress exec deploy/nginx-ingress -- grep -E 'location|proxy_pass' /etc/nginx/conf.d/default-reecriture.conf
+	location "/boutique/" {
+		proxy_pass http://default-reecriture-api.local-boutique-80/;
+```
+
+## Le piège des tutoriels ingress-nginx
+
+Une énorme quantité de tutoriels, de réponses en ligne et de manifestes existants a été écrite pour l'ancien contrôleur **ingress-nginx**. Ils utilisent des annotations `nginx.ingress.kubernetes.io/...`. La plus célèbre est `rewrite-target`. Essaie-la sur NGINX Ingress Controller :
+
+```bash
+$ kubectl create ingress ancienne --class=nginx --rule='api.local/boutique/*=boutique:80' --annotation=nginx.ingress.kubernetes.io/rewrite-target=/
+ingress.networking.k8s.io/ancienne created
+$ curl -s -H 'Host: api.local' http://node01:30080/boutique/panier | grep '^GET'
+GET /boutique/panier HTTP/1.1
+$ kubectl describe ingress ancienne | tail -3
+  Type    Reason          Age   From                      Message
+  ----    ------          ----  ----                      -------
+  Normal  AddedOrUpdated  3s    nginx-ingress-controller  Configuration for default/ancienne was added or updated
+```
+
+Aucune réécriture, et **aucun avertissement** : pour NGINX Ingress Controller, cette annotation n'est qu'un texte libre parmi d'autres. Quand tu reprends un manifeste existant, traduis ses annotations :
+
+| ingress-nginx (arrêté) | NGINX Ingress Controller |
+| --- | --- |
+| `nginx.ingress.kubernetes.io/rewrite-target: /` | `nginx.org/rewrites: "serviceName=<svc> rewrite=/"` |
+| `nginx.ingress.kubernetes.io/proxy-body-size: 10m` | `nginx.org/client-max-body-size: "10m"` |
+| `nginx.ingress.kubernetes.io/proxy-read-timeout: "120"` | `nginx.org/proxy-read-timeout: "120s"` |
+| `nginx.ingress.kubernetes.io/ssl-redirect: "false"` | `ingress.kubernetes.io/ssl-redirect: "false"` |
+| `nginx.ingress.kubernetes.io/use-regex: "true"` | `nginx.org/path-regex: "case_sensitive"` |
+
+## Des chemins en expressions régulières
+
+Pour des chemins comme `/produit/42` où seul un nombre est accepté, NGINX Ingress Controller propose l'annotation `nginx.org/path-regex`. Les chemins de l'Ingress sont alors lus comme des expressions régulières, avec le `pathType: ImplementationSpecific` (« selon le contrôleur ») :
+
+```yaml title="regex.yaml" {5-6,13-14}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: regex
+  annotations:
+    nginx.org/path-regex: "case_sensitive"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: regex.local
+      http:
+        paths:
+          - path: /produit/[0-9]+$
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: boutique
+                port:
+                  number: 80
+```
+
+```bash
+$ for p in /produit/42 /produit/abc; do printf '%-16s' $p; curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: regex.local' "http://node01:30080$p"; done
+/produit/42     200
+/produit/abc    404
+```
+
+C'est puissant, mais ce n'est plus portable : un autre contrôleur lira ce chemin autrement. Garde les expressions régulières pour les cas où `Prefix` ne suffit vraiment pas.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), avec le contrôleur installé (leçon précédente) et les Services `boutique` et `blog` :
+
+<Etapes>
+<Etape title="Compare Exact et Prefix">
+Applique `chemins.yaml` ci-dessus, puis rejoue la boucle `for` de la section pathType. Ajoute un chemin `/blog` en `Prefix` à côté du `Exact` (même chemin, deux types) : `/blog` exact va-t-il à l'un ou à l'autre ?
+</Etape>
+<Etape title="Un backend par défaut">
+
+```bash
+$ kubectl create deployment erreurs --image=traefik/whoami:v1.11.0
+$ kubectl set env deployment/erreurs WHOAMI_NAME=erreurs
+$ kubectl expose deployment erreurs --port=80
+```
+
+Applique `defaut.yaml`, puis appelle `shop.local` sur `/`, `/panier` et `/contact`. Seul `/panier` va à la boutique.
+</Etape>
+<Etape title="Une réécriture">
+Applique `reecriture.yaml`, puis :
+
+```bash
+$ curl -s -H 'Host: api.local' http://node01:30080/boutique/panier | grep '^GET'
+```
+
+Remplace ensuite `path: /boutique/` par `path: /boutique` dans le fichier, réapplique, et relance la même commande : observe la réponse 301 de `whoami`, qui n'aime pas le `//panier`.
+</Etape>
+<Etape title="Une annotation qui ne fait rien">
+Crée l'Ingress `ancienne` avec `nginx.ingress.kubernetes.io/rewrite-target`, et constate que le chemin n'est pas réécrit. Remplace l'annotation par `nginx.org/rewrites` (`kubectl annotate ... --overwrite`, puis supprime l'ancienne avec `kubectl annotate ingress ancienne nginx.ingress.kubernetes.io/rewrite-target-`).
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **`/blog/article` renvoie 404** alors que `/blog` marche : le chemin est en `Exact`. C'est le piège de `kubectl create ingress` sans `*` à la fin du chemin.
+- **L'appli renvoie ses propres 404** pour toutes les pages sauf la racine : elle reçoit le chemin complet (`/boutique/panier`) et ne le connaît pas. Ajoute une réécriture, ou configure l'appli pour qu'elle vive sous `/boutique`.
+- **Les images et le CSS de l'appli ne chargent pas** après une réécriture : la page demande `/style.css`, qui n'a plus le préfixe `/boutique`. Une réécriture ne modifie pas le HTML renvoyé. La solution propre est souvent un hôte dédié (`boutique.local`) plutôt qu'un chemin.
+- **413 Request Entity Too Large** : envoi de plus de 1 Mo. Annotation `nginx.org/client-max-body-size`.
+- **504 Gateway Time-out** sur une requête longue (export, rapport) : l'appli a mis plus de 60 s. Annotation `nginx.org/proxy-read-timeout`.
+- **Une annotation sans effet** : faute de frappe, ou annotation d'un autre contrôleur (`nginx.ingress.kubernetes.io/...`). Vérifie le nom exact dans la documentation de NGINX Ingress Controller, et regarde la configuration générée (`/etc/nginx/conf.d/`).
+- **`Warning Rejected`** dans les événements : le contrôleur a refusé l'Ingress (règles absentes, valeur d'annotation invalide). L'API, elle, l'avait accepté.
+
+## À retenir
+
+- `pathType` : `Exact` (identique), `Prefix` (commence par, élément par élément selon la spécification), `ImplementationSpecific` (selon le contrôleur).
+- Quand plusieurs chemins correspondent, **le plus long gagne**, puis `Exact` avant `Prefix`. L'ordre dans le fichier ne compte pas.
+- NGINX Ingress Controller compare les `Prefix` caractère par caractère : `/boutique` attrape aussi `/boutiques`.
+- `spec.defaultBackend` reçoit les requêtes non reconnues des hôtes de l'Ingress. Avec ce contrôleur, il faut aussi des `rules`.
+- Tout ce que la spécification ne prévoit pas passe par des **annotations** propres au contrôleur : `nginx.org/...` ici (`rewrites`, `client-max-body-size`, `proxy-read-timeout`, `path-regex`…), ou la ConfigMap `nginx-config` pour tout le contrôleur.
+- Les annotations `nginx.ingress.kubernetes.io/...` sont celles de l'ancien ingress-nginx : **ignorées en silence** ici.
+- Après chaque changement, lis les **événements** de l'Ingress : `AddedOrUpdated`, ou `Rejected` avec la raison.

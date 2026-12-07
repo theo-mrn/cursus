@@ -1,0 +1,433 @@
+---
+title: "Gateway API en pratique : partage de trafic, en-têtes, migrer depuis Ingress"
+description: "Ce que Gateway API fait en standard : canary par poids, routage selon un en-tête, redirections, réécritures et en-têtes modifiés, HTTPS sur la Gateway, partage entre namespaces (allowedRoutes, ReferenceGrant), puis la migration d'un Ingress existant."
+duration: 15
+---
+
+La leçon précédente a refait avec Gateway API ce qu'un Ingress savait déjà faire. Cette leçon montre ce qu'il fait **en plus**, sans la moindre annotation : envoyer 10 % du trafic à une nouvelle version, réserver une version à ceux qui envoient un en-tête, rediriger et réécrire, servir du HTTPS, partager une Gateway entre plusieurs équipes. Puis elle explique comment passer un Ingress existant à Gateway API.
+
+Le décor : la Gateway `principale` (listener `http`, port 80, NodePort 30080) de la leçon précédente, les Services `boutique` et `blog`, et un nouveau Service `boutique-v2`, la future version de la boutique (un `whoami` qui affiche `Name: boutique-v2`).
+
+## Un canary par poids
+
+Au chapitre 5, le canary reposait sur le nombre de Pods : avec 4 Pods stables et 1 Pod canary derrière le même Service, environ 20 % du trafic allait à la canary. Pour 1 %, il fallait 99 Pods stables. Avec Gateway API, le partage se règle directement dans la route : une règle peut avoir **plusieurs `backendRefs`**, chacun avec un **poids** (`weight`).
+
+```yaml title="canary.yaml" {11-17}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: boutique
+spec:
+  parentRefs:
+    - name: principale
+  hostnames:
+    - boutique.local
+  rules:
+    - backendRefs:
+        - name: boutique
+          port: 80
+          weight: 90
+        - name: boutique-v2
+          port: 80
+          weight: 10
+```
+
+Chaque requête part vers un Service avec une probabilité proportionnelle à son poids : 90 / (90 + 10) = 90 % pour la version stable, 10 % pour la nouvelle. Les poids ne sont pas des pourcentages : `9` et `1` donneraient le même résultat.
+
+```bash
+$ kubectl apply -f canary.yaml
+httproute.gateway.networking.k8s.io/boutique configured
+$ for i in $(seq 1 100); do curl -s http://boutique.local:30080/ | head -1; done | sort | uniq -c
+     92 Name: boutique
+      8 Name: boutique-v2
+```
+
+Le tirage est aléatoire : sur 100 requêtes, on tombe autour de 90/10, ici 92/8. Le nombre de Pods de chaque version n'a **plus aucune influence** : `boutique-v2` n'a qu'un seul Pod (contre deux pour `boutique`) et reçoit pourtant sa part, ni plus ni moins. Faire avancer le canary, c'est changer deux nombres : 75/25, puis 50/50, puis 0/100. Un poids à `0` coupe un Service sans le retirer de la route, pratique pour revenir en arrière en une seconde.
+
+## Router selon un en-tête
+
+Avant d'exposer la nouvelle version au hasard, on aime la tester soi-même, en conditions réelles. Une règle peut reconnaître un **en-tête** HTTP : les requêtes qui portent `X-Version: v2` vont toujours à la nouvelle version, les autres suivent le partage 90/10.
+
+```yaml title="entete.yaml" {11-17}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: boutique
+spec:
+  parentRefs:
+    - name: principale
+  hostnames:
+    - boutique.local
+  rules:
+    - matches:
+        - headers:
+            - name: X-Version
+              value: v2
+      backendRefs:
+        - name: boutique-v2
+          port: 80
+    - backendRefs:
+        - name: boutique
+          port: 80
+          weight: 90
+        - name: boutique-v2
+          port: 80
+          weight: 10
+```
+
+```bash
+$ kubectl apply -f entete.yaml
+httproute.gateway.networking.k8s.io/boutique configured
+$ for i in 1 2 3; do curl -s -H 'X-Version: v2' http://boutique.local:30080/ | head -1; done
+Name: boutique-v2
+Name: boutique-v2
+Name: boutique-v2
+$ for i in $(seq 1 20); do curl -s http://boutique.local:30080/ | head -1; done | sort | uniq -c
+     17 Name: boutique
+      3 Name: boutique-v2
+```
+
+Une requête peut correspondre aux deux règles : celle avec l'en-tête, et celle sans condition. Comme pour les chemins d'un Ingress, l'ordre d'écriture ne compte pas : Gateway API applique la règle **la plus précise**. Dans l'ordre : un chemin `Exact`, puis le `PathPrefix` le plus long, puis une condition sur la méthode, puis le plus grand nombre d'en-têtes, puis de paramètres d'URL. Ici, la règle qui exige un en-tête est plus précise que celle qui n'exige rien.
+
+Un `matches` peut combiner plusieurs conditions (chemin **et** en-tête **et** méthode : toutes doivent être vraies), et une règle peut avoir plusieurs `matches` (il suffit que l'un soit vrai). Les paramètres d'URL se testent avec `queryParams`, la méthode avec `method: POST`.
+
+## Les filtres : redirections, réécritures, en-têtes
+
+Ce que l'Ingress faisait avec des annotations propres à chaque contrôleur, Gateway API le fait avec des **filtres** standard, posés sur une règle :
+
+| Filtre | Effet |
+| --- | --- |
+| `RequestRedirect` | répond par une redirection (301, 302…) : autre schéma, hôte, chemin ou port |
+| `URLRewrite` | réécrit l'hôte ou le chemin **avant** d'envoyer au Service |
+| `RequestHeaderModifier` | ajoute, remplace ou retire des en-têtes de la requête |
+| `ResponseHeaderModifier` | idem sur la réponse |
+| `RequestMirror` | envoie une copie de chaque requête à un autre Service (pour tester sans risque) |
+
+Un exemple qui en combine plusieurs, sur l'hôte `app.local` :
+
+```yaml title="filtres.yaml" {12-19,24-38}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: filtres
+spec:
+  parentRefs:
+    - name: principale
+  hostnames:
+    - app.local
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /ancien
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /nouveau
+            statusCode: 301
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /boutique
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Passe-Par
+                value: gateway
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            add:
+              - name: X-Servi-Par
+                value: boutique
+      backendRefs:
+        - name: boutique
+          port: 80
+```
+
+```bash
+$ kubectl apply -f filtres.yaml
+httproute.gateway.networking.k8s.io/filtres created
+$ curl -si http://app.local:30080/ancien/page | grep -E '^(HTTP|Location)'
+HTTP/1.1 301 Moved Permanently
+Location: http://app.local:80/nouveau/page
+$ curl -si http://app.local:30080/boutique/panier | grep -E '^(HTTP|X-Servi-Par|GET|X-Passe-Par|Name)'
+HTTP/1.1 200 OK
+X-Servi-Par: boutique
+Name: boutique
+GET /panier HTTP/1.1
+X-Passe-Par: gateway
+$ curl -s -o /dev/null -w '%{http_code}\n' http://app.local:30080/boutiques
+404
+```
+
+- `/ancien/page` reçoit une redirection vers `/nouveau/page` : la règle de redirection n'a pas besoin de `backendRefs`.
+- `/boutique/panier` arrive à la boutique en `/panier` (réécriture), avec l'en-tête `X-Passe-Par` ajouté, et la réponse porte `X-Servi-Par`.
+- `/boutiques` ne correspond **pas** à `PathPrefix /boutique` : Gateway API compare bien les chemins **élément par élément**, contrairement à l'Ingress de NGINX Ingress Controller (leçon sur `pathType`).
+
+Ces filtres sont les mêmes pour toutes les implémentations de Gateway API : la même HTTPRoute fonctionne avec NGINX Gateway Fabric, Envoy Gateway ou Istio. C'est le gain principal par rapport aux annotations.
+
+## Le HTTPS sur la Gateway
+
+Avec Gateway API, le certificat n'est plus dans la route : il est sur un **listener** de la Gateway. C'est logique avec les rôles : le TLS est une affaire de plateforme, pas d'appli. On ajoute un listener HTTPS, avec le Secret TLS de la leçon *HTTPS* (dans le namespace de la Gateway) :
+
+```yaml title="gateway-https.yaml" {11-18}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: principale
+spec:
+  gatewayClassName: nginx
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: boutique.local     # ce listener ne sert que cet hôte
+      tls:
+        mode: Terminate            # terminaison TLS, comme avec l'Ingress
+        certificateRefs:
+          - name: boutique-tls
+```
+
+```bash
+$ kubectl apply -f gateway-https.yaml
+gateway.gateway.networking.k8s.io/principale configured
+$ kubectl get svc principale-nginx
+NAME               TYPE       CLUSTER-IP      EXTERNAL-IP   PORT(S)                      AGE
+principale-nginx   NodePort   10.96.190.136   <none>        80:30080/TCP,443:30443/TCP   75s
+$ curl -s --cacert tls/tls.crt https://boutique.local:30443/ | head -1
+Name: boutique
+```
+
+Le Service de la Gateway a gagné le port 443 (NodePort 30443). La route `boutique`, qui ne précise pas de listener, s'est attachée aux **deux** listeners dont l'hôte lui correspond : elle répond en HTTP et en HTTPS.
+
+Pour forcer le HTTPS, on attache la route de l'appli au seul listener `https` avec `sectionName`, et une petite route de redirection au listener `http` :
+
+```yaml title="redirection.yaml" {7-8,13-16}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: boutique-vers-https
+spec:
+  parentRefs:
+    - name: principale
+      sectionName: http          # seulement le listener HTTP
+  hostnames:
+    - boutique.local
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+```
+
+```bash
+$ kubectl apply -f redirection.yaml
+httproute.gateway.networking.k8s.io/boutique-vers-https created
+$ kubectl patch httproute boutique --type=merge -p '{"spec":{"parentRefs":[{"name":"principale","sectionName":"https"}]}}'
+httproute.gateway.networking.k8s.io/boutique patched
+$ curl -si http://boutique.local:30080/panier | grep -E '^(HTTP|Location)'
+HTTP/1.1 301 Moved Permanently
+Location: https://boutique.local/panier
+```
+
+La redirection est **explicite** : rien n'est caché dans un comportement par défaut du contrôleur, comme c'était le cas avec l'Ingress. Comme avec l'Ingress, elle vise le port standard 443 ; dans les labs, on appelle directement le NodePort 30443.
+
+## Partager une Gateway entre équipes
+
+Une Gateway sert souvent plusieurs équipes, chacune dans son namespace. Gateway API encadre ce partage par deux mécanismes, un dans chaque sens.
+
+**`allowedRoutes` : la Gateway choisit qui peut s'attacher.** Par défaut, un listener n'accepte que les routes de **son propre namespace** (`from: Same`). Une route du namespace `equipe-blog` qui vise la Gateway de `default` est refusée :
+
+```bash
+$ kubectl get httproute blog -n equipe-blog -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+ResolvedRefs=True ResolvedRefs: All references are resolved
+Accepted=False NotAllowedByListeners: The Route is not allowed by any listener
+```
+
+L'équipe plateforme l'autorise sur le listener, pour tous les namespaces (`from: All`) ou pour ceux qui portent un label (`from: Selector`, avec un sélecteur de labels comme au chapitre 4) :
+
+```yaml title="gateway.yaml (extrait)" {5-7}
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
+```
+
+**`ReferenceGrant` : le namespace cible choisit qui peut l'utiliser.** Une route peut aussi viser un Service **d'un autre namespace**, avec `namespace:` dans `backendRefs`. C'est impossible avec un Ingress. Mais une équipe ne doit pas pouvoir envoyer du trafic vers les Services d'une autre sans son accord :
+
+```bash
+$ kubectl get httproute blog-depuis-default -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+Accepted=True Accepted: The Route is accepted
+ResolvedRefs=False RefNotPermitted: spec.rules[0].backendRefs[0].namespace: Forbidden: Backend ref to Service equipe-blog/blog not permitted by any ReferenceGrant
+```
+
+L'équipe du blog donne cet accord avec un **ReferenceGrant**, créé **dans son propre namespace** : « les HTTPRoute du namespace `default` peuvent viser mes Services ».
+
+```yaml title="grant.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: routes-de-default
+  namespace: equipe-blog        # le namespace qui donne l'accès
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: default         # qui a le droit de pointer ici
+  to:
+    - group: ""                  # "" = le groupe de base de Kubernetes
+      kind: Service
+```
+
+Le même mécanisme sert pour un certificat : une Gateway qui utilise un Secret TLS d'un autre namespace a besoin d'un ReferenceGrant dans le namespace du Secret.
+
+## Migrer depuis un Ingress
+
+Des milliers de clusters tournent avec des Ingress, et beaucoup doivent migrer, notamment depuis l'arrêt d'ingress-nginx. La bonne nouvelle : les deux peuvent **cohabiter**. NGINX Ingress Controller et NGINX Gateway Fabric tournent côte à côte, chacun avec son point d'entrée. La migration se fait donc appli par appli, sans coupure :
+
+<Etapes>
+<Etape title="Installer Gateway API à côté">
+Les CRD, NGINX Gateway Fabric, et une Gateway avec les mêmes hôtes et certificats que les Ingress. Elle reçoit sa propre adresse.
+</Etape>
+<Etape title="Traduire chaque Ingress en HTTPRoute">
+À la main avec le tableau de correspondance de la leçon précédente, ou avec l'outil **ingress2gateway** du projet Kubernetes (version 1.2), qui lit les Ingress du cluster et écrit les objets Gateway API. Il connaît les annotations de chaque contrôleur : `--providers=nginx` pour NGINX Ingress Controller, `--providers=ingress-nginx` pour l'ancien contrôleur communautaire. Relis toujours ce qu'il produit.
+</Etape>
+<Etape title="Tester par la nouvelle adresse">
+Avant de toucher au DNS, envoie des requêtes à la nouvelle Gateway avec le vrai nom (`curl --resolve boutique.exemple.fr:443:<IP de la Gateway> https://boutique.exemple.fr/`) et compare les réponses.
+</Etape>
+<Etape title="Basculer le DNS, puis supprimer l'Ingress">
+Le nom de domaine pointe maintenant vers la Gateway. Une fois le trafic de l'ancien point d'entrée tombé à zéro, on supprime l'Ingress.
+</Etape>
+</Etapes>
+
+Voici la traduction d'un Ingress typique, avec sa réécriture :
+
+<Etapes>
+<Etape title="L'Ingress d'origine">
+
+```yaml title="ingress-api.yaml"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+  annotations:
+    nginx.org/rewrites: "serviceName=boutique rewrite=/"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [api.exemple.fr]
+      secretName: api-tls
+  rules:
+    - host: api.exemple.fr
+      http:
+        paths:
+          - path: /boutique/
+            pathType: Prefix
+            backend:
+              service:
+                name: boutique
+                port:
+                  number: 80
+```
+</Etape>
+<Etape title="La HTTPRoute équivalente">
+Le certificat `api-tls` part sur un listener HTTPS de la Gateway ; l'annotation devient un filtre `URLRewrite`.
+
+```yaml title="route-api.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api
+spec:
+  parentRefs:
+    - name: principale
+      sectionName: https-api
+  hostnames:
+    - api.exemple.fr
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /boutique
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: boutique
+          port: 80
+```
+</Etape>
+</Etapes>
+
+Points d'attention lors d'une migration : les annotations sans équivalent standard (il faut alors une extension du contrôleur, comme les politiques propres à NGF), la redirection HTTPS automatique de l'Ingress qu'il faut écrire explicitement, et les écarts de comparaison des chemins (`/boutiques` n'est plus attrapé par `/boutique`).
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), avec NGF et la Gateway `principale` de la leçon précédente :
+
+<Etapes>
+<Etape title="Une nouvelle version">
+
+```bash
+$ kubectl create deployment boutique-v2 --image=traefik/whoami:v1.11.0
+$ kubectl set env deployment/boutique-v2 WHOAMI_NAME=boutique-v2
+$ kubectl expose deployment boutique-v2 --port=80
+```
+</Etape>
+<Etape title="Canary à 10 %">
+Applique `canary.yaml`, puis compte les réponses sur 100 requêtes (la boucle `for` ci-dessus, avec `-H 'Host: boutique.local'` et `http://node01:30080/` si tu n'as pas mis le nom dans `/etc/hosts`). Passe ensuite les poids à 50/50 et recompte.
+</Etape>
+<Etape title="Un en-tête pour les testeurs">
+Applique `entete.yaml`. Les requêtes avec `-H 'X-Version: v2'` vont toutes à `boutique-v2`.
+</Etape>
+<Etape title="Les filtres">
+Applique `filtres.yaml` et rejoue les trois `curl` de la section. Ajoute un filtre `RequestHeaderModifier` qui **retire** l'en-tête `User-Agent` (`remove: [User-Agent]`) et vérifie dans la réponse de `whoami`.
+</Etape>
+<Etape title="Entre namespaces">
+
+```bash
+$ kubectl create namespace equipe-blog
+$ kubectl create deployment blog --image=traefik/whoami:v1.11.0 -n equipe-blog
+$ kubectl expose deployment blog --port=80 -n equipe-blog
+```
+
+Crée dans `equipe-blog` une HTTPRoute qui vise la Gateway `principale` de `default` (`parentRefs` avec `namespace: default`). Lis son statut (`NotAllowedByListeners`), puis ajoute `allowedRoutes` à la Gateway et relis.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Le canary ne reçoit rien** : poids à 0, ou un seul `backendRefs`. Vérifie aussi `ResolvedRefs` : un Service inexistant dans une liste pondérée renvoie des erreurs 500 pour sa part de trafic.
+- **La règle avec en-tête ne s'applique pas** : le nom ou la valeur ne correspondent pas exactement (`type: Exact` par défaut pour la valeur). Les noms d'en-têtes, eux, ne tiennent pas compte de la casse.
+- **`Accepted=False NotAllowedByListeners`** : route d'un autre namespace, et listener en `from: Same` (par défaut). Ajoute `allowedRoutes` à la Gateway.
+- **`ResolvedRefs=False RefNotPermitted`** : Service (ou Secret) d'un autre namespace sans ReferenceGrant. Le ReferenceGrant se crée dans le namespace **cible**.
+- **`Accepted=False NoMatchingListenerHostname`** : les `hostnames` de la route ne correspondent à aucun listener (par exemple un listener HTTPS limité à `boutique.local` et une route pour `blog.local` qui vise `sectionName: https`).
+- **Une redirection en boucle** : la route de redirection vers HTTPS est attachée au listener HTTPS aussi. Limite-la avec `sectionName: http`.
+- **Deux filtres `URLRewrite` et `RequestRedirect` dans la même règle** : refusé, une règle redirige **ou** transmet.
+
+## À retenir
+
+- **Poids** : plusieurs `backendRefs` avec `weight` partagent le trafic d'une règle, indépendamment du nombre de Pods. Le canary se pilote en changeant deux nombres.
+- **`matches`** sur les en-têtes, les paramètres d'URL, la méthode. La règle la plus précise gagne, pas la première écrite.
+- **Filtres standard** : `RequestRedirect`, `URLRewrite`, `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestMirror`. Les mêmes pour tous les contrôleurs, contrairement aux annotations.
+- Le **TLS** est sur un listener `HTTPS` de la Gateway (`tls.certificateRefs`) ; la redirection HTTP → HTTPS est une route explicite sur le listener `http` (`sectionName`).
+- Partage entre équipes : **`allowedRoutes`** (la Gateway accepte des routes d'autres namespaces) et **`ReferenceGrant`** (un namespace autorise qu'on vise ses Services ou Secrets).
+- Ingress et Gateway API **cohabitent** : on migre appli par appli, en traduisant à la main ou avec **ingress2gateway**, puis en basculant le DNS.

@@ -1,0 +1,397 @@
+---
+title: "Ingress : router par hôte et par chemin"
+description: "L'objet Ingress pas à pas : règles, hôtes, chemins, backends. Router deux applis par nom de domaine puis par chemin, tester avec curl et l'en-tête Host, et lire ce que kubectl en dit."
+duration: 18
+video: /videos/kubernetes/ingress.mp4
+---
+
+La leçon précédente a posé le problème : plusieurs applis HTTP, et l'envie de les servir toutes derrière **une seule adresse**, en aiguillant chaque requête selon son hôte et son chemin. L'objet Kubernetes qui décrit cet aiguillage s'appelle l'**Ingress** (en anglais, « entrée »). Cette leçon le décortique champ par champ, puis le met à l'épreuve sur un vrai cluster.
+
+Pour tous les exemples, le cluster contient :
+
+- deux Deployments `boutique` (2 Pods) et `blog` (1 Pod), des `traefik/whoami` qui affichent leur nom sur la première ligne (`Name: boutique`) ;
+- leurs deux Services **ClusterIP** `boutique` et `blog`, sur le port 80 (rien n'est exposé hors du cluster) ;
+- le contrôleur **NGINX Ingress Controller**, installé comme dans les labs, joignable sur le NodePort **30080** de chaque nœud. La leçon suivante explique son installation ; ici, retiens juste qu'il lit les Ingress et qu'il route le trafic qui arrive sur ce port.
+
+## Le vocabulaire en une phrase
+
+Un **Ingress** contient des **règles** (`rules`). Chaque règle s'applique à un **hôte** (`host`) et contient une liste de **chemins** (`paths`). Chaque chemin envoie vers un **backend** : un Service et un de ses ports.
+
+```text
+Ingress
+└── rules
+    ├── host: boutique.local
+    │   └── paths
+    │       └── /  →  Service boutique, port 80
+    └── host: blog.local
+        └── paths
+            └── /  →  Service blog, port 80
+```
+
+Le schéma est volontairement simple : l'Ingress ne parle **que** de HTTP. Pas de ports à ouvrir, pas d'adresses IP, pas de Pods. Il désigne des Services par leur nom, et c'est le contrôleur qui s'occupe du reste.
+
+## Premier Ingress : un hôte par appli
+
+Voici l'Ingress qui sert la boutique sur `boutique.local` et le blog sur `blog.local` :
+
+```yaml title="site.yaml" {6,8,11-12,14-17}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: site
+spec:
+  ingressClassName: nginx        # quel contrôleur doit s'en occuper
+  rules:
+    - host: boutique.local       # règle 1 : requêtes avec « Host: boutique.local »
+      http:
+        paths:
+          - path: /              # tous les chemins qui commencent par /
+            pathType: Prefix
+            backend:
+              service:
+                name: boutique   # le Service ClusterIP de l'appli
+                port:
+                  number: 80     # un port DU SERVICE (pas du conteneur)
+    - host: blog.local           # règle 2
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: blog
+                port:
+                  number: 80
+```
+
+Ligne par ligne :
+
+| Champ | Rôle |
+| --- | --- |
+| `apiVersion: networking.k8s.io/v1` | le groupe d'API du réseau, version stable (chapitre 3) |
+| `spec.ingressClassName` | le nom de l'**IngressClass**, qui désigne le contrôleur chargé de cet Ingress. Ici `nginx`, celui de NGINX Ingress Controller. La leçon suivante y revient |
+| `rules[].host` | le nom d'hôte attendu dans l'en-tête `Host` de la requête |
+| `http.paths[].path` | le chemin de l'URL à reconnaître |
+| `http.paths[].pathType` | la façon de comparer le chemin : `Prefix` (commence par), `Exact` (identique) ou `ImplementationSpecific` (selon le contrôleur). Obligatoire |
+| `backend.service.name` | le Service vers lequel envoyer, **dans le même namespace** que l'Ingress |
+| `backend.service.port.number` | le port **du Service** (son champ `port`), ou `port.name` pour un port nommé |
+
+Applique-le :
+
+```bash
+$ kubectl apply -f site.yaml
+ingress.networking.k8s.io/site created
+$ kubectl get ingress
+NAME   CLASS   HOSTS                       ADDRESS   PORTS   AGE
+site   nginx   boutique.local,blog.local             80      3s
+```
+
+`kubectl get ingress` (ou `kubectl get ing`) résume l'objet : la classe, les hôtes, et `PORTS 80` (il passera à `80, 443` quand on ajoutera le HTTPS). La colonne `ADDRESS` reste vide dans nos clusters : le contrôleur y écrit l'adresse de son load balancer quand il en a un, et le nôtre est exposé en NodePort. Ce n'est pas une erreur.
+
+`kubectl describe` est beaucoup plus parlant :
+
+```bash
+$ kubectl describe ingress site
+Name:             site
+Labels:           <none>
+Namespace:        default
+Address:
+Ingress Class:    nginx
+Default backend:  <default>
+Rules:
+  Host            Path  Backends
+  ----            ----  --------
+  boutique.local
+                  /   boutique:80 (10.244.1.10:80,10.244.1.13:80)
+  blog.local
+                  /   blog:80 (10.244.1.12:80)
+Annotations:      <none>
+Events:
+  Type    Reason          Age   From                      Message
+  ----    ------          ----  ----                      -------
+  Normal  AddedOrUpdated  3s    nginx-ingress-controller  Configuration for default/site was added or updated
+```
+
+Deux choses à repérer :
+
+- Dans `Backends`, entre parenthèses, les **adresses des Pods** derrière chaque Service (ses EndpointSlices, vus au chapitre 6). Si la parenthèse affiche une erreur ou reste vide, le problème est côté Service, pas côté Ingress.
+- L'événement `AddedOrUpdated` vient du **contrôleur** (`nginx-ingress-controller`) : il a lu l'Ingress et a reconfiguré son NGINX. Pas d'événement du tout ? Aucun contrôleur ne s'en occupe.
+
+## Tester avec curl et l'en-tête Host
+
+Le contrôleur écoute sur le NodePort 30080 de chaque nœud. Mais si tu appelles simplement `http://node01:30080/`, curl envoie `Host: node01:30080`, un hôte qu'aucune règle ne connaît :
+
+```bash
+$ curl -si http://node01:30080/ | head -1
+HTTP/1.1 404 Not Found
+```
+
+Ce **404** ne vient pas d'une appli : c'est le contrôleur qui répond « je n'ai aucune règle pour cet hôte ». Pour tester sans configurer de DNS, on donne le bon hôte avec `-H` :
+
+```bash
+$ curl -s -H 'Host: boutique.local' http://node01:30080/
+Name: boutique
+Hostname: boutique-5946ccc445-4zkp4
+IP: 127.0.0.1
+IP: ::1
+IP: 10.244.1.13
+IP: fe80::c7c:a7ff:fe5f:1f44
+RemoteAddr: 10.244.1.5:37262
+GET / HTTP/1.1
+Host: boutique.local
+User-Agent: curl/8.14.1
+Accept: */*
+X-Forwarded-For: 10.244.1.1
+X-Forwarded-Host: boutique.local
+X-Forwarded-Port: 80
+X-Forwarded-Proto: http
+X-Real-Ip: 10.244.1.1
+$ curl -s -H 'Host: blog.local' http://node01:30080/ | head -1
+Name: blog
+```
+
+Même adresse, même port, deux applis différentes : c'est tout l'intérêt. Lis bien la réponse de la boutique, elle raconte le trajet :
+
+- `RemoteAddr: 10.244.1.5` : le Pod n'a pas vu le client, il a vu **le Pod du contrôleur** (`10.244.1.5`). Le contrôleur est un reverse proxy : il ouvre sa propre connexion vers le Pod.
+- Les en-têtes `X-Forwarded-*` et `X-Real-Ip` ont été **ajoutés par le contrôleur** pour que l'appli connaisse quand même l'hôte demandé, le protocole d'origine et l'adresse vue à l'entrée.
+- Le contrôleur envoie directement aux **IP des Pods** (celles affichées par `describe`), sans repasser par la ClusterIP du Service. Il se sert du Service pour **trouver** les Pods, pas pour les joindre.
+
+Un nœud ou un autre, peu importe : le NodePort du contrôleur est ouvert partout (chapitre 6), donc `http://controlplane:30080` marche aussi.
+
+```bash
+$ curl -s -H 'Host: blog.local' http://controlplane:30080/ | head -1
+Name: blog
+```
+
+Et un hôte inconnu reçoit la page 404 du contrôleur :
+
+```bash
+$ curl -si -H 'Host: inconnu.local' http://node01:30080/
+HTTP/1.1 404 Not Found
+Server: nginx/1.31.10
+Date: Sat, 05 Dec 2026 22:48:48 GMT
+Content-Type: text/html
+Content-Length: 154
+Connection: keep-alive
+
+<html>
+<head><title>404 Not Found</title></head>
+<body>
+<center><h1>404 Not Found</h1></center>
+<hr><center>nginx/1.31.10</center>
+</body>
+</html>
+```
+
+## Le trajet complet d'une requête
+
+Assemble les morceaux. Quand tu tapes `curl -H 'Host: boutique.local' http://node01:30080/panier` :
+
+<Etapes>
+<Etape title="Le NodePort du contrôleur">
+La connexion arrive sur le port 30080 de `node01`. C'est un Service NodePort ordinaire, celui du contrôleur : kube-proxy l'envoie vers le Pod du contrôleur.
+</Etape>
+<Etape title="Le contrôleur lit la requête">
+NGINX lit `Host: boutique.local` et le chemin `/panier`. Il cherche la règle qui correspond : hôte `boutique.local`, chemin `/` en `Prefix`.
+</Etape>
+<Etape title="Il choisit un Pod du Service">
+La règle désigne le Service `boutique`. Le contrôleur connaît ses Pods (il surveille les EndpointSlices) et en choisit un.
+</Etape>
+<Etape title="Il transmet et renvoie la réponse">
+Il ouvre une connexion HTTP vers le Pod, avec les en-têtes `X-Forwarded-*`, puis renvoie la réponse au client.
+</Etape>
+</Etapes>
+
+La vidéo en tête de leçon montre ce trajet, avec en plus le rôle de l'IngressClass et du HTTPS.
+
+## Router par chemin : un seul hôte, plusieurs applis
+
+L'autre façon d'aiguiller, c'est le chemin. Un seul nom de domaine, `app.local`, et le début du chemin décide :
+
+```yaml title="app.yaml" {11,19}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: app.local
+      http:
+        paths:
+          - path: /boutique
+            pathType: Prefix
+            backend:
+              service:
+                name: boutique
+                port:
+                  number: 80
+          - path: /blog
+            pathType: Prefix
+            backend:
+              service:
+                name: blog
+                port:
+                  number: 80
+```
+
+```bash
+$ kubectl apply -f app.yaml
+ingress.networking.k8s.io/app created
+$ curl -s -H 'Host: app.local' http://node01:30080/boutique/panier | grep -E '^(Name|GET)'
+Name: boutique
+GET /boutique/panier HTTP/1.1
+$ curl -s -H 'Host: app.local' http://node01:30080/blog | grep -E '^(Name|GET)'
+Name: blog
+GET /blog HTTP/1.1
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: app.local' http://node01:30080/
+404
+```
+
+Trois observations importantes :
+
+- `/boutique/panier` commence par `/boutique` : c'est la boutique qui répond (`Prefix`).
+- L'appli reçoit le chemin **complet**, `/boutique/panier`, préfixe compris. Si ton appli s'attend à recevoir `/panier`, il faut une **réécriture** : c'est l'objet de la leçon *pathType, backend par défaut, réécritures et annotations*.
+- `/` tout court ne correspond à aucun chemin de la règle : 404.
+
+On peut évidemment mélanger : plusieurs hôtes, chacun avec plusieurs chemins. Et plusieurs Ingress peuvent se partager le même contrôleur : chaque équipe écrit le sien, dans son namespace. Le contrôleur fusionne le tout.
+
+<Encadre type="info" title="Le backend est dans le namespace de l'Ingress">
+Un Ingress ne peut désigner que des Services de **son propre namespace**. Il n'y a pas de champ `namespace` dans `backend.service`. Si la boutique vit dans le namespace `boutique`, son Ingress doit être créé dans `boutique` aussi. Gateway API, plus loin dans ce chapitre, lève cette limite de façon contrôlée.
+</Encadre>
+
+## Créer un Ingress sans écrire de YAML
+
+Comme pour les Deployments et les Services, kubectl sait générer un Ingress. La syntaxe d'une règle est `hôte/chemin=service:port`. Un chemin qui finit par `*` donne un `Prefix`, sinon c'est un `Exact` :
+
+```bash
+$ kubectl create ingress rapide --class=nginx --rule='rapide.local/*=boutique:80' --rule='rapide.local/blog=blog:80' --dry-run=client -o yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: rapide
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: rapide.local
+    http:
+      paths:
+      - backend:
+          service:
+            name: boutique
+            port:
+              number: 80
+        path: /
+        pathType: Prefix
+      - backend:
+          service:
+            name: blog
+            port:
+              number: 80
+        path: /blog
+        pathType: Exact
+status:
+  loadBalancer: {}
+```
+
+Très pratique à l'examen CKAD et dans les labs. Attention au `*` : sans lui, `--rule='rapide.local/blog=blog:80'` crée un chemin **`Exact`**, qui ne reconnaît pas `/blog/article`.
+
+<Encadre type="astuce" title="Retrouver les champs">
+`kubectl explain ingress.spec.rules.http.paths` décrit chaque champ, avec les valeurs permises (chapitre 3, leçon *Trouver les champs*). `kubectl explain ingress.spec.rules.http.paths.pathType` liste les trois modes de comparaison.
+</Encadre>
+
+## Utiliser de vrais noms : /etc/hosts
+
+`curl -H 'Host: …'` est parfait pour tester, mais un navigateur, lui, envoie l'hôte de l'URL. Pour taper `http://boutique.local:30080` dans un navigateur, il faut que le nom `boutique.local` **se résolve** vers un nœud. En production, c'est le rôle du DNS : on crée un enregistrement `boutique.exemple.fr` qui pointe vers l'IP du load balancer du contrôleur. Sur un poste de test, on écrit la correspondance dans le fichier **`/etc/hosts`**, que le système consulte avant le DNS :
+
+```bash
+$ getent hosts node01
+172.22.0.2      node01
+$ echo "172.22.0.2 boutique.local blog.local app.local" >> /etc/hosts
+$ getent hosts boutique.local
+172.22.0.2      boutique.local blog.local app.local
+$ curl -s http://app.local:30080/blog | head -1
+Name: blog
+```
+
+Plus besoin de `-H` : curl envoie `Host: app.local:30080`. Le contrôleur ignore le port dans l'en-tête `Host` et applique la règle `app.local`. Dans un lab, l'onglet **navigateur** passe par le poste : une fois `/etc/hosts` complété, `http://boutique.local:30080` s'y ouvre aussi.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), il faut d'abord un contrôleur. Installe-le avec les commandes de la section *Installer NGINX Ingress Controller* de la leçon suivante (quatre commandes et un petit fichier, environ une minute), puis reviens ici.
+
+<Etapes>
+<Etape title="Les deux applis">
+Si tu n'as plus les Deployments de la leçon précédente :
+
+```bash
+$ kubectl create deployment boutique --image=traefik/whoami:v1.11.0 --replicas=2
+$ kubectl set env deployment/boutique WHOAMI_NAME=boutique
+$ kubectl create deployment blog --image=traefik/whoami:v1.11.0
+$ kubectl set env deployment/blog WHOAMI_NAME=blog
+$ kubectl expose deployment boutique --port=80
+$ kubectl expose deployment blog --port=80
+```
+</Etape>
+<Etape title="Un Ingress par hôte">
+
+```bash
+$ kubectl create ingress site --class=nginx --rule='boutique.local/*=boutique:80' --rule='blog.local/*=blog:80'
+$ kubectl describe ingress site
+```
+
+Vérifie que chaque backend affiche des adresses de Pods, et qu'un événement `AddedOrUpdated` est présent.
+</Etape>
+<Etape title="Teste les deux hôtes">
+
+```bash
+$ curl -s -H 'Host: boutique.local' http://node01:30080/ | head -1
+$ curl -s -H 'Host: blog.local' http://node02:30080/ | head -1
+$ curl -si http://node01:30080/ | head -1
+```
+
+Tu dois lire `Name: boutique`, puis `Name: blog`, puis un `404 Not Found` (pas d'hôte connu).
+</Etape>
+<Etape title="Par chemin">
+
+```bash
+$ kubectl create ingress app --class=nginx --rule='app.local/boutique*=boutique:80' --rule='app.local/blog*=blog:80'
+$ curl -s -H 'Host: app.local' http://node01:30080/boutique/panier | grep -E '^(Name|GET)'
+```
+
+La boutique répond, et reçoit le chemin complet `/boutique/panier`.
+</Etape>
+<Etape title="Avec un vrai nom">
+
+```bash
+$ echo "$(getent hosts node01 | cut -d' ' -f1) boutique.local blog.local app.local" >> /etc/hosts
+$ curl -s http://blog.local:30080/ | head -1
+```
+
+Ouvre aussi `http://boutique.local:30080` dans l'onglet navigateur du playground.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **404 sur toutes les requêtes.** Le plus souvent, l'hôte ne correspond pas : tu as appelé `http://node01:30080` sans `-H 'Host: …'`, ou fait une faute de frappe dans `host`. Compare l'hôte de `kubectl get ingress` avec celui envoyé (`curl -v`).
+- **502 Bad Gateway au lieu de la page.** L'Ingress est bien lu, mais le backend ne répond pas. `kubectl describe ingress` montre alors `<error: services "boutiqe" not found>` (nom de Service faux), ou des parenthèses vides, `blog:80 ()` (Service sans Pod prêt). Reprends la méthode de dépannage du chapitre 6 sur le Service.
+- **L'Ingress n'a aucun événement.** Aucun contrôleur ne s'en occupe : `ingressClassName` absent ou faux, ou contrôleur pas installé. Voir la leçon suivante.
+- **Un chemin sans `pathType`** est refusé à la création : `pathType` est obligatoire en `networking.k8s.io/v1`.
+
+  ```text
+  The Ingress "site" is invalid: spec.rules[0].http.paths[0].pathType: Required value: pathType must be specified
+  ```
+
+- **`port.number` qui vise le port du conteneur** au lieu de celui du Service. Le backend désigne un port **du Service**. Si le Service publie le port 80 vers un `targetPort` 8080, l'Ingress doit dire `80`.
+- **Un Service dans un autre namespace.** Impossible avec un Ingress : crée l'Ingress dans le namespace du Service.
+
+## À retenir
+
+- Un **Ingress** contient des **règles** : un **hôte**, des **chemins**, et pour chaque chemin un **backend** (Service + port du Service, dans le même namespace).
+- `ingressClassName` désigne le contrôleur. Ici, `nginx` pour NGINX Ingress Controller.
+- On peut router **par hôte** (`boutique.local`, `blog.local`) ou **par chemin** (`app.local/boutique`, `app.local/blog`), et combiner les deux.
+- Pour tester : `curl -H 'Host: boutique.local' http://node01:30080/`. Un **404** du contrôleur veut dire « aucune règle ne correspond ».
+- `kubectl describe ingress` montre les Pods derrière chaque backend et les événements du contrôleur : c'est le premier outil de dépannage.
+- `kubectl create ingress <nom> --class=nginx --rule='hôte/chemin*=service:port'` génère l'objet ; sans `*`, le chemin est `Exact`.
+- L'appli reçoit le **chemin complet** et voit le contrôleur comme client (en-têtes `X-Forwarded-*`).

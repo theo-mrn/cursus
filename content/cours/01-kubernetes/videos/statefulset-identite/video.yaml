@@ -1,0 +1,183 @@
+# Vidéo de l'étape workloads/statefulsets (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/statefulset-identite
+# Déroulé relevé sur un cluster 1.36 : Pods créés un par un (web-0 prêt avant web-1), PVC data-web-N
+# (volumeClaimTemplates « data »), Service headless « web », Pod recréé avec le même nom et le même PVC
+# mais une nouvelle IP, réduction de 3 à 1 dans l'ordre inverse, PVC gardés (rétention Retain par défaut).
+kicker: "<b>kubernetes</b> · autres charges de travail"
+
+scenes:
+  - title: "Un Deployment : des Pods interchangeables"
+    beats:
+      - text: Un **Deployment** crée ses Pods tous en même temps, avec des noms tirés au hasard.
+        show: [tag-random]
+        focus: [p0, p1, p2]
+        set:
+          - { id: sts-name, text: deployment/web }
+          - { id: sts-spec, text: "replicas: 3<br>template: nginx<br>volume : pvc/data" }
+          - { id: p0-name, text: web-7c9f8-xk2lp }
+          - { id: p1-name, text: web-7c9f8-p4mzq }
+          - { id: p2-name, text: web-7c9f8-ab12c }
+          - { id: p0-status, text: Running, at: 1.2 }
+          - { id: p1-status, text: Running, at: 1.2 }
+          - { id: p2-status, text: Running, at: 1.2 }
+        cls:
+          - { id: p0-status, add: ok, at: 1.2 }
+          - { id: p1-status, add: ok, at: 1.2 }
+          - { id: p2-status, add: ok, at: 1.2 }
+      - text: Un Pod disparaît ? Un autre le remplace, avec **un autre nom** et une autre IP.
+        focus: [p1]
+        set:
+          - { id: p1-status, text: Terminating }
+          - { id: p1-name, text: web-7c9f8-zz9qk, at: 1.6 }
+          - { id: p1-ip, text: "IP <span class=\"amber\">10.244.1.9</span>", at: 1.6 }
+          - { id: p1-status, text: Running, at: 2.4 }
+        cls:
+          - { id: p1-status, remove: ok, add: wait }
+          - { id: p1-status, remove: wait, add: ok, at: 2.4 }
+      - text: "Et tous montent **le même PVC**, car ils ont le même modèle. Pour une base répliquée, ça ne va pas."
+        hide: [tag-random]
+        show: [v1, l-p0-v1, l-p1-v1, l-p2-v1]
+        focus: [v1]
+        set:
+          - { id: v1-name, text: data }
+          - { id: v1-state, text: "partagé par 3 Pods" }
+
+  - title: "Un StatefulSet : des Pods numérotés"
+    beats:
+      - text: Un **StatefulSet** donne à chaque Pod un numéro, à partir de 0.
+        hide: [v1, l-p0-v1, l-p1-v1, l-p2-v1, p0, p1, p2]
+        show: [term]
+        focus: [sts]
+        set:
+          - { id: sts-name, text: statefulset/web }
+          - { id: sts-spec, text: "replicas: 3<br>serviceName: web<br>volumeClaimTemplates:<br>&nbsp;&nbsp;data · 1Gi" }
+          - { id: p0-name, text: web-0 }
+          - { id: p1-name, text: web-1 }
+          - { id: p2-name, text: web-2 }
+          - { id: p1-ip, text: "IP 10.244.2.3" }
+          - { id: v1-name, text: data-web-1 }
+          - { id: v1-state, text: Bound }
+          - { id: tout, text: "\nstatefulset.apps/web created", at: 1.8 }
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl apply -f web.yaml", at: 0.5 }]
+      - text: Il crée **web-0** d'abord, avec son PVC **data-web-0**, et attend qu'il soit prêt.
+        show: [p0, v0, l-p0-v0, tag-order]
+        focus: [p0, v0]
+        set:
+          - { id: p0-status, text: Pending }
+          - { id: p0-status, text: Running, at: 2.2 }
+        cls:
+          - { id: p0-status, remove: ok, add: wait }
+          - { id: p0-status, remove: wait, add: ok, at: 2.2 }
+      - text: Seulement ensuite **web-1**, avec **data-web-1**…
+        show: [p1, v1, l-p1-v1]
+        focus: [p1, v1]
+        set:
+          - { id: p1-status, text: Pending }
+          - { id: p1-status, text: Running, at: 2.0 }
+        cls:
+          - { id: p1-status, remove: ok, add: wait }
+          - { id: p1-status, remove: wait, add: ok, at: 2.0 }
+      - text: … puis **web-2**. Jamais deux créations à la fois.
+        show: [p2, v2, l-p2-v2]
+        focus: [p2, v2]
+        set:
+          - { id: p2-status, text: Pending }
+          - { id: p2-status, text: Running, at: 1.8 }
+          - { id: sts-state, text: "3 Pods · 3 prêts", at: 1.8 }
+        cls:
+          - { id: p2-status, remove: ok, add: wait }
+          - { id: p2-status, remove: wait, add: ok, at: 1.8 }
+      - text: "Un PVC **par Pod**, fabriqué à partir de volumeClaimTemplates : chaque réplica a ses propres données."
+        hide: [tag-order]
+        show: [sts-state]
+        focus: [v0, v1, v2]
+
+  - title: "Un nom DNS par Pod"
+    beats:
+      - text: Le StatefulSet s'appuie sur un **Service headless**, sans IP virtuelle (clusterIP None).
+        show: [svc]
+        focus: [svc]
+      - text: "Chaque Pod reçoit alors **son propre nom DNS** : web-0.web, web-1.web, web-2.web."
+        show: [p0-dns, p1-dns, p2-dns]
+        focus: [p0, p1, p2]
+      - text: Un client peut viser **un Pod précis**. Une secondaire sait ainsi joindre la principale, web-0.
+        focus: [p0]
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\nName:    web-0.web.default.svc.cluster.local\nAddress: <span class=\"amber\">10.244.1.3</span>", at: 2.4 }
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl exec dns -- nslookup web-0.web.default.svc.cluster.local", at: 0.4 }]
+
+  - title: "Recréé avec la même identité"
+    beats:
+      - text: Supprimons le Pod **web-1**.
+        focus: [p1]
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\npod \"web-1\" deleted from default namespace", at: 1.6 }
+          - { id: p1-status, text: Terminating, at: 1.6 }
+        cls: [{ id: p1-status, remove: ok, add: wait, at: 1.6 }]
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl delete pod web-1", at: 0.4 }]
+      - text: "Le StatefulSet le recrée avec **le même nom** : web-1, pas un nom au hasard."
+        show: [tag-same]
+        focus: [p1]
+        set:
+          - { id: p1-status, text: Pending }
+          - { id: p1-ip, text: "IP <span class=\"amber\">10.244.2.5</span>", at: 1.4 }
+          - { id: p1-status, text: Running, at: 2.0 }
+        cls: [{ id: p1-status, remove: wait, add: ok, at: 2.0 }]
+      - text: Il remonte **le même PVC**, data-web-1. Ses données sont toujours là.
+        focus: [p1, v1]
+      - text: Son nom DNS ne change pas non plus et pointe vers la nouvelle IP. **Seule l'IP a changé.**
+        focus: [p1]
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\nName:    web-1.web.default.svc.cluster.local\nAddress: <span class=\"amber\">10.244.2.5</span>", at: 2.4 }
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl exec dns -- nslookup web-1.web.default.svc.cluster.local", at: 0.4 }]
+
+  - title: "Réduire, dans l'ordre inverse"
+    beats:
+      - text: On passe à 1 réplica. Le plus grand numéro part en premier, **web-2**…
+        hide: [tag-same]
+        focus: [p2]
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\nstatefulset.apps/web scaled", at: 1.8 }
+          - { id: p2-status, text: Terminating, at: 2.0 }
+          - { id: sts-state, text: "1 Pod voulu", at: 2.0 }
+        cls: [{ id: p2-status, remove: ok, add: wait, at: 2.0 }]
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl scale sts web --replicas=1", at: 0.4 }]
+      - text: … puis **web-1**, une fois web-2 complètement arrêté.
+        hide: [p2, l-p2-v2]
+        focus: [p1]
+        set:
+          - { id: p1-status, text: Terminating, at: 0.6 }
+        cls: [{ id: p1-status, remove: ok, add: wait, at: 0.6 }]
+      - text: Leurs PVC **restent**. data-web-1 et data-web-2 gardent leurs données, sans Pod.
+        hide: [p1, l-p1-v1]
+        focus: [v1, v2]
+        set:
+          - { id: v1-state, text: "Bound · sans Pod" }
+          - { id: v2-state, text: "Bound · sans Pod" }
+      - text: On remonte à 3 réplicas. web-1 puis web-2 reviennent et **retrouvent leur PVC**.
+        show: [p1, l-p1-v1, p2, l-p2-v2]
+        focus: [p1, p2, v1, v2]
+        set:
+          - { id: tout, text: "" }
+          - { id: tout, text: "\nstatefulset.apps/web scaled", at: 1.8 }
+          - { id: p1-status, text: Running }
+          - { id: p2-status, text: Running }
+          - { id: v1-state, text: Bound }
+          - { id: v2-state, text: Bound }
+          - { id: sts-state, text: "3 Pods · 3 prêts" }
+        cls:
+          - { id: p1-status, remove: wait, add: ok }
+          - { id: p2-status, remove: wait, add: ok }
+        type: [{ id: tcmd, before: '<span class="p">$</span> ', text: "kubectl scale sts web --replicas=3", at: 0.4 }]
+
+  - title: En résumé
+    beats:
+      - text: Le StatefulSet donne à chaque Pod une **identité stable**. C'est ce qu'il faut aux bases répliquées.
+        hide: [term]
+        show: [recap]
+        focus: []
+        hold: 6

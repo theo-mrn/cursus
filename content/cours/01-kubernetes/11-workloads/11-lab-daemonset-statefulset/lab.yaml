@@ -1,0 +1,115 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# - agent.yaml : un Deployment à transformer en DaemonSet ; il tourne d'abord sur les 2 workers
+#   (taint du control plane), puis, avec une toleration, sur les 3 nœuds
+# - base       : StatefulSet Redis (1 réplica, un PVC par Pod) dont le Service headless « base » manque ;
+#   on le crée, on passe à 3 réplicas, on recrée base-1, puis mise à jour de base-2 seul (partition)
+
+cluster:
+  workers: 2
+
+setup: |
+  kubectl apply -f /root/base.yaml
+  kubectl rollout status statefulset/base --timeout=150s
+
+tasks:
+  - title: "L'agent de surveillance de ~/agent.yaml a été écrit comme un Deployment. Transforme-le en DaemonSet « agent » et crée-le."
+    hint: "Deux changements : kind: DaemonSet, et supprime la ligne replicas (un DaemonSet n'en a pas). Le selector et le template restent identiques. Puis kubectl apply -f ~/agent.yaml et kubectl get ds agent."
+    solution: |
+      # Dans ~/agent.yaml : kind: DaemonSet, et supprime « replicas: 2 »
+      kubectl apply -f ~/agent.yaml
+      kubectl get ds agent
+      kubectl get pods -l app=agent -o wide
+    solve: |
+      sed -i 's/^kind: Deployment$/kind: DaemonSet/; /^  replicas:/d' ~/agent.yaml
+      kubectl apply -f ~/agent.yaml
+    check: |
+      kubectl get daemonset agent >/dev/null
+      test "$(kubectl get ds agent -o jsonpath='{.status.numberReady}')" -ge 2
+      ! kubectl get deployment agent >/dev/null 2>&1
+
+  - type: choice
+    title: "Le cluster a trois nœuds. Combien de Pods « agent » tournent, et pourquoi ?"
+    hint: "kubectl get ds agent (colonne DESIRED), kubectl get pods -l app=agent -o wide (colonne NODE), puis kubectl describe node controlplane | grep Taints."
+    options:
+      - "2, sur node01 et node02 : controlplane porte la taint node-role.kubernetes.io/control-plane:NoSchedule, que les Pods agent ne tolèrent pas"
+      - "3, un par nœud : un DaemonSet ignore toujours les taints"
+      - "2, parce que le fichier demandait replicas: 2"
+      - "1, le scheduler a tout regroupé sur le nœud le moins chargé"
+    answer: "2, sur node01 et node02 : controlplane porte la taint node-role.kubernetes.io/control-plane:NoSchedule, que les Pods agent ne tolèrent pas"
+    solution: |
+      kubectl get ds agent                          # DESIRED 2
+      kubectl get pods -l app=agent -o wide         # node01 et node02
+      kubectl describe node controlplane | grep Taints
+      # Taints: node-role.kubernetes.io/control-plane:NoSchedule
+
+  - title: "L'agent doit aussi surveiller le control plane. Fais-le tourner sur les trois nœuds."
+    hint: "Ajoute au modèle de Pod (spec.template.spec) une toleration pour la clé node-role.kubernetes.io/control-plane, effet NoSchedule (operator: Exists). Puis kubectl apply et kubectl rollout status ds/agent."
+    solution: |
+      # Dans ~/agent.yaml, sous spec.template.spec :
+      #   tolerations:
+      #     - key: node-role.kubernetes.io/control-plane
+      #       operator: Exists
+      #       effect: NoSchedule
+      kubectl apply -f ~/agent.yaml
+      kubectl rollout status ds/agent
+      kubectl get pods -l app=agent -o wide
+    solve: |
+      kubectl patch ds agent --type=json -p '[{"op":"add","path":"/spec/template/spec/tolerations","value":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}]}]'
+    check: |
+      test "$(kubectl get ds agent -o jsonpath='{.status.desiredNumberScheduled}')" = "3"
+      test "$(kubectl get ds agent -o jsonpath='{.status.numberReady}')" = "3"
+      grep -qw controlplane <<<"$(kubectl get pods -l app=agent -o jsonpath='{.items[*].spec.nodeName}')"
+
+  - title: "Le StatefulSet « base » attend un Service headless nommé « base », qui n'existe pas : son Pod n'a donc pas de nom DNS. Crée ce Service (port 6379, devant les Pods app=base)."
+    hint: "Un Service headless a clusterIP: None. kubectl create service clusterip base --clusterip=None --tcp=6379:6379 crée un sélecteur app=base. Vérifie ensuite depuis un Pod : kubectl run test --rm -it --image=busybox:1.37 --restart=Never -- nslookup base-0.base.default.svc.cluster.local"
+    solution: |
+      kubectl create service clusterip base --clusterip=None --tcp=6379:6379
+      kubectl get svc base                          # CLUSTER-IP None
+      kubectl run test --rm -it --image=busybox:1.37 --restart=Never -- nslookup base-0.base.default.svc.cluster.local
+    solve: |
+      kubectl create service clusterip base --clusterip=None --tcp=6379:6379
+    check: |
+      test "$(kubectl get svc base -o jsonpath='{.spec.clusterIP}')" = "None"
+      grep -qw base-0 <<<"$(kubectl get endpointslices -l kubernetes.io/service-name=base -o jsonpath='{.items[*].endpoints[*].hostname}')"
+
+  - title: "Passe « base » à 3 réplicas, et attends que les trois Pods soient prêts."
+    hint: "kubectl scale sts base --replicas=3, puis kubectl get pods -l app=base -w : observe l'ordre de création. Regarde aussi kubectl get pvc."
+    solution: |
+      kubectl scale sts base --replicas=3
+      kubectl get pods -l app=base -w               # base-1, puis base-2, l'un après l'autre
+      kubectl get pvc                               # data-base-0, data-base-1, data-base-2
+    solve: |
+      kubectl scale sts base --replicas=3
+    check: |
+      test "$(kubectl get sts base -o jsonpath='{.status.readyReplicas}')" = "3"
+      for i in 0 1 2; do test "$(kubectl get pvc data-base-$i -o jsonpath='{.status.phase}')" = "Bound"; done
+
+  - type: choice
+    title: "Supprime le Pod base-1 (kubectl delete pod base-1) et observe celui qui le remplace. Qu'est-ce qui est conservé ?"
+    hint: "Compare avant et après : kubectl get pods -l app=base -o wide (nom, IP, nœud) et kubectl get pod base-1 -o jsonpath='{.spec.volumes[0].persistentVolumeClaim.claimName}'."
+    options:
+      - "Son nom (base-1) et son PVC (data-base-1), donc ses données ; son IP, elle, peut changer"
+      - "Son nom, son PVC et son IP : rien ne change"
+      - "Rien : il reçoit un nom au hasard, comme un Pod de Deployment"
+      - "Son IP seulement : le nom et le PVC sont recréés à neuf"
+    answer: "Son nom (base-1) et son PVC (data-base-1), donc ses données ; son IP, elle, peut changer"
+    solution: |
+      kubectl get pods -l app=base -o wide
+      kubectl delete pod base-1
+      kubectl get pods -l app=base -o wide          # base-1 revient, souvent avec une autre IP
+      kubectl get pod base-1 -o jsonpath='{.spec.volumes[0].persistentVolumeClaim.claimName}'   # data-base-1
+
+  - title: "Teste Redis 8.0 sur un seul Pod d'abord : passe l'image de « base » à redis:8.0, mais seul base-2 doit être mis à jour (base-0 et base-1 restent en redis:7.4)."
+    hint: "Avec la stratégie RollingUpdate, seuls les Pods dont le numéro est supérieur ou égal à partition sont mis à jour. Règle d'abord partition à 2 (kubectl patch sts base -p '{\"spec\":{\"updateStrategy\":{\"rollingUpdate\":{\"partition\":2}}}}'), puis change l'image (kubectl set image sts/base redis=redis:8.0)."
+    solution: |
+      kubectl patch sts base -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":2}}}}'
+      kubectl set image sts/base redis=redis:8.0
+      kubectl get pods -l app=base -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+    check: |
+      test "$(kubectl get sts base -o jsonpath='{.spec.updateStrategy.rollingUpdate.partition}')" = "2"
+      test "$(kubectl get sts base -o jsonpath='{.spec.template.spec.containers[0].image}')" = "redis:8.0"
+      test "$(kubectl get pod base-2 -o jsonpath='{.spec.containers[0].image}')" = "redis:8.0"
+      test "$(kubectl get pod base-2 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = "True"
+      test "$(kubectl get pod base-0 -o jsonpath='{.spec.containers[0].image}')" = "redis:7.4"
+      test "$(kubectl get pod base-1 -o jsonpath='{.spec.containers[0].image}')" = "redis:7.4"

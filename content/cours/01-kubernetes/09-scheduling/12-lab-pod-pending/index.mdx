@@ -1,0 +1,64 @@
+---
+title: "Lab : un Pod coincé en Pending"
+description: Cinq charges de travail refusent de démarrer, chacune pour une raison différente. Lire ce que dit le scheduler (ou ce qu'il ne dit pas), trouver la cause et réparer.
+duration: 15
+---
+
+Un collègue a lancé cinq applis dans le namespace `default` avant de partir en week-end : `rapport`, `facture`, `sauvegarde`, `veille` et `archive`. Aucune ne tourne correctement. Leurs manifestes sont dans ton dossier (`~/rapport.yaml`, `~/facture.yaml`, `~/sauvegarde.yaml`, `~/veille.yaml`, `~/archive.yaml`) : ouvre-les dans l'onglet **éditeur**.
+
+Le cluster a un control plane (avec sa taint habituelle) et un worker, `node01`, qui porte le label `disk=ssd`.
+
+## La méthode
+
+Un Pod `Pending` ? Toujours la même démarche :
+
+1. `kubectl get pods` : qui est `Pending` ?
+2. `kubectl describe pod <nom>`, tout en bas, la section `Events` :
+   - un event **`FailedScheduling`** : le scheduler n'a trouvé aucun nœud. Lis le message raison par raison ;
+   - un event **`Scheduled`** : le placement est fait, le problème est sur le nœud ;
+   - **aucun event** : aucun scheduler ne s'occupe de ce Pod.
+3. Compare avec le cluster : les nœuds, leurs labels, leurs taints, leurs ressources.
+
+| Commande | Ce qu'elle montre |
+| --- | --- |
+| `kubectl get events --field-selector reason=FailedScheduling` | tous les Pods coincés d'un coup |
+| `kubectl get nodes --show-labels` | les labels des nœuds |
+| `kubectl describe node <nœud> \| grep Taints` | les taints d'un nœud |
+| `kubectl describe node <nœud>` | `Allocatable` et `Allocated resources` |
+| `kubectl get pod <nom> -o jsonpath='{.spec.nodeSelector}'` | ce que le Pod exige |
+
+## Le dictionnaire du scheduler
+
+| Morceau du message | Cause |
+| --- | --- |
+| `Insufficient cpu`, `Insufficient memory` | les requests ne rentrent dans aucun nœud (une unité fausse ?) |
+| `didn't match Pod's node affinity/selector` | aucun nœud n'a les labels demandés |
+| `had untolerated taint(s)` | une taint sans toleration |
+| `didn't match pod anti-affinity rules` | l'anti-affinité ne peut pas être respectée avec ce nombre de nœuds |
+
+Pour un nœud donné, seule la première raison est affichée : corriger une cause peut en révéler une autre.
+
+## Rappels de syntaxe
+
+```yaml
+spec:
+  nodeSelector:                 # attire vers les nœuds qui ont ce label
+    disk: ssd
+  tolerations:                  # autorise une taint
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  affinity:
+    podAntiAffinity:            # version souple
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                app: veille
+            topologyKey: kubernetes.io/hostname
+```
+
+<Encadre type="attention" title="Corriger un Pod">
+Les champs de placement et les ressources d'un Pod `Pending` ne se changent pas avec `kubectl apply`. Corrige le fichier, puis `kubectl replace --force -f <fichier>` (qui supprime et recrée le Pod). Pour un Deployment, `kubectl apply -f` remplace ses Pods par une mise à jour progressive… sauf si les anciens Pods bloquent les nouveaux (une anti-affinité `required` est symétrique) : dans ce cas, `kubectl delete -f` puis `kubectl apply -f`.
+</Encadre>

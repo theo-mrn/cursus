@@ -1,0 +1,401 @@
+---
+title: "StatefulSets : une identité stable"
+description: Donner à chaque Pod un nom numéroté qui ne change pas, un ordre de création et de suppression, et un nom DNS à lui grâce au Service headless, puis voir ce qui se passe quand un Pod est recréé.
+duration: 18
+video: /videos/kubernetes/statefulset-identite.mp4
+---
+
+Une base de données répliquée, comme PostgreSQL, MySQL, MongoDB ou Redis en mode réplication, n'est pas un ensemble de copies interchangeables. Prends trois instances de PostgreSQL :
+
+- **`db-0`** est la **principale** : elle accepte les écritures ;
+- **`db-1`** et **`db-2`** sont des **secondaires** : elles copient en continu les données de la principale, et répondent aux lectures ;
+- chacune a **ses propres fichiers** sur son propre disque ;
+- chaque secondaire est configurée avec l'adresse de la principale : « réplique-toi depuis `db-0` ».
+
+Mets ça dans un Deployment, et tout casse. Les Pods s'appellent `db-7c9f8-xk2lp`, puis `db-7c9f8-p4mzq` après un redémarrage : aucune secondaire ne peut savoir qui est la principale. Ils partagent le même PVC (un seul modèle de Pod, donc un seul nom de PVC). Et ils démarrent tous en même temps, alors que la principale doit être prête avant que les secondaires viennent lui demander ses données.
+
+Le **StatefulSet** (« ensemble avec état ») est le contrôleur fait pour ce cas. Il garantit trois choses :
+
+1. **Une identité stable** : chaque Pod a un **nom numéroté**, `db-0`, `db-1`, `db-2`, qu'il garde quand il est recréé. Et un **nom DNS** à lui.
+2. **Un ordre** : les Pods sont créés un par un, de 0 à N-1, et supprimés dans l'ordre inverse.
+3. **Un stockage à soi** : chaque Pod a **son PVC**, qui le suit d'une recréation à l'autre (leçon suivante).
+
+Pense aux maillots d'une équipe de football. Les joueurs d'un Deployment portent tous le même maillot sans numéro : on remplace n'importe lequel par n'importe qui. Ceux d'un StatefulSet portent un numéro. Quand le numéro 10 sort sur blessure, son remplaçant enfile le maillot numéro 10, prend sa place sur le terrain et son casier au vestiaire.
+
+La vidéo ci-dessus montre les différences en images : un Deployment, puis un StatefulSet, avec ses Pods créés dans l'ordre, ses PVC, son Service headless et un Pod recréé avec la même identité.
+
+## Le manifeste
+
+Un StatefulSet vient toujours avec un **Service headless** (sans IP virtuelle, chapitre 6, « Services particuliers ») :
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  clusterIP: None              # headless : pas d'IP virtuelle
+  selector:
+    app: web
+  ports:
+    - port: 80
+      name: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: web
+spec:
+  serviceName: web             # le Service headless qui donne les noms DNS
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+              name: http
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+  volumeClaimTemplates:        # un PVC par Pod, fabriqué à partir de ce modèle
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+```
+
+Par rapport à un Deployment, deux champs nouveaux :
+
+- **`serviceName`** : le nom du Service headless qui « gouverne » le StatefulSet. C'est lui qui donne un nom DNS à chaque Pod. Le Service doit exister (Kubernetes ne le crée pas pour toi) ;
+- **`volumeClaimTemplates`** : un **modèle de PVC**. Le StatefulSet en tire un PVC par Pod. On l'étudie en détail dans la leçon suivante ; retiens pour l'instant que `data` + `web-0` donne le PVC `data-web-0`.
+
+Il n'y a pas de `strategy` comme dans un Deployment, mais un `updateStrategy` (leçon suivante aussi). Comme le DaemonSet, le StatefulSet ne se crée pas avec `kubectl create` : on l'écrit en YAML.
+
+## La création, dans l'ordre
+
+Applique le fichier et regarde les Pods arriver (`kubectl get pods -l app=web -w`) :
+
+```bash
+$ kubectl apply -f web.yaml
+service/web created
+statefulset.apps/web created
+$ kubectl get pods -l app=web -w
+NAME    READY   STATUS    RESTARTS   AGE
+web-0   0/1     Pending   0          0s
+web-0   0/1     ContainerCreating   0          3s
+web-0   1/1     Running             0          31s
+web-1   0/1     Pending             0          0s
+web-1   0/1     ContainerCreating   0          4s
+web-1   1/1     Running             0          37s
+web-2   0/1     Pending             0          0s
+web-2   0/1     ContainerCreating   0          3s
+web-2   1/1     Running             0          4s
+```
+
+(Les premières secondes sont longues : il faut créer le volume et télécharger l'image.) Lis bien l'ordre : **`web-1` n'existe pas** tant que `web-0` n'est pas `Running` **et prêt** (`1/1`). Puis `web-2` attend `web-1`. Les events du StatefulSet le confirment :
+
+```bash
+$ kubectl describe sts web
+…
+Replicas:           3 desired | 2 total
+Update Strategy:    RollingUpdate
+  Partition:        0
+Pods Status:        1 Running / 1 Waiting / 0 Succeeded / 0 Failed
+…
+Events:
+  Type    Reason            Age   From                    Message
+  ----    ------            ----  ----                    -------
+  Normal  SuccessfulCreate  49s   statefulset-controller  Create Claim data-web-0 Pod web-0 in StatefulSet web success
+  Normal  SuccessfulCreate  49s   statefulset-controller  Create Pod web-0 in StatefulSet web successful
+  Normal  SuccessfulCreate  18s   statefulset-controller  Create Claim data-web-1 Pod web-1 in StatefulSet web success
+  Normal  SuccessfulCreate  18s   statefulset-controller  Create Pod web-1 in StatefulSet web successful
+```
+
+Pour chaque Pod, le StatefulSet crée d'abord son PVC (`Create Claim data-web-0`), puis le Pod. `3 desired | 2 total` : trois voulus, deux créés pour l'instant.
+
+`kubectl get sts` est plus sobre que pour un Deployment :
+
+```bash
+$ kubectl get sts web
+NAME   READY   AGE
+web    3/3     4m28s
+```
+
+### Un Pod bloqué bloque la suite
+
+L'ordre a une conséquence : si un Pod ne devient jamais prêt, les suivants ne sont **jamais créés**. Un StatefulSet avec une image qui n'existe pas :
+
+```bash
+$ kubectl get pods -l app=casse
+NAME      READY   STATUS             RESTARTS   AGE
+casse-0   0/1     ImagePullBackOff   0          25s
+$ kubectl get sts casse
+NAME    READY   AGE
+casse   0/3     25s
+```
+
+Pas de `casse-1` ni de `casse-2`, et les events ne parlent que de `casse-0`. C'est voulu : si la principale ne démarre pas, inutile de lancer des secondaires qui ne pourront pas se synchroniser. Mais ça surprend la première fois. Une readiness probe qui échoue (chapitre 10) a le même effet.
+
+Cet ordre s'appelle **`podManagementPolicy: OrderedReady`**, la valeur par défaut. On verra plus bas comment le désactiver.
+
+## Des noms qui ne changent pas
+
+Chaque Pod porte son identité dans plusieurs champs :
+
+```bash
+$ kubectl get pod web-0 --show-labels
+NAME    READY   STATUS    RESTARTS   AGE   LABELS
+web-0   1/1     Running   0          49s   app=web,apps.kubernetes.io/pod-index=0,controller-revision-hash=web-7d695c9644,statefulset.kubernetes.io/pod-name=web-0
+$ kubectl get pod web-0 -o jsonpath='{.spec.hostname} {.spec.subdomain}'
+web-0 web
+$ kubectl exec web-0 -- hostname
+web-0
+```
+
+- le **nom** : `<nom du StatefulSet>-<numéro>`. Le numéro s'appelle l'**ordinal** ;
+- deux **labels** ajoutés automatiquement : `statefulset.kubernetes.io/pod-name=web-0` (pratique pour viser **un** Pod avec un Service ordinaire) et `apps.kubernetes.io/pod-index=0` (l'ordinal seul, que l'appli peut lire avec la Downward API du chapitre 7) ;
+- le **nom d'hôte** (`spec.hostname`) : `web-0`. C'est ce que voit le programme dans le conteneur. Une base peut s'en servir pour savoir qui elle est : « je suis `-0`, je deviens la principale » ;
+- le **sous-domaine** (`spec.subdomain`) : `web`, le nom du Service headless. Il sert au DNS, juste après.
+
+Le label `controller-revision-hash` indique la version du modèle utilisée par le Pod, comme le `pod-template-hash` d'un Deployment.
+
+## Un nom DNS par Pod
+
+Rappel du chapitre 6 : un Service **headless** (`clusterIP: None`) n'a pas d'IP virtuelle. Son nom DNS renvoie directement **les IP des Pods prêts**. Associé à un StatefulSet, il fait une chose de plus : il donne à **chaque Pod** un nom DNS de la forme
+
+```
+<pod>.<service>.<namespace>.svc.cluster.local
+```
+
+soit ici `web-0.web.default.svc.cluster.local`, et plus court `web-0.web` depuis le même namespace. Vérifie avec un Pod de test :
+
+```bash
+$ kubectl run dns --image=busybox:1.37 --restart=Never -- sleep 3600
+pod/dns created
+$ kubectl exec dns -- nslookup web-0.web.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+Name:	web-0.web.default.svc.cluster.local
+Address: 10.244.1.55
+$ kubectl exec dns -- nslookup web.default.svc.cluster.local
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+Name:	web.default.svc.cluster.local
+Address: 10.244.1.55
+Name:	web.default.svc.cluster.local
+Address: 10.244.2.47
+Name:	web.default.svc.cluster.local
+Address: 10.244.1.56
+$ kubectl exec dns -- ping -c1 web-0.web
+PING web-0.web (10.244.1.55): 56 data bytes
+64 bytes from 10.244.1.55: seq=0 ttl=62 time=0.553 ms
+```
+
+<Encadre type="astuce" title="nslookup et les noms courts">
+Avec l'image busybox, `nslookup web-0.web` répond `NXDOMAIN` : cette version de `nslookup` ne complète pas un nom qui contient déjà un point avec les domaines de recherche du `resolv.conf` (chapitre 6, « Le DNS du cluster »). Les programmes ordinaires, eux, le font : `ping web-0.web` ou `wget -qO- web-0.web` fonctionnent. Pour `nslookup`, donne le nom complet.
+</Encadre>
+
+Le nom du Service renvoie tous les Pods prêts, comme pour tout Service headless. Le nom d'un Pod renvoie **ce Pod-là**. C'est exactement ce qu'il faut à une secondaire PostgreSQL : on écrit une fois pour toutes, dans sa configuration, « la principale est `db-0.db` ». Les clients, eux, utilisent en général un Service ordinaire pour lire (n'importe quel Pod) et visent `db-0.db` pour écrire.
+
+L'information vient de l'EndpointSlice du Service, qui note le nom d'hôte de chaque Pod :
+
+```bash
+$ kubectl get endpointslices -l kubernetes.io/service-name=web -o yaml
+…
+  endpoints:
+  - addresses:
+    - 10.244.1.55
+    conditions:
+      ready: true
+      serving: true
+      terminating: false
+    hostname: web-0
+    nodeName: node02
+    targetRef:
+      kind: Pod
+      name: web-0
+…
+```
+
+Le champ `hostname: web-0` n'est rempli que si le `subdomain` du Pod est **le nom du Service**. D'où l'importance de `serviceName` : s'il désigne un Service qui n'existe pas (ou qui porte un autre nom), les Pods tournent, mais n'ont **pas de nom DNS**. C'est l'erreur la plus fréquente avec les StatefulSets.
+
+<Encadre type="info" title="Seulement les Pods prêts">
+Comme pour tout Service, seuls les Pods **prêts** sont publiés dans le DNS. Certaines bases ont besoin de se trouver **avant** d'être prêtes (pour former leur groupe, justement). Le champ `publishNotReadyAddresses: true` du Service headless publie alors tous les Pods, prêts ou non.
+</Encadre>
+
+## Recréé avec la même identité
+
+C'est le cœur du StatefulSet. Note l'état actuel, puis supprime `web-1` :
+
+```bash
+$ kubectl get pods -l app=web -o wide
+NAME    READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+web-0   1/1     Running   0          2m    10.244.1.55   node02   <none>           <none>
+web-1   1/1     Running   0          2m    10.244.2.47   node01   <none>           <none>
+web-2   1/1     Running   0          2m    10.244.1.56   node02   <none>           <none>
+$ kubectl delete pod web-1
+pod "web-1" deleted from default namespace
+$ kubectl get pods -l app=web -o wide
+NAME    READY   STATUS    RESTARTS   AGE     IP            NODE     NOMINATED NODE   READINESS GATES
+web-0   1/1     Running   0          2m11s   10.244.1.55   node02   <none>           <none>
+web-1   1/1     Running   0          8s      10.244.2.49   node01   <none>           <none>
+web-2   1/1     Running   0          2m11s   10.244.1.56   node02   <none>           <none>
+```
+
+Un nouveau Pod `web-1` arrive aussitôt. Ce n'est **pas** le même Pod (nouvel `uid`, `AGE` remis à zéro, et souvent une **nouvelle IP**), mais il reprend **toute l'identité** de l'ancien :
+
+| | Avant | Après |
+| --- | --- | --- |
+| Nom | `web-1` | `web-1` |
+| Nom DNS | `web-1.web` | `web-1.web` (qui pointe vers la nouvelle IP) |
+| PVC | `data-web-1` | `data-web-1` : mêmes données |
+| IP | `10.244.2.47` | `10.244.2.49` : elle peut changer |
+
+Voilà pourquoi les membres d'une base se désignent toujours par leur **nom DNS**, jamais par leur IP.
+
+Remarque aussi le nœud : `web-1` est revenu sur le même nœud. Ce n'est pas le StatefulSet qui l'impose, c'est son volume. Un volume local-path n'existe que sur un nœud (affinité de nœud du PV, chapitre 8, « StorageClass »), et le scheduler y renvoie donc le Pod. Avec un stockage réseau, il pourrait atterrir ailleurs, et retrouverait ses données quand même.
+
+<Encadre type="danger" title="Jamais deux web-1">
+Le StatefulSet garantit qu'il n'y a **jamais deux Pods avec la même identité** en même temps. Il attend donc que l'ancien `web-1` soit complètement arrêté avant de créer le nouveau. Si un nœud devient injoignable, ses Pods restent `Terminating` indéfiniment : Kubernetes ne peut pas savoir s'ils tournent encore. **Ne force pas** leur suppression (`kubectl delete pod web-1 --force --grace-period=0`) sans être sûr que le nœud est vraiment arrêté : tu risquerais deux `web-1` qui écrivent dans les mêmes données.
+</Encadre>
+
+## Réduire et agrandir, dans l'ordre
+
+Passe de 3 à 1 réplica :
+
+```bash
+$ kubectl scale sts web --replicas=1
+statefulset.apps/web scaled
+$ kubectl get pods -l app=web -w
+NAME    READY   STATUS        RESTARTS   AGE
+web-0   1/1     Running       0          111s
+web-1   1/1     Running       0          12s
+web-2   1/1     Terminating   0          12s
+web-2   0/1     Completed     0          13s
+web-1   1/1     Terminating   0          13s
+web-1   0/1     Completed     0          14s
+```
+
+Le **plus grand numéro part en premier** : `web-2`, puis `web-1` une fois `web-2` complètement arrêté. Dans une base, les dernières secondaires partent, la principale reste. Et un StatefulSet à N réplicas a **toujours** les Pods 0 à N-1 : jamais de trou dans la numérotation.
+
+Repasse à 3 :
+
+```bash
+$ kubectl scale sts web --replicas=3
+statefulset.apps/web scaled
+$ kubectl get pods -l app=web
+NAME    READY   STATUS    RESTARTS   AGE
+web-0   1/1     Running   0          2m19s
+web-1   1/1     Running   0          3s
+web-2   1/1     Running   0          2s
+```
+
+`web-1` puis `web-2` reviennent, dans l'ordre, et chacun **retrouve son PVC** (`data-web-1`, `data-web-2`), qui n'avait pas été supprimé. Ce qu'ils avaient écrit est toujours là. On verra dans la leçon suivante comment changer ce comportement.
+
+## Créer en parallèle : podManagementPolicy
+
+L'ordre strict a un coût : un StatefulSet de 10 Pods qui démarrent chacun en 30 secondes met 5 minutes à être complet. Beaucoup de systèmes distribués (Cassandra, Elasticsearch, Kafka…) n'ont pas besoin de cet ordre : ils veulent juste des noms et des volumes stables. Pour eux :
+
+```yaml
+spec:
+  podManagementPolicy: Parallel     # OrderedReady par défaut
+```
+
+```bash
+$ kubectl get pods -l app=par -w
+NAME    READY   STATUS    RESTARTS   AGE
+par-0   0/1     Pending   0          0s
+par-2   0/1     Pending   0          0s
+par-1   0/1     Pending   0          0s
+par-0   0/1     ContainerCreating   0          0s
+par-2   0/1     ContainerCreating   0          0s
+par-1   0/1     ContainerCreating   0          0s
+par-2   1/1     Running             0          0s
+par-1   1/1     Running             0          0s
+par-0   1/1     Running             0          0s
+```
+
+Les trois Pods sont créés en même temps, et une réduction les supprime aussi en parallèle. L'identité (noms, DNS, PVC) ne change pas. `podManagementPolicy` ne concerne que la création et la suppression, pas les mises à jour, et ne peut plus être modifié après la création.
+
+## Supprimer un StatefulSet
+
+`kubectl delete sts web` supprime le StatefulSet et ses Pods… **sans ordre garanti** :
+
+```bash
+$ kubectl delete sts web
+statefulset.apps "web" deleted from default namespace
+$ kubectl get pods -l app=web -w
+NAME    READY   STATUS        RESTARTS   AGE
+web-2   1/1     Terminating   0          22s
+web-0   1/1     Terminating   0          1s
+web-1   1/1     Terminating   0          2s
+…
+```
+
+Les trois Pods s'arrêtent en même temps. Pour un arrêt propre d'une base, réduis d'abord à 0 (`kubectl scale sts web --replicas=0`), ce qui respecte l'ordre inverse, puis supprime le StatefulSet. Le Service headless, lui, est un objet à part : supprime-le aussi. Et les PVC restent (leçon suivante).
+
+## Ce qu'un StatefulSet ne fait pas
+
+Un StatefulSet donne des **conditions** pour faire tourner une base répliquée : des noms, un ordre, des volumes. Il ne fait **pas** la réplication. Il ne sait pas qui est la principale, ne promeut pas une secondaire si la principale tombe, ne sauvegarde rien. Tout ça reste le travail de la base elle-même, configurée correctement (souvent par un script qui lit le nom d'hôte : `-0` devient principale, les autres se branchent sur `<nom>-0.<service>`).
+
+En production, on passe souvent par un **opérateur** : un programme qui tourne dans le cluster et pilote une base pour toi (CloudNativePG pour PostgreSQL, par exemple). L'opérateur crée lui-même les StatefulSets (ou les Pods), configure la réplication, gère les bascules et les sauvegardes. Tu décris « un PostgreSQL à trois instances », il s'occupe du reste.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), copie `web.yaml`.
+
+<Etapes>
+<Etape title="L'ordre de création">
+Dans un second terminal, lance `kubectl get pods -l app=web -w`, puis applique `web.yaml`.
+
+**À observer :** `web-1` n'apparaît qu'une fois `web-0` à `1/1`, et `web-2` après `web-1`. Puis `kubectl get pvc` : `data-web-0`, `data-web-1`, `data-web-2`.
+</Etape>
+<Etape title="Un nom DNS par Pod">
+Écris une page différente dans chaque Pod : `for i in 0 1 2; do kubectl exec web-$i -- sh -c "echo je suis web-$i > /usr/share/nginx/html/index.html"; done`. Lance un Pod de test (`kubectl run test --rm -it --image=busybox:1.37 --restart=Never -- sh`), puis dedans : `wget -qO- web-0.web`, `wget -qO- web-2.web`.
+
+**À observer :** chaque nom répond avec la page de **son** Pod.
+</Etape>
+<Etape title="La même identité">
+`kubectl get pods -l app=web -o wide`, puis `kubectl delete pod web-1`, puis de nouveau `-o wide`. Relis `wget -qO- web-1.web` depuis le Pod de test.
+
+**À observer :** le même nom, une IP souvent différente, et toujours « je suis web-1 » : la page était sur le PVC.
+</Etape>
+<Etape title="Réduire">
+`kubectl scale sts web --replicas=1` en regardant le `-w`, puis `kubectl get pvc`. Remonte à 3 et relis les pages.
+
+**À observer :** `web-2` part avant `web-1`, les PVC restent, et les pages reviennent intactes.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `web-0` en erreur et aucun `web-1` | `OrderedReady` : le Pod suivant attend que le précédent soit prêt. Répare `web-0` (image, probe, volume…) |
+| `bad address 'web-0.web'` ou `NXDOMAIN` | le Service headless manque, ne s'appelle pas comme `serviceName`, ou le Pod n'est pas prêt |
+| Le DNS du Service renvoie une seule IP virtuelle | le Service n'est pas headless : il faut `clusterIP: None` (et le recréer, ce champ ne se modifie pas) |
+| `spec: Forbidden: updates to statefulset spec for fields other than 'replicas', 'ordinals', 'template', 'updateStrategy', 'revisionHistoryLimit', 'persistentVolumeClaimRetentionPolicy' and 'minReadySeconds' are forbidden` | `serviceName`, `selector`, `volumeClaimTemplates` ou `podManagementPolicy` ne se modifient pas : supprime et recrée le StatefulSet |
+| Un Pod `Terminating` qui ne part pas, son remplaçant n'arrive pas | le nœud est injoignable ; le StatefulSet attend pour ne jamais avoir deux Pods de même identité |
+| Après `kubectl delete sts`, les PVC sont toujours là | normal : par défaut, les PVC d'un StatefulSet sont gardés (leçon suivante) |
+
+## À retenir
+
+- Un **StatefulSet** donne à chaque Pod une **identité stable** : un nom numéroté (`web-0`, `web-1`…), un nom d'hôte, un nom DNS et un PVC, qu'il garde quand il est recréé. Seule l'IP peut changer.
+- Il crée les Pods **un par un, dans l'ordre** (chacun attend que le précédent soit prêt) et les supprime **dans l'ordre inverse** (`podManagementPolicy: OrderedReady`). `Parallel` supprime cet ordre.
+- **`serviceName`** désigne un **Service headless** (`clusterIP: None`) à créer soi-même ; il donne à chaque Pod le nom **`<pod>.<service>.<namespace>.svc.cluster.local`**.
+- Un Pod bloqué empêche la création des suivants.
+- `kubectl delete sts` arrête les Pods sans ordre : réduis à 0 d'abord pour un arrêt propre.
+- Le StatefulSet donne les conditions d'une base répliquée, pas la réplication : c'est le travail de la base, ou d'un opérateur.

@@ -1,0 +1,343 @@
+---
+title: StatefulSets et stockage
+description: Donner à chaque Pod d'un StatefulSet son propre volume avec volumeClaimTemplates, choisir ce que deviennent les PVC à la réduction et à la suppression, puis mettre à jour un StatefulSet dans l'ordre, avec une partition pour avancer pas à pas.
+duration: 15
+---
+
+La leçon précédente a montré l'identité d'un Pod de StatefulSet : un nom, un nom DNS, un ordre. Reste la pièce la plus importante pour une base de données : **ses données**. Chaque réplica doit avoir son propre disque, le retrouver quand il est recréé, et ne jamais le partager avec un autre. Cette leçon explique comment, puis comment mettre à jour un StatefulSet sans tout casser.
+
+## Pourquoi un volume dans le modèle ne suffit pas
+
+Tu sais monter un PVC dans un Pod (chapitre 8) : un volume de type `persistentVolumeClaim` avec un `claimName`. Mets-le dans le modèle d'un StatefulSet à trois réplicas :
+
+```yaml title="Ce qu'il ne faut pas faire"
+  template:
+    spec:
+      containers:
+        - name: postgres
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data          # le même nom pour les trois Pods !
+```
+
+Le modèle est le même pour tous les Pods, donc les trois Pods demandent **le même PVC** `data`. Au mieux, avec un volume `ReadWriteOnce` sur des nœuds différents, `db-1` et `db-2` restent bloqués en `ContainerCreating` (`Multi-Attach error`, chapitre 8, « Les modes d'accès »). Au pire, ils montent le même volume et trois bases écrivent dans les mêmes fichiers : la corruption est assurée.
+
+Il faudrait un `claimName` **différent pour chaque Pod**. C'est ce que fait `volumeClaimTemplates`.
+
+## volumeClaimTemplates : un PVC par Pod
+
+Au lieu d'un PVC, on donne au StatefulSet un **modèle de PVC** :
+
+```yaml title="web.yaml (extrait)" {9-18}
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          volumeMounts:
+            - name: data                # le nom du modèle
+              mountPath: /usr/share/nginx/html
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard      # facultatif : la classe par défaut sinon
+        resources:
+          requests:
+            storage: 1Gi
+```
+
+Le `spec` d'un modèle est exactement celui d'un PVC (chapitre 8) : modes d'accès, taille, classe. Le conteneur monte un volume qui porte **le nom du modèle** (`data`), sans section `volumes` : le StatefulSet l'ajoute lui-même dans chaque Pod, en pointant vers le bon PVC.
+
+Pour chaque Pod, le StatefulSet crée un PVC nommé **`<modèle>-<nom du Pod>`**, avant le Pod lui-même :
+
+```bash
+$ kubectl get pvc
+NAME         STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data-web-0   Bound    pvc-b022a852-427c-4edc-8d50-6d1cc738fc5c   1Gi        RWO            standard       <unset>                 4m45s
+data-web-1   Bound    pvc-80cad5d5-8730-4a97-b50e-dc9e28ecc030   1Gi        RWO            standard       <unset>                 4m14s
+data-web-2   Bound    pvc-96d4d9c2-2c36-4d1f-942c-16a75d068480   1Gi        RWO            standard       <unset>                 3m6s
+$ kubectl get pod web-1 -o jsonpath='{.spec.volumes[0]}'
+{"name":"data","persistentVolumeClaim":{"claimName":"data-web-1"}}
+```
+
+Les `AGE` sont décalés : chaque PVC a été créé juste avant son Pod, un par un. Avec la classe `standard` des labs (provisionnement dynamique, `WaitForFirstConsumer`, chapitre 8), chaque PVC reçoit son propre PV, créé sur le nœud de son Pod.
+
+On peut avoir **plusieurs** modèles : une base peut demander `data` (ses fichiers) et `wal` (son journal, sur un disque plus rapide). Chaque Pod reçoit alors deux PVC, `data-db-0` et `wal-db-0`.
+
+Le lien entre un Pod et son PVC tient **uniquement au nom**. Quand `web-1` est recréé, le nouveau Pod demande `data-web-1`, qui existe déjà : il le reprend, avec ses données. Et le PVC n'appartient pas au Pod : supprimer le Pod ne supprime pas le PVC.
+
+## Ce que deviennent les PVC
+
+Par défaut, un StatefulSet **ne supprime jamais** les PVC qu'il a créés. Les données d'une base sont précieuses ; Kubernetes préfère te laisser décider. Tu l'as vu dans la leçon précédente :
+
+- **à la réduction** (3 → 1 réplica), `web-1` et `web-2` partent, mais `data-web-1` et `data-web-2` restent. Remonte à 3 : les Pods les retrouvent ;
+- **à la suppression** du StatefulSet, les trois PVC restent :
+
+```bash
+$ kubectl delete sts web
+statefulset.apps "web" deleted from default namespace
+$ kubectl get pvc
+NAME         STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data-web-0   Bound    pvc-b022a852-427c-4edc-8d50-6d1cc738fc5c   1Gi        RWO            standard       <unset>                 4m45s
+data-web-1   Bound    pvc-80cad5d5-8730-4a97-b50e-dc9e28ecc030   1Gi        RWO            standard       <unset>                 4m14s
+data-web-2   Bound    pvc-96d4d9c2-2c36-4d1f-942c-16a75d068480   1Gi        RWO            standard       <unset>                 3m6s
+```
+
+Recrée un StatefulSet **du même nom** avec le même modèle, et ses Pods reprennent ces PVC :
+
+```bash
+$ kubectl apply -f web.yaml
+service/web unchanged
+statefulset.apps/web created
+$ kubectl rollout status sts/web
+…
+partitioned roll out complete: 3 new pods have been updated...
+$ kubectl exec web-0 -- cat /usr/share/nginx/html/index.html
+je suis web-0
+```
+
+La page écrite avant la suppression est toujours là : le nouveau `web-0` a repris `data-web-0`.
+
+C'est pratique (on peut supprimer et recréer un StatefulSet sans perdre de données), mais ça a un coût : des PVC oubliés continuent d'occuper du stockage, souvent payant dans le cloud. Pour faire le ménage à la main : `kubectl delete pvc data-web-0 data-web-1 data-web-2`. Avec la classe `standard` (`reclaimPolicy: Delete`), le PV et les données partent avec.
+
+### persistentVolumeClaimRetentionPolicy
+
+Pour choisir un autre comportement, le champ **`persistentVolumeClaimRetentionPolicy`** a deux réglages, chacun `Retain` (garder, par défaut) ou `Delete` (supprimer) :
+
+- **`whenDeleted`** : que faire des PVC quand on **supprime** le StatefulSet ;
+- **`whenScaled`** : que faire des PVC des Pods retirés quand on **réduit** le nombre de réplicas.
+
+Un cache Redis, par exemple, dont les données se reconstruisent toutes seules :
+
+```yaml title="cache.yaml (extrait)"
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cache
+spec:
+  serviceName: cache
+  replicas: 3
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Delete
+  …
+```
+
+Le StatefulSet devient alors **propriétaire** de ses PVC, au sens des `ownerReferences` (chapitre 5) :
+
+```bash
+$ kubectl get pvc data-cache-0 -o yaml
+…
+  ownerReferences:
+  - apiVersion: apps/v1
+    blockOwnerDeletion: true
+    controller: true
+    kind: StatefulSet
+    name: cache
+…
+```
+
+Réduis à un réplica :
+
+```bash
+$ kubectl scale sts cache --replicas=1
+statefulset.apps/cache scaled
+$ kubectl get pvc
+NAME           STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data-cache-0   Bound    pvc-ee0dd243-c45e-42d8-a9f3-b9099e75bff3   1Gi        RWO            standard       <unset>                 92s
+```
+
+`data-cache-1` et `data-cache-2` ont disparu avec leurs Pods. Puis supprime le StatefulSet :
+
+```bash
+$ kubectl delete sts cache
+statefulset.apps "cache" deleted from default namespace
+$ kubectl get pvc
+No resources found in default namespace.
+```
+
+Plus aucun PVC `data-cache-…`. Les combinaisons utiles :
+
+| `whenDeleted` | `whenScaled` | Pour |
+| --- | --- | --- |
+| `Retain` | `Retain` | **par défaut** : une vraie base, où chaque donnée compte |
+| `Delete` | `Retain` | supprimer le tout d'un coup quand on démonte l'appli, mais garder les données d'un réplica retiré temporairement |
+| `Delete` | `Delete` | des données qu'on sait reconstruire : cache, environnement de test |
+
+<Encadre type="attention" title="Deux politiques à ne pas confondre">
+La rétention du StatefulSet décide si les **PVC** sont supprimés. Ensuite, la `reclaimPolicy` du **PV** (chapitre 8, « Liaison et cycle de vie ») décide si le **stockage** est effacé : avec `Delete`, les données disparaissent ; avec `Retain`, le PV reste `Released`. Un StatefulSet en `whenDeleted: Delete` sur une classe en `Retain` supprime donc les PVC, mais garde les disques.
+</Encadre>
+
+## Agrandir les volumes
+
+La taille est dans le modèle… qu'on ne peut pas modifier :
+
+```bash
+$ kubectl patch sts web --type=json -p '[{"op":"replace","path":"/spec/volumeClaimTemplates/0/spec/resources/requests/storage","value":"2Gi"}]'
+The StatefulSet "web" is invalid: spec: Forbidden: updates to statefulset spec for fields other than 'replicas', 'ordinals', 'template', 'updateStrategy', 'revisionHistoryLimit', 'persistentVolumeClaimRetentionPolicy' and 'minReadySeconds' are forbidden
+```
+
+Le message liste ce qui **se modifie** : le nombre de réplicas, le modèle de Pod, la stratégie de mise à jour, la rétention… Tout le reste (dont `volumeClaimTemplates`, `serviceName` et `selector`) est figé. Pour agrandir les volumes d'un StatefulSet existant, la méthode habituelle se fait en deux temps :
+
+1. agrandir **chaque PVC** existant (`kubectl patch pvc data-web-0 …`), si la classe le permet (`allowVolumeExpansion: true`, chapitre 8, « Agrandir un volume ») ;
+2. recréer le StatefulSet avec la nouvelle taille dans son modèle, pour les futurs Pods, **sans toucher aux Pods** : `kubectl delete sts web --cascade=orphan` supprime le StatefulSet mais laisse ses Pods tourner (ils deviennent orphelins), puis `kubectl apply -f web.yaml` crée le nouveau, qui les adopte.
+
+## Mettre à jour un StatefulSet
+
+Le modèle de Pod, lui, se modifie, comme pour un Deployment. Mais la mise à jour ne fonctionne pas pareil. Un Deployment crée un nouveau ReplicaSet et des Pods aux noms neufs, à côté des anciens. Un StatefulSet ne peut pas : `web-1` est unique, il ne peut pas exister en deux versions en même temps. Il **remplace donc chaque Pod sur place** : il supprime `web-1`, attend qu'il soit parti, puis recrée `web-1` avec le nouveau modèle (et le même PVC).
+
+### RollingUpdate : du plus grand au plus petit
+
+C'est la stratégie par défaut. Change l'image :
+
+```bash
+$ kubectl set image sts/web nginx=nginx:1.28
+statefulset.apps/web image updated
+$ kubectl rollout status sts/web
+Waiting for partitioned roll out to finish: 0 out of 3 new pods have been updated...
+Waiting for 1 pods to be ready...
+Waiting for partitioned roll out to finish: 1 out of 3 new pods have been updated...
+Waiting for 1 pods to be ready...
+Waiting for partitioned roll out to finish: 2 out of 3 new pods have been updated...
+partitioned roll out complete: 3 new pods have been updated...
+```
+
+Dans un autre terminal, `kubectl get pods -l app=web -w` montre l'ordre :
+
+```bash
+web-2   1/1     Terminating         0          24s
+web-2   0/1     Completed           0          24s
+web-2   0/1     Pending             0          0s
+web-2   0/1     ContainerCreating   0          0s
+web-2   1/1     Running             0          41s
+web-1   1/1     Terminating         0          66s
+web-1   0/1     Completed           0          66s
+web-1   0/1     Pending             0          0s
+web-1   0/1     ContainerCreating   0          0s
+web-1   1/1     Running             0          43s
+web-0   1/1     Terminating         0          4m6s
+web-0   0/1     Completed           0          4m6s
+web-0   0/1     Pending             0          0s
+web-0   1/1     Running             0          1s
+```
+
+**`web-2` d'abord, puis `web-1`, puis `web-0`** : l'ordre inverse des numéros, un Pod à la fois, et chacun attend que le précédent soit **prêt** avant de passer au suivant. Dans une base, la principale (`-0`) est mise à jour en dernier, une fois qu'on sait que la nouvelle version tourne bien sur les secondaires. Si un nouveau Pod ne devient jamais prêt, la mise à jour **s'arrête** là : les Pods suivants gardent l'ancienne version.
+
+Les versions du modèle sont enregistrées dans des objets **ControllerRevision** (l'équivalent des ReplicaSets d'un Deployment, sans Pods), et l'historique se lit comme au chapitre 5 :
+
+```bash
+$ kubectl get controllerrevisions
+NAME             CONTROLLER             REVISION   AGE
+web-7d695c9644   statefulset.apps/web   1          4m8s
+web-84db8d6fdc   statefulset.apps/web   2          87s
+$ kubectl rollout history sts/web
+statefulset.apps/web 
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+```
+
+`kubectl rollout undo sts/web` revient à la version précédente, toujours Pod par Pod.
+
+<Encadre type="attention" title="Un Pod cassé ne se répare pas tout seul">
+Si la nouvelle version ne démarre jamais (une image qui n'existe pas, par exemple), la mise à jour reste bloquée sur ce Pod. Corriger le modèle (ou faire `rollout undo`) ne suffit pas toujours : le StatefulSet attend que le Pod cassé soit prêt avant de continuer. Il faut alors **supprimer le Pod cassé** à la main, pour qu'il soit recréé avec le modèle corrigé. La documentation appelle ça le *forced rollback*.
+</Encadre>
+
+### partition : avancer pas à pas
+
+Mettre à jour d'un coup tous les Pods d'une base de production, c'est risqué. Le réglage **`partition`** permet de n'en mettre à jour **qu'une partie** : seuls les Pods dont le numéro est **supérieur ou égal** à `partition` reçoivent le nouveau modèle.
+
+```bash
+$ kubectl patch sts web -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":2}}}}'
+statefulset.apps/web patched
+$ kubectl set image sts/web nginx=nginx:1.27
+statefulset.apps/web image updated
+$ kubectl rollout status sts/web
+partitioned roll out complete: 1 new pods have been updated...
+$ kubectl get pods -l app=web -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+NAME    IMAGE
+web-0   nginx:1.28
+web-1   nginx:1.28
+web-2   nginx:1.27
+```
+
+Seul `web-2` a changé de version. C'est un **canary** (chapitre 5, « Blue/green et canary ») à la mode StatefulSet : tu observes la nouvelle version sur un Pod. Le statut du StatefulSet le résume :
+
+```bash
+$ kubectl get sts web -o jsonpath='{.status}'
+{"availableReplicas":3,"collisionCount":0,"currentReplicas":2,"currentRevision":"web-84db8d6fdc","observedGeneration":6,"readyReplicas":3,"replicas":3,"updateRevision":"web-7d695c9644","updatedReplicas":1}
+```
+
+`currentReplicas: 2` sur l'ancienne version (`currentRevision`), `updatedReplicas: 1` sur la nouvelle (`updateRevision`). Les Pods sous la partition gardent l'ancienne version **même s'ils sont supprimés** : `web-0` serait recréé avec `nginx:1.28`.
+
+Tout va bien ? Baisse la partition, et la mise à jour continue :
+
+```bash
+$ kubectl patch sts web -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'
+statefulset.apps/web patched
+$ kubectl rollout status sts/web
+Waiting for partitioned roll out to finish: 1 out of 3 new pods have been updated...
+Waiting for partitioned roll out to finish: 2 out of 3 new pods have been updated...
+partitioned roll out complete: 3 new pods have been updated...
+```
+
+On peut aussi descendre par paliers : 2, puis 1, puis 0.
+
+<Schema src="/schemas/kubernetes/statefulsets-et-stockage.png" alt="Quatre Pods web-0 à web-3 avec partition: 2. web-2 et web-3, dont le numéro est supérieur ou égal à 2, passent à la nouvelle version, en commençant par web-3. web-0 et web-1 gardent l'ancienne, même s'ils sont recréés. Baisser la partition continue la mise à jour." />
+
+### OnDelete : à la main
+
+Avec `updateStrategy.type: OnDelete`, le StatefulSet ne remplace **aucun** Pod tout seul. Le nouveau modèle ne s'applique qu'aux Pods que tu supprimes toi-même, dans l'ordre et au moment que tu choisis. C'était le comportement des premières versions de Kubernetes ; il reste utile pour des bases très sensibles, où chaque redémarrage se prépare.
+
+### minReadySeconds
+
+Comme pour un Deployment, **`minReadySeconds`** demande qu'un nouveau Pod reste prêt pendant ce nombre de secondes avant de passer au suivant. Une base qui plante 20 secondes après son démarrage ne contaminera pas tout le StatefulSet.
+
+## Essaie
+
+Dans le playground [Kubernetes](/playgrounds/kubernetes), avec le `web.yaml` de la leçon précédente.
+
+<Etapes>
+<Etape title="Les PVC survivent">
+Écris une page dans `web-0` (`kubectl exec web-0 -- sh -c 'echo bonjour > /usr/share/nginx/html/index.html'`). Supprime le StatefulSet, vérifie `kubectl get pvc`, puis réapplique `web.yaml` et relis la page.
+
+**À observer :** les trois PVC restent, et `web-0` retrouve « bonjour ».
+</Etape>
+<Etape title="Une rétention Delete">
+Ajoute à `web.yaml` une `persistentVolumeClaimRetentionPolicy` avec `whenScaled: Delete`, et réapplique (ce champ-là se modifie). Réduis à 1 réplica.
+
+**À observer :** `data-web-1` et `data-web-2` disparaissent avec leurs Pods.
+</Etape>
+<Etape title="Une mise à jour par étapes">
+Remonte à 3 réplicas, règle `partition: 2`, change l'image, puis affiche les images des Pods avec `custom-columns`.
+
+**À observer :** seul `web-2` change. Passe la partition à 0 en suivant `kubectl get pods -w` : `web-1`, puis `web-0`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `Multi-Attach error` ou des réplicas qui partagent leurs fichiers | un PVC unique dans `volumes` au lieu de `volumeClaimTemplates` |
+| Un Pod `Pending`, son PVC `data-web-N` en `Pending` | problème de stockage : classe introuvable, quota… Lis `kubectl describe pvc data-web-N` (chapitre 8) |
+| `spec: Forbidden: updates to statefulset spec for fields other than …` | `volumeClaimTemplates`, `serviceName` ou `selector` ne se modifient pas |
+| Un vieux Pod retrouve des données qu'on croyait effacées | les PVC d'un StatefulSet sont gardés par défaut, même après sa suppression : supprime-les à la main, ou règle la rétention |
+| La facture de stockage grimpe | des PVC orphelins après des suppressions ou des réductions de StatefulSets |
+| `partitioned roll out complete: 1 new pods have been updated...` alors qu'il y a 3 Pods | une `partition` est en place : c'est voulu. Baisse-la pour continuer |
+| La mise à jour reste bloquée sur un Pod | le nouveau Pod ne devient pas prêt ; corrige le modèle puis supprime le Pod cassé |
+
+## À retenir
+
+- **`volumeClaimTemplates`** donne à chaque Pod **son propre PVC**, nommé `<modèle>-<pod>` (`data-web-1`), créé juste avant le Pod. Un Pod recréé reprend le PVC de son nom.
+- Par défaut, les PVC sont **gardés** à la réduction comme à la suppression. **`persistentVolumeClaimRetentionPolicy`** (`whenDeleted`, `whenScaled` : `Retain` ou `Delete`) change ce comportement.
+- `volumeClaimTemplates`, `serviceName` et `selector` sont **figés** ; `replicas`, `template`, `updateStrategy`, `minReadySeconds` et la rétention se modifient.
+- **`RollingUpdate`** remplace les Pods sur place, du plus grand numéro au plus petit, un à la fois, chacun prêt avant le suivant. Les versions sont des **ControllerRevisions**.
+- **`partition: N`** ne met à jour que les Pods de numéro ≥ N : un canary, puis on baisse la partition.
+- **`OnDelete`** : le nouveau modèle ne s'applique qu'aux Pods supprimés à la main.

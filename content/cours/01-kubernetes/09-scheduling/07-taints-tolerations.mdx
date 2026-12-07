@@ -1,0 +1,384 @@
+---
+title: Taints et tolerations
+description: Faire repousser les Pods par un nœud avec une taint, n'en autoriser que certains avec une toleration, comprendre les trois effets, NoExecute et tolerationSeconds, et les taints que Kubernetes pose lui-même.
+duration: 18
+---
+
+Le `nodeSelector` et l'affinité de nœud partent du **Pod** : « je veux aller sur tel genre de nœud ». La leçon précédente s'achevait sur leur limite : ils attirent un Pod, mais n'empêchent pas les autres de venir. Si tu as un nœud à GPU qui coûte une fortune, tu ne veux pas qu'un petit nginx sans importance s'y installe et prenne la place des calculs d'IA.
+
+Il faut l'outil inverse, décidé par le **nœud** : « je refuse les Pods, sauf ceux qui acceptent mes conditions ». C'est le couple **taint** et **toleration** :
+
+- une **taint** (« tache », « souillure ») se pose sur un **nœud**. Elle repousse les Pods ;
+- une **toleration** (« tolérance ») se déclare dans un **Pod**. Elle lui permet d'ignorer une taint précise.
+
+Une image pour s'en souvenir : la taint, c'est l'odeur forte d'un fromage dans une pièce. Elle fait fuir tout le monde… sauf ceux qui la tolèrent. Mais aimer le fromage ne t'oblige pas à entrer dans la pièce : la toleration **autorise**, elle n'attire pas. On y reviendra, c'est le malentendu numéro un.
+
+## Tu en as déjà croisé une
+
+Depuis le chapitre 1, tes Pods ne vont jamais sur le control plane. Ce n'est pas un hasard, c'est une taint :
+
+```bash
+$ kubectl describe node controlplane | grep Taints
+Taints:             node-role.kubernetes.io/control-plane:NoSchedule
+$ kubectl describe node node01 | grep Taints
+Taints:             <none>
+```
+
+kubeadm l'a posée à l'installation, pour garder le control plane libre pour ses composants (l'API server, etcd, le scheduler…). C'est aussi elle qu'on retrouve dans tous les events `FailedScheduling` du chapitre : `1 node(s) had untolerated taint(s)`. Pour voir les taints de tous les nœuds d'un coup :
+
+```bash
+$ kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints
+NAME           TAINTS
+controlplane   [map[effect:NoSchedule key:node-role.kubernetes.io/control-plane]]
+node01         <none>
+node02         <none>
+```
+
+Les taints sont rangées dans `spec.taints` du nœud : une liste, car un nœud peut en porter plusieurs.
+
+## Poser et retirer une taint
+
+Une taint a trois parties, et s'écrit `clé=valeur:effet` :
+
+- une **clé**, comme un nom de label (`gpu`, `dedie`, `node-role.kubernetes.io/control-plane`) ;
+- une **valeur**, facultative (`true`, `data`…) ;
+- un **effet**, obligatoire : ce que la taint fait aux Pods qui ne la tolèrent pas (`NoSchedule`, `PreferNoSchedule` ou `NoExecute`).
+
+```bash
+$ kubectl taint nodes node02 gpu=true:NoSchedule
+node/node02 tainted
+$ kubectl describe node node02 | grep Taints
+Taints:             gpu=true:NoSchedule
+```
+
+Pour la retirer, la même chose suivie d'un **tiret**, comme pour un label :
+
+```bash
+$ kubectl taint nodes node02 gpu=true:NoSchedule-
+node/node02 untainted
+```
+
+On peut aussi viser plus large : `kubectl taint nodes node02 gpu:NoSchedule-` retire la taint `gpu` d'effet `NoSchedule` quelle que soit sa valeur, et `kubectl taint nodes node02 gpu-` retire toutes les taints de clé `gpu`, quel que soit leur effet.
+
+Trois erreurs à reconnaître :
+
+```bash
+$ kubectl taint nodes node02 gpu=true
+error: invalid taint spec: gpu=true, name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')
+See 'kubectl taint -h' for help and examples
+$ kubectl taint nodes node02 gpu=true:NoSchedule
+error: node node02 already has gpu taint(s) with same effect(s) and --overwrite is false
+$ kubectl taint nodes node02 autre=x:NoSchedule-
+error: taint "autre:NoSchedule" not found
+```
+
+La première est la plus déroutante : sans `:effet`, kubectl ne sait pas où s'arrête la clé, et lit `gpu=true` tout entier comme un nom (où le `=` est interdit). Retiens simplement : **une taint s'écrit toujours avec son effet**. La deuxième : la taint existe déjà (`--overwrite` pour changer sa valeur). La troisième : on retire une taint qui n'existe pas.
+
+## Les trois effets
+
+| Effet | Nouveaux Pods sans toleration | Pods déjà sur le nœud |
+| --- | --- | --- |
+| `NoSchedule` | **refusés** par le scheduler | restent |
+| `PreferNoSchedule` | **évités** si possible, acceptés s'il n'y a pas d'autre choix | restent |
+| `NoExecute` | **refusés** | **expulsés**, sauf s'ils tolèrent la taint |
+
+### NoSchedule : la porte fermée
+
+Avec la taint `gpu=true:NoSchedule` sur `node02`, crée un Deployment de 4 réplicas sans toleration :
+
+```bash
+$ kubectl taint nodes node02 gpu=true:NoSchedule
+node/node02 tainted
+$ kubectl create deployment test --image=nginx:1.27 --replicas=4
+deployment.apps/test created
+$ kubectl get pods -l app=test -o wide
+NAME                   READY   STATUS    RESTARTS   AGE   IP            NODE     …
+test-57dd5d464-2n4sv   1/1     Running   0          6s    10.244.2.23   node01   …
+test-57dd5d464-8rzdj   1/1     Running   0          6s    10.244.2.21   node01   …
+test-57dd5d464-g5k77   1/1     Running   0          6s    10.244.2.20   node01   …
+test-57dd5d464-vn6bc   1/1     Running   0          6s    10.244.2.22   node01   …
+```
+
+Tous sur `node01`. Le control plane et `node02` ont chacun une taint que ces Pods ne tolèrent pas. Et un Pod qui ne pourrait aller **que** sur `node02` (avec un `nodeSelector` sur son nom, par exemple) resterait `Pending` :
+
+```bash
+$ kubectl describe pod sans
+…
+  Warning  FailedScheduling  4s    default-scheduler  0/3 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 2 node(s) had untolerated taint(s). no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+### PreferNoSchedule : la porte entrouverte
+
+C'est la version souple : le scheduler retire des points aux nœuds qui portent une taint `PreferNoSchedule` non tolérée, mais ne les élimine pas. Utile pour « ce vieux nœud, seulement si on n'a pas le choix ». Avec `vieux=oui:PreferNoSchedule` sur `node02` et un Deployment de 4 réplicas, les 4 Pods sont allés sur `node01` dans notre essai. Mais rien n'est garanti : si `node01` était plein, ils iraient sur `node02` sans hésiter.
+
+### NoExecute : l'expulsion
+
+`NoExecute` est le seul effet qui touche aussi les Pods **déjà en place**. Pose-le sur un nœud occupé, et tous les Pods qui ne le tolèrent pas sont expulsés sur-le-champ. Un Deployment `occupe` a 4 réplicas, deux sur chaque worker :
+
+```bash
+$ kubectl create deployment occupe --image=nginx:1.27 --replicas=4
+deployment.apps/occupe created
+$ kubectl taint nodes node01 maintenance=true:NoExecute
+node/node01 tainted
+$ kubectl get pods -o wide
+NAME                      READY   STATUS        RESTARTS   AGE   IP           NODE     …
+occupe-5b6ccb9f77-5b5wr   1/1     Running       0          64s   10.244.2.2   node02   …
+occupe-5b6ccb9f77-6c9xq   1/1     Running       0          64s   10.244.2.3   node02   …
+occupe-5b6ccb9f77-9j6g2   1/1     Running       0          4s    10.244.2.5   node02   …
+occupe-5b6ccb9f77-bp2gd   1/1     Terminating   0          64s   10.244.1.9   node01   …
+occupe-5b6ccb9f77-dbmc6   1/1     Running       0          4s    10.244.2.4   node02   …
+```
+
+Quatre secondes après la taint, les deux Pods de `node01` sont supprimés (l'un a déjà disparu, l'autre finit de s'arrêter), et le ReplicaSet les a remplacés… sur `node02`, le seul worker qui reste. Un Pod nu, sans contrôleur, aurait simplement disparu. C'est le **taint-eviction-controller**, une boucle du controller-manager, qui fait ce travail. Les events le racontent :
+
+```bash
+$ kubectl get events --sort-by=.lastTimestamp | grep TaintManagerEviction
+4s          Normal   TaintManagerEviction      pod/occupe-5b6ccb9f77-bp2gd    Marking for deletion Pod default/occupe-5b6ccb9f77-bp2gd
+4s          Normal   TaintManagerEviction      pod/occupe-5b6ccb9f77-8p526    Marking for deletion Pod default/occupe-5b6ccb9f77-8p526
+```
+
+Attention donc avec `NoExecute` : c'est un bouton « vider ce nœud ». Pour une maintenance planifiée, on préfère `kubectl drain`, plus respectueux des applis (chapitre 15).
+
+## Tolérer une taint
+
+La toleration se déclare dans la `spec` du Pod, sous `tolerations`, une liste :
+
+```yaml title="ia.yaml" {6-10}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ia
+spec:
+  tolerations:
+    - key: gpu
+      operator: Equal         # la valeur doit être égale (opérateur par défaut)
+      value: "true"
+      effect: NoSchedule
+  containers:
+    - name: ia
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `key` | la clé de la taint visée |
+| `operator` | `Equal` : la clé **et** la valeur doivent correspondre (c'est la valeur par défaut). `Exists` : la clé suffit, et on n'écrit pas de `value` |
+| `value` | la valeur de la taint, avec `Equal` |
+| `effect` | l'effet toléré. Vide : **tous** les effets de cette clé |
+| `tolerationSeconds` | seulement pour `NoExecute` : combien de temps le Pod peut rester sur le nœud après l'apparition de la taint |
+
+Une toleration correspond à une taint si la **clé** et l'**effet** sont les mêmes (ou l'effet de la toleration vide), et si la **valeur** est la même (ou l'opérateur `Exists`). Pense aux guillemets autour de `"true"` : comme les valeurs de labels, une valeur de toleration est du texte.
+
+Quelques formes utiles :
+
+```yaml
+tolerations:
+  # tolère la taint gpu, quelle que soit sa valeur, pour l'effet NoSchedule
+  - key: gpu
+    operator: Exists
+    effect: NoSchedule
+  # tolère la taint du control plane, quelle que soit sa valeur
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+  # tolère TOUTES les taints, sur tous les nœuds
+  - operator: Exists
+```
+
+La dernière, `operator: Exists` sans clé ni effet, tolère absolument tout. C'est ce que font certains agents système qui doivent tourner sur chaque nœud, comme le réseau des Pods (`kindnet` dans les labs) ou `kube-proxy` :
+
+```bash
+$ kubectl get ds -n kube-system kube-proxy -o jsonpath='{.spec.template.spec.tolerations}'
+[{"operator":"Exists"}]
+```
+
+Un Pod doit tolérer **toutes** les taints `NoSchedule` et `NoExecute` d'un nœud pour y être placé. Une seule taint non tolérée suffit à l'éliminer.
+
+## Une toleration n'attire pas
+
+Appliquons `ia.yaml`, avec la taint `gpu=true:NoSchedule` toujours sur `node02` :
+
+```bash
+$ kubectl apply -f ia.yaml
+pod/ia created
+$ kubectl get pod ia -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+ia     1/1     Running   0          3s    10.244.1.3   node01   <none>           <none>
+```
+
+Le Pod est sur **`node01`**, pas sur le nœud à GPU ! Recrée-le six fois de suite : six fois `node01`. Ce n'est pas un bug : la toleration lui donne le **droit** d'aller sur `node02`, elle ne l'y **oblige** pas. Pour le scheduler, `node01` et `node02` sont deux candidats possibles, et c'est le score (la place libre, l'image déjà présente…, leçon « Comment le scheduler décide ») qui tranche. Ici, `node01` gagnait à chaque fois ; sur un cluster où `node01` serait chargé, le Pod irait sur `node02`. Dans les deux cas, la toleration n'y est pour rien.
+
+Pour **dédier** un nœud à certains Pods, il faut donc combiner les deux outils :
+
+| Il faut… | Avec | Effet |
+| --- | --- | --- |
+| que les **autres** Pods n'y aillent pas | une **taint** sur le nœud | repousse tout Pod qui ne la tolère pas |
+| que **nos** Pods y aillent | un **label** sur le nœud, et un `nodeSelector` (ou une affinité) dans le Pod | les attire, et seulement là |
+| que nos Pods y aient **le droit** | une **toleration** dans le Pod | leur ouvre la porte |
+
+```bash
+$ kubectl label node node02 gpu=true
+node/node02 labeled
+```
+
+```yaml title="ia.yaml (version dédiée)" {6-7}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ia
+spec:
+  nodeSelector:
+    gpu: "true"               # attire vers node02…
+  tolerations:
+    - key: gpu                # …et autorise sa taint
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+  containers:
+    - name: ia
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+Cette fois, le Pod ne peut aller **que** sur `node02` (à cause du `nodeSelector`), et `node02` n'accepte **que** les Pods qui tolèrent sa taint. Le nœud est vraiment dédié. C'est un usage très courant : des nœuds pour une équipe, pour des traitements par lots, pour des machines à GPU ou à beaucoup de mémoire.
+
+<Encadre type="astuce" title="Retenir en une phrase">
+La **taint repousse**, la **toleration autorise**, le **nodeSelector attire**. Pour un nœud dédié, il faut les trois.
+</Encadre>
+
+## tolerationSeconds : rester un moment
+
+Avec l'effet `NoExecute`, une toleration peut être **temporaire**. `tolerationSeconds` dit combien de secondes le Pod a le droit de rester sur le nœud après l'apparition de la taint. Au-delà, il est expulsé comme les autres.
+
+```yaml title="patient.yaml (extrait)"
+  tolerations:
+    - key: maintenance
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 30
+```
+
+```bash
+$ kubectl taint nodes node01 maintenance=true:NoExecute
+node/node01 tainted
+$ kubectl get pod patient -o wide
+NAME      READY   STATUS    RESTARTS   AGE   IP            NODE     …
+patient   1/1     Running   0          4s    10.244.2.28   node01   …
+$ kubectl get pod patient -o wide          # un peu plus de 30 secondes plus tard
+NAME      READY   STATUS        RESTARTS   AGE   IP            NODE     …
+patient   1/1     Terminating   0          36s   10.244.2.28   node01   …
+$ kubectl get events | grep patient
+5s          Normal    TaintManagerEviction      pod/patient                    Marking for deletion Pod default/patient
+```
+
+Le Pod est resté 30 secondes sur le nœud malgré la taint, puis il a été expulsé comme les autres.
+
+Sans `tolerationSeconds`, une toleration `NoExecute` dure indéfiniment. Si la taint disparaît avant la fin du délai, le Pod reste, et l'event `Cancelling deletion of Pod` le signale.
+
+### Les tolerations que tu n'as pas écrites
+
+Regarde les tolerations du Pod `ia` telles que Kubernetes les a enregistrées :
+
+```bash
+$ kubectl get pod ia -o yaml
+…
+  tolerations:
+  - effect: NoSchedule
+    key: gpu
+    operator: Equal
+    value: "true"
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 300
+  - effect: NoExecute
+    key: node.kubernetes.io/unreachable
+    operator: Exists
+    tolerationSeconds: 300
+…
+```
+
+Deux tolerations ont été ajoutées **automatiquement** à la création, par un contrôleur d'admission de l'API server. Elles expliquent un comportement que tu remarqueras tôt ou tard : quand un nœud tombe en panne, ses Pods ne sont pas recréés ailleurs tout de suite. Kubernetes pose sur le nœud la taint `node.kubernetes.io/unreachable:NoExecute`, et chaque Pod la tolère pendant **300 secondes** (5 minutes), le temps de voir si le nœud revient. Ensuite seulement, ils sont expulsés et leurs contrôleurs les recréent ailleurs. Pour une appli qui doit basculer plus vite, on écrit soi-même ces deux tolerations avec un délai plus court.
+
+## Les taints posées par Kubernetes
+
+Kubernetes se sert lui-même des taints pour signaler un nœud qui ne doit plus recevoir de Pods :
+
+| Taint | Effet | Quand |
+| --- | --- | --- |
+| `node-role.kubernetes.io/control-plane` | `NoSchedule` | sur le control plane, posée par kubeadm |
+| `node.kubernetes.io/not-ready` | `NoExecute` | le nœud n'est pas prêt (kubelet ou réseau en panne) |
+| `node.kubernetes.io/unreachable` | `NoExecute` | le control plane n'a plus de nouvelles du nœud |
+| `node.kubernetes.io/unschedulable` | `NoSchedule` | le nœud a été mis de côté avec `kubectl cordon` |
+| `node.kubernetes.io/memory-pressure` | `NoSchedule` | le nœud manque de mémoire (leçon « Dépasser ses limites ») |
+| `node.kubernetes.io/disk-pressure`, `pid-pressure` | `NoSchedule` | le nœud manque de disque, ou de numéros de processus |
+| `node.kubernetes.io/network-unavailable` | `NoSchedule` | le réseau du nœud n'est pas configuré |
+
+`kubectl cordon` mérite un mot, car il revient au chapitre 15. Il marque le nœud comme non planifiable, ce qui ajoute la taint `unschedulable` :
+
+```bash
+$ kubectl cordon node01
+node/node01 cordoned
+$ kubectl get nodes
+NAME           STATUS                     ROLES           AGE   VERSION
+controlplane   Ready                      control-plane   40m   v1.36.4
+node01         Ready,SchedulingDisabled   <none>          40m   v1.36.4
+node02         Ready                      <none>          40m   v1.36.4
+$ kubectl get node node01 -o jsonpath='{.spec.taints}'
+[{"effect":"NoSchedule","key":"node.kubernetes.io/unschedulable","timeAdded":"2026-12-05T21:31:50Z"}]
+$ kubectl uncordon node01
+node/node01 uncordoned
+```
+
+Les Pods d'un **DaemonSet** (chapitre 11), qui doivent tourner sur chaque nœud, reçoivent automatiquement des tolerations pour la plupart de ces taints : ils restent en place même sur un nœud en difficulté.
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**.
+
+<Etapes>
+<Etape title="Repousser">
+`kubectl taint nodes node02 gpu=true:NoSchedule`, puis `kubectl create deployment test --image=nginx:1.27 --replicas=4`.
+
+**À observer :** tous les Pods sur `node01`.
+</Etape>
+<Etape title="Autoriser sans attirer">
+Applique la première version de `ia.yaml`. Note son nœud. Supprime-le et recrée-le deux ou trois fois.
+
+**À observer :** le Pod ne va pas spécialement sur `node02`. Le plus souvent `node01`, selon la charge des nœuds.
+</Etape>
+<Etape title="Dédier">
+Pose le label `gpu=true` sur `node02`, ajoute le `nodeSelector` au fichier, et `kubectl replace --force -f ia.yaml`.
+
+**À observer :** toujours `node02`, à chaque recréation.
+</Etape>
+<Etape title="Expulser">
+Supprime le Deployment `test`, retire la taint `gpu` de `node02`, puis crée un Deployment de 4 réplicas. Pose `maintenance=true:NoExecute` sur `node01` et regarde `kubectl get pods -o wide` aussitôt.
+
+**À observer :** les Pods de `node01` disparaissent, remplacés sur `node02`. Lis les events `TaintManagerEviction`. Retire ensuite la taint (`kubectl taint nodes node01 maintenance-`).
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `had untolerated taint(s)` dans un `FailedScheduling` | Des nœuds portent une taint que le Pod ne tolère pas. `kubectl describe node <nœud> \| grep Taints`. |
+| Le Pod toléré ne va pas sur le nœud dédié | Une toleration n'attire pas : ajoute un label au nœud et un `nodeSelector` au Pod. |
+| La toleration ne fonctionne pas | Clé, valeur ou effet différents de la taint (`True` au lieu de `true`, `NoExecute` au lieu de `NoSchedule`…). Avec `Equal`, la valeur doit être identique. |
+| `error: invalid taint spec: gpu=true, name part must consist of …` | L'effet manque dans `kubectl taint` : `clé=valeur:NoSchedule`. |
+| `already has gpu taint(s) with same effect(s) and --overwrite is false` | La taint existe déjà : `--overwrite` pour changer sa valeur. |
+| `error: taint "…" not found` | Tu retires une taint qui n'existe pas (vérifie la clé et l'effet). |
+| Des Pods disparaissent d'un nœud d'un coup | Une taint `NoExecute` a été posée (events `TaintManagerEviction`). |
+| Un nœud est tombé, et ses Pods mettent 5 minutes à être recréés | Les tolerations automatiques `not-ready` et `unreachable` de 300 secondes. |
+
+## À retenir
+
+- Une **taint** (`clé=valeur:effet`) se pose sur un nœud avec `kubectl taint nodes` et repousse les Pods. Le tiret final la retire.
+- Une **toleration**, dans la `spec` du Pod, lui permet d'ignorer une taint : même clé, même effet, même valeur (ou `operator: Exists`).
+- **`NoSchedule`** refuse les nouveaux Pods, **`PreferNoSchedule`** les évite, **`NoExecute`** refuse et **expulse** ceux qui sont déjà là (après `tolerationSeconds`, s'il est fixé).
+- Une toleration **autorise**, elle n'attire pas. Pour un nœud dédié : taint + label + `nodeSelector` + toleration.
+- Kubernetes pose ses propres taints : le control plane, les nœuds `not-ready` ou `unreachable` (tolérés 300 s par défaut), `cordon`, la pression mémoire ou disque.
+
+<Schema src="/schemas/kubernetes/taints-tolerations.png" alt="node02 porte la taint gpu=true:NoSchedule et le label gpu=true. Un Pod sans toleration est repoussé vers node01. Un Pod avec seulement la toleration peut aller sur node01 ou sur node02. Un Pod avec la toleration et le nodeSelector gpu=true va sur node02, et seulement là." />
