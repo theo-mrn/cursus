@@ -1,0 +1,367 @@
+---
+title: "Les utilisateurs humains : certificats X.509, CertificateSigningRequest, kubeconfig"
+description: Comment un humain prouve son identité avec un certificat client, comment en obtenir un signé par le cluster avec l'API CertificateSigningRequest, puis comment le ranger dans un kubeconfig.
+duration: 18
+---
+
+Une nouvelle développeuse, Alice, rejoint l'équipe qui gère la boutique. Elle doit pouvoir consulter ses Pods dans le namespace `dev`. Lui donner une copie de ton kubeconfig d'administrateur ? Surtout pas : elle aurait tous les droits, et le jour où elle quitte l'entreprise, tu ne pourrais rien lui retirer sans changer la clé de tout le monde.
+
+Il lui faut **sa propre identité**. La leçon précédente l'a montré : Kubernetes n'a pas d'objet « utilisateur », pas de `kubectl create user`. Un utilisateur existe dès qu'il présente une **preuve** que l'API server sait vérifier. Sur un cluster kubeadm comme ceux des labs, la preuve la plus simple est un **certificat client X.509**. Cette leçon montre comment en fabriquer un pour Alice, le faire signer par le cluster, et le ranger dans un kubeconfig. Elle n'aura encore aucun droit : ce sera le travail de RBAC, dans la leçon 4.
+
+## Un certificat, en deux minutes
+
+Un certificat X.509 est une **carte d'identité numérique**. Comme une carte d'identité, il contient :
+
+- **un nom** : le champ *subject* (« sujet »), par exemple `CN=alice, O=dev` ;
+- **une clé publique** : la moitié publique d'une paire de clés dont le titulaire garde l'autre moitié, la **clé privée**, secrète ;
+- **une date de validité** : `notBefore` et `notAfter` ;
+- **la signature d'une autorité** : l'*issuer* (« émetteur »), qui garantit que le nom et la clé vont ensemble.
+
+L'autorité qui signe s'appelle une **CA** (*Certificate Authority*, autorité de certification). Tu l'as croisée au chapitre 1, dans le kubeconfig (`certificate-authority-data`), et au chapitre 12 pour le HTTPS. Sur un cluster kubeadm, la CA est créée à l'installation : son certificat et sa **clé privée** sont dans `/etc/kubernetes/pki/` sur le nœud `controlplane`.
+
+Pour s'authentifier, kubectl envoie le certificat lors de la connexion TLS, et prouve qu'il possède la clé privée correspondante. L'API server vérifie alors deux choses : la signature (le certificat a-t-il été signé par la CA indiquée par `--client-ca-file` ?) et les dates. Si tout va bien, il lit le nom dans le certificat :
+
+| Champ du certificat | Devient pour Kubernetes | Exemple |
+| --- | --- | --- |
+| `CN` (*Common Name*) | le **nom d'utilisateur** | `alice` |
+| `O` (*Organization*), répétable | les **groupes** | `dev`, `ops` |
+
+C'est tout. Si un certificat valide dit `CN=alice, O=dev`, l'API server considère que la requête vient de l'utilisatrice `alice`, membre du groupe `dev`. Tu peux le vérifier sur le certificat de ton kubeconfig d'administrateur : son sujet est `O=kubeadm:cluster-admins, CN=kubernetes-admin`, d'où le nom et le groupe affichés par `kubectl auth whoami`.
+
+<Encadre type="danger" title="Qui détient la clé de la CA détient le cluster">
+Avec la clé privée de la CA, on peut signer un certificat pour **n'importe quel nom et n'importe quel groupe**, y compris un groupe administrateur. C'est le fichier le plus sensible du cluster : `/etc/kubernetes/pki/ca.key`. Il ne doit jamais quitter le control plane.
+</Encadre>
+
+## Le parcours complet
+
+Obtenir un certificat se fait en quatre temps. L'idée centrale : **la clé privée d'Alice ne voyage jamais**. Elle envoie seulement une *demande* de signature, qui contient sa clé publique et le nom voulu.
+
+<Etapes>
+<Etape title="1. Alice fabrique sa clé privée et une demande de signature">
+Avec `openssl`, sur son poste. La demande s'appelle un **CSR** (*Certificate Signing Request*).
+</Etape>
+<Etape title="2. La demande est envoyée au cluster">
+Sous la forme d'un objet Kubernetes `CertificateSigningRequest`.
+</Etape>
+<Etape title="3. Un administrateur l'approuve">
+`kubectl certificate approve`. Le cluster signe alors le certificat avec sa CA.
+</Etape>
+<Etape title="4. Alice récupère son certificat et l'ajoute à son kubeconfig">
+Avec `kubectl config set-credentials` et `set-context`.
+</Etape>
+</Etapes>
+
+Déroulons-le sur un cluster de lab, depuis le poste de travail.
+
+### 1. La clé privée et le CSR
+
+```bash
+$ openssl genrsa -out alice.key 2048
+$ openssl req -new -key alice.key -subj "/CN=alice/O=dev" -out alice.csr
+$ openssl req -in alice.csr -noout -subject
+subject=CN=alice, O=dev
+```
+
+- `openssl genrsa` génère une clé privée RSA de 2 048 bits dans `alice.key`. C'est **le** secret d'Alice.
+- `openssl req -new` fabrique la demande `alice.csr`, à partir de cette clé, pour le sujet `/CN=alice/O=dev`. Pour plusieurs groupes, on répète `O` : `/CN=alice/O=dev/O=support`.
+
+Le fichier `alice.csr` est du texte, entre `-----BEGIN CERTIFICATE REQUEST-----` et `-----END CERTIFICATE REQUEST-----`. Il ne contient rien de secret : seulement la clé publique, le nom, et une signature qui prouve que son auteur a la clé privée.
+
+### 2. L'objet CertificateSigningRequest
+
+L'API de Kubernetes a un type d'objet fait pour ça, dans le groupe `certificates.k8s.io` :
+
+```bash
+$ kubectl api-resources --api-group=certificates.k8s.io
+NAME                         SHORTNAMES   APIVERSION               NAMESPACED   KIND
+certificatesigningrequests   csr          certificates.k8s.io/v1   false        CertificateSigningRequest
+```
+
+Un objet `CertificateSigningRequest` (raccourci `csr`) n'a **pas de namespace** : c'est une ressource de tout le cluster. Son manifeste :
+
+```yaml title="alice-csr.yaml"
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: alice
+spec:
+  request: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURSBSRVFVRVNULS0tLS0KTUlJQ1l6...   # alice.csr, en base64 sur une ligne
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400        # 24 h
+  usages:
+    - client auth
+```
+
+Champ par champ :
+
+- `request` : le contenu du fichier `alice.csr`, **encodé en base64 sur une seule ligne**. La commande `base64 -w0 < alice.csr` le produit (`-w0` : pas de retour à la ligne).
+- `signerName` : **qui** doit signer. `kubernetes.io/kube-apiserver-client` est le signataire intégré qui produit des certificats clients reconnus par l'API server. (D'autres existent, par exemple pour les kubelets.)
+- `expirationSeconds` : la durée de validité demandée. Facultative ; sans elle, le certificat vaut un an sur un cluster kubeadm. Une durée courte est une bonne habitude, on verra pourquoi.
+- `usages` : à quoi servira le certificat. Pour s'authentifier auprès de l'API server, c'est `client auth`.
+
+Plutôt que de coller le base64 à la main, on peut fabriquer le fichier avec un *heredoc* (un bloc de texte dans la commande) :
+
+```bash
+$ cat > alice-csr.yaml <<EOF
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: alice
+spec:
+  request: $(base64 -w0 < alice.csr)
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400
+  usages:
+    - client auth
+EOF
+$ kubectl apply -f alice-csr.yaml
+certificatesigningrequest.certificates.k8s.io/alice created
+```
+
+Le shell remplace `$(base64 -w0 < alice.csr)` par le résultat de la commande avant d'écrire le fichier. Regardons la demande :
+
+```bash
+$ kubectl get csr
+NAME        AGE     SIGNERNAME                                    REQUESTOR                  REQUESTEDDURATION   CONDITION
+alice       0s      kubernetes.io/kube-apiserver-client           kubernetes-admin           24h                 Pending
+csr-9nxnx   2m58s   kubernetes.io/kube-apiserver-client-kubelet   system:bootstrap:f59170    <none>              Approved,Issued
+csr-cjjsm   3m11s   kubernetes.io/kube-apiserver-client-kubelet   system:node:controlplane   <none>              Approved,Issued
+csr-jnd7d   2m58s   kubernetes.io/kube-apiserver-client-kubelet   system:bootstrap:f59170    <none>              Approved,Issued
+```
+
+La demande `alice` est **`Pending`** : en attente. Les trois autres sont celles des kubelets des trois nœuds, à l'installation du cluster : c'est exactement le même mécanisme, approuvé automatiquement pour eux. La colonne `REQUESTOR` dit qui a créé la demande (ici, toi, l'administrateur).
+
+`kubectl describe csr alice` affiche le sujet demandé. **C'est ce qu'il faut relire avant d'approuver** :
+
+```bash
+$ kubectl describe csr alice
+Name:         alice
+…
+Requesting User:     kubernetes-admin
+Signer:              kubernetes.io/kube-apiserver-client
+Requested Duration:  24h
+Status:              Pending
+Subject:
+         Common Name:    alice
+         Serial Number:  
+         Organization:   dev
+Events:  <none>
+```
+
+### 3. Approuver
+
+```bash
+$ kubectl certificate approve alice
+certificatesigningrequest.certificates.k8s.io/alice approved
+$ kubectl get csr alice
+NAME    AGE   SIGNERNAME                            REQUESTOR          REQUESTEDDURATION   CONDITION
+alice   0s    kubernetes.io/kube-apiserver-client   kubernetes-admin   24h                 Approved,Issued
+```
+
+`Approved,Issued` : approuvée, puis **émise**. Entre les deux, le **kube-controller-manager** a fait la signature. C'est lui qui détient la clé de la CA pour cet usage, comme le montrent ses options :
+
+```bash
+$ grep cluster-signing /etc/kubernetes/manifests/kube-controller-manager.yaml
+    - --cluster-signing-cert-file=/etc/kubernetes/pki/ca.crt
+    - --cluster-signing-key-file=/etc/kubernetes/pki/ca.key
+```
+
+(Cette commande se lance sur le nœud `controlplane`, onglet « ssh controlplane » dans les labs.)
+
+Pour refuser une demande suspecte, il y a `kubectl certificate deny`. La demande passe à `Denied` et ne sera jamais signée ; elle ne peut plus être approuvée ensuite.
+
+### 4. Récupérer le certificat
+
+Le certificat signé est rangé dans le statut de l'objet, en base64 :
+
+```bash
+$ kubectl get csr alice -o jsonpath='{.status.certificate}' | base64 -d > alice.crt
+$ openssl x509 -in alice.crt -noout -subject -issuer -dates
+subject=O=dev, CN=alice
+issuer=CN=kubernetes
+notBefore=Dec  5 23:17:59 2026 GMT
+notAfter=Dec  6 23:17:59 2026 GMT
+```
+
+Le sujet est celui demandé, l'émetteur est la CA du cluster (`CN=kubernetes`), et la validité est bien de 24 heures. (`notBefore` est placé quelques minutes dans le passé, pour tolérer un petit décalage d'horloge entre machines.)
+
+Alice a maintenant tout ce qu'il lui faut : `alice.key` (sa clé privée, qu'elle a toujours gardée) et `alice.crt` (son certificat, qui n'est pas secret).
+
+<Encadre type="info" title="Le ménage se fait tout seul">
+Les objets `CertificateSigningRequest` sont supprimés automatiquement : une heure après leur émission, ou 24 heures après leur création s'ils restent en attente. Récupère le certificat sans tarder.
+</Encadre>
+
+## Ranger l'identité dans un kubeconfig
+
+Rappel du chapitre 1 (leçon *kubectl : parler au cluster*) : un kubeconfig contient des **clusters** (où aller), des **utilisateurs** (qui je suis) et des **contextes** (un cluster, un utilisateur, un namespace). On ajoute l'utilisatrice, puis un contexte :
+
+```bash
+$ kubectl config set-credentials alice --client-certificate=alice.crt --client-key=alice.key --embed-certs=true
+User "alice" set.
+$ kubectl config set-context alice@cursus --cluster=cursus --user=alice --namespace=dev
+Context "alice@cursus" created.
+$ kubectl config get-contexts
+CURRENT   NAME                      CLUSTER   AUTHINFO           NAMESPACE
+          alice@cursus              cursus    alice              dev
+*         kubernetes-admin@cursus   cursus    kubernetes-admin   
+```
+
+- `set-credentials alice` crée l'entrée utilisateur `alice`. `--embed-certs=true` **copie** le contenu des deux fichiers dans le kubeconfig (champs `client-certificate-data` et `client-key-data`), au lieu d'y écrire leur chemin. Le kubeconfig se suffit alors à lui-même.
+- `set-context alice@cursus` associe le cluster existant `cursus`, l'utilisatrice `alice` et le namespace par défaut `dev`.
+
+Le contexte courant reste celui de l'administrateur (l'étoile). On peut tester l'identité d'Alice avec `--context`, sans changer de contexte :
+
+```bash
+$ kubectl --context=alice@cursus auth whoami
+ATTRIBUTE                                           VALUE
+Username                                            alice
+Groups                                              [dev system:authenticated]
+Extra: authentication.kubernetes.io/credential-id   [X509SHA256=d05e5b05b41be1bc30957e56ce0b1b150c4e323e0d9c7ac58a514b00c4c495fa]
+$ kubectl --context=alice@cursus get pods
+Error from server (Forbidden): pods is forbidden: User "alice" cannot list resource "pods" in API group "" in the namespace "dev"
+```
+
+Victoire, même si ça n'en a pas l'air : la porte 1 est franchie (`Username alice`, groupe `dev`). Le refus vient de la porte 2, puisque personne n'a encore donné de droits à Alice. Ce sera fait dans la leçon *RBAC*.
+
+### Un kubeconfig à donner à Alice
+
+Dans la vraie vie, Alice travaille sur sa machine : il lui faut **son propre fichier**, sans l'identité de l'administrateur. L'option `--kubeconfig` fait travailler `kubectl config` sur un autre fichier. Il faut d'abord le certificat de la CA, pour qu'Alice puisse vérifier l'API server ; on l'extrait du kubeconfig actuel :
+
+```bash
+$ kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+$ kubectl config set-cluster cursus --server=https://controlplane:6443 --certificate-authority=ca.crt --embed-certs=true --kubeconfig=alice.kubeconfig
+Cluster "cursus" set.
+$ kubectl config set-credentials alice --client-certificate=alice.crt --client-key=alice.key --embed-certs=true --kubeconfig=alice.kubeconfig
+User "alice" set.
+$ kubectl config set-context alice --cluster=cursus --user=alice --namespace=dev --kubeconfig=alice.kubeconfig
+Context "alice" created.
+$ kubectl config use-context alice --kubeconfig=alice.kubeconfig
+Switched to context "alice".
+$ kubectl --kubeconfig=alice.kubeconfig auth whoami
+ATTRIBUTE                                           VALUE
+Username                                            alice
+Groups                                              [dev system:authenticated]
+…
+```
+
+Le fichier `alice.kubeconfig` contient le cluster, l'identité d'Alice et son contexte, et rien d'autre. En vrai, Alice génère sa clé elle-même et ne l'envoie à personne : c'est elle qui ferait les commandes `set-credentials` sur sa machine. (Le certificat de la CA n'est pas secret : tous les Pods en reçoivent une copie, dans la ConfigMap `kube-root-ca.crt` de chaque namespace.)
+
+## L'autre voie : signer avec la clé de la CA
+
+Sur un cluster kubeadm, tu peux aussi te passer de l'API : connecte-toi au nœud `controlplane`, où se trouve la clé de la CA, et signe directement avec `openssl x509 -req` :
+
+```bash
+$ openssl x509 -req -in bob.csr -CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key -CAcreateserial -out bob.crt -days 30
+Certificate request self-signature ok
+subject=CN=bob, O=ops
+$ openssl x509 -in bob.crt -noout -subject -issuer -dates
+subject=CN=bob, O=ops
+issuer=CN=kubernetes
+notBefore=Dec  5 23:26:16 2026 GMT
+notAfter=Jan  4 23:26:16 2027 GMT
+```
+
+Le résultat est un certificat tout aussi valable. Mais cette voie est à réserver aux dépannages :
+
+- il faut un accès root au control plane, et manipuler la clé la plus sensible du cluster ;
+- **aucune trace** dans l'API : personne ne saura qu'un certificat a été émis ;
+- **aucun garde-fou**. Avec l'API, Kubernetes refuse par exemple de signer un certificat pour le groupe `system:masters` (voir plus bas). Avec `openssl`, rien ne t'arrête.
+
+L'API `CertificateSigningRequest` reste donc **la voie normale** : la demande et l'approbation sont des objets visibles, contrôlables par RBAC (qui a le droit d'approuver ?), et la clé de la CA reste dans le controller-manager. Sur un cluster managé (EKS, GKE, AKS), c'est d'ailleurs la seule possible : tu n'as pas accès au control plane.
+
+## Les limites des certificats
+
+Les certificats clients ont un gros défaut : **on ne peut pas les révoquer**. Kubernetes ne consulte aucune liste de révocation. Si le portable d'Alice est volé avec sa clé, son certificat reste valable jusqu'à sa date d'expiration. Les seules parades :
+
+- **des durées courtes** (`expirationSeconds`) : un certificat de 24 heures volé ne sert pas longtemps ;
+- **retirer les droits**, pas l'identité : supprimer les RoleBindings d'Alice (leçon 4). Elle restera authentifiée, mais ne pourra plus rien faire. C'est pour ça qu'on donne les droits par RBAC, jamais par le groupe inscrit dans le certificat seul.
+
+Et le pire cas : le groupe **`system:masters`**. Il est câblé dans l'API server avec **tous les droits**, sans passer par RBAC, donc impossible à restreindre. Un certificat de ce groupe, c'est un passe-partout irrévocable. Kubernetes protège ce groupe dans l'API :
+
+```bash
+$ kubectl apply -f mallory-csr.yaml
+Error from server (Forbidden): error when creating "mallory-csr.yaml": certificatesigningrequests.certificates.k8s.io "mallory" is forbidden: use of kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed
+```
+
+C'est un **contrôleur d'admission** (`CertificateSubjectRestriction`) qui refuse : la porte 3. Pour la même raison, kubeadm donne à `kubernetes-admin` le groupe `kubeadm:cluster-admins`, lié au rôle administrateur par RBAC : on peut lui retirer ses droits si besoin.
+
+Dans une entreprise de taille moyenne ou grande, on n'utilise d'ailleurs presque jamais les certificats pour les humains. On branche l'API server sur le **fournisseur d'identité** de l'entreprise, avec **OIDC** (*OpenID Connect*) : chacun se connecte avec son compte habituel, reçoit un jeton valable quelques minutes, et ses groupes viennent de l'annuaire. Le départ d'un employé se règle en désactivant son compte, au même endroit que tout le reste. Sur les clusters managés, c'est la configuration par défaut (`aws`, `gcloud`, `az` fournissent le jeton à kubectl). Les certificats restent utiles pour les clusters kubeadm, les comptes de secours, et la certification CKA, où l'exercice est classique.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), crée une identité pour `bob`, du groupe `ops`.
+
+<Etapes>
+<Etape title="La clé et la demande">
+
+```bash
+$ openssl genrsa -out bob.key 2048
+$ openssl req -new -key bob.key -subj "/CN=bob/O=ops" -out bob.csr
+```
+
+</Etape>
+<Etape title="L'objet CertificateSigningRequest">
+
+```bash
+$ cat > bob-csr.yaml <<EOF
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: bob
+spec:
+  request: $(base64 -w0 < bob.csr)
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 3600
+  usages:
+    - client auth
+EOF
+$ kubectl apply -f bob-csr.yaml
+$ kubectl describe csr bob
+```
+
+Vérifie le sujet avant d'aller plus loin.
+</Etape>
+<Etape title="Approuver et récupérer">
+
+```bash
+$ kubectl certificate approve bob
+$ kubectl get csr bob -o jsonpath='{.status.certificate}' | base64 -d > bob.crt
+$ openssl x509 -in bob.crt -noout -subject -dates
+```
+
+La validité doit être d'une heure.
+</Etape>
+<Etape title="Le contexte">
+
+```bash
+$ kubectl config set-credentials bob --client-certificate=bob.crt --client-key=bob.key --embed-certs=true
+$ kubectl config set-context bob --cluster=cursus --user=bob
+$ kubectl --context=bob auth whoami
+$ kubectl --context=bob get pods
+```
+
+`whoami` affiche `bob` et le groupe `ops` ; `get pods` est refusé (403) : normal, bob n'a encore aucun droit.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `error: error parsing STDIN: invalid Yaml document separator: --END CERTIFICATE REQUEST-----` | Le CSR a été collé tel quel dans `request`, sans base64 : ses lignes `-----` cassent le YAML. Utilise `base64 -w0`. |
+| `The CertificateSigningRequest "dave" is invalid: spec.signerName: Required value` | `signerName` est obligatoire. Pour un utilisateur : `kubernetes.io/kube-apiserver-client`. |
+| CSR à `Approved,Failed` après approbation | Le signataire a refusé la demande. `kubectl get csr <nom> -o yaml` donne la raison, par exemple `invalid usage for client certificate: server auth` : il fallait `client auth`. |
+| `error: certificate signing request "mallory" is already Denied` | Une demande refusée ne peut plus être approuvée : supprime-la et recrée-la. |
+| `error: tls: private key does not match public key` | Dans le kubeconfig, la clé privée n'est pas celle qui a servi à fabriquer le CSR. Chaque certificat va avec **sa** clé. |
+| `error: You must be logged in to the server (Unauthorized)` | Le certificat est expiré, ou n'est pas signé par la CA du cluster (un certificat auto-signé, par exemple). |
+| `Unable to connect to the server: … x509: certificate signed by unknown authority` | Le kubeconfig ne contient pas le bon certificat de CA pour **vérifier le serveur** (`certificate-authority-data`). Ce n'est pas un problème d'identité. |
+| CSR disparue de `kubectl get csr` | Nettoyée automatiquement (une heure après émission). Recrée la demande. |
+
+## À retenir
+
+- Un utilisateur humain n'est pas un objet Kubernetes : c'est un **nom dans une preuve**. Avec un certificat client, **`CN` donne le nom** et **`O` les groupes**.
+- Le parcours : `openssl genrsa` (clé privée, qui ne quitte jamais son propriétaire), `openssl req` (CSR), objet **`CertificateSigningRequest`** (`request` en base64, `signerName: kubernetes.io/kube-apiserver-client`, `usages: [client auth]`, `expirationSeconds`), **`kubectl certificate approve`**, puis récupération dans `.status.certificate`.
+- Relis toujours le sujet (`kubectl describe csr`) avant d'approuver.
+- On range l'identité avec `kubectl config set-credentials … --embed-certs=true` et `set-context`. `--kubeconfig=<fichier>` permet de fabriquer un kubeconfig séparé.
+- Signer avec `/etc/kubernetes/pki/ca.key` sur le control plane marche aussi, mais sans trace ni garde-fou : l'API CSR est la voie normale.
+- Un certificat **ne se révoque pas** : durées courtes, et droits donnés par RBAC pour pouvoir les retirer. Jamais de `system:masters`. En entreprise, les humains passent plutôt par **OIDC**.

@@ -1,0 +1,339 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+
+cluster:
+  workers: 1
+
+# Namespace shop : db (redis, Service db:6379), api (client), front (httpd, Service front:80).
+# Namespace monitoring : metrics (app=metrics) et autre (app=autre).
+# Namespace outils : debug (app=metrics, le même label que metrics !).
+# NetworkPolicy cassée front-allow-outils : namespaceSelector sur un label « name » qui n'existe pas.
+# Le moteur de NetworkPolicy de kindnet démarre avec le cluster : on attend qu'il soit prêt sur
+# chaque nœud avant de rendre la main. Les checks réessaient aussi quelques secondes.
+setup: |
+  for ns in shop monitoring outils; do kubectl create namespace $ns >/dev/null; done
+  kubectl -n shop run db --image=redis:7.4-alpine --labels=app=db --port=6379 >/dev/null
+  kubectl -n shop expose pod db --port=6379 >/dev/null
+  kubectl -n shop run api --image=busybox:1.37 --labels=app=api -- sleep 1d >/dev/null
+  kubectl -n shop run front --image=busybox:1.37 --labels=app=front --port=80 -- sh -c 'echo front > /tmp/index.html; httpd -f -p 80 -h /tmp' >/dev/null
+  kubectl -n shop expose pod front --port=80 >/dev/null
+  kubectl -n monitoring run metrics --image=busybox:1.37 --labels=app=metrics -- sleep 1d >/dev/null
+  kubectl -n monitoring run autre --image=busybox:1.37 --labels=app=autre -- sleep 1d >/dev/null
+  kubectl -n outils run debug --image=busybox:1.37 --labels=app=metrics -- sleep 1d >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: front-allow-outils
+    namespace: shop
+  spec:
+    podSelector:
+      matchLabels:
+        app: front
+    policyTypes:
+      - Ingress
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                name: outils
+        ports:
+          - protocol: TCP
+            port: 80
+  YAML
+  for ns in shop monitoring outils; do kubectl -n $ns wait --for=condition=Ready pod --all --timeout=150s >/dev/null; done
+  for p in $(kubectl -n kube-system get pods -l app=kindnet -o name); do
+    for i in $(seq 1 60); do
+      grep -q 'Policy engine is ready' <<<"$(kubectl -n kube-system logs $p 2>/dev/null)" && break
+      sleep 2
+    done
+  done
+
+tasks:
+  - type: choice
+    title: "Aucune NetworkPolicy ne sélectionne encore le Pod db. Quels Pods peuvent ouvrir une connexion vers db sur le port 6379 ?"
+    hint: "Teste depuis un Pod d'un autre namespace : kubectl -n outils exec debug -- nc -zv -w 2 db.shop 6379."
+    options:
+      - Tous les Pods du cluster, quel que soit leur namespace
+      - Seulement les Pods du namespace shop
+      - Seulement le Pod api, le seul qui en a besoin
+      - Aucun, tant que db n'a pas de Service LoadBalancer
+    answer: Tous les Pods du cluster, quel que soit leur namespace
+    solve: "true"
+    solution: |
+      kubectl -n shop exec front -- nc -zv -w 2 db 6379           # db (10.96.x.x:6379) open
+      kubectl -n outils exec debug -- nc -zv -w 2 db.shop 6379    # open aussi, depuis un autre namespace
+      # Sans NetworkPolicy qui le sélectionne, un Pod accepte tout le trafic.
+
+  - title: "Ferme toute l'entrée des Pods du namespace shop avec une NetworkPolicy nommée « deny-all-ingress »."
+    hint: "podSelector: {} sélectionne tous les Pods du namespace ; policyTypes: [Ingress] sans aucune règle ingress n'autorise rien. Teste ensuite : kubectl -n shop exec api -- nc -zv -w 2 db 6379 doit finir en « Connection timed out »."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: deny-all-ingress
+        namespace: shop
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Ingress
+      EOF
+      kubectl -n shop exec api -- nc -zv -w 2 db 6379    # Connection timed out
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: deny-all-ingress
+        namespace: shop
+      spec:
+        podSelector: {}
+        policyTypes:
+          - Ingress
+      EOF
+    check: |
+      test "$(kubectl -n shop get netpol deny-all-ingress -o jsonpath='{.spec.podSelector}')" = "{}"
+      grep -q Ingress <<<"$(kubectl -n shop get netpol deny-all-ingress -o jsonpath='{.spec.policyTypes}')"
+      test -z "$(kubectl -n shop get netpol deny-all-ingress -o jsonpath='{.spec.ingress}')"
+      # Le blocage doit être effectif (le moteur réseau peut mettre une seconde à l'appliquer).
+      blocked() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 || return 0; sleep 1; done; return 1; }
+      blocked shop api db 6379
+
+  - title: "Autorise le Pod api (label app=api) à se connecter à db, sur le port 6379 seulement, avec une NetworkPolicy nommée « db-allow-api ». Le Pod front doit rester bloqué."
+    hint: "Une politique qui sélectionne app=db, avec une règle ingress : from un podSelector app=api, ports TCP 6379. Elle s'ajoute à deny-all-ingress (ne la supprime pas). Teste depuis api (open) et depuis front (timed out)."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: db-allow-api
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: db
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels:
+                    app: api
+            ports:
+              - protocol: TCP
+                port: 6379
+      EOF
+      kubectl -n shop exec api -- nc -zv -w 2 db 6379      # open
+      kubectl -n shop exec front -- nc -zv -w 2 db 6379    # Connection timed out
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: db-allow-api
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: db
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - podSelector:
+                  matchLabels:
+                    app: api
+            ports:
+              - protocol: TCP
+                port: 6379
+      EOF
+    check: |
+      kubectl -n shop get netpol db-allow-api >/dev/null
+      kubectl -n shop get netpol deny-all-ingress >/dev/null
+      test "$(kubectl -n shop get netpol db-allow-api -o jsonpath='{.spec.ingress[*].ports[*].port}')" = "6379"
+      opened() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+      blocked() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 || return 0; sleep 1; done; return 1; }
+      opened shop api db 6379
+      blocked shop front db 6379
+
+  - title: "Les Pods app=metrics du namespace monitoring doivent aussi joindre db sur le port 6379 (NetworkPolicy « db-allow-metrics »). Mais pas les autres Pods de monitoring, ni le Pod debug du namespace outils, qui porte pourtant le même label app=metrics."
+    hint: "Il faut les deux conditions à la fois : un namespaceSelector (kubernetes.io/metadata.name: monitoring, un label que chaque namespace porte déjà) ET un podSelector (app: metrics) dans le MÊME élément de la liste from (un seul tiret). Vérifie avec kubectl describe netpol : un seul bloc From avec deux lignes."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: db-allow-metrics
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: db
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: monitoring
+                podSelector:
+                  matchLabels:
+                    app: metrics
+            ports:
+              - protocol: TCP
+                port: 6379
+      EOF
+      kubectl -n shop describe netpol db-allow-metrics
+      kubectl -n monitoring exec metrics -- nc -zv -w 2 db.shop 6379   # open
+      kubectl -n monitoring exec autre -- nc -zv -w 2 db.shop 6379     # timed out
+      kubectl -n outils exec debug -- nc -zv -w 2 db.shop 6379         # timed out
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: db-allow-metrics
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: db
+        policyTypes:
+          - Ingress
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: monitoring
+                podSelector:
+                  matchLabels:
+                    app: metrics
+            ports:
+              - protocol: TCP
+                port: 6379
+      EOF
+    check: |
+      kubectl -n shop get netpol db-allow-metrics >/dev/null
+      opened() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+      blocked() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 || return 0; sleep 1; done; return 1; }
+      opened monitoring metrics db.shop 6379
+      blocked monitoring autre db.shop 6379
+      blocked outils debug db.shop 6379
+
+  - title: "Limite la sortie du Pod api avec une NetworkPolicy « api-egress » : il ne doit plus pouvoir se connecter qu'à db sur le port 6379, tout en continuant à résoudre les noms (le DNS du cluster). Par exemple, l'API server (kubernetes.default, port 443) doit devenir injoignable pour lui."
+    hint: "policyTypes: [Egress] sur le podSelector app=api, avec deux règles egress : vers les Pods app=db sur TCP 6379, et vers les Pods k8s-app=kube-dns du namespace kube-system sur le port 53 en UDP et en TCP. Sans la règle DNS, nc répond « bad address 'db' »."
+    solution: |
+      kubectl -n shop exec api -- nc -zv -w 2 kubernetes.default 443   # open, pour l'instant
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: api-egress
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: api
+        policyTypes:
+          - Egress
+        egress:
+          - to:
+              - podSelector:
+                  matchLabels:
+                    app: db
+            ports:
+              - protocol: TCP
+                port: 6379
+          - to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: kube-system
+                podSelector:
+                  matchLabels:
+                    k8s-app: kube-dns
+            ports:
+              - protocol: UDP
+                port: 53
+              - protocol: TCP
+                port: 53
+      EOF
+      kubectl -n shop exec api -- nc -zv -w 2 db 6379                  # open
+      kubectl -n shop exec api -- nc -zv -w 2 kubernetes.default 443   # Connection timed out
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: api-egress
+        namespace: shop
+      spec:
+        podSelector:
+          matchLabels:
+            app: api
+        policyTypes:
+          - Egress
+        egress:
+          - to:
+              - podSelector:
+                  matchLabels:
+                    app: db
+            ports:
+              - protocol: TCP
+                port: 6379
+          - to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: kube-system
+                podSelector:
+                  matchLabels:
+                    k8s-app: kube-dns
+            ports:
+              - protocol: UDP
+                port: 53
+              - protocol: TCP
+                port: 53
+      EOF
+    check: |
+      grep -q Egress <<<"$(kubectl -n shop get netpol api-egress -o jsonpath='{.spec.policyTypes}')"
+      opened() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+      blocked() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 || return 0; sleep 1; done; return 1; }
+      # Le DNS doit marcher…
+      kubectl -n shop exec api -- nslookup -timeout=2 kubernetes.default.svc.cluster.local >/dev/null
+      # … la connexion à db aussi, et plus rien d'autre.
+      opened shop api db 6379
+      blocked shop api kubernetes.default 443
+
+  - type: choice
+    title: "Depuis le Pod api, kubectl -n shop exec api -- wget -qO- -T 2 http://front répond maintenant « download timed out ». Pourquoi ?"
+    hint: "Le nom front est-il résolu ? Quelles politiques sélectionnent api (en sortie) et front (en entrée) ?"
+    options:
+      - "La connexion est bloquée deux fois : en sortie par api-egress, et en entrée par les politiques qui isolent front"
+      - "Le DNS est bloqué : wget ne trouve pas l'adresse de front"
+      - "front n'écoute pas sur le port 80"
+      - "Les NetworkPolicy ne s'appliquent qu'aux connexions entre namespaces"
+    answer: "La connexion est bloquée deux fois : en sortie par api-egress, et en entrée par les politiques qui isolent front"
+    solve: "true"
+    solution: |
+      kubectl -n shop exec api -- nslookup front        # le nom est résolu : ce n'est pas le DNS (sinon : bad address)
+      kubectl -n shop exec api -- wget -qO- -T 2 http://front
+      # wget: download timed out : api-egress n'autorise que db et le DNS en sortie,
+      # et front est isolé en entrée (deny-all-ingress, front-allow-outils). Il faudrait ouvrir les deux côtés.
+
+  - title: "Le Pod debug (namespace outils) doit pouvoir joindre front sur le port 80. La NetworkPolicy « front-allow-outils » a été écrite pour ça, mais elle ne marche pas. Répare-la, sans ajouter de label au namespace outils."
+    hint: "kubectl -n shop describe netpol front-allow-outils, puis kubectl get ns outils --show-labels : le namespaceSelector cherche un label que le namespace n'a pas. Utilise le label que Kubernetes pose sur chaque namespace : kubernetes.io/metadata.name. kubectl -n shop edit netpol front-allow-outils."
+    solution: |
+      kubectl -n shop describe netpol front-allow-outils   # NamespaceSelector: name=outils
+      kubectl get ns outils --show-labels                  # kubernetes.io/metadata.name=outils, pas de label name
+      kubectl -n shop edit netpol front-allow-outils
+      # remplacer   name: outils
+      # par         kubernetes.io/metadata.name: outils
+      kubectl -n outils exec debug -- wget -qO- -T 2 http://front.shop    # front
+    solve: |
+      kubectl -n shop patch netpol front-allow-outils --type=json -p '[{"op":"replace","path":"/spec/ingress/0/from/0/namespaceSelector/matchLabels","value":{"kubernetes.io/metadata.name":"outils"}}]'
+    check: |
+      test -z "$(kubectl get ns outils -o jsonpath='{.metadata.labels.name}')"
+      kubectl -n shop get netpol front-allow-outils >/dev/null
+      ok() { for i in 1 2 3 4 5; do grep -q front <<<"$(kubectl -n outils exec debug -- wget -qO- -T 2 http://front.shop 2>/dev/null)" && return 0; sleep 1; done; return 1; }
+      ok
+      blocked() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 || return 0; sleep 1; done; return 1; }
+      blocked monitoring metrics front.shop 80

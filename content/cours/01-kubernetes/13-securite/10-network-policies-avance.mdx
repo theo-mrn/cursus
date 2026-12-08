@@ -1,0 +1,298 @@
+---
+title: "NetworkPolicy en pratique : egress, DNS, règles additives, pièges et tests"
+description: Contrôler le trafic sortant sans casser le DNS, combiner plusieurs politiques, utiliser ipBlock, connaître ce que les NetworkPolicy ne filtrent pas, et tester une politique avec méthode.
+duration: 15
+---
+
+La leçon précédente a fermé l'**entrée** des Pods, puis l'a rouverte au compte-gouttes. C'est la moitié du travail. L'autre moitié, c'est la **sortie** : à qui un Pod a-t-il le droit de se connecter ?
+
+Pourquoi s'en soucier ? Reprends la boutique : si un attaquant prend le contrôle du front, il va chercher à **sortir** : rebondir vers d'autres Pods du cluster, télécharger ses outils depuis Internet, ou envoyer les données volées vers son serveur. Un Pod dont la sortie est limitée à ce dont il a besoin (l'API, et rien d'autre) est une impasse pour lui.
+
+Cette leçon montre comment contrôler la sortie, le piège qu'elle cache presque à coup sûr (le DNS), puis les détails à connaître pour écrire et tester des politiques solides.
+
+## Fermer la sortie, et tout casser
+
+Même principe qu'en entrée : une politique qui sélectionne les Pods avec `policyTypes: [Egress]` et sans règle **isole** leur sortie.
+
+```yaml title="deny-all-egress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all-egress
+  namespace: np
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+```
+
+Le Pod `client` de la leçon précédente essaie de joindre `web` :
+
+```bash
+$ kubectl apply -f deny-all-egress.yaml
+networkpolicy.networking.k8s.io/deny-all-egress created
+$ kubectl -n np exec client -- wget -qO- -T 2 http://web
+wget: bad address 'web'
+command terminated with exit code 1
+```
+
+Regarde bien le message : ce n'est plus `download timed out`, c'est **`bad address 'web'`**. wget n'a même pas essayé de se connecter : il n'a pas réussi à **traduire le nom `web` en adresse IP**. Le DNS est cassé.
+
+Rappel du chapitre 6 : pour résoudre `web`, le Pod interroge **CoreDNS**, à l'adresse indiquée dans son `/etc/resolv.conf` :
+
+```bash
+$ kubectl -n np exec client -- cat /etc/resolv.conf
+search np.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+Une requête DNS vers `10.96.0.10`, port 53, c'est **une connexion sortante** comme une autre. Le deny de sortie la bloque :
+
+```bash
+$ kubectl -n np exec client -- nslookup -timeout=2 web
+;; connection timed out; no servers could be reached
+
+command terminated with exit code 1
+```
+
+Et par l'adresse IP du Pod, sans DNS ? Bloqué aussi, cette fois par un délai dépassé, puisque la connexion vers `web` est elle-même une sortie :
+
+```bash
+$ kubectl -n np exec client -- wget -qO- -T 2 http://10.244.2.2
+wget: download timed out
+command terminated with exit code 1
+```
+
+**Retiens ce réflexe** : dès que tu fermes la sortie d'un Pod, tu dois **rouvrir le DNS**. Sinon, aucun nom ne marche plus, et le message (`bad address`, `could not resolve host`, `Name or service not known`, selon l'outil) fait penser à tout sauf à une NetworkPolicy.
+
+## Rouvrir le DNS
+
+Les Pods de CoreDNS tournent dans `kube-system`, avec le label `k8s-app=kube-dns` :
+
+```bash
+$ kubectl -n kube-system get pods -l k8s-app=kube-dns --show-labels
+NAME                       READY   STATUS    RESTARTS   AGE     LABELS
+coredns-589f44dc88-5c82z   1/1     Running   0          7m20s   k8s-app=kube-dns,pod-template-hash=589f44dc88
+coredns-589f44dc88-lgb47   1/1     Running   0          7m20s   k8s-app=kube-dns,pod-template-hash=589f44dc88
+```
+
+On autorise donc, pour tous les Pods du namespace, la sortie vers ces Pods, sur le port 53, en **UDP et en TCP** (le DNS utilise surtout UDP, et TCP pour les grandes réponses) :
+
+```yaml title="allow-dns.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: np
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+```
+
+En sortie, la règle s'écrit avec **`to`** (vers qui) au lieu de `from`, et ses `ports` sont ceux de la **destination**. Le reste est identique, y compris le piège du ET et du OU : ici, un seul tiret, donc les Pods `k8s-app=kube-dns` **du** namespace `kube-system`.
+
+```bash
+$ kubectl apply -f allow-dns.yaml
+networkpolicy.networking.k8s.io/allow-dns created
+$ kubectl -n np exec client -- nslookup -timeout=2 web | grep -A1 'Name:'
+Name:	web.np.svc.cluster.local
+Address: 10.96.91.62
+$ kubectl -n np exec client -- wget -qO- -T 2 http://web
+wget: download timed out
+command terminated with exit code 1
+```
+
+Le nom se résout de nouveau (`web.np.svc.cluster.local` → `10.96.91.62`), et l'erreur redevient un délai dépassé : la connexion vers `web` elle-même n'est pas encore autorisée. Remarque au passage que la règle vise les **Pods** CoreDNS, alors que le Pod interroge l'adresse du **Service** `10.96.0.10` : ça marche, parce que le plugin réseau évalue les politiques **après** la traduction de l'adresse du Service vers celle d'un Pod (par kube-proxy, chapitre 6).
+
+## Ouvrir la sortie vers un Pod précis
+
+Le Pod `client` a le droit de joindre `web`, sur le port 80 :
+
+```yaml title="client-egress-web.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: client-egress-web
+  namespace: np
+spec:
+  podSelector:
+    matchLabels:
+      role: client
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: web
+      ports:
+        - protocol: TCP
+          port: 80
+```
+
+```bash
+$ kubectl apply -f client-egress-web.yaml
+networkpolicy.networking.k8s.io/client-egress-web created
+$ kubectl -n np exec client -- wget -qO- -T 2 http://web | head -1
+<!DOCTYPE html>
+$ kubectl -n np exec client -- wget -qO- -T 3 http://example.com
+wget: download timed out
+command terminated with exit code 1
+```
+
+`web` répond ; Internet reste fermé. Et n'oublie pas l'autre bout : pour que `client` joigne `web`, il faut **à la fois** que la sortie de `client` l'autorise **et** que l'entrée de `web` l'autorise (c'est le cas grâce à `web-allow-client`, leçon précédente). Une connexion doit franchir deux pare-feux.
+
+## Les politiques s'additionnent
+
+Faisons le point sur le namespace `np` :
+
+```bash
+$ kubectl get netpol -n np
+NAME                POD-SELECTOR   AGE
+allow-dns           <none>         15s
+client-egress-web   role=client    10s
+deny-all-egress     <none>         45s
+deny-all-ingress    <none>         77s
+web-allow-client    app=web        58s
+```
+
+(`netpol` est le raccourci de `networkpolicies`.) Cinq politiques, et aucune ne contredit les autres, parce qu'aucune n'**interdit** : chacune **ajoute** des autorisations. Pour savoir ce qu'un Pod peut faire, on prend **toutes** les politiques qui le sélectionnent, et on fait la **réunion** de leurs autorisations :
+
+| Pod | Sélectionné par | Entrée autorisée | Sortie autorisée |
+| --- | --- | --- | --- |
+| `web` | `deny-all-ingress`, `deny-all-egress`, `allow-dns`, `web-allow-client` | les Pods `role=client`, port 80 | le DNS |
+| `client` | `deny-all-ingress`, `deny-all-egress`, `allow-dns`, `client-egress-web` | rien | le DNS, `web` sur le port 80 |
+| `autre` | `deny-all-ingress`, `deny-all-egress`, `allow-dns` | rien | le DNS |
+
+Conséquences pratiques :
+
+- **l'ordre de création ne compte pas**, et il n'y a pas de priorité entre politiques ;
+- **on ne peut pas « retirer » une autorisation** avec une nouvelle politique. Pour fermer un accès, il faut modifier ou supprimer la politique qui l'ouvre ;
+- une bonne organisation : **une politique de deny par défaut** par namespace (entrée et sortie), **une pour le DNS**, puis **une politique par appli**, nommée d'après elle, qui décrit ce dont elle a besoin.
+
+Le deny par défaut s'écrit souvent en une seule politique, pour les deux sens :
+
+```yaml title="default-deny.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+```
+
+## ipBlock : des plages d'adresses
+
+Pour du trafic qui ne vient pas de Pods (ou qui ne va pas vers des Pods), on utilise des adresses IP, notées en CIDR (une adresse et un nombre de bits fixes, chapitre 6) :
+
+```yaml title="extrait"
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.244.0.0/16        # toute la plage des Pods des labs…
+            except:
+              - 10.244.2.0/24          # … sauf les Pods de node02
+```
+
+Sur le cluster, un Pod de `node01` (`10.244.1.2`) passe, un Pod de `node02` (`10.244.2.3`) est bloqué. Mais **n'utilise pas `ipBlock` pour viser des Pods** : leurs adresses changent à chaque recréation. Les sélecteurs de labels sont faits pour ça. `ipBlock` sert surtout pour la **sortie vers l'extérieur** du cluster : une base de données hors du cluster, une API de partenaire, un réseau d'entreprise (`10.0.0.0/8`), ou Internet entier (`0.0.0.0/0`, avec des `except` pour exclure le réseau interne).
+
+## Ce que les NetworkPolicy ne font pas
+
+Quelques limites à connaître pour ne pas avoir de fausses certitudes :
+
+- **Les réponses passent toujours.** Les politiques filtrent l'**ouverture** des connexions. Si `client` a le droit d'ouvrir une connexion vers `web`, la réponse de `web` revient, même si la sortie de `web` est fermée. Pas besoin d'écrire de règle « retour ».
+- **Le trafic du nœud vers ses Pods passe.** Le kubelet doit pouvoir lancer les probes (chapitre 10). Sur les clusters des labs, un Pod derrière un deny par défaut reste `Ready` avec une `readinessProbe` HTTP : le trafic qui vient du nœud n'est pas bloqué. La règle exacte dépend du plugin réseau.
+- **Les Pods `hostNetwork: true` échappent aux politiques** : ils utilisent le réseau du nœud, pas celui des Pods.
+- **Pas de couche 7.** Une NetworkPolicy parle d'adresses, de ports et de protocoles (TCP, UDP, SCTP), jamais de chemins HTTP, de noms de domaine ou d'en-têtes. Pour « autoriser `GET /api` mais pas `DELETE` » ou « autoriser la sortie vers `api.stripe.com` », il faut des outils plus riches (les politiques propres à Cilium ou Calico, un service mesh comme Istio).
+- **Pas de journal des refus**, en standard : un paquet bloqué disparaît sans trace dans Kubernetes. Certains plugins savent les journaliser.
+- **Pas de règles pour tout le cluster** : une NetworkPolicy vit dans un namespace. Les politiques globales sont une extension de certains plugins (`GlobalNetworkPolicy` de Calico, `CiliumClusterwideNetworkPolicy`), ou les politiques d'administrateur du projet `network-policy-api` de Kubernetes, encore expérimentales.
+
+## Tester une politique, avec méthode
+
+Une NetworkPolicy ne dit jamais « je bloque ceci » : elle bloque ou laisse passer, en silence. Il faut donc **tester**, et tester dans les deux sens : ce qui doit passer, et ce qui doit être bloqué.
+
+<Etapes>
+<Etape title="Un Pod de test, avec les bons labels">
+Les politiques visent des labels : ton Pod de test doit porter ceux du vrai client (`kubectl run test --image=busybox:1.37 --labels=app=api -- sleep 1d`), dans le bon namespace.
+</Etape>
+<Etape title="Un délai court">
+`wget -qO- -T 2 http://<service>:<port>` pour du HTTP, `nc -zv -w 2 <service> <port>` pour n'importe quel port TCP. Un blocage donne `timed out`, pas `refused`.
+</Etape>
+<Etape title="Distinguer le DNS de la connexion">
+`bad address` ou `could not resolve` : c'est le DNS (souvent une sortie fermée sans `allow-dns`). `timed out` : c'est la connexion. Teste aussi par l'IP du Pod (`kubectl get pod -o wide`) pour séparer les deux.
+</Etape>
+<Etape title="Vérifier le cas qui doit échouer">
+Un test qui passe ne prouve rien si tout est ouvert. Lance aussi le test depuis un Pod qui **ne** doit **pas** passer.
+</Etape>
+<Etape title="Relire la politique">
+`kubectl describe networkpolicy` (ET ou OU ?), `kubectl get pods --show-labels`, `kubectl get ns --show-labels` : les sélecteurs correspondent-ils vraiment à quelque chose ?
+</Etape>
+</Etapes>
+
+Et un détail propre aux clusters des labs : le moteur de NetworkPolicy de kindnet démarre avec le cluster. Juste après la création d'un cluster, ou si une politique vient d'être créée, une connexion peut encore passer une ou deux secondes. Réessaie avant de conclure.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), repars du namespace `np` de la leçon précédente (avec `deny-all-ingress` et `web-allow-client`).
+
+<Etapes>
+<Etape title="Casser le DNS">
+Applique `deny-all-egress.yaml`, puis :
+
+```bash
+$ kubectl -n np exec client -- wget -qO- -T 2 http://web
+$ kubectl -n np exec client -- nslookup -timeout=2 web
+```
+
+`bad address 'web'`, puis `no servers could be reached`.
+</Etape>
+<Etape title="Rouvrir le DNS">
+Applique `allow-dns.yaml`. Le `nslookup` répond ; le `wget` donne maintenant `download timed out`.
+</Etape>
+<Etape title="Rouvrir vers web">
+Applique `client-egress-web.yaml`. Le `wget` affiche la page. Vérifie que `autre` ne passe toujours pas, et que `client` ne sort pas vers `http://example.com`.
+</Etape>
+<Etape title="Le tableau">
+Avec `kubectl get netpol -n np` et `kubectl describe netpol -n np`, retrouve pour chaque Pod la liste des politiques qui le sélectionnent, comme dans le tableau de la leçon.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Symptôme | Cause probable |
+| --- | --- |
+| `bad address`, `could not resolve host`, `no servers could be reached` après une politique de sortie | Le DNS est bloqué : ajoute une règle de sortie vers les Pods `k8s-app=kube-dns` de `kube-system`, port 53 en UDP **et** TCP. |
+| Le DNS marche en UDP mais certains noms échouent | Seul `UDP 53` est ouvert : ajoute `TCP 53`. |
+| Sortie autorisée vers `web`, et pourtant `timed out` | L'**entrée** de `web` ne l'autorise pas. Il faut les deux côtés. |
+| Une politique « pour fermer » ne ferme rien | Les politiques ne font qu'**ajouter** des autorisations : supprime ou modifie celle qui ouvre. |
+| Une règle `ipBlock` vers un Pod cesse de marcher | L'IP du Pod a changé à sa recréation : vise-le par ses labels. |
+| La règle de sortie vers le Service `10.96.x.x` ne marche pas | Les politiques s'appliquent après la traduction vers l'IP du Pod : vise les **Pods** derrière le Service (labels), pas l'IP du Service. |
+| Un Pod `hostNetwork` n'est pas filtré | Normal : il est sur le réseau du nœud. |
+
+## À retenir
+
+- **`policyTypes: [Egress]`** isole la **sortie** des Pods sélectionnés ; les règles `egress` s'écrivent avec **`to`** et les ports de destination.
+- Fermer la sortie **casse le DNS** (`bad address`) : rouvre toujours la sortie vers les Pods `k8s-app=kube-dns` de `kube-system`, port **53 UDP et TCP**.
+- Une connexion doit être autorisée **en sortie** chez le client **et en entrée** chez le serveur. Les réponses passent toujours.
+- Les politiques **s'additionnent**, sans ordre ni priorité ; on ne peut pas retirer une autorisation avec une autre politique. Organisation type : deny par défaut, DNS, puis une politique par appli.
+- **`ipBlock`** pour l'extérieur du cluster, jamais pour viser des Pods.
+- Limites : pas de filtrage du trafic du nœud (probes) ni des Pods `hostNetwork`, pas de couche 7, pas de journal standard.
+- Tester : bons labels, délai court, DNS séparé de la connexion, et toujours le cas qui doit échouer.

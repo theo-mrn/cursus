@@ -1,0 +1,218 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+
+cluster:
+  workers: 0
+
+# Namespace dev : Deployment boutique, ConfigMap et Secret (à ne pas ouvrir à julie).
+# Namespace outils : Deployment inventaire (ServiceAccount inventaire) qui liste les nœuds par l'API
+# toutes les 5 s, et échoue faute de droits.
+# /etc/cursus-admin.conf : copie du kubeconfig administrateur, pour que les vérifications
+# marchent même si l'apprenant change de contexte courant.
+setup: |
+  cp /root/.kube/config /etc/cursus-admin.conf
+  mkdir -p /root/julie
+  kubectl create namespace dev >/dev/null
+  kubectl -n dev create deployment boutique --image=nginx:1.27 --replicas=2 >/dev/null
+  kubectl -n dev create configmap boutique-config --from-literal=THEME=sombre >/dev/null
+  kubectl -n dev create secret generic db --from-literal=DB_PASSWORD=Sup3r-Secret >/dev/null
+  kubectl create namespace outils >/dev/null
+  kubectl -n outils create serviceaccount inventaire >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: inventaire
+    namespace: outils
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: inventaire
+    template:
+      metadata:
+        labels:
+          app: inventaire
+      spec:
+        serviceAccountName: inventaire
+        containers:
+          - name: inventaire
+            image: curlimages/curl:8.17.0
+            command:
+              - sh
+              - -c
+              - |
+                SA=/var/run/secrets/kubernetes.io/serviceaccount
+                while true; do
+                  CODE=$(curl -s -o /tmp/r -w '%{http_code}' --cacert $SA/ca.crt -H "Authorization: Bearer $(cat $SA/token)" https://kubernetes.default.svc/api/v1/nodes)
+                  if [ "$CODE" = 200 ]; then
+                    echo "$(date +%T) HTTP 200 : $(grep -c '"kubeletVersion"' /tmp/r) noeud(s) dans le cluster"
+                  else
+                    echo "$(date +%T) HTTP $CODE : $(grep '"message"' /tmp/r)"
+                  fi
+                  sleep 5
+                done
+  YAML
+  kubectl -n dev rollout status deployment/boutique --timeout=120s >/dev/null
+  kubectl -n outils rollout status deployment/inventaire --timeout=120s >/dev/null
+
+tasks:
+  - title: "Dans le dossier ~/julie, fabrique avec openssl la clé privée julie.key (RSA, 2048 bits) et la demande de certificat julie.csr de l'utilisatrice julie, membre du groupe dev."
+    hint: "Deux commandes : openssl genrsa pour la clé, puis openssl req -new -key … -subj \"/CN=…/O=…\" -out … pour la demande. Le CN donne le nom d'utilisateur, le O le groupe. Vérifie avec openssl req -in julie.csr -noout -subject."
+    solution: |
+      cd ~/julie
+      openssl genrsa -out julie.key 2048
+      openssl req -new -key julie.key -subj "/CN=julie/O=dev" -out julie.csr
+      openssl req -in julie.csr -noout -subject     # subject=CN=julie, O=dev
+    check: |
+      test -f /root/julie/julie.key && test -f /root/julie/julie.csr
+      SUBJ=$(openssl req -in /root/julie/julie.csr -noout -subject)
+      grep -q 'CN *= *julie' <<<"$SUBJ"
+      grep -q 'O *= *dev' <<<"$SUBJ"
+      # La demande a bien été fabriquée avec cette clé.
+      test "$(openssl req -in /root/julie/julie.csr -noout -pubkey)" = "$(openssl pkey -in /root/julie/julie.key -pubout)"
+
+  - title: "Envoie cette demande au cluster : un objet CertificateSigningRequest nommé « julie », pour le signataire des certificats clients de l'API (kubernetes.io/kube-apiserver-client), avec l'usage client auth et une validité de 24 heures."
+    hint: "Écris un manifeste kind: CertificateSigningRequest (apiVersion certificates.k8s.io/v1). Le champ spec.request contient le fichier julie.csr encodé en base64 sur une ligne : base64 -w0 < julie.csr. 24 heures, c'est expirationSeconds: 86400. Vérifie avec kubectl get csr : la demande doit être Pending."
+    solution: |
+      cd ~/julie
+      cat > julie-csr.yaml <<EOF
+      apiVersion: certificates.k8s.io/v1
+      kind: CertificateSigningRequest
+      metadata:
+        name: julie
+      spec:
+        request: $(base64 -w0 < julie.csr)
+        signerName: kubernetes.io/kube-apiserver-client
+        expirationSeconds: 86400
+        usages:
+          - client auth
+      EOF
+      kubectl apply -f julie-csr.yaml
+      kubectl get csr julie
+      kubectl describe csr julie     # relis le sujet : CN julie, Organization dev
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      test "$($K get csr julie -o jsonpath='{.spec.signerName}')" = "kubernetes.io/kube-apiserver-client"
+      grep -q 'client auth' <<<"$($K get csr julie -o jsonpath='{.spec.usages}')"
+      test "$($K get csr julie -o jsonpath='{.spec.expirationSeconds}')" = "86400"
+      grep -q 'CN *= *julie' <<<"$($K get csr julie -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -subject)"
+
+  - title: "Approuve la demande, puis enregistre le certificat signé par le cluster dans ~/julie/julie.crt."
+    hint: "kubectl certificate approve julie. La condition passe à Approved,Issued. Le certificat est dans .status.certificate, en base64 : kubectl get csr julie -o jsonpath='{.status.certificate}' | base64 -d > ~/julie/julie.crt. Vérifie l'émetteur avec openssl x509 -in ~/julie/julie.crt -noout -subject -issuer."
+    solution: |
+      kubectl certificate approve julie
+      kubectl get csr julie                    # Approved,Issued
+      kubectl get csr julie -o jsonpath='{.status.certificate}' | base64 -d > ~/julie/julie.crt
+      openssl x509 -in ~/julie/julie.crt -noout -subject -issuer -dates   # issuer=CN=kubernetes
+    solve: |
+      kubectl --kubeconfig=/etc/cursus-admin.conf certificate approve julie
+      for i in $(seq 1 30); do
+        CERT=$(kubectl --kubeconfig=/etc/cursus-admin.conf get csr julie -o jsonpath='{.status.certificate}')
+        [ -n "$CERT" ] && break
+        sleep 1
+      done
+      echo "$CERT" | base64 -d > /root/julie/julie.crt
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      grep -q Approved <<<"$($K get csr julie -o jsonpath='{.status.conditions[*].type}')"
+      test -s /root/julie/julie.crt
+      grep -q 'CN *= *kubernetes' <<<"$(openssl x509 -in /root/julie/julie.crt -noout -issuer)"
+      grep -q 'CN *= *julie' <<<"$(openssl x509 -in /root/julie/julie.crt -noout -subject)"
+      test "$(openssl x509 -in /root/julie/julie.crt -noout -pubkey)" = "$(openssl pkey -in /root/julie/julie.key -pubout)"
+
+  - title: "Ajoute à ton kubeconfig un utilisateur « julie » (certificat et clé intégrés au fichier) et un contexte « julie » qui associe le cluster cursus, cet utilisateur et le namespace dev. Garde le contexte administrateur comme contexte courant."
+    hint: "kubectl config set-credentials julie --client-certificate=… --client-key=… --embed-certs=true, puis kubectl config set-context julie --cluster=cursus --user=julie --namespace=dev. Pour tester sans changer de contexte : kubectl --context=julie auth whoami (julie, groupe dev). Un get pods sera refusé (403) : c'est normal à ce stade."
+    solution: |
+      kubectl config set-credentials julie --client-certificate=$HOME/julie/julie.crt --client-key=$HOME/julie/julie.key --embed-certs=true
+      kubectl config set-context julie --cluster=cursus --user=julie --namespace=dev
+      kubectl config get-contexts
+      kubectl --context=julie auth whoami      # Username julie, Groups [dev system:authenticated]
+    check: |
+      test "$(kubectl config view -o jsonpath='{.contexts[?(@.name=="julie")].context.namespace}')" = "dev"
+      test "$(kubectl config view -o jsonpath='{.contexts[?(@.name=="julie")].context.cluster}')" = "cursus"
+      test "$(kubectl --context=julie auth whoami -o jsonpath='{.status.userInfo.username}')" = "julie"
+      grep -q '"dev"' <<<"$(kubectl --context=julie auth whoami -o jsonpath='{.status.userInfo.groups}')"
+
+  - title: "Dans le namespace dev, crée le Role « developpeur » et le RoleBinding « julie-developpeur » : julie doit pouvoir lire et lister les Pods et lire leurs journaux, et gérer complètement les Deployments (lire, lister, créer, modifier, supprimer). Rien d'autre : ni les Secrets, ni les autres namespaces."
+    hint: "Deux règles dans le même Role : une pour pods et pods/log (groupe \"\"), une pour deployments (groupe apps). kubectl create role ne sait pas mettre des verbes différents par ressource : écris un manifeste. Puis kubectl create rolebinding julie-developpeur -n dev --role=developpeur --user=julie. Teste avec kubectl auth can-i … -n dev --as=julie (pour les journaux : --subresource=log)."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: developpeur
+        namespace: dev
+      rules:
+        - apiGroups: [""]
+          resources: ["pods", "pods/log"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: ["apps"]
+          resources: ["deployments"]
+          verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+      EOF
+      kubectl create rolebinding julie-developpeur -n dev --role=developpeur --user=julie
+      kubectl auth can-i delete deployments -n dev --as=julie                  # yes
+      kubectl auth can-i get pods --subresource=log -n dev --as=julie          # yes
+      kubectl auth can-i get secrets -n dev --as=julie                         # no
+      kubectl --context=julie get pods
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: developpeur
+        namespace: dev
+      rules:
+        - apiGroups: [""]
+          resources: ["pods", "pods/log"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: ["apps"]
+          resources: ["deployments"]
+          verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+      EOF
+      kubectl create rolebinding julie-developpeur -n dev --role=developpeur --user=julie
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      $K -n dev get role developpeur >/dev/null
+      test "$($K -n dev get rolebinding julie-developpeur -o jsonpath='{.roleRef.kind}/{.roleRef.name}')" = "Role/developpeur"
+      can() { $K auth can-i "$@" --as=julie --as-group=dev --as-group=system:authenticated; }
+      test "$(can list pods -n dev)" = "yes"
+      test "$(can get pods --subresource=log -n dev)" = "yes"
+      for v in get list create update patch delete; do test "$(can $v deployments.apps -n dev)" = "yes"; done
+      test "$(can get secrets -n dev || true)" = "no"
+      test "$(can list secrets -n dev || true)" = "no"
+      test "$(can create pods -n dev || true)" = "no"
+      test "$(can list pods -n default || true)" = "no"
+
+  - type: choice
+    title: "Que répond kubectl --context=julie get nodes ?"
+    hint: "Essaie ! Les nœuds n'appartiennent à aucun namespace : un Role, rangé dans dev, peut-il en parler ?"
+    options:
+      - "Forbidden : julie ne peut pas lister les nœuds « at the cluster scope », un Role ne donne des droits que dans son namespace"
+      - "La liste du seul nœud du cluster, puisque julie peut lister les Pods qui tournent dessus"
+      - "Unauthorized : le certificat de julie n'est valable que pour le namespace dev"
+      - "No resources found in dev namespace."
+    answer: "Forbidden : julie ne peut pas lister les nœuds « at the cluster scope », un Role ne donne des droits que dans son namespace"
+    solve: "true"
+    solution: |
+      kubectl --context=julie get nodes
+      # Error from server (Forbidden): nodes is forbidden: User "julie" cannot list resource "nodes" in API group "" at the cluster scope
+      # Les nœuds n'ont pas de namespace : il faudrait un ClusterRole lié par un ClusterRoleBinding.
+
+  - title: "Le Deployment inventaire (namespace outils) interroge l'API toutes les 5 secondes pour lister les nœuds du cluster, et échoue. Lis ses journaux, puis donne à son ServiceAccount exactement le droit qui lui manque : lire et lister les nœuds, ni plus ni moins."
+    hint: "kubectl -n outils logs deploy/inventaire --tail=3 montre le refus et l'identité utilisée. Les nœuds n'ont pas de namespace : il faut un ClusterRole (verbes get, list, watch sur nodes) et un ClusterRoleBinding vers le ServiceAccount, écrit --serviceaccount=outils:inventaire. Pas de cluster-admin, ni de view ! Les journaux doivent passer à HTTP 200 en quelques secondes."
+    solution: |
+      kubectl -n outils logs deploy/inventaire --tail=3
+      # HTTP 403 : "message": "nodes is forbidden: User \"system:serviceaccount:outils:inventaire\" cannot list resource \"nodes\" …"
+      kubectl create clusterrole lire-noeuds --verb=get,list,watch --resource=nodes
+      kubectl create clusterrolebinding inventaire-lire-noeuds --clusterrole=lire-noeuds --serviceaccount=outils:inventaire
+      kubectl auth can-i list nodes --as=system:serviceaccount:outils:inventaire    # yes
+      kubectl -n outils logs deploy/inventaire --tail=2                             # HTTP 200 : 1 noeud(s)…
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      SA=system:serviceaccount:outils:inventaire
+      test "$($K auth can-i list nodes --as=$SA)" = "yes"
+      test "$($K auth can-i delete nodes --as=$SA || true)" = "no"
+      test "$($K auth can-i list secrets -A --as=$SA || true)" = "no"
+      test "$($K auth can-i list pods -n outils --as=$SA || true)" = "no"
+      grep -q 'HTTP 200' <<<"$($K -n outils logs deploy/inventaire --tail=1)"

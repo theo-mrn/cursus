@@ -1,0 +1,315 @@
+---
+title: "securityContext : utilisateur, groupe, runAsNonRoot, fsGroup"
+description: Avec quel utilisateur Linux tourne un conteneur, pourquoi root est un risque, et comment le changer au niveau du Pod ou du conteneur avec runAsUser, runAsGroup, runAsNonRoot et fsGroup.
+duration: 15
+---
+
+Les cinq premières leçons ont protégé l'**API** : qui peut créer, lire ou supprimer des objets. Mais une fois un Pod lancé, une autre question se pose : **que peut faire ce Pod sur le nœud où il tourne ?** Un conteneur n'est pas une machine virtuelle. C'est un simple processus Linux du nœud, isolé par des mécanismes du noyau (chapitre 1). Si un attaquant prend le contrôle de l'appli, par une faille dans son code par exemple, il se retrouve avec les droits de ce processus. Plus ces droits sont faibles, moins il peut faire de dégâts.
+
+Le premier de ces droits, c'est **l'utilisateur Linux** qui fait tourner le processus. Et par défaut, c'est souvent le pire : **root**.
+
+## Par défaut, beaucoup de conteneurs tournent en root
+
+Lance un Pod sans réglage particulier, et demande-lui qui il est avec la commande `id` :
+
+```bash
+$ kubectl -n sc run root --image=busybox:1.37 -- sleep 1d
+pod/root created
+$ kubectl -n sc exec root -- id
+uid=0(root) gid=0(root) groups=0(root),10(wheel)
+$ kubectl -n sc exec root -- touch /etc/essai && echo touch-ok
+touch-ok
+```
+
+`uid=0` : l'**UID** (*user identifier*), le numéro d'utilisateur, vaut 0, celui de **root**, l'administrateur Linux. `gid=0` : son groupe principal est aussi root. Le processus peut écrire partout dans le système de fichiers du conteneur.
+
+Pourquoi ? Parce que l'image le dit. Chaque image a un utilisateur par défaut, fixé par l'instruction `USER` de son Dockerfile. Sans instruction `USER`, c'est root. C'est le cas de `busybox`, de `nginx`, de `redis`, et de l'immense majorité des images.
+
+« Mais c'est root **dans le conteneur**, pas sur le nœud ? » En partie seulement. Par défaut, il n'y a pas de traduction d'utilisateurs entre le conteneur et le nœud : l'UID 0 dans le conteneur **est** l'UID 0 du nœud. Les autres protections (les namespaces Linux, les capacités, seccomp, que la leçon suivante détaille) limitent ce qu'il peut faire, mais au moindre trou (une faille du noyau, un volume `hostPath` mal placé, un réglage trop permissif), un processus root dans un conteneur devient root sur le nœud. Et root sur un nœud, c'est l'accès à tous les conteneurs du nœud, à leurs Secrets, et souvent au cluster entier.
+
+La règle est donc simple : **un conteneur ne tourne en root que s'il en a vraiment besoin.** Et une appli web, une API, un worker n'en ont presque jamais besoin.
+
+## Le champ securityContext
+
+Kubernetes règle tout ça avec le champ **`securityContext`** (« contexte de sécurité »). Il existe à **deux niveaux** :
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: exemple
+spec:
+  securityContext:          # niveau Pod : pour tous les conteneurs du Pod
+    runAsUser: 1000
+  containers:
+    - name: app
+      image: busybox:1.37
+      securityContext:      # niveau conteneur : pour ce conteneur seulement
+        runAsUser: 2000
+```
+
+- **`spec.securityContext`** (type `PodSecurityContext`) : les réglages communs à tous les conteneurs du Pod, et quelques réglages propres au Pod (comme `fsGroup`).
+- **`spec.containers[].securityContext`** (type `SecurityContext`) : les réglages d'un conteneur. **Quand un champ existe aux deux niveaux, celui du conteneur l'emporte.**
+
+`kubectl explain` liste les champs de chaque niveau :
+
+```bash
+$ kubectl explain pod.spec.securityContext | grep -E '^\s{2}[a-zA-Z]'
+  appArmorProfile	<AppArmorProfile>
+  fsGroup	<integer>
+  fsGroupChangePolicy	<string>
+  runAsGroup	<integer>
+  runAsNonRoot	<boolean>
+  runAsUser	<integer>
+  seLinuxChangePolicy	<string>
+  seLinuxOptions	<SELinuxOptions>
+  seccompProfile	<SeccompProfile>
+  supplementalGroups	<[]integer>
+  supplementalGroupsPolicy	<string>
+  sysctls	<[]Sysctl>
+  windowsOptions	<WindowsSecurityContextOptions>
+$ kubectl explain pod.spec.containers.securityContext | grep -E '^\s{2}[a-zA-Z]'
+  allowPrivilegeEscalation	<boolean>
+  appArmorProfile	<AppArmorProfile>
+  capabilities	<Capabilities>
+  privileged	<boolean>
+  procMount	<string>
+  readOnlyRootFilesystem	<boolean>
+  runAsGroup	<integer>
+  runAsNonRoot	<boolean>
+  runAsUser	<integer>
+  seLinuxOptions	<SELinuxOptions>
+  seccompProfile	<SeccompProfile>
+  windowsOptions	<WindowsSecurityContextOptions>
+```
+
+Les champs communs aux deux niveaux : `runAsUser`, `runAsGroup`, `runAsNonRoot`, `seccompProfile`, `seLinuxOptions`, `appArmorProfile`. Seulement au niveau Pod : `fsGroup`, `supplementalGroups`, `sysctls`. Seulement au niveau conteneur : `capabilities`, `privileged`, `allowPrivilegeEscalation`, `readOnlyRootFilesystem` (pour la leçon suivante).
+
+Cette leçon se concentre sur **qui** tourne : utilisateur, groupe, et fichiers.
+
+## runAsUser, runAsGroup, fsGroup
+
+```yaml title="user.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: user
+  namespace: sc
+spec:
+  securityContext:
+    runAsUser: 1000      # UID du processus
+    runAsGroup: 3000     # GID principal du processus
+    fsGroup: 2000        # groupe propriétaire des volumes
+  volumes:
+    - name: data
+      emptyDir: {}
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "1d"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+```
+
+```bash
+$ kubectl -n sc exec user -- id
+uid=1000 gid=3000 groups=2000,3000
+$ kubectl -n sc exec user -- ps -o pid,user,group,args
+PID   USER     GROUP    COMMAND
+    1 1000     3000     sleep 1d
+   41 1000     3000     ps -o pid,user,group,args
+```
+
+- **`runAsUser: 1000`** : le processus tourne avec l'UID 1000, quel que soit le `USER` de l'image. Le nom n'apparaît pas (`uid=1000` sans nom entre parenthèses) parce que l'image ne connaît pas d'utilisateur 1000 dans son `/etc/passwd`. Ce n'est pas un problème : le noyau ne connaît que les numéros.
+- **`runAsGroup: 3000`** : son groupe principal est 3000. Sans ce champ, il garde le groupe de l'image (souvent 0, root).
+- **`fsGroup: 2000`** : le groupe 2000 est **ajouté** aux groupes du processus (`groups=2000,3000`), et sert aux volumes, juste en dessous.
+
+L'utilisateur 1000 n'est pas root : il ne peut plus écrire dans les dossiers système de l'image.
+
+```bash
+$ kubectl -n sc exec user -- touch /etc/essai
+touch: /etc/essai: Permission denied
+command terminated with exit code 1
+```
+
+### fsGroup et les volumes
+
+Un processus qui n'est pas root peut-il écrire dans ses volumes ? C'est le rôle de `fsGroup`. Au montage, le kubelet donne le volume au groupe `fsGroup` et le rend accessible en écriture à ce groupe :
+
+```bash
+$ kubectl -n sc exec user -- ls -ld /data
+drwxrwsrwx    2 root     2000          4096 Dec  5 23:23 /data
+$ kubectl -n sc exec user -- sh -c 'echo hello > /data/f && ls -l /data/f'
+-rw-r--r--    1 1000     2000             6 Dec  5 23:23 /data/f
+```
+
+Le dossier appartient au groupe `2000`, et le `s` de `drwxrwsrwx` (le bit *setgid*) fait que les fichiers créés dedans héritent de ce groupe. Le fichier `/data/f` appartient à l'utilisateur 1000 et au groupe 2000. Si plusieurs conteneurs du Pod tournent avec des UID différents, ils partagent tous le groupe `fsGroup` et peuvent donc tous écrire dans le volume.
+
+Tu as déjà croisé ce réglage au chapitre 8 (leçon *Monter le stockage dans un Pod*) : c'est la solution classique au `Permission denied` dans un PersistentVolume. Sur un gros volume, changer le groupe de chaque fichier à chaque démarrage peut prendre du temps : `fsGroupChangePolicy: OnRootMismatch` ne le fait que si la racine du volume n'a pas déjà le bon groupe.
+
+### Le conteneur l'emporte sur le Pod
+
+```yaml title="override.yaml (extrait)"
+spec:
+  securityContext:
+    runAsUser: 1000
+  containers:
+    - name: a
+      image: busybox:1.37
+      command: ["sleep", "1d"]
+    - name: b
+      image: busybox:1.37
+      command: ["sleep", "1d"]
+      securityContext:
+        runAsUser: 2000
+```
+
+```bash
+$ kubectl -n sc exec override -c a -- id
+uid=1000 gid=0(root) groups=0(root)
+$ kubectl -n sc exec override -c b -- id
+uid=2000 gid=0(root) groups=0(root)
+```
+
+Le conteneur `a` prend la valeur du Pod, le conteneur `b` la sienne. Remarque aussi `gid=0(root)` : sans `runAsGroup`, le groupe reste celui de l'image. Ce n'est pas dramatique (le groupe root n'a pas de pouvoirs spéciaux sur le noyau), mais beaucoup d'équipes fixent aussi `runAsGroup` pour ne rien laisser au hasard.
+
+## runAsNonRoot : un garde-fou, pas un réglage
+
+`runAsUser` **impose** un utilisateur. **`runAsNonRoot: true`** fait autre chose : il **interdit** de démarrer le conteneur si son utilisateur final est root. C'est un contrôle fait par le kubelet, juste avant de lancer le conteneur. Essayons avec l'image `nginx` officielle, qui tourne en root :
+
+```yaml title="nonroot-nginx.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nonroot-nginx
+  namespace: sc
+spec:
+  securityContext:
+    runAsNonRoot: true
+  containers:
+    - name: nginx
+      image: nginx:1.27
+```
+
+```bash
+$ kubectl -n sc get pod nonroot-nginx
+NAME            READY   STATUS                       RESTARTS   AGE
+nonroot-nginx   0/1     CreateContainerConfigError   0          15s
+$ kubectl -n sc describe pod nonroot-nginx | tail -3
+  Normal   Scheduled  15s                default-scheduler  Successfully assigned sc/nonroot-nginx to node02
+  Normal   Pulled     14s (x2 over 15s)  kubelet            spec.containers{nginx}: Container image "nginx:1.27" already present on machine and can be accessed by the pod
+  Warning  Failed     14s (x2 over 15s)  kubelet            spec.containers{nginx}: Error: container has runAsNonRoot and image will run as root (pod: "nonroot-nginx_sc(ca5273b1-227b-4408-9b10-8828632c708c)", container: nginx)
+```
+
+Le statut **`CreateContainerConfigError`** (chapitre 2) dit que le kubelet n'a même pas pu créer le conteneur. Le message est limpide : `container has runAsNonRoot and image will run as root`. Le Pod a été accepté par l'API, mis sur un nœud, l'image téléchargée… et c'est seulement au dernier moment que le kubelet refuse.
+
+`runAsNonRoot` est donc un **filet de sécurité** : il garantit que, quoi qu'il arrive (une nouvelle version de l'image qui repasse en root, un oubli), le conteneur ne tournera jamais en root. On l'utilise en général **avec** `runAsUser`, ou avec une image qui déclare déjà un utilisateur non root.
+
+### Le piège de l'utilisateur non numérique
+
+Certaines images déclarent un utilisateur par son **nom** (`USER curl_user`) au lieu de son numéro. Le kubelet ne peut pas savoir, sans lire le `/etc/passwd` de l'image, si ce nom correspond à root, et il refuse par prudence :
+
+```bash
+$ kubectl -n sc describe pod nonnum | tail -1
+  Warning  Failed     9s (x2 over 10s)  kubelet            spec.containers{c}: Error: container has runAsNonRoot and image has non-numeric user (curl_user), cannot verify user is non-root (pod: "nonnum_sc(e87785ff-5bc8-451a-a085-1d78f5f6b27e)", container: c)
+```
+
+La solution : ajouter `runAsUser` avec le numéro de cet utilisateur (lance une fois le Pod sans `runAsNonRoot`, et `kubectl exec … -- id` te le donne). Le kubelet n'a plus rien à deviner.
+
+## Toutes les images ne supportent pas d'être non root
+
+Changer d'utilisateur, c'est bien, mais l'appli doit suivre. Essaie l'image `nginx` officielle avec l'UID 101 (celui de l'utilisateur `nginx` de l'image) :
+
+```bash
+$ kubectl -n sc get pod nginx-101
+NAME        READY   STATUS   RESTARTS      AGE
+nginx-101   0/1     Error    1 (11s ago)   12s
+$ kubectl -n sc logs nginx-101 | tail -2
+2026/12/05 23:24:11 [emerg] 1#1: mkdir() "/var/cache/nginx/client_temp" failed (13: Permission denied)
+nginx: [emerg] mkdir() "/var/cache/nginx/client_temp" failed (13: Permission denied)
+```
+
+L'image a été construite pour démarrer en root : elle veut créer des dossiers dans `/var/cache/nginx`, qui appartient à root. Le conteneur plante (`Error`, puis `CrashLoopBackOff`). Deux solutions :
+
+- **utiliser une image prévue pour tourner sans root.** Pour NGINX, c'est `nginxinc/nginx-unprivileged`, qui tourne en UID 101, écoute sur le port **8080** (au lieu de 80) et écrit ses fichiers temporaires dans `/tmp`. Beaucoup de projets proposent une variante de ce genre ;
+- **adapter l'image** soi-même : un Dockerfile avec un `USER` numérique et des dossiers accessibles en écriture à cet utilisateur.
+
+```bash
+$ kubectl -n sc exec nginx-unpriv -- id
+uid=101(nginx) gid=101(nginx) groups=101(nginx)
+$ kubectl -n sc get pod nginx-unpriv
+NAME           READY   STATUS    RESTARTS   AGE
+nginx-unpriv   1/1     Running   0          14s
+```
+
+Avec cette image, `runAsNonRoot: true` passe sans `runAsUser`, puisque l'image déclare `USER 101`.
+
+<Encadre type="info" title="Pour aller plus loin : les user namespaces">
+Kubernetes sait aussi faire tourner un Pod dans un **user namespace** Linux, avec le champ `spec.hostUsers: false` : l'UID 0 du conteneur correspond alors à un UID sans aucun pouvoir sur le nœud. C'est une protection puissante pour les applis qui ont vraiment besoin d'être root dans leur conteneur, mais elle dépend du noyau et du runtime des nœuds. Les réglages de cette leçon restent la base, partout.
+</Encadre>
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Root par défaut">
+
+```bash
+$ kubectl run qui --image=busybox:1.37 -- sleep 1d
+$ kubectl exec qui -- id
+```
+
+`uid=0(root)`.
+</Etape>
+<Etape title="Un autre utilisateur, et un volume">
+Écris `user.yaml` comme dans la leçon (UID 1000, GID 3000, `fsGroup` 2000, un `emptyDir` sur `/data`), applique-le, puis :
+
+```bash
+$ kubectl exec user -- id
+$ kubectl exec user -- ls -ld /data
+$ kubectl exec user -- touch /data/ok /etc/pas-ok
+```
+
+`/data/ok` est créé ; `/etc/pas-ok` est refusé.
+</Etape>
+<Etape title="Le garde-fou">
+
+```bash
+$ kubectl run garde --image=nginx:1.27 --overrides='{"spec":{"securityContext":{"runAsNonRoot":true}}}'
+$ kubectl get pod garde
+$ kubectl describe pod garde | tail -2
+```
+
+`CreateContainerConfigError` : l'image tourne en root. (`--overrides` ajoute un morceau de spec au Pod créé par `kubectl run`.)
+</Etape>
+<Etape title="La bonne image">
+
+```bash
+$ kubectl run garde2 --image=nginxinc/nginx-unprivileged:1.27 --overrides='{"spec":{"securityContext":{"runAsNonRoot":true}}}'
+$ kubectl exec garde2 -- id
+```
+
+`uid=101(nginx)`, et le Pod est `Running`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Explication |
+| --- | --- |
+| `CreateContainerConfigError` + `container has runAsNonRoot and image will run as root` | L'image tourne en root et `runAsNonRoot: true` l'interdit. Ajoute `runAsUser` (non nul), ou prends une image non root. |
+| `container has runAsNonRoot and image has non-numeric user (…), cannot verify user is non-root` | L'image déclare un utilisateur par son nom. Ajoute `runAsUser` avec son numéro. |
+| L'appli plante avec `Permission denied` sur un dossier de l'image (`mkdir() … failed (13: Permission denied)`) | L'image attend root. Utilise une variante non root, ou fournis les dossiers inscriptibles (un `emptyDir`, leçon suivante). |
+| `Permission denied` en écrivant dans un volume | Le volume appartient à root : ajoute `fsGroup` au niveau du Pod (chapitre 8). |
+| `strict decoding error: unknown field "spec.containers[0].securityContext.fsGroup"` | `fsGroup` n'existe qu'au niveau du **Pod** (`spec.securityContext`). |
+| `bind() to 0.0.0.0:80 failed (13: Permission denied)` avec une image non root | Sur beaucoup de systèmes, les ports sous 1024 sont réservés à root. Fais écouter l'appli sur un port haut (8080) ; le Service peut toujours exposer le port 80. (Dans les clusters des labs, containerd ouvre tous les ports à tout le monde : tu n'y verras pas cette erreur.) |
+
+## À retenir
+
+- Un conteneur est un processus du nœud. Par défaut, il tourne avec l'utilisateur de l'image, **souvent root (UID 0)**, et l'UID 0 du conteneur est celui du nœud.
+- **`securityContext`** existe au niveau du **Pod** (pour tous les conteneurs) et du **conteneur** (qui l'emporte).
+- **`runAsUser`** et **`runAsGroup`** imposent l'UID et le GID du processus. **`fsGroup`** (niveau Pod) donne les volumes à un groupe que tous les conteneurs partagent.
+- **`runAsNonRoot: true`** est un garde-fou : le kubelet refuse de démarrer un conteneur qui tournerait en root (`CreateContainerConfigError`). Avec un utilisateur non numérique dans l'image, ajoute `runAsUser`.
+- Toutes les images ne supportent pas d'être non root : préfère les variantes prévues pour (`nginxinc/nginx-unprivileged`, port 8080), ou adapte l'image.
