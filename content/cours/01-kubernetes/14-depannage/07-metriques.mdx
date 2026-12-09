@@ -1,0 +1,347 @@
+---
+title: "Métriques : metrics-server, kubectl top, requests et consommation réelle"
+description: Installer metrics-server sur un cluster kubeadm (et réparer l'erreur de certificat qu'il rencontre presque toujours), lire kubectl top, et comparer ce que les Pods réservent avec ce qu'ils consomment vraiment.
+duration: 15
+---
+
+« L'appli est lente. » « Le nœud est saturé. » « On a mis 2 Gio de mémoire, c'est trop ou pas assez ? » Pour répondre, il faut des **chiffres** : combien de CPU et de mémoire chaque Pod consomme **maintenant**. Jusqu'ici, tu n'as vu que ce que les Pods **demandent** (leurs requests et leurs limits, chapitre 9, [Requests et limits](/parcours/kubernetes/scheduling/requests-et-limits)). Ce qu'ils consomment réellement, Kubernetes ne le montre pas tout seul.
+
+Cette leçon installe la pièce qui manque, **metrics-server**, sur un vrai cluster kubeadm, avec l'erreur qu'on rencontre presque à chaque fois, puis montre comment lire et utiliser ses chiffres. C'est aussi lui qui permettra à l'autoscaling de fonctionner, dans la leçon suivante.
+
+## Le problème : kubectl top ne marche pas
+
+Sur un cluster neuf, comme ceux de tes labs :
+
+```bash
+$ kubectl top nodes
+error: Metrics API not available
+$ kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes
+Error from server (NotFound): the server could not find the requested resource
+```
+
+`kubectl top` interroge une API, `metrics.k8s.io`, qui **n'existe pas** dans l'API server de base. Les chiffres existent pourtant quelque part : chaque kubelet mesure en permanence la consommation des conteneurs de son nœud (avec l'aide du runtime et des *cgroups*, le mécanisme du noyau qui compte et limite les ressources de chaque conteneur). Il manque quelqu'un pour **collecter** ces mesures sur tous les nœuds et les servir via l'API.
+
+## metrics-server : le collecteur
+
+**metrics-server** est un petit composant (un Deployment dans `kube-system`) qui fait exactement ça :
+
+<Etapes>
+<Etape title="Il interroge chaque kubelet">
+Toutes les 15 secondes, il appelle le point d'accès `/metrics/resource` de chaque kubelet, sur le port 10250, en HTTPS.
+</Etape>
+<Etape title="Il garde les dernières valeurs en mémoire">
+Pas d'historique, pas de base de données : seulement la dernière mesure de chaque nœud et de chaque conteneur.
+</Etape>
+<Etape title="Il s'enregistre auprès de l'API server">
+Grâce à un objet **APIService**, l'API server lui transmet toutes les requêtes adressées à `metrics.k8s.io`. C'est le mécanisme d'**agrégation** : une API servie par un autre programme, mais accessible comme les autres.
+</Etape>
+</Etapes>
+
+Ce que voit le kubelet, tu peux le lire toi-même, à travers l'API server :
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node01/proxy/metrics/resource | head -5
+# HELP container_cpu_usage_seconds_total [STABLE] Cumulative cpu time consumed by the container in core-seconds
+# TYPE container_cpu_usage_seconds_total counter
+container_cpu_usage_seconds_total{container="coredns",namespace="kube-system",pod="coredns-589f44dc88-7bvx8"} 0.24978 1796513887921
+container_cpu_usage_seconds_total{container="coredns",namespace="kube-system",pod="coredns-589f44dc88-b6dbr"} 0.315017 1796513881997
+container_cpu_usage_seconds_total{container="kindnet-cni",namespace="kube-system",pod="kindnet-wnrf7"} 0.143431 1796513882371
+```
+
+Un compteur de **secondes de CPU** consommées depuis le démarrage de chaque conteneur. metrics-server en tire une consommation instantanée en comparant deux mesures successives : c'est pour ça qu'il lui faut au moins deux passages (une trentaine de secondes) avant de connaître un nouveau Pod.
+
+<Encadre type="info" title="metrics-server n'est pas un outil de supervision">
+Il ne garde que la **dernière** valeur : impossible de savoir combien consommait un Pod il y a une heure. Pour l'historique, les graphiques et les alertes, on installe une vraie plateforme de supervision, le plus souvent **Prometheus** (qui collecte et stocke les métriques) avec **Grafana** (qui les affiche). metrics-server sert à `kubectl top` et à l'autoscaling, rien de plus.
+</Encadre>
+
+## L'installer sur un cluster kubeadm
+
+Le projet publie un manifeste prêt à l'emploi pour chaque version. On prend toujours une **version fixe** (ici la v0.9.1), jamais `latest`, pour que l'installation soit reproductible :
+
+```bash
+$ curl -sSfL -o metrics-server.yaml https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+$ kubectl apply -f metrics-server.yaml
+serviceaccount/metrics-server created
+clusterrole.rbac.authorization.k8s.io/system:aggregated-metrics-reader created
+clusterrole.rbac.authorization.k8s.io/system:metrics-server created
+rolebinding.rbac.authorization.k8s.io/metrics-server-auth-reader created
+clusterrolebinding.rbac.authorization.k8s.io/metrics-server:system:auth-delegator created
+clusterrolebinding.rbac.authorization.k8s.io/system:metrics-server created
+service/metrics-server created
+deployment.apps/metrics-server created
+apiservice.apiregistration.k8s.io/v1beta1.metrics.k8s.io created
+```
+
+Un compte de service et ses droits (chapitre 13), un Service, le Deployment, et l'APIService. 45 secondes plus tard :
+
+```bash
+$ kubectl -n kube-system get pods -l k8s-app=metrics-server
+NAME                              READY   STATUS    RESTARTS   AGE
+metrics-server-64cf6c55d8-xgcnq   0/1     Running   0          45s
+$ kubectl top nodes
+error: Metrics API not available
+```
+
+`Running`, mais **pas prêt** (`0/1`), et `kubectl top` ne marche toujours pas. C'est le moment d'appliquer la méthode du chapitre.
+
+### Le diagnostic
+
+L'APIService d'abord : c'est lui qui relie l'API server à metrics-server.
+
+```bash
+$ kubectl get apiservice v1beta1.metrics.k8s.io
+NAME                     SERVICE                      AVAILABLE                  AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   False (MissingEndpoints)   45s
+$ kubectl get apiservice v1beta1.metrics.k8s.io -o jsonpath='{.status.conditions[0].message}'
+endpointslices for service/metrics-server in "kube-system" have no addresses with port name "https"
+```
+
+`MissingEndpoints` : le Service `metrics-server` n'a aucun endpoint, parce que son seul Pod n'est pas prêt (une situation que tu connais depuis la leçon [Diagnostiquer le réseau](/parcours/kubernetes/depannage/reseau-en-erreur)). Pourquoi pas prêt ? Les events du Pod :
+
+```bash
+$ kubectl -n kube-system describe pod -l k8s-app=metrics-server | sed -n '/Events:/,$p'
+...
+  Warning  Unhealthy  9s (x2 over 19s)  kubelet            spec.containers{metrics-server}: Readiness probe failed: HTTP probe failed with statuscode: 500
+```
+
+La readiness probe échoue. Le programme a tourné : ses logs vont dire pourquoi.
+
+```bash
+$ kubectl -n kube-system logs deploy/metrics-server --tail=4
+E1205 23:36:56.537477       1 scraper.go:149] "Failed to scrape node" err="Get \"https://172.22.0.2:10250/metrics/resource\": tls: failed to verify certificate: x509: cannot validate certificate for 172.22.0.2 because it doesn't contain any IP SANs" node="controlplane"
+E1205 23:36:56.543410       1 scraper.go:149] "Failed to scrape node" err="Get \"https://172.22.0.3:10250/metrics/resource\": tls: failed to verify certificate: x509: cannot validate certificate for 172.22.0.3 because it doesn't contain any IP SANs" node="node01"
+I1205 23:37:01.148552       1 server.go:192] "Failed probe" probe="metric-storage-ready" err="no metrics to serve"
+I1205 23:37:11.142413       1 server.go:192] "Failed probe" probe="metric-storage-ready" err="no metrics to serve"
+```
+
+La cause est là. metrics-server appelle chaque kubelet **par son adresse IP** (`https://172.22.0.3:10250`). Il vérifie le certificat présenté par le kubelet, et ce certificat ne contient **aucune adresse IP** (`doesn't contain any IP SANs` : les *Subject Alternative Names* sont la liste des noms et adresses pour lesquels un certificat est valable). Sur un cluster kubeadm, chaque kubelet génère lui-même un certificat de service **auto-signé**, valable pour son nom d'hôte seulement. La vérification échoue, metrics-server n'a rien à servir (`no metrics to serve`), sa readiness probe échoue, il sort des endpoints, et l'APIService est indisponible. Une chaîne de quatre maillons, remontée en quatre commandes.
+
+### Deux corrections possibles
+
+- **La correction propre**, en production : faire signer les certificats des kubelets par l'autorité du cluster, avec les bonnes adresses (option `serverTLSBootstrap: true` du kubelet, puis approbation des demandes de certificat, chapitre 13).
+- **La correction rapide**, pour un cluster de test ou de formation : dire à metrics-server de ne pas vérifier le certificat des kubelets, avec l'option `--kubelet-insecure-tls`. La connexion reste chiffrée, mais metrics-server ne vérifie plus à qui il parle.
+
+Dans les labs, on prend la seconde. On ajoute l'option à la liste des arguments du conteneur, avec un patch JSON (chapitre 3, [Modifier une ressource](/parcours/kubernetes/manifestes/modifier-une-ressource)) :
+
+```bash
+$ kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+deployment.apps/metrics-server patched
+```
+
+`/args/-` ajoute un élément **à la fin** de la liste. Le Deployment déploie un nouveau Pod, et 23 secondes plus tard :
+
+```bash
+$ kubectl -n kube-system get pods -l k8s-app=metrics-server
+NAME                              READY   STATUS    RESTARTS   AGE
+metrics-server-5c48d6699f-x97gv   1/1     Running   0          23s
+$ kubectl get apiservice v1beta1.metrics.k8s.io
+NAME                     SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   True        98s
+$ kubectl top nodes
+NAME           CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)   
+controlplane   157m         1%       557Mi           7%          
+node01         89m          0%       327Mi           4%          
+```
+
+Installé directement avec l'option (le manifeste modifié avant le `kubectl apply`), metrics-server répond en une vingtaine de secondes. C'est ce que font les labs de ce chapitre qui en ont besoin.
+
+## Lire kubectl top
+
+### Les nœuds
+
+```bash
+$ kubectl top nodes
+NAME           CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)   
+controlplane   157m         1%       557Mi           7%          
+node01         89m          0%       327Mi           4%          
+```
+
+- `CPU(cores)` : la consommation en millicœurs (`157m` = 0,157 cœur), tous processus du nœud confondus, Kubernetes compris.
+- `CPU(%)` et `MEMORY(%)` : la part de la capacité **allouable** du nœud (`Allocatable` dans `kubectl describe node`). Ici, chaque nœud du lab voit les 10 cœurs et les 8 Gio de la machine qui l'héberge, d'où des pourcentages très faibles.
+
+### Les Pods
+
+```bash
+$ kubectl top pods -n kube-system --sort-by=cpu
+NAME                                   CPU(cores)   MEMORY(bytes)   
+kube-apiserver-controlplane            50m          208Mi           
+etcd-controlplane                      30m          39Mi            
+metrics-server-5c48d6699f-x97gv        26m          17Mi            
+kube-controller-manager-controlplane   17m          63Mi            
+kube-scheduler-controlplane            11m          28Mi            
+coredns-589f44dc88-b6dbr               4m           16Mi            
+coredns-589f44dc88-7bvx8               3m           16Mi            
+kube-proxy-k4cmq                       2m           20Mi            
+kindnet-wnrf7                          1m           15Mi            
+kindnet-zqdv4                          1m           13Mi            
+kube-proxy-p2jrq                       1m           20Mi            
+```
+
+| Option | Effet |
+| --- | --- |
+| `--sort-by=cpu` ou `--sort-by=memory` | trier, le plus gourmand en haut |
+| `--containers` | une ligne par conteneur (utile pour un Pod avec sidecar) |
+| `-A` | tous les namespaces |
+| `--sum` | ajouter une ligne de total |
+| `-l app=web` | seulement les Pods d'un label |
+
+```bash
+$ kubectl top pods -A --sum
+NAMESPACE            NAME                                      CPU(cores)   MEMORY(bytes)   
+kube-system          coredns-589f44dc88-7bvx8                  3m           16Mi            
+...
+local-path-storage   local-path-provisioner-56c4685b7c-ckbnh   1m           10Mi            
+                                                               ________     ________        
+                                                               140m         471Mi           
+```
+
+La mémoire affichée est le **working set** : la mémoire que le conteneur utilise vraiment et que le noyau ne peut pas récupérer facilement. C'est cette valeur que le noyau compare à la limite pour décider d'un OOMKilled (chapitre 9, [Dépasser ses limites](/parcours/kubernetes/scheduling/depasser-ses-limites)).
+
+### Un Pod tout neuf
+
+```bash
+$ kubectl apply -f calcul.yaml
+pod/calcul created
+$ kubectl top pod calcul
+Error from server (NotFound): pods "calcul" not found
+```
+
+Le message est trompeur : le Pod existe bien. C'est **metrics-server** qui répond `NotFound`, parce qu'il n'a pas encore mesuré ce Pod. Attends une trentaine de secondes.
+
+## Requests, limits et consommation réelle
+
+C'est l'usage le plus utile de `kubectl top` au quotidien : comparer ce qu'un Pod **réserve** avec ce qu'il **consomme**. Trois Pods :
+
+```yaml title="calcul.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: calcul
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do :; done"]
+      resources:
+        requests:
+          cpu: 100m
+          memory: 16Mi
+        limits:
+          cpu: 200m
+          memory: 32Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: libre
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do :; done"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tranquille
+spec:
+  containers:
+    - name: app
+      image: nginx:1.27
+      resources:
+        requests:
+          cpu: 500m
+          memory: 256Mi
+```
+
+`calcul` et `libre` font tourner une boucle infinie, qui consomme tout le CPU qu'on lui laisse. `tranquille` est un nginx qui ne reçoit aucune requête. Une minute plus tard :
+
+```bash
+$ kubectl top pods
+NAME         CPU(cores)   MEMORY(bytes)   
+calcul       201m         0Mi             
+libre        1000m        0Mi             
+tranquille   0m           9Mi             
+$ kubectl get pods -o custom-columns=NOM:.metadata.name,REQ_CPU:.spec.containers[0].resources.requests.cpu,LIM_CPU:.spec.containers[0].resources.limits.cpu
+NOM          REQ_CPU   LIM_CPU
+calcul       100m      200m
+libre        <none>    <none>
+tranquille   500m      <none>
+```
+
+Trois situations à savoir lire :
+
+- **`calcul` : 201m pour une limit de 200m.** Il voudrait plus, mais il est **freiné** à sa limite (le *throttling*, chapitre 9). Un Pod qui consomme exactement sa limite de CPU est probablement ralenti : c'est une cause classique de lenteur, invisible dans les logs.
+- **`libre` : 1000m, un cœur entier.** Sans limite, rien ne l'arrête (une boucle `sh` n'utilise qu'un cœur, d'où 1000m et pas 10 000m). Et il ne réserve **rien** : le scheduler l'a placé comme s'il ne consommait rien.
+- **`tranquille` : 0m pour 500m réservés.** Il bloque un demi-cœur pour rien. Personne d'autre ne peut réserver ce demi-cœur sur le nœud.
+
+Le nœud raconte la même histoire, de son point de vue :
+
+```bash
+$ kubectl describe node node01 | sed -n '/Allocated resources:/,/Events:/p'
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests    Limits
+  --------           --------    ------
+  cpu                1 (10%)     200m (2%)
+  memory             662Mi (8%)  372Mi (4%)
+...
+$ kubectl top node node01
+NAME     CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)   
+node01   1227m        12%      368Mi           4%          
+```
+
+`describe node` additionne les **requests** (1 cœur réservé) : c'est ce que regarde le scheduler. `top node` mesure la **consommation** (1,227 cœur) : c'est ce que subit la machine. Les deux chiffres n'ont aucune raison d'être égaux, et l'écart est une information :
+
+| Situation | Risque | Que faire |
+| --- | --- | --- |
+| consommation ≫ requests | le nœud peut saturer alors que le scheduler le croit vide ; Pods ralentis ou évincés | relever les requests vers la consommation habituelle |
+| consommation ≪ requests | des ressources réservées et inutilisées ; des Pods `Pending` alors que les nœuds sont presque vides | baisser les requests |
+| consommation = limit CPU | throttling, lenteur | relever la limit, ou optimiser |
+| mémoire proche de la limit | OOMKilled au prochain pic | relever la limit, ou chercher une fuite |
+
+Pour régler les requests, on observe la consommation **sur la durée** (avec un outil de supervision, puisque `top` ne montre que l'instant), et on vise la consommation habituelle, avec une marge.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Installer, constater la panne">
+```bash
+$ curl -sSfL -o metrics-server.yaml https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+$ kubectl apply -f metrics-server.yaml
+```
+Attends une minute, puis fais toi-même le diagnostic : `kubectl top nodes`, `kubectl get apiservice v1beta1.metrics.k8s.io`, `kubectl -n kube-system describe pod -l k8s-app=metrics-server`, `kubectl -n kube-system logs deploy/metrics-server`.
+
+**À observer :** `MissingEndpoints`, la readiness qui échoue, et l'erreur `x509` dans les logs.
+</Etape>
+<Etape title="Réparer">
+Ajoute `--kubelet-insecure-tls` avec le `kubectl patch` de la leçon. Lance `kubectl top nodes` toutes les dix secondes jusqu'à voir des chiffres.
+</Etape>
+<Etape title="Comparer réservé et consommé">
+Applique `calcul.yaml`, attends une minute, puis `kubectl top pods` et `kubectl describe node <nœud>` (le nœud de chaque Pod est dans `kubectl get pods -o wide`).
+</Etape>
+<Etape title="Fais le ménage">
+`kubectl delete -f calcul.yaml`. Garde metrics-server : la leçon suivante en a besoin.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `error: Metrics API not available` | metrics-server absent, ou son APIService indisponible |
+| APIService `False (MissingEndpoints)` | le Pod metrics-server n'est pas prêt : lire ses logs |
+| `x509: cannot validate certificate for … because it doesn't contain any IP SANs` | certificats des kubelets auto-signés : `--kubelet-insecure-tls` (test), ou certificats signés par le cluster (production) |
+| `Readiness probe failed: HTTP probe failed with statuscode: 500` sur metrics-server | il n'a encore aucune mesure à servir (souvent la même erreur x509) |
+| `Error from server (NotFound): pods "x" not found` avec `kubectl top` | le Pod est trop récent : metrics-server ne l'a pas encore mesuré |
+| `kubectl top` affiche des chiffres, mais pas d'historique | normal : metrics-server ne garde que la dernière mesure |
+
+## À retenir
+
+- `kubectl top` interroge l'API `metrics.k8s.io`, servie par **metrics-server** (agrégation d'API, objet APIService). Sans lui : `Metrics API not available`.
+- metrics-server interroge chaque kubelet toutes les 15 s et ne garde que la **dernière** valeur : pas d'historique, pas de supervision.
+- Sur un cluster kubeadm, il échoue d'abord sur les certificats des kubelets (`x509 … doesn't contain any IP SANs`). En test : `--kubelet-insecure-tls`.
+- Diagnostic en chaîne : APIService `MissingEndpoints` → Pod pas prêt → readiness en échec → logs.
+- `kubectl top` montre la **consommation** ; `kubectl describe node` additionne les **requests**. Comparer les deux révèle les Pods freinés (consommation = limit), ceux qui réservent trop, et ceux qui ne réservent rien.

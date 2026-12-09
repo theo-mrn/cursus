@@ -1,0 +1,366 @@
+---
+title: "Les logs des conteneurs : kubectl logs, et où ils vivent sur le nœud"
+description: Lire les logs d'un Deployment entier, d'un init container ou d'une exécution précédente, savoir pourquoi un log est vide ou perdu, et retrouver les fichiers de logs sur le nœud (/var/log/pods, crictl, rotation).
+duration: 15
+---
+
+Les events de Kubernetes disent ce que le cluster a fait de ton Pod. Les **logs** disent ce que **ton programme** a fait, et souvent pourquoi il s'est arrêté : « fichier introuvable », « connexion refusée par la base », « variable manquante ». Dès qu'un conteneur a démarré, c'est la source d'information la plus précise.
+
+Tu connais déjà les options courantes de `kubectl logs` (`--tail`, `-f`, `-c`, `--previous`), vues au chapitre 2 dans [Observer un Pod](/parcours/kubernetes/pods/observer-un-pod). Cette leçon va plus loin : lire les logs de **plusieurs Pods** à la fois, comprendre pourquoi un log est vide ou a disparu, et surtout savoir **où ils vivent sur le nœud**, ce qui sert le jour où kubectl ne peut plus t'aider.
+
+## Le problème : des logs éparpillés et éphémères
+
+Sur un serveur classique, une appli écrit dans `/var/log/monappli.log`, et on lit ce fichier. Dans Kubernetes, rien de tout ça ne marche bien :
+
+- une appli tourne dans **plusieurs Pods**, sur plusieurs nœuds, et chaque Pod a ses propres logs ;
+- les Pods sont **jetables** : supprimés, recréés, déplacés au fil des mises à jour ;
+- un fichier écrit à l'intérieur d'un conteneur disparaît avec lui.
+
+La convention, dans Kubernetes comme dans le monde des conteneurs, est donc simple : **une appli écrit ses logs sur sa sortie standard (*stdout*) et sa sortie d'erreur (*stderr*)**, jamais dans un fichier. Le container runtime (containerd) capture ces deux flux et les range dans des fichiers sur le nœud. `kubectl logs` demande à l'API server, qui demande au kubelet du nœud, de lire ces fichiers.
+
+```text
+programme ──stdout/stderr──▶ containerd ──▶ /var/log/pods/… (sur le nœud)
+                                                   ▲
+kubectl logs ──▶ API server ──▶ kubelet du nœud ───┘
+```
+
+Ce chemin explique presque tous les pièges de cette leçon.
+
+## Lire les logs de toute une appli
+
+Un Deployment `bavard` de trois Pods, dont chacun écrit une ligne toutes les deux secondes.
+
+### Un Deployment, un Pod au hasard
+
+```bash
+$ kubectl logs deploy/bavard --tail=2
+Found 3 pods, using pod/bavard-b86b4d9b9-fcv4h
+bavard-b86b4d9b9-fcv4h ligne 4
+bavard-b86b4d9b9-fcv4h ligne 5
+```
+
+`kubectl logs deploy/<nom>` évite de copier un nom de Pod aléatoire. Mais lis la première ligne : il a choisi **un** Pod parmi trois. Pratique quand tous les Pods font la même chose, trompeur si l'erreur ne se produit que dans l'un d'eux. Ça marche aussi avec `job/<nom>`, `sts/<nom>`, `ds/<nom>`.
+
+### Tous les Pods d'un coup, avec un label
+
+```bash
+$ kubectl logs -l app=bavard --tail=1 --prefix
+[pod/bavard-b86b4d9b9-fcv4h/busybox] bavard-b86b4d9b9-fcv4h ligne 5
+[pod/bavard-b86b4d9b9-p8k7d/busybox] bavard-b86b4d9b9-p8k7d ligne 5
+[pod/bavard-b86b4d9b9-cq47d/busybox] bavard-b86b4d9b9-cq47d ligne 5
+```
+
+`-l` sélectionne les Pods par label (chapitre 4, [Labels et sélecteurs](/parcours/kubernetes/organisation/labels-et-selecteurs)), `--prefix` indique de quel Pod et de quel conteneur vient chaque ligne. Sans `--prefix`, les logs des Pods sont mis bout à bout, et tu ne sais plus qui a écrit quoi.
+
+Attention à un réglage par défaut : avec `-l`, kubectl ne lit que les **10 dernières lignes** de chaque Pod, même sans `--tail`. Pour tout lire, ajoute `--tail=-1`.
+
+### Suivre plusieurs Pods en direct
+
+```bash
+$ kubectl logs -l app=bavard -f --tail=1
+error: you are attempting to follow 6 log streams, but maximum allowed concurrency is 5, use --max-log-requests to increase the limit
+```
+
+Avec six Pods, `-f` refuse : par défaut, kubectl ne suit pas plus de cinq flux à la fois, pour ne pas surcharger l'API server. Le message donne la solution :
+
+```bash
+$ kubectl logs -l app=bavard -f --tail=1 --prefix --max-log-requests=6
+[pod/bavard-b86b4d9b9-p8k7d/busybox] bavard-b86b4d9b9-p8k7d ligne 5
+[pod/bavard-b86b4d9b9-bhhct/busybox] bavard-b86b4d9b9-bhhct ligne 1
+[pod/bavard-b86b4d9b9-fcv4h/busybox] bavard-b86b4d9b9-fcv4h ligne 6
+[pod/bavard-b86b4d9b9-6c5gw/busybox] bavard-b86b4d9b9-6c5gw ligne 1
+...
+```
+
+### Limiter ce qu'on lit
+
+Un Pod qui tourne depuis des semaines peut avoir des centaines de mégaoctets de logs. Trois options pour ne lire que l'utile :
+
+| Option | Effet |
+| --- | --- |
+| `--since=10m` | seulement les 10 dernières minutes (`30s`, `2h`…) |
+| `--since-time=2026-12-05T23:30:00Z` | seulement après cette date (format RFC 3339) |
+| `--tail=50` | les 50 dernières lignes |
+| `--limit-bytes=4096` | au plus 4 Kio, même au milieu d'une ligne |
+| `--timestamps` | préfixer chaque ligne par l'heure où elle a été écrite |
+
+`--timestamps` est précieux pour relier un log à un event ou à l'heure d'un incident : l'heure vient du runtime, même si l'appli n'écrit pas d'horodatage.
+
+```bash
+$ kubectl logs deploy/bavard --tail=1 --timestamps
+Found 3 pods, using pod/bavard-b86b4d9b9-fcv4h
+2026-12-05T23:30:12.962898133Z bavard-b86b4d9b9-fcv4h ligne 5
+```
+
+## Les conteneurs d'un Pod
+
+Un Pod à plusieurs conteneurs a des logs **par conteneur**. Le Pod `avec-init` a un init container `attente-db`, qui vérifie que la base répond, et deux conteneurs `app` et `sidecar` :
+
+```bash
+$ kubectl get pod avec-init
+NAME        READY   STATUS       RESTARTS      AGE
+avec-init   0/2     Init:Error   2 (24s ago)   25s
+$ kubectl logs avec-init
+Defaulted container "app" out of: app, sidecar, attente-db (init)
+Error from server (BadRequest): container "app" in pod "avec-init" is waiting to start: PodInitializing
+```
+
+Sans `-c`, kubectl prend le conteneur par défaut, `app`, qui n'a jamais démarré : il attend la fin de l'init container. La ligne `Defaulted container` liste les conteneurs disponibles. Celui qui parle, c'est l'init container :
+
+```bash
+$ kubectl logs avec-init -c attente-db
+attente de la base db:5432...
+nc: bad address 'db'
+base injoignable
+$ kubectl logs avec-init --all-containers
+attente de la base db:5432...
+nc: bad address 'db'
+base injoignable
+Error from server (BadRequest): container "app" in pod "avec-init" is waiting to start: PodInitializing
+```
+
+`--all-containers` lit tous les conteneurs, init compris, et signale ceux qui n'ont rien à montrer. C'est un bon réflexe quand tu ne sais pas encore lequel parle.
+
+## Pourquoi un log est vide, ou perdu
+
+### Le conteneur n'a jamais démarré
+
+```bash
+$ kubectl logs boutique-558bbb6f66-2hbqw
+Error from server (BadRequest): container "web" in pod "boutique-558bbb6f66-2hbqw" is waiting to start: CreateContainerConfigError
+```
+
+Pas de programme, pas de logs. Image introuvable, Pod `Pending`, ConfigMap absente : l'explication est dans les events (leçon [Les events](/parcours/kubernetes/depannage/events)).
+
+### L'appli écrit dans un fichier
+
+```bash
+$ kubectl run journal --image=busybox:1.37 -- sh -c 'while true; do echo "$(date) commande traitée" >> /tmp/app.log; sleep 3; done'
+pod/journal created
+$ kubectl logs journal
+$ kubectl exec journal -- tail -n 2 /tmp/app.log
+Sat Dec  5 23:50:31 UTC 2026 commande traitée
+Sat Dec  5 23:50:34 UTC 2026 commande traitée
+```
+
+`kubectl logs` ne renvoie **rien** : l'appli écrit dans `/tmp/app.log`, à l'intérieur du conteneur, et le runtime ne capture que stdout et stderr. Le fichier existe bien, mais il disparaîtra avec le conteneur. Trois solutions, par ordre de préférence :
+
+1. configurer l'appli pour écrire sur stdout (la plupart des serveurs ont une option pour ça) ;
+2. si c'est impossible, faire pointer le fichier vers la sortie standard : c'est ce que fait l'image officielle de nginx, dont `/var/log/nginx/access.log` est un lien vers `/dev/stdout` ;
+3. ajouter un **sidecar** qui lit le fichier sur un volume partagé et le recopie sur sa propre sortie (chapitre 2, [Les patterns multi-conteneurs](/parcours/kubernetes/pods/patterns-multi-conteneurs)).
+
+### Le conteneur a redémarré
+
+```bash
+$ kubectl get pod plante
+NAME     READY   STATUS   RESTARTS      AGE
+plante   0/1     Error    2 (24s ago)   26s
+$ kubectl logs plante
+démarrage
+lecture de /config/app.conf
+erreur fatale : fichier introuvable
+$ kubectl logs plante --previous
+unable to retrieve container logs for containerd://5121462f22310a8595b3dadabc81f8961e30939e47c5e4f5500017782a6297e4
+```
+
+Pendant l'attente entre deux relances, le conteneur « actuel » est celui qui **vient de planter** : `kubectl logs` suffit. `--previous` vise l'exécution d'avant, et le kubelet ne garde **qu'une seule** exécution terminée par conteneur : ici, elle a déjà été nettoyée. `--previous` sert surtout quand le conteneur a été relancé et **tourne à nouveau** : `kubectl logs` montre alors la nouvelle exécution, et `--previous` celle qui a planté (chapitre 2, [Redémarrages](/parcours/kubernetes/pods/redemarrages-et-crashloop)).
+
+### Le Pod a été supprimé
+
+Un Pod `bavard` (lancé avec `kubectl run`, on le reverra sur le nœud plus bas) vient d'être supprimé :
+
+```bash
+$ kubectl delete pod bavard --now
+pod "bavard" deleted from default namespace
+$ kubectl logs bavard
+error: error from server (NotFound): pods "bavard" not found in namespace "default"
+```
+
+Les logs d'un conteneur vivent avec son Pod. Le Pod supprimé (par toi, par une mise à jour du Deployment, par une éviction), kubectl ne peut plus les lire. Sur le nœud, le dossier de logs était encore là juste après la suppression, mais le kubelet le nettoie ensuite : n'y compte pas. C'est pour cette raison que la leçon [La méthode](/parcours/kubernetes/depannage/methode-de-depannage) insiste : on lit les logs **avant** de supprimer quoi que ce soit.
+
+## Où vivent les logs sur le nœud
+
+Quand kubectl ne peut plus t'aider (l'API server est en panne, le kubelet ne répond plus), il faut aller lire les logs **sur le nœud** lui-même. Dans les labs, l'onglet **ssh node01** t'y emmène. Reprenons le Pod `bavard` de l'exemple précédent, au moment où il tournait encore : un seul conteneur, lui aussi nommé `bavard`.
+
+```bash
+$ kubectl run bavard --image=busybox:1.37 -- sh -c 'i=0; while true; do i=$((i+1)); echo "ligne $i"; sleep 2; done'
+pod/bavard created
+$ kubectl get pod bavard -o wide
+NAME     READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+bavard   1/1     Running   0          12s   10.244.1.5   node01   <none>           <none>
+```
+
+Il tourne sur `node01`. Les commandes qui suivent se tapent dans l'onglet **ssh node01**.
+
+### /var/log/pods : le rangement du kubelet
+
+```bash
+$ ls /var/log/pods
+default_avec-init_21fb1e4e-7211-4f9d-a73b-71e310f801e3
+default_bavard-b86b4d9b9-6c5gw_21c858e0-8330-4b49-8eb4-4d00da0cdb05
+default_bavard-b86b4d9b9-bhhct_fb502788-64e7-4b35-9db9-53838f6cb4e5
+default_journal_b23b8bdd-f1b1-48e9-ad2d-6aa796869ef1
+default_plante_c0814b69-bc73-4562-84b4-f4f96140f402
+kube-system_kindnet-n9nd4_7c2f9ba7-7b54-4cff-8074-1ba33cf90c14
+kube-system_kube-proxy-gdmxx_9e6d00b7-4dc2-4a33-8081-7efcbc6267b0
+```
+
+(Relevé pendant les exemples de la première partie : on y voit les Pods du Deployment `bavard`, `journal`, `plante`, et deux Pods système.) Un dossier par Pod, nommé `<namespace>_<pod>_<uid>`. L'UID, l'identifiant unique du Pod, distingue deux Pods successifs de même nom. Dedans, un dossier par conteneur, et un fichier par exécution, numéroté par le compteur de redémarrages :
+
+```bash
+$ ls -l /var/log/pods/default_bavard_*/bavard/
+total 4
+-rw-r----- 1 root root 240 Dec  5 23:50 0.log
+$ ls -l /var/log/pods/default_plante_*/app/
+total 4
+-rw-r----- 1 root root 195 Dec  5 23:30 2.log
+```
+
+`plante` en est à sa troisième exécution (`2.log`) : les fichiers `0.log` et `1.log` ont été supprimés, il ne reste que la dernière. C'est ce que tu as vu avec `--previous`.
+
+Chaque ligne a un format fixe, celui de la CRI (l'interface entre le kubelet et le runtime, chapitre 1, [Les nœuds en détail](/parcours/kubernetes/fondamentaux/noeuds-en-detail)) :
+
+```bash
+$ head -n 3 /var/log/pods/default_bavard_*/bavard/0.log
+2026-12-05T23:50:27.439070209Z stdout F ligne 1
+2026-12-05T23:50:29.442137502Z stdout F ligne 2
+2026-12-05T23:50:31.448920753Z stdout F ligne 3
+```
+
+L'heure, le flux (`stdout` ou `stderr`), un marqueur (`F` pour une ligne complète, `P` pour un morceau de ligne très longue), puis le texte. C'est de là que vient `--timestamps`.
+
+### /var/log/containers : des raccourcis
+
+```bash
+$ ls -l /var/log/containers | grep bavard
+lrwxrwxrwx 1 root root  78 Dec  5 23:50 bavard_default_bavard-82439b2676c716d286fcf110c1205a1cde9e35cb0ad88a06471830ed2b5237b1.log -> /var/log/pods/default_bavard_69ad3e1e-9892-4e7c-a0e4-ed684b1ac8da/bavard/0.log
+```
+
+Un lien par conteneur, nommé `<pod>_<namespace>_<conteneur>-<id du conteneur>.log`, tous dans un seul dossier. Les collecteurs de logs lisent généralement ce dossier-là : le nom du fichier contient tout ce qu'il faut pour savoir d'où vient chaque ligne.
+
+### crictl logs : par l'identifiant du conteneur
+
+`crictl` parle directement au runtime (chapitre 1, [Les nœuds en détail](/parcours/kubernetes/fondamentaux/noeuds-en-detail)). Il marche même quand l'API server est en panne, ce qui en fait l'outil de secours du dépannage du control plane :
+
+```bash
+$ crictl ps --name bavard
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+82439b2676c71       ad4f11f7c85f8       9 seconds ago       Running             bavard              0                   e38d731a44374       bavard              default
+$ crictl logs --tail 2 82439b2676c71
+ligne 4
+ligne 5
+$ crictl inspect 82439b2676c71 | jq -r .status.logPath
+/var/log/pods/default_bavard_69ad3e1e-9892-4e7c-a0e4-ed684b1ac8da/bavard/0.log
+```
+
+`crictl inspect` confirme que le runtime écrit bien dans le fichier vu plus haut. `crictl ps -a` montre aussi les conteneurs **arrêtés**, avec leur numéro de tentative (`ATTEMPT`) : un conteneur qui plante en boucle y apparaît avec un `ATTEMPT` qui grimpe.
+
+### La rotation : des logs plafonnés
+
+Un conteneur bavard remplirait le disque du nœud. Le kubelet fait donc **tourner** les fichiers : au-delà d'une taille, le fichier est renommé, compressé, et un nouveau commence ; au-delà d'un nombre de fichiers, les plus vieux sont supprimés. Les valeurs se lisent dans la configuration du kubelet, que l'API server peut te montrer :
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq '.kubeletconfig | {containerLogMaxSize, containerLogMaxFiles, containerLogMaxWorkers, containerLogMonitorInterval}'
+{
+  "containerLogMaxSize": "10Mi",
+  "containerLogMaxFiles": 5,
+  "containerLogMaxWorkers": 1,
+  "containerLogMonitorInterval": "10s"
+}
+```
+
+Au plus 5 fichiers de 10 Mio par conteneur : environ 50 Mio. Un conteneur très bavard ne garde donc que ses **dernières** dizaines de mégaoctets de logs, quelle que soit la durée de vie du Pod. Et `kubectl logs` ne lit que le fichier en cours, pas les fichiers tournés.
+
+## Les logs des composants du cluster
+
+Tout ce qui tourne dans un Pod a des logs lisibles avec `kubectl logs`, y compris le control plane d'un cluster kubeadm, dont les composants sont des Pods statiques (chapitre 11, [Pods statiques](/parcours/kubernetes/workloads/pods-statiques)) :
+
+```bash
+$ kubectl logs -n kube-system kube-scheduler-controlplane --tail=3
+I1205 23:29:13.896492       1 shared_informer.go:409] "Caches are synced"
+I1205 23:29:15.028180       1 leaderelection.go:258] "Attempting to acquire leader lease..." lock="kube-system/kube-scheduler"
+I1205 23:29:15.032595       1 leaderelection.go:272] "Successfully acquired lease" lock="kube-system/kube-scheduler"
+```
+
+Le format des composants Kubernetes : une lettre de gravité (`I` information, `W` avertissement, `E` erreur, `F` fatale), la date (`1205` pour le 5 décembre), l'heure, le fichier source, puis le message. Un `grep '^E'` garde les erreurs.
+
+Mais le **kubelet** et **containerd** ne sont pas des Pods : ce sont des services système du nœud. Leurs logs sont dans le journal de systemd, qu'on lit avec `journalctl` sur le nœud :
+
+```bash
+$ journalctl -u kubelet --no-pager -n 3
+Dec 05 23:30:34 node01 kubelet[243]: E1205 23:30:34.149878     243 pod_workers.go:1338] "Error syncing pod, skipping" err="failed to \"StartContainer\" for \"app\" with CrashLoopBackOff: \"back-off 20s restarting failed container=app pod=plante_default(c0814b69-bc73-4562-84b4-f4f96140f402)\"" pod="default/plante" podUID="c0814b69-bc73-4562-84b4-f4f96140f402"
+Dec 05 23:30:45 node01 kubelet[243]: E1205 23:30:45.848701     243 conn.go:353] "Error on socket receive" err="read tcp 172.22.0.3:10250->172.22.0.2:38538: use of closed network connection"
+Dec 05 23:30:46 node01 kubelet[243]: E1205 23:30:46.162505     243 remote_runtime.go:569] "ContainerStatus from runtime service failed" err="rpc error: code = NotFound desc = an error occurred when try to find container \"5121462f22310a8595b3dadabc81f8961e30939e47c5e4f5500017782a6297e4\": not found"
+```
+
+Le journal du kubelet est **bavard** : beaucoup de lignes `E` y sont sans gravité (ici, un conteneur déjà nettoyé, une connexion fermée). On y cherche des messages précis, au bon moment ; la leçon [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud) montre lesquels.
+
+| Composant | Où lire ses logs |
+| --- | --- |
+| ton appli | `kubectl logs`, ou `/var/log/pods` sur son nœud |
+| kube-apiserver, etcd, scheduler, controller manager (kubeadm) | `kubectl logs -n kube-system <pod>`, ou `crictl logs` sur le control plane |
+| CoreDNS, kube-proxy, plugin réseau | `kubectl logs -n kube-system <pod>` |
+| kubelet, containerd | `journalctl -u kubelet`, `journalctl -u containerd` sur le nœud |
+
+## Garder les logs : la collecte
+
+Tout ce qui précède a une limite commune : les logs restent sur le nœud, plafonnés, et disparaissent avec le Pod. En production, on **collecte** : un agent tourne sur chaque nœud (un DaemonSet, chapitre 11), lit `/var/log/containers`, ajoute à chaque ligne le nom du Pod, du namespace et des labels, et envoie le tout vers un stockage central où l'on cherche, filtre et garde des semaines de logs. Les outils les plus courants sont **Fluent Bit** ou **Vector** pour l'agent, et **Loki** ou **Elasticsearch** pour le stockage.
+
+Ce n'est pas installé dans tes labs, et ce n'est pas à connaître en détail pour la CKA. Retiens le principe : une appli qui écrit sur stdout n'a **rien à faire** pour que ses logs soient collectés.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Plusieurs Pods">
+```bash
+$ kubectl create deployment bavard --image=busybox:1.37 --replicas=3 -- sh -c 'i=0; while true; do i=$((i+1)); echo "$(hostname) ligne $i"; sleep 2; done'
+$ kubectl logs deploy/bavard --tail=2
+$ kubectl logs -l app=bavard --tail=1 --prefix
+$ kubectl scale deployment bavard --replicas=6
+$ kubectl logs -l app=bavard -f
+```
+
+**À observer :** le Pod choisi au hasard par `deploy/bavard`, et le refus de suivre six flux sans `--max-log-requests`.
+</Etape>
+<Etape title="Sur le nœud">
+Trouve le nœud d'un Pod (`kubectl get pods -o wide`), ouvre son onglet **ssh**, puis :
+
+```bash
+$ ls /var/log/pods
+$ ls -l /var/log/containers | grep bavard
+$ crictl ps --name busybox
+```
+
+Lis le début d'un fichier `0.log` avec `head` : repère l'heure, `stdout` et `F`.
+</Etape>
+<Etape title="Un log perdu">
+Note le nom d'un Pod, puis supprime-le : `kubectl delete pod <nom>`. Essaie `kubectl logs <nom>`, et regarde si son dossier existe encore dans `/var/log/pods`.
+</Etape>
+<Etape title="Fais le ménage">
+`kubectl delete deployment bavard`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou situation | Ce qu'il veut dire |
+| --- | --- |
+| `Found 3 pods, using pod/…` | `deploy/<nom>` ne lit qu'**un** Pod ; pour tous : `-l app=<nom> --prefix` |
+| `is waiting to start: …` | le conteneur n'a jamais démarré : pas de logs, lis les events |
+| `Defaulted container "app" out of: app, sidecar, attente-db (init)` | le Pod a plusieurs conteneurs, kubectl en a pris un ; précise `-c` |
+| `you are attempting to follow 6 log streams, but maximum allowed concurrency is 5` | ajoute `--max-log-requests=<n>` |
+| `unable to retrieve container logs for containerd://…` | l'exécution demandée (`--previous`) a déjà été nettoyée |
+| `pods "x" not found` | le Pod est supprimé, ses logs avec lui |
+| `kubectl logs` ne renvoie rien, le Pod tourne | l'appli écrit dans un fichier, pas sur stdout |
+| `-l` ne montre que 10 lignes par Pod | c'est le défaut avec un sélecteur : `--tail=-1` pour tout |
+
+## À retenir
+
+- Une appli écrit sur **stdout/stderr** ; containerd range ces flux sur le nœud ; `kubectl logs` les lit via l'API server et le kubelet.
+- `deploy/<nom>` lit un seul Pod ; `-l <label> --prefix` lit tous les Pods (10 lignes chacun par défaut, 5 flux au plus en `-f`).
+- `-c` pour un conteneur précis, `--all-containers` pour tous, init compris ; `--since`, `--tail`, `--limit-bytes`, `--timestamps` pour limiter et dater.
+- Un log vide : le conteneur n'a pas démarré, ou l'appli écrit dans un fichier. Un log perdu : exécution trop ancienne (une seule est gardée) ou Pod supprimé.
+- Sur le nœud : `/var/log/pods/<ns>_<pod>_<uid>/<conteneur>/<n>.log`, des liens dans `/var/log/containers`, `crictl logs` ; rotation à 5 × 10 Mio par défaut.
+- Le kubelet et containerd ne sont pas des Pods : `journalctl -u kubelet` sur le nœud.

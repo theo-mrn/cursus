@@ -1,0 +1,328 @@
+---
+title: "kubectl debug : conteneurs éphémères, copie d'un Pod, débogage d'un nœud"
+description: Entrer dans un conteneur qui n'a pas de shell, examiner un Pod qui plante avant qu'il ait démarré, et ouvrir un accès au système d'un nœud, le tout avec kubectl debug.
+duration: 15
+---
+
+Jusqu'ici, pour regarder à l'intérieur d'un conteneur, tu as utilisé `kubectl exec` (chapitre 2). Ça marche très bien… tant que l'image contient un shell et les outils dont tu as besoin. Or les images de production en contiennent de moins en moins, et c'est voulu : moins de programmes dans l'image, c'est moins de failles possibles et un téléchargement plus rapide. Certaines images ne contiennent **que** le programme de l'appli.
+
+Le jour où ce Pod a un problème réseau, tu voudrais lancer `wget`, `nslookup` ou `ps` à côté de l'appli. Et `kubectl exec` te répond qu'il n'y a pas de shell.
+
+Cette leçon présente `kubectl debug`, qui règle trois situations :
+
+| Situation | Ce que fait kubectl debug |
+| --- | --- |
+| le conteneur tourne, mais n'a pas d'outils | ajoute un **conteneur éphémère** dans le Pod |
+| le conteneur plante au démarrage | crée une **copie** du Pod, avec une autre commande |
+| le problème est sur le nœud lui-même | lance un Pod qui a accès au **système du nœud** |
+
+## Le problème : une image sans shell
+
+L'image `traefik/whoami` est un bon exemple : un petit serveur web qui répond avec des informations sur la requête. Son image ne contient qu'un seul fichier exécutable, `/whoami`.
+
+```bash
+$ kubectl run sans-shell --image=traefik/whoami:v1.11.0
+pod/sans-shell created
+$ kubectl exec sans-shell -- sh
+error: Internal error occurred: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "c6d8e2c21b77ce43cdc899667802329741d0e533fc69b54d3dabefab0d4e0882": OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH
+```
+
+Le message est long, mais la fin dit tout : `exec: "sh": executable file not found in $PATH`. `kubectl exec` lance un programme **dans** le conteneur existant ; si le programme n'est pas dans l'image, il n'y a rien à lancer. Même chose avec `bash`, `ls`, `ps` ou `wget`.
+
+## Les conteneurs éphémères
+
+Un **conteneur éphémère** est un conteneur qu'on ajoute à un Pod **qui tourne déjà**, pour le déboguer. Il partage le réseau du Pod (même adresse IP, même `localhost`), comme les autres conteneurs du Pod (chapitre 2, [Les Pods multi-conteneurs](/parcours/kubernetes/pods/pods-multi-conteneurs)). Et toi, tu choisis son image : une image avec tous les outils dont tu as besoin.
+
+### En mode interactif
+
+L'usage courant est interactif : tu obtiens un shell dans le conteneur éphémère, et tu tapes tes commandes.
+
+```bash
+$ kubectl debug -it sans-shell --image=busybox:1.37 --target=sans-shell
+Targeting container "sans-shell". If you don't see processes from this container it may be because the container runtime doesn't support this feature.
+Defaulting debug container name to debugger-4pgcn.
+All commands and output from this session will be recorded in container logs, including credentials and sensitive information passed through the command prompt.
+If you don't see a command prompt, try pressing enter.
+/ #
+```
+
+Décomposons la commande :
+
+- `-it` : un terminal interactif, comme pour `kubectl exec -it`.
+- `--image=busybox:1.37` : l'image du conteneur éphémère. Busybox contient `sh`, `ps`, `wget`, `nslookup` et bien d'autres. Pour le réseau, des images plus complètes existent (par exemple `nicolaka/netshoot`).
+- `--target=sans-shell` : le conteneur à viser. Le conteneur éphémère rejoint alors **ses processus** : il les voit avec `ps`.
+
+Le message `All commands and output … will be recorded in container logs` est un avertissement sérieux : tout ce que tu tapes reste dans les logs du conteneur éphémère. N'y colle pas de mot de passe.
+
+### Ce qu'on y voit
+
+Voici ce que donnent trois commandes utiles. Pour les montrer ici, on les a passées directement à `kubectl debug`, sans terminal interactif, et on lit le résultat dans les logs du conteneur éphémère (que l'on nomme avec `--container`) :
+
+```bash
+$ kubectl debug sans-shell --image=busybox:1.37 --target=sans-shell --container=outils -- sh -c 'ps; wget -qO- -T 2 http://localhost:80 | head -n 3; ls /proc/1/root/'
+Targeting container "sans-shell". If you don't see processes from this container it may be because the container runtime doesn't support this feature.
+$ kubectl logs sans-shell -c outils
+PID   USER     TIME  COMMAND
+    1 root      0:00 /whoami
+   15 root      0:00 sh -c ps; wget -qO- -T 2 http://localhost:80 | head -n 3; ls /proc/1/root/
+   25 root      0:00 ps
+Hostname: sans-shell
+IP: 127.0.0.1
+IP: ::1
+dev
+etc
+proc
+product_uuid
+sys
+usr
+var
+whoami
+```
+
+Trois choses à remarquer :
+
+1. **`ps`** montre le processus de l'appli, `/whoami`, avec le PID 1. C'est l'effet de `--target`.
+2. **`wget http://localhost:80`** répond : le conteneur éphémère partage le réseau du Pod. C'est le moyen le plus direct de savoir si l'appli écoute vraiment sur le port attendu, sans passer par le Service.
+3. **`/proc/1/root/`** donne accès aux **fichiers** du conteneur visé (`/proc/<pid>/root` est le système de fichiers vu par ce processus). Ici, on voit que l'image ne contient que `/whoami` et quelques dossiers système.
+
+Sans `--target`, le conteneur éphémère a le même réseau, mais pas les mêmes processus :
+
+```bash
+$ kubectl debug sans-shell --image=busybox:1.37 --container=outils2 -- ps
+$ kubectl logs sans-shell -c outils2
+PID   USER     TIME  COMMAND
+    1 root      0:00 ps
+```
+
+Il ne voit que lui-même. Pour un diagnostic réseau, ça suffit ; pour examiner l'appli, mets `--target`.
+
+### Ce qu'ils deviennent
+
+Un conteneur éphémère **ne peut pas être retiré** du Pod. Une fois son programme terminé, il reste listé, à l'état `Terminated`, jusqu'à la suppression du Pod :
+
+```bash
+$ kubectl get pod sans-shell -o jsonpath='{.spec.ephemeralContainers[*].name}'
+outils outils2
+```
+
+`kubectl describe pod` les montre dans une section à part, `Ephemeral Containers`, et les events gardent leur trace :
+
+```text
+Ephemeral Containers:
+  debugger-4pgcn:
+    Image:          busybox:1.37
+    Command:
+      sh
+    State:          Terminated
+      Reason:       Completed
+      Exit Code:    0
+...
+Events:
+  Normal  Pulled     1s    kubelet            spec.ephemeralContainers{debugger-4pgcn}: Container image "busybox:1.37" already present on machine and can be accessed by the pod
+  Normal  Created    1s    kubelet            spec.ephemeralContainers{debugger-4pgcn}: Container created
+  Normal  Started    1s    kubelet            spec.ephemeralContainers{debugger-4pgcn}: Container started
+```
+
+Le Pod lui-même n'est **pas redémarré** : `RESTARTS` ne bouge pas, l'appli continue de servir. Les conteneurs éphémères n'ont pas de ports, pas de probes et pas de ressources réservées : ils ne servent qu'à observer.
+
+## Copier un Pod qui plante
+
+Le conteneur éphémère a besoin d'un Pod qui tourne. Mais quand le conteneur **plante dès le démarrage**, il n'y a rien dans quoi entrer :
+
+```bash
+$ kubectl run plante --image=busybox:1.37 -- sh -c 'test -f /config/app.conf || { echo "erreur fatale : /config/app.conf introuvable" >&2; exit 1; }; sleep 3600'
+pod/plante created
+$ kubectl get pod plante
+NAME     READY   STATUS   RESTARTS     AGE
+plante   0/1     Error    1 (9s ago)   10s
+```
+
+Les logs donnent l'erreur, mais pas toujours le contexte : qu'y a-t-il vraiment dans `/config` ? Quelles variables d'environnement le conteneur reçoit-il ? Pour le savoir, il faudrait que le conteneur reste en vie. Et `kubectl exec` arrive trop tard : entre deux relances, le conteneur n'existe pas (`error: unable to upgrade connection: container not found`).
+
+`kubectl debug --copy-to` crée un **nouveau Pod**, copie conforme de l'original, en changeant ce que tu demandes. Ici, on remplace la commande du conteneur `plante` par une commande qui inspecte puis attend :
+
+```bash
+$ kubectl debug plante --copy-to=plante-debug --container=plante -- sh -c 'ls -la /config; echo code=$?; sleep 3600'
+$ kubectl logs plante-debug
+ls: /config: No such file or directory
+code=1
+```
+
+Le dossier `/config` n'existe même pas : aucun volume n'est monté à cet endroit. La piste est trouvée (il manque un volume, par exemple une ConfigMap montée dans `/config`). Et la copie, elle, tourne : tu peux y entrer avec `kubectl exec -it plante-debug -- sh` pour continuer à chercher.
+
+En mode interactif, on ajoute `-it` et on remplace la commande par un shell : `kubectl debug -it plante --copy-to=plante-debug --container=plante -- sh`.
+
+### Ce que la copie change
+
+```bash
+$ kubectl get pods plante plante-debug --show-labels
+NAME           READY   STATUS    RESTARTS      AGE   LABELS
+plante         0/1     Error     2 (17s ago)   18s   run=plante
+plante-debug   1/1     Running   0             8s    <none>
+$ kubectl get pod plante-debug -o jsonpath='{.spec.containers[0].command}'
+["sh","-c","ls -la /config; echo code=$?; sleep 3600"]
+```
+
+La copie n'a **aucun label**. C'est voulu : elle ne reçoit pas le trafic du Service de l'original, et aucun ReplicaSet ne la prend pour un de ses Pods. L'original, lui, continue de planter : la copie est un bac à sable, pas une réparation.
+
+Trois autres options de copie sont utiles :
+
+| Option | Effet | Exemple |
+| --- | --- | --- |
+| `--set-image=<conteneur>=<image>` | change l'image d'un conteneur dans la copie | tester si `busybox:1.36` règle le problème |
+| `--image=… --share-processes` | ajoute un conteneur d'outils, avec les processus partagés | examiner un conteneur qui tourne mal, quand les conteneurs éphémères sont interdits |
+| `--same-node` | place la copie sur le même nœud que l'original | un problème lié à un nœud précis |
+
+Par exemple, pour la variante d'image :
+
+```bash
+$ kubectl debug plante --copy-to=plante-v2 --set-image=app=busybox:1.36
+$ kubectl get pod plante-v2 -o jsonpath='{.spec.containers[0].image}'
+busybox:1.36
+```
+
+(Ici, le conteneur de ce Pod `plante` s'appelait `app`.) Et avec un conteneur d'outils à côté, la copie a deux conteneurs et `shareProcessNamespace` activé :
+
+```bash
+$ kubectl debug plante --copy-to=plante-partage --share-processes --image=busybox:1.37 --container=outils -- sleep 3600
+$ kubectl get pod plante-partage -o jsonpath='{.spec.shareProcessNamespace} {.spec.containers[*].name}'
+true app outils
+```
+
+Une fois la cause trouvée, **corrige l'original** (en général son Deployment), puis supprime les copies : `kubectl delete pod plante-debug plante-v2 plante-partage`.
+
+## Déboguer un nœud
+
+Troisième cas : le problème n'est pas dans un Pod, mais sur la **machine**. Un kubelet qui se plaint, un disque plein, un conteneur que kubectl ne voit pas. Dans les labs, tu as un onglet **ssh** pour chaque nœud. Mais sur un vrai cluster, tu n'as pas toujours d'accès SSH aux machines (cluster géré par un fournisseur cloud, règles de sécurité).
+
+`kubectl debug node/<nœud>` crée un Pod spécial, placé sur ce nœud, qui a accès à son système :
+
+```bash
+$ kubectl debug node/node01 --image=busybox:1.37 -- sh -c 'cat /host/etc/hostname; ls /host/etc/kubernetes; chroot /host crictl ps --name kube-proxy; chroot /host systemctl is-active kubelet'
+Creating debugging pod node-debugger-node01-kfhls with container debugger on node node01.
+$ kubectl logs node-debugger-node01-kfhls
+node01
+kubelet.conf
+manifests
+pki
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+3194cd0d80187       34c98de4a5ef4       53 seconds ago      Running             kube-proxy          0                   1aa86b842ca7d       kube-proxy-vm4kp    kube-system
+active
+```
+
+Ce que ce Pod reçoit :
+
+```bash
+$ kubectl get pod node-debugger-node01-7x6tz -o yaml | grep -E 'hostPID|hostNetwork|hostIPC|mountPath|path:'
+    - mountPath: /host
+  hostIPC: true
+  hostNetwork: true
+  hostPID: true
+      path: /
+```
+
+- **`/host`** : tout le système de fichiers du nœud (`path: /`) est monté dans le conteneur, sous `/host`. On y lit `/host/etc/kubernetes`, `/host/var/log`…
+- **`hostPID`**, **`hostNetwork`**, **`hostIPC`** : le Pod voit les processus, le réseau et la mémoire partagée du nœud, pas les siens.
+- **`chroot /host`** fait de `/host` la racine : les commandes du nœud (`crictl`, `systemctl`, `journalctl`) deviennent utilisables, avec les fichiers du nœud. C'est presque comme un SSH.
+
+En interactif : `kubectl debug -it node/node01 --image=busybox:1.37`, puis `chroot /host` dans le shell obtenu.
+
+### Les profils
+
+Par défaut (profil `general`), le Pod n'a pas tous les droits : certaines opérations sur le nœud peuvent être refusées. L'option `--profile` choisit un jeu de permissions :
+
+```text
+--profile='general':
+	Options are "general", "baseline", "restricted", "netadmin" or "sysadmin". Defaults to "general"
+```
+
+| Profil | Pour quoi faire |
+| --- | --- |
+| `general` | un usage courant, sans privilèges particuliers |
+| `baseline`, `restricted` | respecter les règles de sécurité d'un namespace restreint |
+| `netadmin` | du diagnostic réseau (capacité `NET_ADMIN`) |
+| `sysadmin` | tous les droits : un conteneur **privilégié** |
+
+Le Pod créé avec `--profile=sysadmin` a `{"privileged":true}` dans son `securityContext` ; celui du profil `general` n'en a pas. Par exemple, pour lire le journal du kubelet :
+
+```bash
+$ kubectl debug node/node01 --image=busybox:1.37 --profile=sysadmin -- chroot /host journalctl -u kubelet --no-pager -n 2
+Creating debugging pod node-debugger-node01-l875v with container debugger on node node01.
+```
+
+`kubectl logs node-debugger-node01-l875v` affiche alors les deux dernières lignes du journal du kubelet de node01.
+
+### Faire le ménage
+
+Le Pod de débogage d'un nœud **reste** après usage, à l'état `Completed` :
+
+```bash
+$ kubectl get pods -o wide | grep -E 'NAME|debugger'
+NAME                         READY   STATUS      RESTARTS      AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+node-debugger-node01-kfhls   0/1     Completed   0             8s    172.22.0.3   node01   <none>           <none>
+```
+
+Remarque son IP : `172.22.0.3`, celle du **nœud** (à cause de `hostNetwork`), pas une IP de Pod. Supprime ces Pods quand tu as fini : `kubectl delete pod node-debugger-node01-kfhls`. Un Pod privilégié oublié sur un nœud est une porte ouverte.
+
+<Encadre type="attention" title="Un outil puissant, donc encadré">
+Créer un Pod qui monte tout le disque d'un nœud, c'est avoir les pleins pouvoirs sur cette machine. Sur un cluster bien sécurisé, ces droits sont réservés aux administrateurs (par RBAC, chapitre 13), et les namespaces protégés par la Pod Security refusent ces Pods. Si `kubectl debug node/…` est refusé, c'est probablement voulu.
+</Encadre>
+
+## Quel outil choisir
+
+| Situation | Commande |
+| --- | --- |
+| le conteneur tourne, il a un shell | `kubectl exec -it <pod> -- sh` |
+| le conteneur tourne, sans shell ni outils | `kubectl debug -it <pod> --image=busybox:1.37 --target=<conteneur>` |
+| le conteneur plante au démarrage | `kubectl debug -it <pod> --copy-to=<copie> --container=<conteneur> -- sh` |
+| tester une autre image sans toucher à l'original | `kubectl debug <pod> --copy-to=<copie> --set-image=<conteneur>=<image>` |
+| le problème est sur la machine | `kubectl debug -it node/<nœud> --image=busybox:1.37`, puis `chroot /host` |
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Un Pod sans shell">
+```bash
+$ kubectl run sans-shell --image=traefik/whoami:v1.11.0
+$ kubectl exec -it sans-shell -- sh
+$ kubectl debug -it sans-shell --image=busybox:1.37 --target=sans-shell
+```
+Dans le shell obtenu : `ps`, `wget -qO- http://localhost`, `ls /proc/1/root/`. Tape `exit`, puis regarde la section `Ephemeral Containers` de `kubectl describe pod sans-shell`.
+</Etape>
+<Etape title="Un Pod qui plante">
+Crée le Pod `plante` de la leçon, puis :
+```bash
+$ kubectl debug -it plante --copy-to=plante-debug --container=plante -- sh
+```
+Cherche `/config`, puis tape `env`. Dans un autre onglet, compare les labels des deux Pods avec `kubectl get pods --show-labels`.
+</Etape>
+<Etape title="Un nœud">
+```bash
+$ kubectl debug -it node/node01 --image=busybox:1.37
+```
+Puis `chroot /host`, `systemctl status kubelet`, `crictl ps`. Compare avec ce que tu vois dans l'onglet ssh de node01 du playground.
+</Etape>
+<Etape title="Fais le ménage">
+`kubectl delete pod sans-shell plante plante-debug`, puis les Pods `node-debugger-…` (`kubectl get pods` pour leurs noms).
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Cause | Que faire |
+| --- | --- | --- |
+| `exec: "sh": executable file not found in $PATH` | l'image n'a pas de shell | `kubectl debug … --image=busybox:1.37 --target=…` |
+| `error: unable to upgrade connection: container not found` | le conteneur plante, il n'existe pas entre deux relances | `kubectl debug --copy-to`, ou lire `kubectl logs` |
+| `ps` dans le conteneur éphémère ne montre que lui | `--target` oublié | relancer avec `--target=<conteneur>` |
+| la copie ne reçoit aucun trafic | normal : elle n'a pas de labels | la tester directement (`kubectl port-forward`, son IP) |
+| des Pods `node-debugger-…` en `Completed` partout | ils ne sont jamais supprimés automatiquement | `kubectl delete pod …` après usage |
+
+## À retenir
+
+- `kubectl exec` lance un programme **de l'image** : sans shell dans l'image, il échoue (`executable file not found in $PATH`).
+- `kubectl debug <pod> --image=… --target=<conteneur>` ajoute un **conteneur éphémère** : même réseau, mêmes processus (avec `--target`), fichiers visibles dans `/proc/1/root`. Il ne peut pas être retiré, et le Pod n'est pas redémarré.
+- `kubectl debug <pod> --copy-to=<copie>` crée une **copie sans labels**, avec une autre commande (`-- sh`), une autre image (`--set-image`) ou un conteneur d'outils (`--share-processes`). L'original n'est pas touché.
+- `kubectl debug node/<nœud>` crée un Pod avec le disque du nœud dans `/host`, et `hostPID`/`hostNetwork`. `chroot /host` donne les commandes du nœud. `--profile=sysadmin` pour un conteneur privilégié.
+- Supprime toujours les copies et les Pods `node-debugger-…` après usage.

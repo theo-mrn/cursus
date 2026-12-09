@@ -1,0 +1,515 @@
+---
+title: "L'autoscaling horizontal : le HPA"
+description: Laisser Kubernetes ajuster le nombre de Pods d'après leur consommation de CPU. Le calcul du HorizontalPodAutoscaler, ses délais, son comportement à la montée et à la descente, et le diagnostic de ses pannes (<unknown>, cible absente, max atteint).
+duration: 18
+video: /videos/kubernetes/hpa.mp4
+---
+
+Une boutique en ligne reçoit peu de visites la nuit, beaucoup à midi, énormément le jour des soldes. Si tu fixes le Deployment à 2 réplicas, il rame à midi. Si tu le fixes à 10, tu paies 8 Pods pour rien toute la nuit. Et personne ne veut se lever à 3 h du matin pour lancer `kubectl scale`.
+
+Le **HorizontalPodAutoscaler** (HPA, « mise à l'échelle horizontale automatique ») fait ce travail à ta place. « Horizontal » veut dire qu'il change le **nombre** de Pods, pas leur taille. Il regarde la consommation des Pods (grâce à metrics-server, leçon précédente) et modifie le champ `replicas` du Deployment pour la garder autour d'une cible.
+
+Cette leçon le montre en vrai, avec des chiffres relevés sur un cluster de lab : la création, le calcul, la montée sous une charge réelle, la descente, puis les pannes qu'on rencontre presque toujours.
+
+## Avant de commencer : deux prérequis
+
+Le HPA a besoin de deux choses. S'il en manque une, il ne fait rien, et il le dit (on verra comment).
+
+1. **metrics-server**, qui fournit la consommation de CPU des Pods (leçon [Métriques](/parcours/kubernetes/depannage/metriques)). Vérifie que `kubectl top pods` affiche des chiffres.
+2. **Une request de CPU** sur les conteneurs. Le HPA raisonne en **pourcentage de la request** : « les Pods consomment 80 % de ce qu'ils ont réservé ». Sans request, pas de pourcentage. (Requests et limits : chapitre 9, [Requests et limits](/parcours/kubernetes/scheduling/requests-et-limits).)
+
+## L'appli de la leçon
+
+Pour voir un HPA travailler, il faut une appli qui consomme du CPU quand on l'appelle. Voici `calc` : un petit serveur web (busybox `httpd`) dont la page `/cgi-bin/calcul` fait une boucle de 20 000 tours avant de répondre. Une requête ne coûte presque rien ; des requêtes en continu font monter le CPU.
+
+```yaml title="calc.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: calc-cgi
+data:
+  calcul: |
+    #!/bin/sh
+    echo "Content-Type: text/plain"
+    echo ""
+    i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done
+    echo "calcul terminé par $(hostname)"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: calc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: calc
+  template:
+    metadata:
+      labels:
+        app: calc
+    spec:
+      containers:
+        - name: calc
+          image: busybox:1.37
+          command: ["httpd", "-f", "-p", "80", "-h", "/www"]
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: 100m        # la base du calcul du HPA
+              memory: 16Mi
+            limits:
+              cpu: 500m
+              memory: 64Mi
+          volumeMounts:
+            - name: cgi
+              mountPath: /www/cgi-bin
+      volumes:
+        - name: cgi
+          configMap:
+            name: calc-cgi
+            defaultMode: 0755
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: calc
+spec:
+  selector:
+    app: calc
+  ports:
+    - port: 80
+```
+
+```bash
+$ kubectl apply -f calc.yaml
+configmap/calc-cgi created
+deployment.apps/calc created
+service/calc created
+```
+
+Un essai depuis un Pod jetable, pour vérifier qu'elle répond :
+
+```bash
+$ kubectl run tmp --rm -i --restart=Never --image=busybox:1.37 -- wget -qO- http://calc/cgi-bin/calcul
+calcul terminé par calc-9ddcd66b6-kklgp
+pod "tmp" deleted from default namespace
+```
+
+## Créer un HPA
+
+La façon la plus rapide est `kubectl autoscale` : la cible (un Deployment), les bornes (`--min`, `--max`) et l'objectif (`--cpu`).
+
+```bash
+$ kubectl autoscale deployment calc --cpu=50% --min=1 --max=6
+horizontalpodautoscaler.autoscaling/calc autoscaled
+```
+
+Lis-le comme ceci : « garde la consommation moyenne de CPU des Pods de calc autour de **50 % de leur request**, avec au moins 1 Pod et au plus 6 ». Ici, la request vaut 100m : la cible est donc 50m par Pod en moyenne.
+
+<Encadre type="attention" title="--cpu-percent est déprécié">
+Beaucoup de tutoriels écrivent `--cpu-percent=50`. Ça marche encore, avec un avertissement :
+
+```text
+Flag --cpu-percent has been deprecated, Use --cpu with percentage or resource quantity format (e.g., '70%' for utilization or '500m' for milliCPU).
+```
+
+Avec `--cpu`, le signe `%` compte : `--cpu=50%` vise 50 % de la request, `--cpu=500m` vise une valeur absolue de 500 millicœurs par Pod.
+</Encadre>
+
+Juste après la création :
+
+```bash
+$ kubectl get hpa
+NAME   REFERENCE         TARGETS              MINPODS   MAXPODS   REPLICAS   AGE
+calc   Deployment/calc   cpu: <unknown>/50%   1         6         0          0s
+```
+
+`<unknown>` et `REPLICAS 0` : le HPA n'a pas encore fait son premier calcul. C'est normal pendant quelques secondes. Sur le cluster de lab, il a fallu **31 secondes** pour voir un chiffre :
+
+```bash
+$ kubectl get hpa
+NAME   REFERENCE         TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+calc   Deployment/calc   cpu: 0%/50%   1         6         1          31s
+```
+
+La colonne `TARGETS` se lit « consommation actuelle / cible » : 0 % de la request consommée, pour une cible de 50 %. Personne n'appelle l'appli, 1 Pod suffit (c'est le minimum).
+
+### Le même HPA en YAML
+
+`kubectl autoscale` crée un objet `HorizontalPodAutoscaler` de l'API `autoscaling/v2`. En YAML, c'est ce que tu écrirais dans un dépôt Git :
+
+```yaml title="hpa-calc.yaml"
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: calc
+spec:
+  scaleTargetRef:          # ce qu'il fait grossir
+    apiVersion: apps/v1
+    kind: Deployment
+    name: calc
+  minReplicas: 1
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization        # un pourcentage de la request
+          averageUtilization: 50
+```
+
+`scaleTargetRef` désigne l'objet à piloter : un Deployment, un StatefulSet ou un ReplicaSet. `metrics` peut contenir plusieurs métriques (CPU et mémoire par exemple) : le HPA calcule un nombre de Pods pour chacune et garde **le plus grand**.
+
+## Comment il décide
+
+Toutes les **15 secondes**, le contrôleur des HPA (une boucle du controller manager) refait le même calcul :
+
+```text
+réplicas voulus = arrondi au-dessus ( réplicas actuels × utilisation actuelle / cible )
+```
+
+Puis il borne le résultat entre `minReplicas` et `maxReplicas`. Quelques exemples avec une cible de 50 % :
+
+| Réplicas | Utilisation moyenne | Calcul | Résultat |
+| --- | --- | --- | --- |
+| 2 | 100 % | 2 × 100 / 50 = 4 | **4** Pods |
+| 4 | 30 % | 4 × 30 / 50 = 2,4 | **3** Pods (arrondi au-dessus) |
+| 3 | 52 % | proche de la cible | **3** Pods (tolérance de 10 %) |
+| 1 | 0 % | 1 × 0 / 50 = 0 | **1** Pod (le minimum) |
+
+La ligne 3 montre la **tolérance** : tant que le rapport utilisation / cible reste entre 0,9 et 1,1, le HPA ne bouge pas. Sans elle, il ajouterait et retirerait un Pod à chaque petite variation.
+
+Les Pods qui démarrent encore, ou qui ne sont pas prêts, sont comptés avec prudence : le HPA ne veut pas réagir à la consommation d'un démarrage.
+
+<Encadre type="info" title="Toute la chaîne a un rythme">
+Le kubelet mesure en continu, metrics-server l'interroge toutes les 15 secondes (et il lui faut deux mesures pour un nouveau Pod), le HPA recalcule toutes les 15 secondes, puis le Deployment crée les Pods. Entre le début d'une charge et l'arrivée des nouveaux Pods, compte **30 secondes à une minute**.
+</Encadre>
+
+## Le voir grossir sous une vraie charge
+
+Il faut maintenant du trafic. Un Deployment `charge` appelle `calc` en boucle, sans pause :
+
+```yaml title="charge.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: charge
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: charge
+  template:
+    metadata:
+      labels:
+        app: charge
+    spec:
+      containers:
+        - name: charge
+          image: busybox:1.37
+          command: ["sh", "-c", "while true; do wget -q -O /dev/null http://calc/cgi-bin/calcul; done"]
+```
+
+On l'applique, et on suit le HPA et le Deployment toutes les 10 secondes. Voici le relevé, avec le temps écoulé à gauche (colonnes du HPA : `TARGETS`, `MINPODS`, `MAXPODS`, `REPLICAS`, `AGE`, puis celles du Deployment) :
+
+```text
+0s   calc  Deployment/calc  cpu: 0%/50%     1  6  1  31s   | calc  1/1  1  1  36s
+10s  calc  Deployment/calc  cpu: 0%/50%     1  6  1  41s   | calc  1/1  1  1  46s
+20s  calc  Deployment/calc  cpu: 0%/50%     1  6  1  51s   | calc  1/1  1  1  56s
+30s  calc  Deployment/calc  cpu: 0%/50%     1  6  1  61s   | calc  1/1  1  1  66s
+40s  calc  Deployment/calc  cpu: 0%/50%     1  6  1  71s   | calc  1/1  1  1  77s
+51s  calc  Deployment/calc  cpu: 490%/50%   1  6  1  82s   | calc  4/4  4  4  87s
+61s  calc  Deployment/calc  cpu: 500%/50%   1  6  4  92s   | calc  6/6  6  6  97s
+71s  calc  Deployment/calc  cpu: 500%/50%   1  6  4  102s  | calc  6/6  6  6  107s
+81s  calc  Deployment/calc  cpu: 219%/50%   1  6  6  112s  | calc  6/6  6  6  117s
+91s  calc  Deployment/calc  cpu: 162%/50%   1  6  6  2m2s  | calc  6/6  6  6  2m7s
+121s calc  Deployment/calc  cpu: 152%/50%   1  6  6  2m32s | calc  6/6  6  6  2m37s
+```
+
+Ce qu'il s'est passé, ligne par ligne :
+
+- **0 à 40 s** : la charge démarre, mais metrics-server n'a pas encore de nouvelle mesure. Le HPA voit toujours 0 %.
+- **51 s** : la mesure arrive. Le Pod de calc consomme **490m**, soit 490 % de sa request de 100m. Il ne peut pas monter plus haut : sa **limit** est de 500m, le noyau le freine.
+- **Le calcul** : 1 × 490 / 50 = 9,8, donc 10 Pods. Mais le HPA ne passe pas de 1 à 10 d'un coup : à chaque décision, il peut **au plus doubler** le nombre de Pods, ou en ajouter **4**. Il demande **4** réplicas.
+- **61 s** : nouvelle décision, 15 secondes plus tard. Il voudrait toujours plus ; il monte à **6**, son maximum.
+- **81 s et après** : la charge se répartit sur 6 Pods. La moyenne redescend vers **150 %**, et se stabilise.
+
+Le Deployment, lui, n'a rien vu venir : c'est le HPA qui a modifié son champ `replicas`, exactement comme un `kubectl scale`. Le ReplicaSet a créé les Pods, le scheduler les a placés.
+
+Les chiffres de metrics-server confirment la moyenne :
+
+```bash
+$ kubectl top pods -l app=calc
+NAME                   CPU(cores)   MEMORY(bytes)
+calc-9ddcd66b6-c6vrx   147m         1Mi
+calc-9ddcd66b6-hd84d   157m         0Mi
+calc-9ddcd66b6-kklgp   155m         0Mi
+calc-9ddcd66b6-m4jh7   167m         0Mi
+calc-9ddcd66b6-nnxn2   166m         1Mi
+calc-9ddcd66b6-x62qg   135m         0Mi
+```
+
+### Lire ses décisions : kubectl describe hpa
+
+`kubectl describe hpa` est l'outil de diagnostic du HPA. Il montre la métrique, les **conditions** (son état) et les **events** (ses décisions) :
+
+```bash
+$ kubectl describe hpa calc
+Name:                                                  calc
+Namespace:                                             default
+Reference:                                             Deployment/calc
+Metrics:                                               ( current / target )
+  resource cpu on pods  (as a percentage of request):  154% (154m) / 50%
+Min replicas:                                          1
+Max replicas:                                          6
+Deployment pods:                                       6 current / 6 desired
+Conditions:
+  Type            Status  Reason               Message
+  ----            ------  ------               -------
+  AbleToScale     True    ScaleDownStabilized  recent recommendations were higher than current one, applying the highest recent recommendation
+  ScalingActive   True    ValidMetricFound     the HPA was able to successfully calculate a replica count from cpu resource utilization (percentage of request)
+  ScalingLimited  True    TooManyReplicas      the desired replica count is more than the maximum replica count
+Events:
+  Type     Reason                        Age    From                       Message
+  ----     ------                        ----   ----                       -------
+  Warning  FailedGetResourceMetric       4m18s  horizontal-pod-autoscaler  failed to get cpu utilization: unable to get metrics for resource cpu: no metrics returned from resource metrics API
+  Warning  FailedComputeMetricsReplicas  4m18s  horizontal-pod-autoscaler  invalid metrics (1 invalid out of 1), first error is: failed to get cpu resource metric value: failed to get cpu utilization: unable to get metrics for resource cpu: no metrics returned from resource metrics API
+  Normal   SuccessfulRescale             3m18s  horizontal-pod-autoscaler  New size: 4; reason: cpu resource utilization (percentage of request) above target
+  Normal   SuccessfulRescale             3m3s   horizontal-pod-autoscaler  New size: 6; reason: cpu resource utilization (percentage of request) above target
+```
+
+Les trois conditions répondent à trois questions :
+
+| Condition | La question | Ici |
+| --- | --- | --- |
+| `AbleToScale` | peut-il modifier la cible ? | oui |
+| `ScalingActive` | arrive-t-il à calculer ? | oui, la métrique est valide |
+| `ScalingLimited` | est-il bloqué par min ou max ? | **oui** : il voudrait plus de 6 Pods |
+
+`ScalingLimited True TooManyReplicas` est un vrai signal. Avec 6 Pods à 154 %, le calcul donne 6 × 154 / 50 ≈ 19 Pods. Le HPA est plafonné : l'appli est en sous-capacité. Soit tu relèves `maxReplicas` (si le cluster a la place), soit tu rends l'appli moins gourmande.
+
+Les deux `Warning` du début sont normaux : ils datent de la création du HPA, avant la première mesure de metrics-server. Ce qui compte, c'est qu'ils ne se répètent pas.
+
+## La descente : plus lente, exprès
+
+On arrête la charge :
+
+```bash
+$ kubectl scale deployment charge --replicas=0
+deployment.apps/charge scaled
+```
+
+```text
+0s   calc  Deployment/calc  cpu: 154%/50%  1  6  6  4m33s
+24s  calc  Deployment/calc  cpu: 149%/50%  1  6  6  4m57s
+60s  calc  Deployment/calc  cpu: 50%/50%   1  6  6  5m34s
+85s  calc  Deployment/calc  cpu: 0%/50%    1  6  6  5m58s
+109s calc  Deployment/calc  cpu: 0%/50%    1  6  6  6m22s
+```
+
+La consommation tombe à 0 % en moins d'une minute et demie. Pourtant, le HPA garde ses **6 Pods**. Ce n'est pas une panne : c'est la **fenêtre de stabilisation** de la descente. Avant de réduire, le HPA regarde toutes ses recommandations des **5 dernières minutes**, et garde la plus haute. La condition le dit : `ScaleDownStabilized … applying the highest recent recommendation`.
+
+Pourquoi ? Parce qu'une charge réelle fait des vagues. Sans cette fenêtre, le HPA supprimerait des Pods à chaque creux, puis les recréerait au pic suivant, avec à chaque fois un démarrage à payer. À la montée, au contraire, il n'attend pas : mieux vaut un Pod de trop qu'une appli qui rame.
+
+### Régler le comportement : behavior
+
+Le champ `spec.behavior` du HPA règle la vitesse de montée et de descente. Pour un lab, ou pour une appli dont la charge varie lentement, on peut raccourcir la fenêtre de descente à 30 secondes :
+
+```bash
+$ kubectl patch hpa calc -p '{"spec":{"behavior":{"scaleDown":{"stabilizationWindowSeconds":30}}}}'
+horizontalpodautoscaler.autoscaling/calc patched
+```
+
+```text
+121s calc  Deployment/calc  cpu: 0%/50%  1  6  6  6m34s
+141s calc  Deployment/calc  cpu: 0%/50%  1  6  6  6m54s
+151s calc  Deployment/calc  cpu: 0%/50%  1  6  1  7m4s
+```
+
+Environ 30 secondes après le patch, calc revient à 1 Pod, d'un coup. `kubectl describe hpa` affiche maintenant tout le comportement, avec les valeurs par défaut que le patch a fait apparaître :
+
+```text
+Behavior:
+  Scale Up:
+    Stabilization Window: 0 seconds
+    Select Policy: Max
+    Policies:
+      - Type: Pods     Value: 4    Period: 15 seconds
+      - Type: Percent  Value: 100  Period: 15 seconds
+  Scale Down:
+    Stabilization Window: 30 seconds
+    Select Policy: Max
+    Policies:
+      - Type: Percent  Value: 100  Period: 15 seconds
+```
+
+Et le dernier event : `Normal  SuccessfulRescale  68s  horizontal-pod-autoscaler  New size: 1; reason: All metrics below target`.
+
+Comment lire ces règles :
+
+- **Scale Up** : pas de fenêtre (il réagit tout de suite). Toutes les 15 secondes, il peut ajouter **4 Pods** ou **100 %** (doubler) ; `Select Policy: Max` garde la règle qui permet le plus. C'est ce qui a donné 1 → 4 → 6 tout à l'heure.
+- **Scale Down** : la fenêtre (300 secondes par défaut, 30 ici), puis jusqu'à 100 % des Pods en moins par période de 15 secondes.
+
+En YAML, le même réglage se range dans le manifeste du HPA :
+
+```yaml
+spec:
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 30
+```
+
+<Encadre type="attention" title="Ne pas se battre avec le HPA">
+Une fois un HPA en place, c'est lui qui décide du nombre de réplicas. Si tu lances `kubectl scale deployment calc --replicas=4`, le HPA le défait à son prochain calcul : 20 secondes plus tard, calc était revenu à `1/1`. Même piège avec `kubectl apply` : si ton manifeste de Deployment contient `replicas: 2`, chaque `apply` écrase le choix du HPA. Avec un HPA, retire `replicas` du manifeste du Deployment, et change plutôt `minReplicas` et `maxReplicas`.
+</Encadre>
+
+## Les pannes du HPA
+
+Un HPA en panne ne casse rien : il ne fait simplement rien, et ton appli reste au même nombre de Pods. C'est pour ça qu'on ne s'en aperçoit souvent que le jour du pic. Le symptôme est presque toujours le même : `<unknown>` dans `TARGETS`. Les conditions de `kubectl describe hpa` disent pourquoi.
+
+### Pas de request de CPU
+
+Un Deployment `nogo` créé avec `kubectl create deployment nogo --image=nginx:1.27`, donc sans resources, puis un HPA dessus :
+
+```bash
+$ kubectl get hpa nogo
+NAME   REFERENCE         TARGETS              MINPODS   MAXPODS   REPLICAS   AGE
+nogo   Deployment/nogo   cpu: <unknown>/50%   1         3         1          40s
+```
+
+40 secondes, et toujours `<unknown>`. Le describe :
+
+```bash
+$ kubectl describe hpa nogo
+...
+Conditions:
+  Type           Status  Reason                   Message
+  ----           ------  ------                   -------
+  AbleToScale    True    SucceededGetScale        the HPA controller was able to get the target's current scale
+  ScalingActive  False   FailedGetResourceMetric  the HPA was unable to compute the replica count: failed to get cpu utilization: missing request for cpu in container nginx of Pod nogo-b774686b5-prsst
+Events:
+  Type     Reason                        Age   From                       Message
+  ----     ------                        ----  ----                       -------
+  Warning  FailedGetResourceMetric       25s   horizontal-pod-autoscaler  failed to get cpu utilization: did not receive metrics for targeted pods (pods might be unready)
+  Warning  FailedGetResourceMetric       10s   horizontal-pod-autoscaler  failed to get cpu utilization: missing request for cpu in container nginx of Pod nogo-b774686b5-prsst
+```
+
+`ScalingActive False` : il n'arrive pas à calculer. Le message est explicite : `missing request for cpu in container nginx`. Sans request, « 50 % de la request » n'a pas de sens. La correction se fait sur le Deployment :
+
+```bash
+$ kubectl set resources deployment nogo --requests=cpu=50m
+deployment.apps/nogo resource requirements updated
+```
+
+Une minute plus tard (le temps du rollout et de deux mesures de metrics-server) :
+
+```bash
+$ kubectl get hpa nogo
+NAME   REFERENCE         TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+nogo   Deployment/nogo   cpu: 0%/50%   1         3         1          90s
+```
+
+Deux pièges autour de cette règle :
+
+- Dans un Pod à plusieurs conteneurs, **chaque** conteneur doit avoir une request de CPU. Un seul oubli, et le HPA affiche `<unknown>`.
+- Un conteneur qui a une **limit** de CPU mais pas de request reçoit une request **égale à sa limit** (Kubernetes la copie à la création du Pod). Le HPA calcule alors, mais par rapport à la limit : 50 % d'une limit de 500m, c'est 250m, bien plus que ce que tu croyais viser. Écris toujours la request toi-même.
+
+### metrics-server absent ou en panne
+
+Le message change : `unable to get metrics for resource cpu: no metrics returned from resource metrics API` (ou `the server could not find the requested resource` s'il n'est pas installé du tout). C'est le message des deux premiers events de calc, juste après la création. S'il dure, remonte la chaîne de la leçon précédente : `kubectl top pods`, puis l'APIService, puis les logs de metrics-server.
+
+### Une cible qui n'existe pas
+
+`kubectl autoscale` vérifie que la cible existe :
+
+```bash
+$ kubectl autoscale deployment fantome --cpu=50% --max=3
+Error from server (NotFound): deployments.apps "fantome" not found
+```
+
+Mais un HPA écrit en YAML, avec une faute dans `scaleTargetRef.name`, est accepté sans erreur. Il affiche `<unknown>` et `REPLICAS 0`, et cette fois c'est `AbleToScale` qui est faux :
+
+```bash
+$ kubectl describe hpa fantome | sed -n '/Conditions:/,$p'
+Conditions:
+  Type         Status  Reason          Message
+  ----         ------  ------          -------
+  AbleToScale  False   FailedGetScale  the HPA controller was unable to get the target's current scale: deployments.apps "fantome" not found
+Events:
+  Type     Reason          Age   From                       Message
+  ----     ------          ----  ----                       -------
+  Warning  FailedGetScale  6s    horizontal-pod-autoscaler  deployments.apps "fantome" not found
+```
+
+### Il marche, mais ne monte pas assez
+
+`ScalingLimited True TooManyReplicas` : il est au plafond (vu plus haut). Et s'il est au plafond mais que les nouveaux Pods restent `Pending`, ce n'est plus le HPA : c'est la place sur les nœuds (`FailedScheduling … Insufficient cpu`, leçon [Pods en erreur](/parcours/kubernetes/depannage/pods-en-erreur)). Le HPA demande des Pods ; il ne crée pas de nœuds. Ça, c'est le rôle d'un autre outil, le **Cluster Autoscaler**, qui ajoute des machines chez un fournisseur cloud.
+
+## Au-delà du CPU
+
+Le CPU est la métrique la plus simple, mais pas la seule :
+
+- **La mémoire** : `--memory=70%`, ou `name: memory` dans `metrics`. Utile, mais attention : beaucoup d'applis ne rendent jamais leur mémoire. Leur consommation ne redescend pas, et le HPA ne réduit plus jamais.
+- **Une valeur absolue** : `--cpu=200m` (type `AverageValue`) vise 200m par Pod, quelle que soit la request.
+- **Des métriques métier** (requêtes par seconde, longueur d'une file de messages) : elles demandent un adaptateur supplémentaire, par exemple pour Prometheus, ou un outil comme KEDA. C'est hors du programme de ce cours, mais le principe reste le même calcul.
+- **Le VerticalPodAutoscaler** (VPA) ajuste les requests au lieu du nombre de Pods. Il s'installe à part, et on ne le combine pas avec un HPA sur la même métrique.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes). Il faut d'abord metrics-server, avec la correction de la leçon précédente :
+
+```bash
+$ kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+$ kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+```
+
+<Etapes>
+<Etape title="L'appli et son HPA">
+Applique `calc.yaml`, puis `kubectl autoscale deployment calc --cpu=50% --min=1 --max=6`. Dans un deuxième onglet, lance `kubectl get hpa calc -w` et laisse-le tourner.
+
+**À observer :** `<unknown>`, puis `0%/50%` au bout d'une trentaine de secondes.
+</Etape>
+<Etape title="La charge">
+Applique `charge.yaml`. Compte le temps jusqu'au premier changement de `REPLICAS`, puis lis `kubectl describe hpa calc`.
+
+**À observer :** les events `SuccessfulRescale`, et la condition `ScalingLimited`. Essaie avec `kubectl scale deployment charge --replicas=2` : que devient la moyenne ?
+</Etape>
+<Etape title="La descente">
+`kubectl scale deployment charge --replicas=0`. Combien de temps les Pods restent-ils ? Puis réduis la fenêtre avec le `kubectl patch` de la leçon, et recommence la charge et l'arrêt.
+</Etape>
+<Etape title="Un HPA qui ne peut pas calculer">
+`kubectl create deployment nogo --image=nginx:1.27`, puis `kubectl autoscale deployment nogo --cpu=50% --max=3`. Attends une minute et lis `kubectl describe hpa nogo`. Corrige avec `kubectl set resources deployment nogo --requests=cpu=50m`.
+
+**À observer :** `ScalingActive False`, puis `True` une minute après la correction.
+</Etape>
+<Etape title="Fais le ménage">
+`kubectl delete hpa calc nogo`, `kubectl delete deployment nogo`, puis `kubectl delete -f charge.yaml -f calc.yaml`.
+</Etape>
+</Etapes>
+
+Le [lab de ce chapitre](/parcours/kubernetes/depannage/lab-autoscaling) reprend tout, en partant d'un metrics-server cassé.
+
+## Les erreurs fréquentes
+
+| Symptôme ou message | Cause | Que faire |
+| --- | --- | --- |
+| `cpu: <unknown>/50%` les 30 premières secondes | premier calcul pas encore fait | attendre |
+| `missing request for cpu in container …` | un conteneur sans request de CPU | `kubectl set resources … --requests=cpu=…` sur le Deployment |
+| `no metrics returned from resource metrics API` qui dure | metrics-server absent ou en panne | `kubectl top pods`, puis la chaîne de la leçon Métriques |
+| `AbleToScale False FailedGetScale … not found` | `scaleTargetRef` désigne un objet qui n'existe pas | corriger le nom ou le `kind` |
+| `ScalingLimited True TooManyReplicas` | il voudrait plus que `maxReplicas` | relever le max, ou optimiser l'appli |
+| les Pods ne redescendent pas après la charge | fenêtre de stabilisation (5 min par défaut) | attendre, ou régler `behavior.scaleDown` |
+| `kubectl scale` est annulé tout seul | le HPA pilote `replicas` | changer `minReplicas` / `maxReplicas` |
+| nouveaux Pods `Pending` au pic | plus de place sur les nœuds | `describe pod` : `Insufficient cpu` ; ajouter des nœuds |
+
+## À retenir
+
+- Le **HPA** ajuste le champ `replicas` d'un Deployment (ou StatefulSet) pour garder la consommation moyenne autour d'une **cible**. Il a besoin de **metrics-server** et d'une **request de CPU** sur chaque conteneur.
+- `kubectl autoscale deployment <nom> --cpu=50% --min=… --max=…` (et non plus `--cpu-percent`). L'objet est un `HorizontalPodAutoscaler` de l'API `autoscaling/v2`.
+- Le calcul, toutes les 15 s : **réplicas × utilisation / cible**, arrondi au-dessus, borné par min et max, avec 10 % de tolérance.
+- La **montée** est rapide (doubler ou +4 Pods toutes les 15 s). La **descente** attend 5 minutes de stabilisation. Les deux se règlent dans `spec.behavior`.
+- Diagnostic : `kubectl describe hpa`. `ScalingActive False` = il ne peut pas calculer (request, metrics-server). `AbleToScale False` = il ne trouve pas sa cible. `ScalingLimited True` = il est bloqué au min ou au max.
+- Avec un HPA, ne fixe plus `replicas` à la main, ni dans le manifeste du Deployment.

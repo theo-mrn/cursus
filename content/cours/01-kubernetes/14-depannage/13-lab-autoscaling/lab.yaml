@@ -1,0 +1,210 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation :
+# - metrics-server v0.9.1 (manifeste officiel, version figée), installé TEL QUEL : sur un cluster kubeadm,
+#   il échoue à vérifier les certificats auto-signés des kubelets (x509 … doesn't contain any IP SANs).
+#   La question 1 le fait réparer avec --kubelet-insecure-tls (relevé : kubectl top répond ~25 s après).
+# - calc : un httpd busybox dont chaque requête /cgi-bin/calcul fait un calcul (CPU). Ni request ni limit de CPU
+#   au départ (une limit de CPU seule serait recopiée en request à la création du Pod) : le HPA affiche
+#   <unknown> (questions 4 et 5). Seulement une limit de mémoire.
+# - charge : un générateur de requêtes vers calc, à 0 réplica (question 6).
+# - boucle : un Pod qui consomme tout le CPU permis par sa limit (300m), pour lire kubectl top (question 2).
+#
+# Relevés sur un cluster de lab : le HPA voit sa cible ~30 s après la création (ou après l'ajout de la request) ;
+# sous la charge d'un seul Pod « charge », calc passe de 1 à 4 Pods en ~50 s, puis 6. Le check de la question 6
+# attend donc un scale effectif (au moins 3 Pods), largement dans les 2 min de l'auto-test. La descente, elle,
+# n'est pas attendue (fenêtre de stabilisation) : la question 7 vérifie la configuration, pas le résultat.
+
+cluster:
+  workers: 1
+
+setup: |
+  curl -sSfL -o /tmp/metrics-server.yaml https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+  kubectl apply -f /tmp/metrics-server.yaml >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: calc-cgi
+  data:
+    calcul: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done
+      echo "calcul terminé par $(hostname)"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: calc
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: calc
+    template:
+      metadata:
+        labels:
+          app: calc
+      spec:
+        containers:
+          - name: calc
+            image: busybox:1.37
+            command: ["httpd", "-f", "-p", "80", "-h", "/www"]
+            ports:
+              - containerPort: 80
+            resources:
+              limits:
+                memory: 64Mi
+            volumeMounts:
+              - name: cgi
+                mountPath: /www/cgi-bin
+        volumes:
+          - name: cgi
+            configMap:
+              name: calc-cgi
+              defaultMode: 0755
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: calc
+  spec:
+    selector:
+      app: calc
+    ports:
+      - port: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: charge
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: charge
+    template:
+      metadata:
+        labels:
+          app: charge
+      spec:
+        containers:
+          - name: charge
+            image: busybox:1.37
+            command: ["sh", "-c", "while true; do wget -q -O /dev/null http://calc/cgi-bin/calcul; done"]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: boucle
+  spec:
+    containers:
+      - name: boucle
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do :; done"]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 16Mi
+          limits:
+            cpu: 300m
+            memory: 32Mi
+  EOF
+  kubectl rollout status deployment/calc --timeout=120s >/dev/null
+  kubectl wait --for=condition=Ready pod/boucle --timeout=60s >/dev/null
+
+tasks:
+  - title: "metrics-server est installé dans kube-system, mais kubectl top nodes répond une erreur. Trouve pourquoi et répare-le."
+    hint: "Remonte la chaîne : kubectl get apiservice v1beta1.metrics.k8s.io, puis l'état du Pod (kubectl -n kube-system get pods -l k8s-app=metrics-server), ses events et ses logs (kubectl -n kube-system logs deploy/metrics-server). Dans un cluster de test, l'option --kubelet-insecure-tls lui évite de vérifier les certificats des kubelets."
+    solution: |
+      kubectl get apiservice v1beta1.metrics.k8s.io          # False (MissingEndpoints)
+      kubectl -n kube-system logs deploy/metrics-server --tail=3
+      # x509: cannot validate certificate for 172.x.x.x because it doesn't contain any IP SANs
+      kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+      kubectl -n kube-system rollout status deployment metrics-server
+      kubectl top nodes                                      # des chiffres, après 20 à 30 s
+    solve: |
+      kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+      kubectl -n kube-system rollout status deployment metrics-server --timeout=80s
+    check: |
+      test "$(kubectl get apiservice v1beta1.metrics.k8s.io -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')" = "True"
+      kubectl top nodes >/dev/null 2>&1
+
+  - type: choice
+    title: "Le Pod « boucle » exécute une boucle infinie. D'après kubectl top, combien de CPU consomme-t-il environ ?"
+    hint: "kubectl top pod boucle, puis compare avec ses requests et ses limits : kubectl get pod boucle -o jsonpath='{.spec.containers[0].resources}'."
+    options:
+      - "Environ 300m : il est freiné à sa limit"
+      - "Environ 100m : il consomme sa request"
+      - "Environ 1000m : un cœur entier"
+      - "Presque rien : une boucle vide ne coûte pas de CPU"
+    answer: "Environ 300m : il est freiné à sa limit"
+    solution: |
+      kubectl top pod boucle                                   # ~300m
+      kubectl get pod boucle -o jsonpath='{.spec.containers[0].resources}'
+      # requests cpu 100m, limits cpu 300m : la boucle voudrait plus, le noyau la freine à 300m
+
+  - title: "Crée un HorizontalPodAutoscaler nommé « calc » pour le Deployment calc : entre 1 et 5 Pods, avec une cible de 50 % d'utilisation du CPU."
+    hint: "kubectl autoscale deployment calc avec --min, --max et --cpu (un pourcentage, par exemple --cpu=50%)."
+    solution: |
+      kubectl autoscale deployment calc --min=1 --max=5 --cpu=50%
+      kubectl get hpa calc
+    check: |
+      test "$(kubectl get hpa calc -o jsonpath='{.spec.scaleTargetRef.kind}/{.spec.scaleTargetRef.name}')" = "Deployment/calc"
+      test "$(kubectl get hpa calc -o jsonpath='{.spec.minReplicas}')" = "1"
+      test "$(kubectl get hpa calc -o jsonpath='{.spec.maxReplicas}')" = "5"
+      test "$(kubectl get hpa calc -o jsonpath='{.spec.metrics[?(@.resource.name=="cpu")].resource.target.averageUtilization}')" = "50"
+
+  - type: choice
+    title: "Même après une minute, kubectl get hpa calc affiche « cpu: <unknown>/50% ». Pourquoi ?"
+    hint: "kubectl describe hpa calc : lis les conditions et les events. Puis regarde les resources du conteneur de calc."
+    options:
+      - "Le conteneur de calc ne déclare pas de request de CPU : le HPA ne peut pas calculer un pourcentage"
+      - "metrics-server ne mesure pas les Pods du namespace default"
+      - "Un HPA a besoin d'au moins deux Pods pour mesurer"
+      - "L'appli ne reçoit aucune requête : son CPU est inconnu"
+    answer: "Le conteneur de calc ne déclare pas de request de CPU : le HPA ne peut pas calculer un pourcentage"
+    solution: |
+      kubectl describe hpa calc
+      # ScalingActive False FailedGetResourceMetric … missing request for cpu in container calc of Pod calc-…
+      kubectl get deployment calc -o jsonpath='{.spec.template.spec.containers[0].resources}'
+      # {"limits":{"memory":"64Mi"}} : aucune request de CPU
+
+  - title: "Donne au conteneur de calc une request de 100m de CPU. Le HPA doit ensuite afficher une utilisation chiffrée (par exemple « cpu: 0%/50% »)."
+    hint: "kubectl set resources deployment calc --requests=cpu=100m. Le nouveau Pod doit être mesuré par metrics-server avant que le HPA affiche un chiffre : compte une minute."
+    solution: |
+      kubectl set resources deployment calc --requests=cpu=100m
+      kubectl rollout status deployment calc
+      kubectl get hpa calc            # relance jusqu'à voir cpu: 0%/50%
+    check: |
+      test "$(kubectl get deployment calc -o jsonpath='{.spec.template.spec.containers[0].resources.requests.cpu}')" = "100m"
+      test -n "$(kubectl get hpa calc -o jsonpath='{.status.currentMetrics[0].resource.current.averageUtilization}')"
+
+  - title: "Lance la charge : passe le Deployment « charge » à 1 réplica, et observe le HPA faire grossir calc. Valide quand calc a au moins 3 Pods."
+    hint: "kubectl scale deployment charge --replicas=1, puis suis le HPA avec kubectl get hpa calc -w (Ctrl+C pour arrêter). Il faut une à deux minutes : le temps que metrics-server mesure la nouvelle consommation, puis que le HPA réagisse."
+    solution: |
+      kubectl scale deployment charge --replicas=1
+      kubectl get hpa calc -w
+      # cpu: 0%/50% → plusieurs centaines de % → REPLICAS 4, puis 5
+      kubectl describe hpa calc | tail -n 5
+      # SuccessfulRescale  New size: 4; reason: cpu resource utilization (percentage of request) above target
+    solve: |
+      kubectl scale deployment charge --replicas=1
+    check: |
+      test "$(kubectl get deployment charge -o jsonpath='{.spec.replicas}')" -ge 1
+      test "$(kubectl get hpa calc -o jsonpath='{.status.currentReplicas}')" -ge 3
+
+  - title: "Après la charge, le HPA attend 5 minutes avant de réduire calc. Configure-le pour que la descente n'attende que 60 secondes de stabilisation, puis arrête la charge (charge à 0 réplica)."
+    hint: "Le réglage est dans spec.behavior.scaleDown.stabilizationWindowSeconds du HPA (kubectl edit hpa calc, ou kubectl patch). Puis kubectl scale deployment charge --replicas=0, et observe calc redescendre avec kubectl get hpa calc -w."
+    solution: |
+      kubectl patch hpa calc -p '{"spec":{"behavior":{"scaleDown":{"stabilizationWindowSeconds":60}}}}'
+      kubectl scale deployment charge --replicas=0
+      kubectl get hpa calc -w       # environ une minute plus tard, REPLICAS redescend
+    solve: |
+      kubectl patch hpa calc -p '{"spec":{"behavior":{"scaleDown":{"stabilizationWindowSeconds":60}}}}'
+      kubectl scale deployment charge --replicas=0
+    check: |
+      test "$(kubectl get hpa calc -o jsonpath='{.spec.behavior.scaleDown.stabilizationWindowSeconds}')" = "60"
+      test "$(kubectl get deployment charge -o jsonpath='{.spec.replicas}')" = "0"

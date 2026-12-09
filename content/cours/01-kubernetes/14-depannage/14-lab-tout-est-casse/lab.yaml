@@ -1,0 +1,248 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Cinq pannes, posées dans cet ordre par la préparation, et à réparer dans l'ordre inverse des couches :
+# 1. réseau  : le Service web pointe vers le port 8080 (nginx écoute sur 80)
+# 2. réseau  : le sélecteur du Service kube-dns ne désigne plus CoreDNS (k8s-app: coredns)
+# 3. control plane : le manifeste statique de kube-scheduler demande une image qui n'existe pas (v1.36.40) ;
+#                    le Deployment client, créé ensuite, reste Pending sans aucun event
+# 4. nœud    : le kubelet de node01 cherche son certificat d'autorité dans /etc/kubernetes/pki/ca.cert
+# 5. control plane : kube-apiserver cherche --client-ca-file=/etc/kubernetes/pki/ca-cert.crt (kubectl ne répond plus)
+#
+# Les pannes de nœud et de control plane sont posées par des Pods privilégiés jetables (nsenter dans le nœud).
+# Elles se déclenchent par un minuteur systemd (systemd-run) quelques secondes après la fin du Pod, pour que
+# le Pod ait le temps d'être supprimé tant que l'API et le kubelet répondent encore.
+# Chaque fichier modifié est d'abord copié dans /var/lib/cursus-lab/ sur le nœud.
+#
+# Les « solve » ne peuvent pas passer par l'API (elle est en panne) ni ouvrir un shell sur un nœud : deux agents
+# (namespace cursus-lab, hostNetwork, port 7777) servent de petits scripts CGI qui remettent la copie en place.
+# Ils tolèrent toutes les taints : ils restent sur node01 même NotReady.
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl create namespace cursus-lab >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  data:
+    restaurer: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      case "$QUERY_STRING" in
+        api) f=/etc/kubernetes/manifests/kube-apiserver.yaml ;;
+        scheduler) f=/etc/kubernetes/manifests/kube-scheduler.yaml ;;
+        kubelet) f=/var/lib/kubelet/config.yaml ;;
+        *) echo "inconnu"; exit 0 ;;
+      esac
+      nsenter -t 1 -m -u -i -n -p -- sh -c "cp /var/lib/cursus-lab/$(basename $f) $f && if [ $QUERY_STRING = kubelet ]; then systemctl restart kubelet; fi; echo restauré : $f" 2>&1
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: agent-controlplane
+    namespace: cursus-lab
+  spec:
+    nodeName: controlplane
+    hostNetwork: true
+    hostPID: true
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: agent
+        image: busybox:1.37
+        command: ["httpd", "-f", "-p", "7777", "-h", "/www"]
+        securityContext:
+          privileged: true
+        volumeMounts:
+          - name: cgi
+            mountPath: /www/cgi-bin
+    volumes:
+      - name: cgi
+        configMap:
+          name: agent
+          defaultMode: 0755
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: agent-node01
+    namespace: cursus-lab
+  spec:
+    nodeName: node01
+    hostNetwork: true
+    hostPID: true
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: agent
+        image: busybox:1.37
+        command: ["httpd", "-f", "-p", "7777", "-h", "/www"]
+        securityContext:
+          privileged: true
+        volumeMounts:
+          - name: cgi
+            mountPath: /www/cgi-bin
+    volumes:
+      - name: cgi
+        configMap:
+          name: agent
+          defaultMode: 0755
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: web
+  spec:
+    replicas: 2
+    selector:
+      matchLabels:
+        app: web
+    template:
+      metadata:
+        labels:
+          app: web
+      spec:
+        containers:
+          - name: nginx
+            image: nginx:1.27
+            ports:
+              - containerPort: 80
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: web
+  spec:
+    selector:
+      app: web
+    ports:
+      - port: 80
+        targetPort: 8080
+  EOF
+  kubectl wait -n cursus-lab --for=condition=Ready pod/agent-controlplane pod/agent-node01 --timeout=90s >/dev/null
+  kubectl rollout status deployment/web --timeout=120s >/dev/null
+  kubectl -n kube-system patch service kube-dns -p '{"spec":{"selector":{"k8s-app":"coredns"}}}' >/dev/null
+  # prep <nœud> <nom> <script> : un Pod privilégié jetable qui exécute le script dans le nœud, puis disparaît.
+  prep() {
+    kubectl apply -f - >/dev/null <<EOF
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: $2
+    namespace: cursus-lab
+  spec:
+    nodeName: $1
+    hostPID: true
+    restartPolicy: Never
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext:
+          privileged: true
+        command: ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c", "$3"]
+  EOF
+    kubectl wait -n cursus-lab --for=jsonpath='{.status.phase}'=Succeeded pod/$2 --timeout=60s >/dev/null
+    kubectl delete pod -n cursus-lab $2 --force --grace-period=0 >/dev/null 2>&1
+  }
+  M=/etc/kubernetes/manifests
+  prep controlplane prep-1 "mkdir -p /var/lib/cursus-lab && cp $M/kube-scheduler.yaml $M/kube-apiserver.yaml /var/lib/cursus-lab/ && sed -i 's#image: registry.k8s.io/kube-scheduler:.*#image: registry.k8s.io/kube-scheduler:v1.36.40#' $M/kube-scheduler.yaml"
+  until grep -qE 'ErrImagePull|ImagePullBackOff' <<<"$(kubectl -n kube-system get pod kube-scheduler-controlplane -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)"; do sleep 2; done
+  kubectl create deployment client --image=busybox:1.37 -- sleep infinity >/dev/null
+  prep node01 prep-2 "mkdir -p /var/lib/cursus-lab && cp /var/lib/kubelet/config.yaml /var/lib/cursus-lab/ && sed -i 's#clientCAFile: /etc/kubernetes/pki/ca.crt#clientCAFile: /etc/kubernetes/pki/ca.cert#' /var/lib/kubelet/config.yaml && systemd-run --on-active=3 systemctl restart kubelet"
+  until ! kubectl get --raw /api/v1/nodes/node01/proxy/healthz >/dev/null 2>&1; do sleep 2; done
+  prep controlplane prep-3 "systemd-run --on-active=3 sed -i 's#--client-ca-file=/etc/kubernetes/pki/ca.crt#--client-ca-file=/etc/kubernetes/pki/ca-cert.crt#' $M/kube-apiserver.yaml"
+  until ! kubectl get --raw /readyz >/dev/null 2>&1; do sleep 2; done
+
+tasks:
+  - title: "kubectl ne répond plus. Trouve pourquoi l'API server ne démarre pas, et répare-le."
+    hint: "Sans API, kubectl ne peut rien dire : va dans l'onglet « ssh controlplane ». L'API server est un Pod statique : crictl ps -a --name kube-apiserver, puis crictl logs <id> (le plus récent). Son manifeste est dans /etc/kubernetes/manifests."
+    solution: |
+      # Dans l'onglet ssh controlplane :
+      crictl ps -a --name kube-apiserver                        # des tentatives Exited qui s'enchaînent
+      crictl logs $(crictl ps -a --name kube-apiserver -q | head -1)
+      # … open /etc/kubernetes/pki/ca-cert.crt: no such file or directory
+      grep client-ca-file /etc/kubernetes/manifests/kube-apiserver.yaml
+      sed -i 's#ca-cert.crt#ca.crt#' /etc/kubernetes/manifests/kube-apiserver.yaml
+      # Le kubelet recrée le Pod tout seul ; kubectl répond de nouveau 30 à 60 s plus tard.
+    solve: |
+      curl -s -m 20 'http://controlplane:7777/cgi-bin/restaurer?api'
+    check: |
+      kubectl get --raw /readyz >/dev/null
+
+  - title: "Le kubelet de node01 ne répond plus : kubectl logs et kubectl exec échouent sur ses Pods, et le nœud passe NotReady (au bout d'une minute environ après le retour de l'API). Trouve la cause sur le nœud, et répare-le."
+    hint: "kubectl describe node node01 : Unknown ou False ? Puis l'onglet « ssh node01 » : systemctl status kubelet, et journalctl -u kubelet --no-pager -n 20. Cherche la ligne « command failed »."
+    solution: |
+      kubectl describe node node01        # Ready Unknown : Kubelet stopped posting node status.
+      # Dans l'onglet ssh node01 :
+      systemctl status kubelet --no-pager # activating (auto-restart) (Result: exit-code)
+      journalctl -u kubelet --no-pager -n 20 | grep 'command failed'
+      # failed to run Kubelet: open /etc/kubernetes/pki/ca.cert: no such file or directory
+      sed -i 's#ca.cert#ca.crt#' /var/lib/kubelet/config.yaml
+      systemctl restart kubelet
+    solve: |
+      curl -s -m 20 'http://node01:7777/cgi-bin/restaurer?kubelet'
+    check: |
+      test "$(kubectl get --raw /api/v1/nodes/node01/proxy/healthz)" = "ok"
+      test "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = "True"
+
+  - type: choice
+    title: "node01 est Ready, mais le Pod du Deployment « client » reste Pending, et kubectl describe pod n'affiche aucun event. Quel composant est en cause ?"
+    hint: "Qui écrit l'event FailedScheduling ou Scheduled d'un Pod ? Regarde les Pods de kube-system."
+    options:
+      - "Le scheduler : personne n'examine le Pod, donc personne n'écrit d'event"
+      - "Le kubelet de node01 : il refuse le Pod"
+      - "Le controller manager : il n'a pas créé le ReplicaSet"
+      - "CoreDNS : le Pod ne trouve pas le nœud"
+    answer: "Le scheduler : personne n'examine le Pod, donc personne n'écrit d'event"
+    solution: |
+      kubectl describe pod -l app=client | tail -n 3   # Events: <none>
+      kubectl get pods -n kube-system                  # kube-scheduler-controlplane en ImagePullBackOff
+      # Le ReplicaSet existe (le controller manager marche) ; c'est le scheduler qui manque.
+
+  - title: "Répare le scheduler : le Pod du Deployment client doit être placé et démarrer."
+    hint: "kubectl describe pod -n kube-system kube-scheduler-controlplane : regarde l'image demandée. C'est un Pod statique : corrige son manifeste dans l'onglet « ssh controlplane » (/etc/kubernetes/manifests). La bonne version est celle des autres composants (kubectl get nodes, colonne VERSION)."
+    solution: |
+      kubectl describe pod -n kube-system kube-scheduler-controlplane | grep -E 'Image:|Failed'
+      # registry.k8s.io/kube-scheduler:v1.36.40 : not found
+      # Dans l'onglet ssh controlplane :
+      sed -i 's#kube-scheduler:v1.36.40#kube-scheduler:v1.36.4#' /etc/kubernetes/manifests/kube-scheduler.yaml
+      # Puis : kubectl rollout status deployment client
+    solve: |
+      curl -s -m 20 'http://controlplane:7777/cgi-bin/restaurer?scheduler'
+    check: |
+      test "$(kubectl -n kube-system get pod kube-scheduler-controlplane -o jsonpath='{.spec.containers[0].image}')" = "registry.k8s.io/kube-scheduler:v1.36.4"
+      kubectl rollout status deployment/client --timeout=20s >/dev/null
+
+  - title: "Depuis le Pod client, le nom « web » ne se résout pas (kubectl exec deploy/client -- nslookup web). Répare le DNS du cluster."
+    hint: "CoreDNS tourne-t-il ? kubectl -n kube-system get pods -l k8s-app=kube-dns. Puis le Service par lequel les Pods le joignent : kubectl -n kube-system describe service kube-dns (Selector, Endpoints). Compare avec les labels des Pods CoreDNS."
+    solution: |
+      kubectl exec deploy/client -- nslookup web              # connection timed out; no servers could be reached
+      kubectl -n kube-system get pods -l k8s-app=kube-dns     # CoreDNS tourne
+      kubectl -n kube-system describe service kube-dns        # Selector: k8s-app=coredns, Endpoints vides
+      kubectl -n kube-system patch service kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns"}}}'
+      kubectl exec deploy/client -- nslookup web              # Name: web.default.svc.cluster.local
+    solve: |
+      kubectl -n kube-system patch service kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns"}}}'
+    check: |
+      test "$(kubectl -n kube-system get service kube-dns -o jsonpath='{.spec.selector.k8s-app}')" = "kube-dns"
+      kubectl exec deploy/client -- nslookup web.default.svc.cluster.local >/dev/null 2>&1
+
+  - title: "Le nom se résout, mais wget -qO- http://web depuis le Pod client échoue. Répare l'accès : la page d'accueil de nginx doit s'afficher."
+    hint: "kubectl describe service web : compare le TargetPort avec le port sur lequel nginx écoute (kubectl get pods -l app=web -o jsonpath='{.items[0].spec.containers[0].ports}')."
+    solution: |
+      kubectl exec deploy/client -- wget -qO- -T 3 http://web   # Connection refused
+      kubectl describe service web                              # TargetPort: 8080/TCP ; nginx écoute sur 80
+      kubectl patch service web -p '{"spec":{"ports":[{"port":80,"targetPort":80}]}}'
+      kubectl exec deploy/client -- wget -qO- -T 3 http://web   # Welcome to nginx!
+    solve: |
+      kubectl patch service web -p '{"spec":{"ports":[{"port":80,"targetPort":80}]}}'
+    check: |
+      grep -q "Welcome to nginx" <<<"$(kubectl exec deploy/client -- wget -qO- -T 3 http://web 2>/dev/null)"
