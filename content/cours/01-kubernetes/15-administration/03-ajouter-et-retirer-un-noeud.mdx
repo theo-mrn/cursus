@@ -1,0 +1,284 @@
+---
+title: "Ajouter et retirer un nœud (token, kubeadm join, kubectl delete node)"
+description: Ce que contient la commande kubeadm join et pourquoi (jeton d'amorçage, empreinte de la CA), comment un nouveau nœud obtient son certificat, comment refaire une commande join quand le jeton a expiré, puis comment retirer un nœud proprement et le faire revenir.
+duration: 12
+---
+
+Ton cluster tourne depuis six mois. Les applis ont grandi : il faut **deux nœuds de plus**. Le même jour, un disque de `node02` montre des signes de fatigue : il faut le **sortir** du cluster, le réparer, puis le **remettre**. Ce sont les opérations les plus courantes de la vie d'un cluster, et kubeadm les rend simples, à condition de comprendre ce qu'on tape.
+
+La leçon précédente s'est arrêtée sur une commande collée telle quelle :
+
+```bash
+$ kubeadm join controlplane:6443 --token onnp2u.ynndylr9v4dw17mg --discovery-token-ca-cert-hash sha256:27808544a4629a8243ca348714a73bcbc0c9a7d3bf89b716e205fda789e1ff5f
+```
+
+Cette leçon la démonte morceau par morceau, puis fait le chemin inverse : retirer un nœud.
+
+## Le problème de la confiance mutuelle
+
+Un nouveau nœud et le control plane ne se connaissent pas. Pour que le nœud rejoigne le cluster, il faut régler deux doutes, un de chaque côté :
+
+- **le control plane doit faire confiance au nœud** : n'importe quelle machine du réseau ne doit pas pouvoir se déclarer nœud et recevoir des Pods (avec leurs Secrets) ;
+- **le nœud doit faire confiance au control plane** : il ne doit pas se connecter à une fausse API, placée là par un attaquant, qui lui enverrait des Pods malveillants.
+
+Chaque doute a sa réponse dans la commande :
+
+| Morceau | Répond à | En deux mots |
+| --- | --- | --- |
+| `controlplane:6443` | où ? | l'adresse de l'API (le `controlPlaneEndpoint`) |
+| `--token onnp2u.ynndylr9v4dw17mg` | « qui es-tu, nœud ? » | un **jeton d'amorçage**, un mot de passe temporaire |
+| `--discovery-token-ca-cert-hash sha256:…` | « es-tu le vrai control plane ? » | l'**empreinte** de la clé publique de la CA du cluster |
+
+## Le jeton d'amorçage
+
+Un **bootstrap token** (jeton d'amorçage) a la forme `abcdef.0123456789abcdef` : six caractères d'identifiant, un point, seize caractères secrets. kubeadm les liste :
+
+```bash
+$ kubeadm token list
+TOKEN                     TTL         EXPIRES                USAGES                   DESCRIPTION                                                EXTRA GROUPS
+e39a28.7769e869ed7266c6   23h         2026-12-07T00:48:45Z   authentication,signing   <none>                                                     system:bootstrappers:kubeadm:default-node-token
+```
+
+(Lance ces commandes `kubeadm` sur le control plane, en `root` : elles lisent `/etc/kubernetes/admin.conf`.) Trois choses à retenir :
+
+- un jeton **expire** : 24 heures par défaut (colonne `TTL`). Passé ce délai, la commande `join` affichée par `init` ne marche plus ;
+- un jeton est un **objet de l'API** : un Secret du namespace `kube-system`, de type `bootstrap.kubernetes.io/token` ;
+- celui qui présente le jeton est authentifié sous le nom `system:bootstrap:<identifiant>`, dans le groupe `system:bootstrappers:kubeadm:default-node-token`. RBAC donne à ce groupe des droits très étroits : lire quelques informations du cluster et **demander un certificat**. Rien d'autre.
+
+```bash
+$ kubectl -n kube-system get secrets --field-selector type=bootstrap.kubernetes.io/token
+NAME                     TYPE                            DATA   AGE
+bootstrap-token-e39a28   bootstrap.kubernetes.io/token   6      6m51s
+```
+
+Le jeton ne sert donc qu'à **entrer dans le hall**. La vraie identité du nœud viendra ensuite, sous forme de certificat.
+
+### Refaire une commande join
+
+Le jeton d'origine a expiré, ou personne n'a noté la commande ? On en fabrique une neuve, en une ligne :
+
+```bash
+$ kubeadm token create --print-join-command
+kubeadm join controlplane:6443 --token onnp2u.ynndylr9v4dw17mg --discovery-token-ca-cert-hash sha256:27808544a4629a8243ca348714a73bcbc0c9a7d3bf89b716e205fda789e1ff5f
+$ kubeadm token list
+TOKEN                     TTL         EXPIRES                USAGES                   DESCRIPTION                                                EXTRA GROUPS
+e39a28.7769e869ed7266c6   23h         2026-12-07T00:48:45Z   authentication,signing   <none>                                                     system:bootstrappers:kubeadm:default-node-token
+onnp2u.ynndylr9v4dw17mg   23h         2026-12-07T00:55:35Z   authentication,signing   <none>                                                     system:bootstrappers:kubeadm:default-node-token
+```
+
+C'est **la** commande à connaître. Quelques variantes utiles :
+
+- `kubeadm token create --ttl 2h --print-join-command` : un jeton qui ne vit que deux heures ;
+- `kubeadm token delete onnp2u` : révoquer un jeton avant son expiration (par exemple s'il a fuité dans un ticket ou un canal de discussion).
+
+## L'empreinte de la CA
+
+Le nœud, lui, ne connaît pas encore le cluster. Il commence par télécharger, sans s'authentifier, une ConfigMap publique : `cluster-info`, dans le namespace `kube-public`. Elle contient le certificat de la CA du cluster et l'adresse de l'API. Mais comment savoir qu'elle vient du **vrai** control plane ?
+
+C'est le rôle de `--discovery-token-ca-cert-hash` : l'empreinte SHA-256 de la clé publique de la CA, que tu as recopiée depuis une source sûre (le control plane lui-même). Le nœud calcule l'empreinte du certificat reçu et la compare. Différente : il refuse d'aller plus loin. En plus, `cluster-info` est signée avec le jeton : un faux control plane qui ne connaît pas le jeton ne peut pas produire une signature valide.
+
+L'empreinte se recalcule à partir du certificat de la CA, sur le control plane :
+
+```bash
+$ openssl x509 -pubkey -in /etc/kubernetes/pki/ca.crt | openssl rsa -pubin -outform der 2>/dev/null | openssl dgst -sha256 -hex | sed 's/^.* //'
+```
+
+Elle ne change pas tant que la CA ne change pas, c'est-à-dire pendant des années (leçon 9). `--print-join-command` la calcule pour toi.
+
+<Encadre type="danger" title="Ne saute pas la vérification">
+`kubeadm join` accepte `--discovery-token-unsafe-skip-ca-verification`, qui supprime ce contrôle. Le nom dit tout : n'importe quel serveur qui intercepte la connexion peut alors se faire passer pour ton control plane. Les labs s'en passent parce que le réseau est un réseau Docker fermé, créé pour quelques minutes ; sur de vraies machines, garde toujours l'empreinte.
+</Encadre>
+
+## Ce qui se passe pendant un join
+
+Voici `kubeadm join` sur `node02`, un nœud vierge :
+
+```bash
+$ kubeadm join controlplane:6443 --token onnp2u.ynndylr9v4dw17mg --discovery-token-ca-cert-hash sha256:27808544a4629a8243ca348714a73bcbc0c9a7d3bf89b716e205fda789e1ff5f
+[preflight] Running pre-flight checks
+	[WARNING Swap]: swap is supported for cgroup v2 only. The kubelet must be properly configured to use swap. Please refer to https://kubernetes.io/docs/concepts/architecture/nodes/#swap-memory, or disable swap on the node
+[preflight] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[preflight] Use 'kubeadm init phase upload-config kubeadm --config your-config-file' to re-upload it.
+[kubelet-start] Writing kubelet configuration to file "/var/lib/kubelet/instance-config.yaml"
+[patches] Applied patch of type "application/strategic-merge-patch+json" to target "kubeletconfiguration"
+[kubelet-start] Writing kubelet configuration to file "/var/lib/kubelet/config.yaml"
+[kubelet-start] Writing kubelet environment file with flags to file "/var/lib/kubelet/kubeadm-flags.env"
+[kubelet-start] Starting the kubelet
+[kubelet-check] Waiting for a healthy kubelet at http://127.0.0.1:10248/healthz. This can take up to 4m0s
+[kubelet-check] The kubelet is healthy after 501.652959ms
+[kubelet-start] Waiting for the kubelet to perform the TLS Bootstrap
+
+This node has joined the cluster:
+* Certificate signing request was sent to apiserver and a response was received.
+* The Kubelet was informed of the new secure connection details.
+
+Run 'kubectl get nodes' on the control-plane to see this node join the cluster.
+```
+
+Dans l'ordre :
+
+<Etapes>
+<Etape title="Découverte">
+le nœud lit `cluster-info`, vérifie l'empreinte de la CA, puis s'authentifie avec le jeton et lit `kubeadm-config` et `kubelet-config`.
+</Etape>
+<Etape title="Configuration du kubelet">
+kubeadm écrit `/var/lib/kubelet/config.yaml` (la configuration commune du cluster) et démarre le kubelet avec un kubeconfig temporaire, `bootstrap-kubelet.conf`, qui contient le jeton.
+</Etape>
+<Etape title="TLS bootstrap">
+le kubelet fabrique une clé privée et envoie une **demande de certificat** à l'API.
+</Etape>
+<Etape title="Approbation et signature">
+un contrôleur du control plane approuve la demande automatiquement (elle vient d'un jeton valide), et la CA signe le certificat `system:node:node02`.
+</Etape>
+<Etape title="Identité définitive">
+le kubelet range son certificat dans `/var/lib/kubelet/pki`, écrit `/etc/kubernetes/kubelet.conf`, et oublie le jeton.
+</Etape>
+</Etapes>
+
+La demande de certificat, c'est l'objet **CertificateSigningRequest** que tu as manipulé à la main pour Alice au chapitre 13 ([Les utilisateurs et les certificats](/parcours/kubernetes/securite/utilisateurs-et-certificats)). Ici, tout est automatique, et on en voit la trace :
+
+```bash
+$ kubectl get csr
+NAME        AGE     SIGNERNAME                                    REQUESTOR                  REQUESTEDDURATION   CONDITION
+csr-frc9n   7m12s   kubernetes.io/kube-apiserver-client-kubelet   system:node:controlplane   <none>              Approved,Issued
+csr-gms9g   7m4s    kubernetes.io/kube-apiserver-client-kubelet   system:bootstrap:e39a28    <none>              Approved,Issued
+csr-m46r4   7m4s    kubernetes.io/kube-apiserver-client-kubelet   system:bootstrap:e39a28    <none>              Approved,Issued
+csr-r5x6f   6s      kubernetes.io/kube-apiserver-client-kubelet   system:bootstrap:onnp2u    <none>              Approved,Issued
+```
+
+La dernière ligne est celle de `node02` : demandée par `system:bootstrap:onnp2u` (le jeton qu'on vient de créer), approuvée et signée en moins d'une seconde. Les deux lignes `e39a28` sont celles des workers ajoutés à la création du cluster.
+
+Quelques secondes plus tard :
+
+```bash
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE     VERSION
+controlplane   Ready    control-plane   7m13s   v1.36.7
+node01         Ready    <none>          7m4s    v1.36.7
+node02         Ready    <none>          6s      v1.36.4
+```
+
+`node02` est `Ready`. Les DaemonSets y ont aussitôt placé leurs Pods (kube-proxy et le plugin réseau), et le scheduler peut y envoyer des Pods. (Ne t'arrête pas sur les versions différentes : ce cluster était en pleine mise à jour, le sujet de la leçon 8.)
+
+### Le rôle « worker »
+
+La colonne `ROLES` affiche `<none>` pour les workers. Elle ne fait que lire les labels `node-role.kubernetes.io/<rôle>`. kubeadm pose celui du control plane, pas celui des workers ; on peut l'ajouter pour la lisibilité :
+
+```bash
+$ kubectl label node node02 node-role.kubernetes.io/worker=
+node/node02 labeled
+```
+
+C'est purement décoratif : aucun composant ne s'en sert pour décider quoi que ce soit.
+
+## Retirer un nœud
+
+Sortir un nœud du cluster se fait en trois temps, **dans cet ordre**.
+
+### 1. Le vider
+
+On déplace d'abord ses Pods ailleurs, proprement, avec `kubectl drain`. C'est le sujet de la leçon suivante ; voici à quoi ça ressemble :
+
+```bash
+$ kubectl drain node02 --ignore-daemonsets --delete-emptydir-data
+node/node02 cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-vkgz7, kube-system/kube-proxy-8jlwp
+evicting pod local-path-storage/local-path-provisioner-56c4685b7c-nn7jq
+evicting pod kube-system/coredns-589f44dc88-vm4vs
+pod/local-path-provisioner-56c4685b7c-nn7jq evicted
+pod/coredns-589f44dc88-vm4vs evicted
+node/node02 drained
+```
+
+### 2. Le supprimer de l'API
+
+```bash
+$ kubectl delete node node02
+node "node02" deleted
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE     VERSION
+controlplane   Ready    control-plane   7m      v1.36.7
+node01         Ready    <none>          6m51s   v1.36.7
+```
+
+L'objet Node disparaît. La machine, elle, tourne toujours, avec son kubelet et ses identifiants.
+
+### 3. Nettoyer la machine
+
+Sur le nœud lui-même, `kubeadm reset` défait ce que `kubeadm join` a fait :
+
+```bash
+$ kubeadm reset --force
+[preflight] Running pre-flight checks
+...
+[reset] Stopping the kubelet service
+[reset] Unmounting mounted directories in "/var/lib/kubelet"
+[reset] Deleting contents of directories: [/etc/kubernetes/manifests /var/lib/kubelet /etc/kubernetes/pki]
+[reset] Deleting files: [/etc/kubernetes/admin.conf /etc/kubernetes/super-admin.conf /etc/kubernetes/kubelet.conf /etc/kubernetes/bootstrap-kubelet.conf /etc/kubernetes/controller-manager.conf /etc/kubernetes/scheduler.conf]
+
+The reset process does not perform cleanup of CNI plugin configuration,
+network filtering rules and kubeconfig files.
+
+For information on how to perform this cleanup manually, please see:
+    https://k8s.io/docs/reference/setup-tools/kubeadm/kubeadm-reset/
+```
+
+Le kubelet est arrêté, ses certificats et son kubeconfig effacés : la machine ne peut plus parler au cluster. Comme le dit la fin du message, `reset` laisse en place la configuration du plugin réseau (`/etc/cni/net.d/`) et les règles de pare-feu : à effacer à la main si la machine doit servir à autre chose. (`--force` évite la question de confirmation.)
+
+Pourquoi les trois étapes ? Sans `drain`, les Pods du nœud disparaissent brutalement, et leurs remplaçants démarrent ailleurs avec un temps de coupure. Sans `kubectl delete node`, l'objet Node reste, `NotReady`, et encombre le cluster. Sans `kubeadm reset`, la machine garde des identifiants valides : son kubelet, s'il redémarre, peut réinscrire le nœud de lui-même.
+
+### Le faire revenir
+
+Le disque est changé, `node02` doit revenir. Après un `reset`, c'est un nœud vierge : on lui donne une commande `join` neuve, et il rejoint le cluster comme on l'a vu plus haut, **avec le même nom**. C'est exactement ce qui s'est passé dans la sortie de `kubeadm join` de cette leçon.
+
+## Et un control plane de plus ?
+
+Ajouter un **control plane** (pour la haute disponibilité de la leçon précédente) se fait aussi avec `kubeadm join`, en ajoutant `--control-plane` et une `--certificate-key`. La clé permet au nouveau control plane de récupérer les certificats des CA, publiés pour deux heures et chiffrés :
+
+```bash
+$ kubeadm init phase upload-certs --upload-certs
+```
+
+Cette commande affiche la clé, à ajouter à la commande `join`. Le nouveau control plane fabrique alors ses propres certificats, lance ses Pods statiques et ajoute un membre à etcd. Il faut un `controlPlaneEndpoint` qui pointe vers un répartiteur de charge, sinon les nœuds continuent de ne parler qu'au premier control plane.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), avec les onglets ssh de `controlplane` et de `node02`.
+
+<Etapes>
+<Etape title="Les jetons">
+Sur `controlplane` : `kubeadm token list`, puis `kubeadm token create --ttl 1h --print-join-command`. Garde la commande affichée.
+
+**À observer :** un deuxième jeton, avec un TTL d'une heure ; depuis le poste, `kubectl -n kube-system get secrets --field-selector type=bootstrap.kubernetes.io/token` en montre deux.
+</Etape>
+<Etape title="Retirer node02">
+Depuis le poste : `kubectl drain node02 --ignore-daemonsets --delete-emptydir-data`, puis `kubectl delete node node02`. Sur `node02` : `kubeadm reset --force`.
+
+**À observer :** `kubectl get nodes` n'affiche plus que deux nœuds ; sur `node02`, `systemctl status kubelet --no-pager` dit `inactive`, et `ls /etc/kubernetes` ne montre plus de `kubelet.conf`.
+</Etape>
+<Etape title="Le faire revenir">
+Sur `node02`, colle la commande `kubeadm join` gardée à la première étape. Puis, depuis le poste, `kubectl get nodes -w` (Ctrl+C pour arrêter) et `kubectl get csr`.
+
+**À observer :** `node02` réapparaît et passe `Ready` en quelques secondes ; une nouvelle CSR, demandée par `system:bootstrap:<ton jeton>`, est `Approved,Issued`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `couldn't validate the identity of the API Server: could not find a JWS signature in the cluster-info ConfigMap for token ID "…"` | le jeton a expiré ou n'existe pas (kubeadm insiste 5 minutes avant d'abandonner) : `kubeadm token create --print-join-command` |
+| `cluster CA found in cluster-info ConfigMap is invalid: none of the public keys "sha256:…" are pinned` | l'empreinte `--discovery-token-ca-cert-hash` ne correspond pas à la CA du cluster (faute de copie, ou mauvais cluster) |
+| `a Node with name "node02" and status "Ready" already exists in the cluster` | un nœud de ce nom est déjà inscrit : `kubectl delete node node02` d'abord (ou change de nom) |
+| `[ERROR FileAvailable--etc-kubernetes-kubelet.conf]: /etc/kubernetes/kubelet.conf already exists` (avec `[ERROR Port-10250]: Port 10250 is in use`) | la machine a déjà rejoint un cluster : `kubeadm reset` avant de recommencer |
+| Le nœud supprimé réapparaît dans `kubectl get nodes` au redémarrage suivant de la machine (ou du kubelet) | son kubelet a gardé ses identifiants et se réinscrit à chaque démarrage : `kubeadm reset` sur la machine |
+| Le nouveau nœud reste `NotReady` | le plugin réseau n'a pas démarré sur lui : `kubectl -n kube-system get pods -o wide` pour voir son Pod CNI |
+
+## À retenir
+
+- `kubeadm join <API> --token <jeton> --discovery-token-ca-cert-hash sha256:<empreinte>` : le **jeton** prouve que le nœud est invité, l'**empreinte** prouve au nœud que le control plane est le bon.
+- Un jeton d'amorçage expire (24 h par défaut) ; c'est un Secret de `kube-system`. Pour en refaire un : **`kubeadm token create --print-join-command`**.
+- Pendant le join, le kubelet demande son certificat avec une **CSR**, approuvée et signée automatiquement : son identité définitive est `system:node:<nom>`.
+- Retirer un nœud : **`kubectl drain`**, puis **`kubectl delete node`**, puis **`kubeadm reset`** sur la machine.
+- Après un `reset`, le nœud peut revenir sous le même nom avec une nouvelle commande `join`.
+- Un control plane de plus : `kubeadm join --control-plane --certificate-key …`, la clé venant de `kubeadm init phase upload-certs --upload-certs`.

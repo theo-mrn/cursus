@@ -1,0 +1,261 @@
+---
+title: "Maintenance des nœuds : cordon, drain, uncordon"
+description: Mettre un nœud de côté avant une intervention sans couper les applis. Ce que font cordon, drain et uncordon, pourquoi drain refuse certains Pods (DaemonSet, emptyDir, Pods sans contrôleur), la différence entre une éviction et une suppression, et la procédure complète d'une maintenance.
+duration: 15
+---
+
+Mardi, 22 h. Une faille de sécurité a été publiée dans le noyau Linux, et tous les nœuds doivent être mis à jour puis **redémarrés**. Sur `node01` tournent en ce moment deux Pods de l'API de la boutique, un Pod de cache, CoreDNS, et quelques autres.
+
+Que se passe-t-il si tu tapes simplement `reboot` sur `node01` ?
+
+- les conteneurs s'arrêtent brutalement, au milieu de leurs requêtes ;
+- le control plane ne s'en rend compte qu'au bout de 40 secondes environ, quand le nœud passe `NotReady` (chapitre 14, [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud)) ;
+- ses Pods ne sont **remplacés** ailleurs qu'après **5 minutes** de plus : c'est le délai des tolerations `not-ready` et `unreachable` que Kubernetes ajoute à chaque Pod (chapitre 9, [Taints et tolerations](/parcours/kubernetes/scheduling/taints-tolerations)) ;
+- et si le nœud revient avant, les Pods redémarrent sur place, après plusieurs minutes de trou.
+
+Pour une appli qui avait tous ses Pods sur ce nœud, c'est une coupure de plusieurs minutes. Pour une intervention **prévue**, on peut faire beaucoup mieux : déplacer les Pods **avant**, proprement, pendant que le nœud fonctionne encore. C'est le rôle de trois commandes : `cordon`, `drain` et `uncordon`.
+
+## cordon : fermer la porte
+
+`kubectl cordon` marque le nœud comme **non planifiable** : le scheduler n'y place plus aucun nouveau Pod. Les Pods déjà présents, eux, ne bougent pas.
+
+```bash
+$ kubectl cordon node01
+node/node01 cordoned
+$ kubectl get nodes
+NAME           STATUS                     ROLES           AGE   VERSION
+controlplane   Ready                      control-plane   85s   v1.36.4
+node01         Ready,SchedulingDisabled   <none>          71s   v1.36.4
+node02         Ready                      <none>          71s   v1.36.4
+```
+
+`SchedulingDisabled` s'ajoute au statut. Derrière, deux champs du Node ont changé : `spec.unschedulable: true`, et une taint `NoSchedule` que tu as croisée au chapitre 9 :
+
+```bash
+$ kubectl get node node01 -o jsonpath='{.spec.taints}'
+[{"effect":"NoSchedule","key":"node.kubernetes.io/unschedulable","timeAdded":"2026-12-06T01:30:17Z"}]
+```
+
+Vérifions que la porte est bien fermée. Le Deployment `api` a 4 réplicas, deux sur chaque worker. On le passe à 6 :
+
+```bash
+$ kubectl scale deploy api --replicas=6
+deployment.apps/api scaled
+$ kubectl get pods -o wide -l app=api
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+api-6b569564b5-5vhq9   1/1     Running   0          37s   10.244.2.2   node02   <none>           <none>
+api-6b569564b5-cgf4w   1/1     Running   0          37s   10.244.2.3   node02   <none>           <none>
+api-6b569564b5-fwbwn   1/1     Running   0          3s    10.244.2.4   node02   <none>           <none>
+api-6b569564b5-j2s7k   1/1     Running   0          37s   10.244.1.6   node01   <none>           <none>
+api-6b569564b5-lrx2c   1/1     Running   0          37s   10.244.1.5   node01   <none>           <none>
+api-6b569564b5-wp5lt   1/1     Running   0          3s    10.244.2.5   node02   <none>           <none>
+```
+
+Les deux nouveaux Pods (âgés de 3 secondes) sont tous les deux sur `node02`. Les deux anciens de `node01` y sont restés. `cordon` seul sert quand on veut **arrêter d'alimenter** un nœud sans rien déranger : un nœud suspect qu'on observe, ou la première étape d'un `drain`.
+
+## drain : vider le nœud
+
+`kubectl drain` fait deux choses : il **cordonne** le nœud, puis il **évince** un par un tous les Pods qui y tournent. Chaque Pod évincé s'arrête proprement (son délai de grâce et ses hooks `preStop` sont respectés, chapitre 10), et son contrôleur (ReplicaSet, StatefulSet…) en recrée un remplaçant, que le scheduler place sur un autre nœud, puisque celui-ci est fermé.
+
+Premier essai, sans aucune option :
+
+```bash
+$ kubectl drain node01
+node/node01 already cordoned
+error: unable to drain node "node01" due to error: [cannot delete Pods with local storage (use --delete-emptydir-data to override): default/cache-56769f8688-zjcsk, cannot delete Pods that declare no controller (use --force to override): default/solitaire, cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore): kube-system/kindnet-rq9lv, kube-system/kube-proxy-8bqts], continuing command...
+There are pending nodes to be drained:
+ node01
+cannot delete Pods with local storage (use --delete-emptydir-data to override): default/cache-56769f8688-zjcsk
+cannot delete Pods that declare no controller (use --force to override): default/solitaire
+cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore): kube-system/kindnet-rq9lv, kube-system/kube-proxy-8bqts
+```
+
+`drain` refuse, et c'est une bonne chose. Avant de toucher à quoi que ce soit, il a passé les Pods en revue et trouvé trois situations où une éviction ferait des dégâts. Il ne fait **rien** tant que tu n'as pas dit, explicitement, que tu acceptes chacune. Prenons-les une par une.
+
+### Les Pods de DaemonSet : --ignore-daemonsets
+
+`kindnet` et `kube-proxy` sont gérés par des DaemonSets (chapitre 11, [Les DaemonSets](/parcours/kubernetes/workloads/daemonsets)) : **un Pod par nœud**. Les évincer ne servirait à rien : le DaemonSet les recréerait aussitôt sur le même nœud (ses Pods tolèrent la taint `unschedulable`). Et ils sont nécessaires tant que le nœud tourne : sans plugin réseau, plus aucun Pod du nœud ne communique.
+
+`--ignore-daemonsets` dit : « laisse-les en place ». C'est sans risque, et on l'ajoute presque toujours.
+
+### Les Pods avec un emptyDir : --delete-emptydir-data
+
+Le Pod `cache` a un volume `emptyDir` (chapitre 8, [Les volumes](/parcours/kubernetes/stockage/volumes)) : un dossier sur le disque **du nœud**, qui naît et meurt avec le Pod. L'évincer, c'est **effacer ce dossier**. Le remplaçant, sur un autre nœud, repartira d'un dossier vide.
+
+`--delete-emptydir-data` dit : « j'accepte de perdre ces données ». Pour un cache ou des fichiers temporaires, c'est acceptable. Pour des données qu'on veut garder, c'est le signe qu'il fallait un PersistentVolume.
+
+### Les Pods sans contrôleur : --force
+
+`solitaire` est un **Pod nu**, lancé avec `kubectl run`, sans Deployment ni ReplicaSet (chapitre 5, [Pourquoi ne jamais lancer de Pods nus](/parcours/kubernetes/deployments/pods-nus-et-controleurs)). Personne ne le recréera : l'évincer, c'est le **supprimer pour toujours**.
+
+`--force` dit : « je sais, supprime-le quand même ». Avant de l'utiliser, demande-toi si quelqu'un tient à ce Pod. Si oui, recrée-le d'abord sous un Deployment.
+
+Les Pods statiques (chapitre 11), eux, ne posent pas de problème : `drain` les ignore sans rien dire. Leur mirror pod n'est qu'un reflet, et le kubelet du nœud continuera de les faire tourner. C'est pour ça qu'on peut vider le control plane sans arrêter l'API server.
+
+### Deuxième essai
+
+Ici, le cache peut perdre ses données et `solitaire` était un test oublié : on le supprime d'abord à la main, puis on relance avec les deux autres options.
+
+```bash
+$ kubectl delete pod solitaire
+pod "solitaire" deleted from default namespace
+$ kubectl drain node01 --ignore-daemonsets --delete-emptydir-data
+node/node01 already cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-rq9lv, kube-system/kube-proxy-8bqts
+evicting pod local-path-storage/local-path-provisioner-56c4685b7c-kqpzh
+evicting pod default/cache-56769f8688-zjcsk
+evicting pod default/api-6b569564b5-lrx2c
+evicting pod default/api-6b569564b5-j2s7k
+evicting pod kube-system/coredns-589f44dc88-kbdcw
+evicting pod kube-system/coredns-589f44dc88-jc7j8
+pod/cache-56769f8688-zjcsk evicted
+pod/local-path-provisioner-56c4685b7c-kqpzh evicted
+pod/api-6b569564b5-j2s7k evicted
+pod/api-6b569564b5-lrx2c evicted
+pod/coredns-589f44dc88-jc7j8 evicted
+pod/coredns-589f44dc88-kbdcw evicted
+node/node01 drained
+```
+
+Il n'y a ici aucun PodDisruptionBudget : la leçon suivante montre ce qui change quand il y en a. `drain` a lancé les évictions en parallèle, puis attendu que chaque Pod soit vraiment parti avant d'afficher `drained`. Tous les Pods de `node01` ont été recréés ailleurs :
+
+```bash
+$ kubectl get pods -o wide -l app=api
+NAME                   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+api-6b569564b5-5vhq9   1/1     Running   0          52s   10.244.2.2   node02   <none>           <none>
+api-6b569564b5-6kvvg   1/1     Running   0          8s    10.244.2.7   node02   <none>           <none>
+api-6b569564b5-cgf4w   1/1     Running   0          52s   10.244.2.3   node02   <none>           <none>
+api-6b569564b5-fwbwn   1/1     Running   0          18s   10.244.2.4   node02   <none>           <none>
+api-6b569564b5-gbjq4   1/1     Running   0          8s    10.244.2.8   node02   <none>           <none>
+api-6b569564b5-wp5lt   1/1     Running   0          18s   10.244.2.5   node02   <none>           <none>
+$ kubectl get pods -A -o wide --field-selector spec.nodeName=node01
+NAMESPACE     NAME               READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+kube-system   kindnet-rq9lv      1/1     Running   0          89s   172.22.0.4   node01   <none>           <none>
+kube-system   kube-proxy-8bqts   1/1     Running   0          89s   172.22.0.4   node01   <none>           <none>
+```
+
+Six Pods, tous sur `node02`. Sur `node01`, il ne reste que les Pods des DaemonSets (l'option `--field-selector spec.nodeName=node01` filtre les Pods d'un nœud). Tu peux intervenir.
+
+## Évincer n'est pas supprimer
+
+`drain` n'utilise pas `kubectl delete pod`. Il passe par l'**API d'éviction** (*Eviction API*) : une demande polie, « peux-tu arrêter ce Pod ? », que l'API server peut **refuser**. Il la refuse quand l'éviction ferait tomber une appli en dessous du minimum fixé par un **PodDisruptionBudget** (leçon suivante). `drain` attend alors et réessaie toutes les 5 secondes.
+
+`kubectl delete pod`, lui, ne demande rien à personne : il supprime, budget ou pas. C'est pour ça qu'on vide un nœud avec `drain`, jamais avec une boucle de `delete`.
+
+| | `kubectl delete pod` | éviction (`kubectl drain`) |
+| --- | --- | --- |
+| respecte le délai de grâce et `preStop` | oui | oui |
+| respecte les PodDisruptionBudgets | **non** | **oui** |
+| peut être refusée | non | oui (et réessayée) |
+
+`drain` a une option `--disable-eviction` qui le fait passer par des suppressions ordinaires, et donc outrepasser les budgets. Elle existe pour les urgences ; si tu t'en sers, tu sais pourquoi.
+
+## Les options utiles
+
+| Option | Effet |
+| --- | --- |
+| `--ignore-daemonsets` | laisser les Pods des DaemonSets (presque toujours) |
+| `--delete-emptydir-data` | accepter de perdre les volumes `emptyDir` |
+| `--force` | supprimer aussi les Pods sans contrôleur |
+| `--timeout=5m` | abandonner au bout de 5 minutes (sans limite par défaut) |
+| `--grace-period=30` | délai de grâce imposé à chaque Pod, à la place du sien |
+| `--pod-selector='app!=batch'` | ne vider que certains Pods |
+| `--dry-run=client` | afficher ce qui serait fait, sans rien faire |
+
+## uncordon : rouvrir la porte
+
+L'intervention est finie, `node01` a redémarré et il est `Ready`. Il reste à le rouvrir :
+
+```bash
+$ kubectl uncordon node01
+node/node01 uncordoned
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   108s   v1.36.4
+node01         Ready    <none>          94s    v1.36.4
+node02         Ready    <none>          94s    v1.36.4
+```
+
+Et les Pods ? Ils **ne reviennent pas**. Les six Pods d'`api` restent sur `node02`. Kubernetes ne déplace jamais un Pod qui tourne bien : le scheduler ne décide qu'une fois, à la naissance du Pod (chapitre 9). `node01` ne recevra que les **nouveaux** Pods.
+
+Pour rééquilibrer, deux possibilités :
+
+- attendre : les prochains déploiements, mises à l'échelle et redémarrages répartiront les Pods ;
+- forcer : `kubectl rollout restart deployment api` remplace tous les Pods progressivement, et le scheduler les étale sur les nœuds disponibles. (Un outil séparé, le *descheduler*, sait faire ce rééquilibrage automatiquement.)
+
+C'est d'ailleurs pour ça qu'on vide les nœuds **un par un**, en attendant que les Pods déplacés soient prêts avant de passer au suivant : sinon, au moment de vider le dernier nœud, tous les Pods se retrouvent entassés… sur aucun.
+
+## La procédure complète
+
+<Etapes>
+<Etape title="Vérifier la place">
+Les Pods du nœud doivent pouvoir aller ailleurs : `kubectl describe nodes | grep -A6 'Allocated resources'` donne une idée de la place restante. S'il n'y en a pas, les remplaçants resteront `Pending`.
+</Etape>
+<Etape title="Regarder les budgets">
+`kubectl get pdb -A` : un budget à `ALLOWED DISRUPTIONS 0` bloquera le drain (leçon suivante).
+</Etape>
+<Etape title="Vider">
+`kubectl drain <nœud> --ignore-daemonsets` (plus `--delete-emptydir-data` et `--force` si tu as vérifié ce qu'ils impliquent), avec un `--timeout` pour ne pas attendre indéfiniment.
+</Etape>
+<Etape title="Intervenir">
+Sur le nœud : mises à jour, redémarrage, changement de matériel. Pendant ce temps, le nœud peut passer `NotReady` : c'est attendu.
+</Etape>
+<Etape title="Vérifier le nœud">
+`kubectl get nodes` : `Ready` (avec `SchedulingDisabled`). Sur le nœud, `systemctl status kubelet` si ce n'est pas le cas.
+</Etape>
+<Etape title="Rouvrir">
+`kubectl uncordon <nœud>`. Puis le nœud suivant.
+</Etape>
+</Etapes>
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes).
+
+<Etapes>
+<Etape title="Préparer">
+`kubectl create deployment api --image=nginx:1.27 --replicas=4`, puis `kubectl run solitaire --image=nginx:1.27`, puis `kubectl get pods -o wide`. Repère le nœud de `solitaire`, appelons-le N.
+</Etape>
+<Etape title="cordon">
+`kubectl cordon N`, `kubectl scale deploy api --replicas=6`, `kubectl get pods -o wide`.
+
+**À observer :** les nouveaux Pods évitent N ; les anciens y restent.
+</Etape>
+<Etape title="drain, trois refus">
+`kubectl drain N`.
+
+**À observer :** les refus pour les Pods de DaemonSet et pour `solitaire`, avec l'option qui permettrait de passer outre.
+</Etape>
+<Etape title="drain, pour de vrai">
+`kubectl drain N --ignore-daemonsets --force`, puis `kubectl get pods -o wide`.
+
+**À observer :** `solitaire` a disparu pour de bon ; les Pods d'`api` ont été recréés sur l'autre worker.
+</Etape>
+<Etape title="uncordon">
+`kubectl uncordon N`, puis `kubectl get pods -o wide`. Enfin `kubectl rollout restart deployment api` et `kubectl get pods -o wide` une dernière fois.
+
+**À observer :** rien ne bouge après `uncordon` ; c'est le `rollout restart` qui redistribue les Pods.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore)` | ajoute `--ignore-daemonsets` : ces Pods restent, c'est voulu |
+| `cannot delete Pods with local storage (use --delete-emptydir-data to override)` | un Pod a un `emptyDir` : ses données seront perdues si tu ajoutes l'option |
+| `cannot delete Pods that declare no controller (use --force to override)` | un Pod nu : `--force` le supprime définitivement |
+| `There are pending nodes to be drained` | le drain n'a pas abouti : lis les lignes au-dessus. Le nœud reste **cordonné** |
+| `error when evicting pods/… (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.` | un PodDisruptionBudget protège ce Pod : voir la leçon suivante |
+| Les remplaçants restent `Pending`, `0/3 nodes are available: … node(s) were unschedulable` | pas de place ailleurs : ajoute un nœud ou libère des ressources |
+| Après `uncordon`, le nœud reste vide | normal : les Pods ne reviennent pas tout seuls (`kubectl rollout restart`) |
+| Le nœud est resté `SchedulingDisabled` après la maintenance | on a oublié `kubectl uncordon` |
+
+## À retenir
+
+- **`kubectl cordon`** rend un nœud non planifiable (taint `node.kubernetes.io/unschedulable`) sans toucher aux Pods présents.
+- **`kubectl drain`** cordonne puis **évince** chaque Pod ; les contrôleurs les recréent ailleurs. Il refuse d'abord les cas dangereux : `--ignore-daemonsets` (laisser les Pods de DaemonSet), `--delete-emptydir-data` (perdre les `emptyDir`), `--force` (supprimer les Pods nus).
+- Les Pods statiques ne sont pas touchés : on peut vider le control plane.
+- L'**éviction** respecte les PodDisruptionBudgets et peut être refusée ; `kubectl delete pod` les ignore.
+- **`kubectl uncordon`** rouvre le nœud, mais les Pods ne reviennent pas d'eux-mêmes.
+- On vide les nœuds **un par un**, et on vérifie la place disponible avant.

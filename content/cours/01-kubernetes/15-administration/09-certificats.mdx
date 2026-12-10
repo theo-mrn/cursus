@@ -1,0 +1,337 @@
+---
+title: Les certificats du cluster
+description: La PKI d'un cluster kubeadm (trois autorités, une douzaine de certificats), les lire avec openssl, surveiller leur expiration avec kubeadm certs check-expiration, les renouveler avec kubeadm certs renew, et réparer les erreurs x509 les plus courantes.
+duration: 15
+---
+
+Un lundi matin, un an et quelques jours après l'installation du cluster :
+
+```bash
+$ kubectl get nodes
+Unable to connect to the server: tls: failed to verify certificate: x509: certificate has expired or is not yet valid: current time 2026-12-06T01:40:29Z is after 2026-12-05T09:20:00Z
+```
+
+Rien n'a changé depuis vendredi. Personne n'a touché au cluster. Justement : **personne n'y a touché pendant un an**. Les certificats créés par `kubeadm init` durent un an, et celui de l'API server vient d'expirer. Les applis tournent encore, mais plus personne ne peut administrer le cluster, et les composants qui se parlent avec des certificats expirés vont tomber les uns après les autres.
+
+(Pour cette leçon, on a provoqué la panne sur le cluster de lab, en remplaçant le certificat de l'API server par un certificat expiré la veille. Le message est exactement celui d'une vraie expiration.)
+
+Cette leçon montre quels certificats existent dans un cluster kubeadm, comment savoir quand ils expirent, et comment les renouveler, avant ou après la panne.
+
+## Rappel : un certificat, une autorité
+
+Tu as fabriqué un certificat pour Alice au chapitre 13 ([Les utilisateurs et les certificats](/parcours/kubernetes/securite/utilisateurs-et-certificats)). Les idées sont les mêmes ici :
+
+- un **certificat** associe une identité (son *subject*, avec `CN` pour le nom et `O` pour le groupe) à une clé publique, pour une **durée** limitée ;
+- il est **signé** par une **autorité de certification** (CA, *certificate authority*). Quiconque fait confiance à la CA fait confiance au certificat ;
+- un certificat sert soit à un **serveur** (prouver « je suis bien l'API server »), soit à un **client** (prouver « je suis bien le scheduler »), soit aux deux. Dans un cluster, presque toutes les connexions vérifient les deux côtés : c'est le **TLS mutuel**.
+
+## La PKI d'un cluster kubeadm
+
+L'ensemble des CA, des certificats et des clés s'appelle la **PKI** (*public key infrastructure*). kubeadm la range dans `/etc/kubernetes/pki` sur le control plane (leçon 1), et dans les kubeconfigs `/etc/kubernetes/*.conf`. Il y a **trois autorités** :
+
+| CA | Fichier | Elle signe |
+| --- | --- | --- |
+| **`ca`** (CN `kubernetes`) | `pki/ca.crt` | le certificat serveur de l'API server, les certificats clients de l'administrateur, du controller-manager, du scheduler, des kubelets, et celui de l'API server vers les kubelets |
+| **`etcd-ca`** | `pki/etcd/ca.crt` | tout ce qui parle à etcd : etcd lui-même (serveur et entre membres), la sonde d'etcd, et l'API server comme client d'etcd |
+| **`front-proxy-ca`** | `pki/front-proxy-ca.crt` | le client utilisé par l'API server pour relayer les requêtes vers les API d'extension (comme metrics-server) |
+
+Pourquoi une CA à part pour etcd ? Pour que seuls les certificats signés par `etcd-ca` puissent lire la base. Un certificat d'utilisateur signé par `ca`, même `system:masters`, ne passe pas la porte d'etcd.
+
+`sa.key` et `sa.pub` sont à part : ce ne sont pas des certificats, mais la paire de clés qui signe les jetons des ServiceAccounts (chapitre 13).
+
+<Schema src="/schemas/kubernetes/certificats.png" alt="Les trois autorités de certification d'un cluster kubeadm, valables 10 ans. ca signe le certificat serveur de l'API, apiserver-kubelet-client, admin.conf et super-admin.conf, controller-manager.conf, scheduler.conf, et le certificat client de chaque kubelet, renouvelé tout seul. etcd-ca signe etcd-server, etcd-peer, etcd-healthcheck-client et apiserver-etcd-client. front-proxy-ca signe front-proxy-client. Les certificats des composants valent 1 an." />
+
+## Lire un certificat avec openssl
+
+`openssl x509` affiche le contenu d'un certificat. Les options utiles : `-subject` (qui), `-issuer` (signé par qui), `-dates` (validité), et `-ext subjectAltName` (les noms acceptés). Le certificat de l'API server, sur `controlplane` :
+
+```bash
+$ openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -subject -issuer -dates -ext subjectAltName
+subject=CN=kube-apiserver
+issuer=CN=kubernetes
+notBefore=Dec  6 01:23:48 2026 GMT
+notAfter=Dec  6 01:28:48 2027 GMT
+X509v3 Subject Alternative Name: 
+    DNS:controlplane, DNS:kubernetes, DNS:kubernetes.default, DNS:kubernetes.default.svc, DNS:kubernetes.default.svc.cluster.local, DNS:localhost, IP Address:10.96.0.1, IP Address:172.22.0.2, IP Address:127.0.0.1
+```
+
+- **`issuer=CN=kubernetes`** : signé par la CA `ca` ;
+- **`notAfter`** : valable **un an** (et `notBefore` un peu dans le passé : kubeadm antidate de quelques minutes, pour tolérer une horloge légèrement en retard) ;
+- **`Subject Alternative Name`** (SAN) : les noms et adresses sous lesquels on a le droit de joindre l'API server. Le nom de la machine, les noms internes du Service `kubernetes` (chapitre 6), son adresse `10.96.0.1`, l'adresse du nœud. Un client qui utilise un autre nom sera refusé, on le verra plus bas.
+
+La CA elle-même :
+
+```bash
+$ openssl x509 -in /etc/kubernetes/pki/ca.crt -noout -subject -issuer -dates
+subject=CN=kubernetes
+issuer=CN=kubernetes
+notBefore=Dec  6 01:23:48 2026 GMT
+notAfter=Dec  3 01:28:48 2036 GMT
+```
+
+`subject` et `issuer` identiques : elle s'est signée elle-même, c'est une **racine**. Elle vaut **dix ans**.
+
+Les kubeconfigs contiennent aussi des certificats, encodés en base64 dans le champ `client-certificate-data`. Celui de l'administrateur :
+
+```bash
+$ grep client-certificate-data /etc/kubernetes/admin.conf | awk '{print $2}' | base64 -d | openssl x509 -noout -subject -issuer -dates
+subject=O=kubeadm:cluster-admins, CN=kubernetes-admin
+issuer=CN=kubernetes
+notBefore=Dec  6 01:23:48 2026 GMT
+notAfter=Dec  6 01:28:48 2027 GMT
+```
+
+L'utilisateur `kubernetes-admin`, dans le groupe `kubeadm:cluster-admins` (que RBAC relie au rôle `cluster-admin`), pour un an lui aussi. Le jour où il expire, `admin.conf` ne permet plus de se connecter.
+
+## kubeadm certs check-expiration
+
+Lire les certificats un par un serait fastidieux. kubeadm les passe tous en revue :
+
+```bash
+$ kubeadm certs check-expiration
+[check-expiration] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[check-expiration] Use 'kubeadm init phase upload-config kubeadm --config your-config-file' to re-upload it.
+
+CERTIFICATE                EXPIRES                  RESIDUAL TIME   CERTIFICATE AUTHORITY   EXTERNALLY MANAGED
+admin.conf                 Dec 06, 2027 01:28 UTC   364d            ca                      no      
+apiserver                  Dec 06, 2027 01:28 UTC   364d            ca                      no      
+apiserver-etcd-client      Dec 06, 2027 01:28 UTC   364d            etcd-ca                 no      
+apiserver-kubelet-client   Dec 06, 2027 01:28 UTC   364d            ca                      no      
+controller-manager.conf    Dec 06, 2027 01:28 UTC   364d            ca                      no      
+etcd-healthcheck-client    Dec 06, 2027 01:28 UTC   364d            etcd-ca                 no      
+etcd-peer                  Dec 06, 2027 01:28 UTC   364d            etcd-ca                 no      
+etcd-server                Dec 06, 2027 01:28 UTC   364d            etcd-ca                 no      
+front-proxy-client         Dec 06, 2027 01:28 UTC   364d            front-proxy-ca          no      
+scheduler.conf             Dec 06, 2027 01:28 UTC   364d            ca                      no      
+super-admin.conf           Dec 06, 2027 01:28 UTC   364d            ca                      no      
+
+CERTIFICATE AUTHORITY   EXPIRES                  RESIDUAL TIME   EXTERNALLY MANAGED
+ca                      Dec 03, 2036 01:28 UTC   9y              no      
+etcd-ca                 Dec 03, 2036 01:28 UTC   9y              no      
+front-proxy-ca          Dec 03, 2036 01:28 UTC   9y              no      
+```
+
+Deux tableaux : les **onze certificats** gérés par kubeadm (un an, `364d` restants), et les **trois CA** (dix ans). La colonne `CERTIFICATE AUTHORITY` dit qui a signé quoi : c'est le schéma plus haut. `EXTERNALLY MANAGED` vaut `yes` quand la CA n'est pas sur la machine (une PKI d'entreprise) : kubeadm ne pourra pas renouveler ces certificats lui-même.
+
+Ces durées viennent de la ConfigMap `kubeadm-config` (leçon 1) : `certificateValidityPeriod: 8760h0m0s` (un an) et `caCertificateValidityPeriod: 87600h0m0s` (dix ans).
+
+Sur le cluster en panne du début, la ligne de l'API server ne laisse aucun doute :
+
+```bash
+$ kubeadm certs check-expiration
+[check-expiration] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[check-expiration] Use 'kubeadm init phase upload-config kubeadm --config your-config-file' to re-upload it.
+[check-expiration] Error reading configuration from the Cluster. Falling back to default configuration
+
+CERTIFICATE                EXPIRES                  RESIDUAL TIME   CERTIFICATE AUTHORITY   EXTERNALLY MANAGED
+admin.conf                 Dec 06, 2027 01:28 UTC   364d            ca                      no      
+apiserver                  Dec 05, 2026 09:20 UTC   <invalid>       ca                      no      
+...
+```
+
+(Sortie abrégée.) `<invalid>` : expiré. Remarque aussi la troisième ligne : kubeadm n'a pas pu lire `kubeadm-config`, puisque l'API ne répond plus. Il continue avec sa configuration par défaut, en lisant les certificats directement sur le disque.
+
+## Renouveler : kubeadm certs renew
+
+`kubeadm certs renew` refait un certificat **avec la même CA**, le même nom et les mêmes SAN, pour une nouvelle année. On peut renouveler un seul certificat, ou tous. Pour réparer la panne du début, celui de l'API server suffit :
+
+```bash
+$ kubeadm certs renew apiserver
+[renew] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[renew] Use 'kubeadm init phase upload-config kubeadm --config your-config-file' to re-upload it.
+[renew] Error reading configuration from the Cluster. Falling back to default configuration
+
+certificate for serving the Kubernetes API renewed
+$ openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -dates
+notBefore=Dec  6 01:35:36 2026 GMT
+notAfter=Dec  6 01:40:36 2027 GMT
+```
+
+Et depuis le poste, une minute plus tard :
+
+```bash
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE   VERSION
+controlplane   Ready    control-plane   12m   v1.36.4
+node01         Ready    <none>          12m   v1.36.4
+```
+
+Le cluster répond de nouveau. Ici, l'API server a relu son nouveau certificat serveur tout seul. Mais ce n'est pas vrai pour tous les certificats (ceux des kubeconfigs, par exemple, ne sont lus qu'au démarrage) : la règle, c'est de **redémarrer les composants** après un renouvellement.
+
+Dans la vraie vie, au bout d'un an, ce ne serait pas un certificat qui expire, mais **tous en même temps**. On renouvelle donc tout d'un coup :
+
+```bash
+$ kubeadm certs renew all
+[renew] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[renew] Use 'kubeadm init phase upload-config kubeadm --config your-config-file' to re-upload it.
+
+certificate embedded in the kubeconfig file for the admin to use and for kubeadm itself renewed
+certificate for serving the Kubernetes API renewed
+certificate the apiserver uses to access etcd renewed
+certificate for the API server to connect to kubelet renewed
+certificate embedded in the kubeconfig file for the controller manager to use renewed
+certificate for liveness probes to healthcheck etcd renewed
+certificate for etcd nodes to communicate with each other renewed
+certificate for serving etcd renewed
+certificate for the front proxy client renewed
+certificate embedded in the kubeconfig file for the scheduler manager to use renewed
+certificate embedded in the kubeconfig file for the super-admin renewed
+
+Done renewing certificates. You must restart the kube-apiserver, kube-controller-manager, kube-scheduler and etcd, so that they can use the new certificates.
+```
+
+La dernière ligne est la consigne : **redémarrer** l'API server, le controller-manager, le scheduler et etcd. Ce sont des Pods statiques : `kubectl delete pod` ne ferait que supprimer leur reflet (chapitre 11). La méthode recommandée par kubeadm est de **retirer leurs manifestes** du dossier surveillé par le kubelet, d'attendre une vingtaine de secondes qu'il arrête les Pods, puis de les remettre :
+
+```bash
+$ mkdir -p /root/manifestes
+$ mv /etc/kubernetes/manifests/*.yaml /root/manifestes/
+$ sleep 20
+$ mv /root/manifestes/*.yaml /etc/kubernetes/manifests/
+```
+
+Une demi-minute plus tard :
+
+```bash
+$ crictl ps --name "kube-apiserver|kube-scheduler|kube-controller|etcd"
+CONTAINER           IMAGE               CREATED             STATE               NAME                      ATTEMPT             POD ID              POD                                    NAMESPACE
+47b54abb4aac1       ccb82cfa6608a       12 seconds ago      Running             kube-apiserver            0                   98f8147f84340       kube-apiserver-controlplane            kube-system
+9e946be533e02       e83b385367524       14 seconds ago      Running             kube-scheduler            1                   bb43e1e3121d8       kube-scheduler-controlplane            kube-system
+59a7943559826       711e5341fbbc0       14 seconds ago      Running             kube-controller-manager   1                   213a0b23100d2       kube-controller-manager-controlplane   kube-system
+7a02a1badebad       6da6ea097b384       14 seconds ago      Running             etcd                      1                   55db25561354d       etcd-controlplane                      kube-system
+```
+
+Les quatre composants ont redémarré il y a quelques secondes, avec les nouveaux certificats. Pendant ce temps, l'API ne répond pas (une minute environ) ; les applis, elles, continuent de tourner.
+
+Il reste une étape qu'on oublie souvent : **ton propre kubeconfig**. `renew all` a refait `/etc/kubernetes/admin.conf`, mais la copie que tu utilises au quotidien (`~/.kube/config` sur ton poste) contient encore l'ancien certificat. S'il était expiré, il faut la remplacer :
+
+```bash
+$ cp /etc/kubernetes/admin.conf ~/.kube/config
+```
+
+(Sur le nœud. Sur un autre poste, on récupère le fichier par `scp`.) Avec un certificat client expiré, le message n'est pas le même qu'avec un certificat serveur expiré : l'API server répond, mais ne reconnaît plus l'utilisateur. Ici, `vieux.conf` est une copie d'`admin.conf` dont le certificat a expiré :
+
+```bash
+$ kubectl --kubeconfig vieux.conf get nodes
+error: You must be logged in to the server (Unauthorized)
+```
+
+### Le renouvellement automatique
+
+Il y a plus simple que d'attendre la panne : **chaque `kubeadm upgrade apply` renouvelle tous les certificats** du control plane (leçon 8, les lignes `Renewing … certificate`). Un cluster mis à jour au moins une fois par an, ce qu'il faut faire de toute façon pour rester sur une version maintenue, n'a jamais de certificat expiré.
+
+Pour les autres, on surveille : un `kubeadm certs check-expiration` dans une tâche planifiée, ou une alerte de supervision sur la date d'expiration du certificat servi sur le port 6443.
+
+## Les certificats des kubelets
+
+Les kubelets ont leurs propres certificats, sur chaque nœud, dans `/var/lib/kubelet/pki`. `check-expiration` ne les liste pas, et c'est normal :
+
+```bash
+$ ls -l /var/lib/kubelet/pki
+total 12
+-rw------- 1 root root 1110 Dec  6 01:29 kubelet-client-2026-12-06-01-29-06.pem
+lrwxrwxrwx 1 root root   59 Dec  6 01:29 kubelet-client-current.pem -> /var/lib/kubelet/pki/kubelet-client-2026-12-06-01-29-06.pem
+-rw-r--r-- 1 root root 2254 Dec  6 01:29 kubelet.crt
+-rw------- 1 root root 1675 Dec  6 01:29 kubelet.key
+$ openssl x509 -in /var/lib/kubelet/pki/kubelet-client-current.pem -noout -subject -issuer -dates
+subject=O=system:nodes, CN=system:node:node01
+issuer=CN=kubernetes
+notBefore=Dec  6 01:24:06 2026 GMT
+notAfter=Dec  6 01:24:06 2027 GMT
+```
+
+**Le certificat client** (`kubelet-client-current.pem`) est l'identité du nœud auprès de l'API server : `system:node:node01`, dans le groupe `system:nodes`. Il vaut un an, mais le kubelet le **renouvelle tout seul** avant l'expiration : il envoie une nouvelle CertificateSigningRequest, que le controller-manager approuve automatiquement (c'est ce que tu as vu dans `kubectl get csr`, leçon 3). Le nouveau fichier porte la date dans son nom, et le lien `kubelet-client-current.pem` est déplacé vers lui. C'est l'option `rotateCertificates: true` de `/var/lib/kubelet/config.yaml`.
+
+**Le certificat serveur** (`kubelet.crt`), celui que le kubelet présente sur son port 10250 (pour `kubectl logs` et `kubectl exec`), est différent :
+
+```bash
+$ openssl x509 -in /var/lib/kubelet/pki/kubelet.crt -noout -subject -issuer -dates
+subject=CN=node01@1796520545
+issuer=CN=node01-ca@1796520545
+notBefore=Dec  6 00:29:05 2026 GMT
+notAfter=Dec  6 00:29:05 2027 GMT
+```
+
+Il est signé par une petite CA que le kubelet s'est fabriquée lui-même (`node01-ca`), et l'API server ne le vérifie pas par défaut. Les clusters exigeants activent `serverTLSBootstrap: true` dans la configuration du kubelet, pour qu'il soit signé par la CA du cluster.
+
+## Ajouter un nom au certificat de l'API server
+
+Une erreur arrive souvent quand on veut joindre l'API sous un **nouveau nom** : un nom DNS d'entreprise, un répartiteur de charge devant plusieurs control planes. Depuis le poste, après avoir fait pointer `api.exemple.fr` vers le control plane :
+
+```bash
+$ kubectl --server=https://api.exemple.fr:6443 get nodes
+Unable to connect to the server: tls: failed to verify certificate: x509: certificate is valid for controlplane, kubernetes, kubernetes.default, kubernetes.default.svc, kubernetes.default.svc.cluster.local, localhost, not api.exemple.fr
+```
+
+(Sortie sans les lignes `E1206 … memcache.go` qui répètent le même message.) Le certificat ne liste pas ce nom dans ses SAN : kubectl refuse, à raison. `kubeadm certs renew` ne servirait à rien, puisqu'il garde les mêmes SAN. Il faut **refaire** le certificat avec le nouveau nom, en passant par la configuration du cluster. Sur `controlplane` :
+
+```bash
+$ kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > cluster.yaml
+$ sed -i '/^  certSANs:/a\  - api.exemple.fr' cluster.yaml
+$ head -6 cluster.yaml
+apiServer:
+  certSANs:
+  - api.exemple.fr
+  - controlplane
+  - localhost
+  - 127.0.0.1
+$ rm /etc/kubernetes/pki/apiserver.crt /etc/kubernetes/pki/apiserver.key
+$ kubeadm init phase certs apiserver --config cluster.yaml
+[certs] Generating "apiserver" certificate and key
+[certs] apiserver serving cert is signed for DNS names [api.exemple.fr controlplane kubernetes kubernetes.default kubernetes.default.svc kubernetes.default.svc.cluster.local localhost] and IPs [10.96.0.1 172.22.0.2 127.0.0.1]
+$ kubeadm init phase upload-config kubeadm --config cluster.yaml
+[upload-config] Storing the configuration used in ConfigMap "kubeadm-config" in the "kube-system" Namespace
+```
+
+Dans l'ordre : on récupère la configuration du cluster, on ajoute le nom sous `apiServer.certSANs`, on supprime l'ancien certificat (sinon kubeadm le garde), on en génère un nouveau, puis on **enregistre** la configuration modifiée dans `kubeadm-config`, pour que les prochains `upgrade` et `renew` gardent le nouveau nom. Une minute plus tard, `kubectl --server=https://api.exemple.fr:6443 get nodes` répond. (Si l'API server ne reprend pas le nouveau certificat, on le redémarre comme plus haut.)
+
+## Et quand la CA expire ?
+
+Dans dix ans. `kubeadm certs renew` ne renouvelle **pas** les CA : changer une CA, c'est changer la confiance de tout le cluster (chaque kubelet, chaque kubeconfig la contient). C'est une opération à part, longue et délicate, décrite dans la documentation de kubeadm (*manual rotation of CA certificates*). En pratique, beaucoup de clusters sont remplacés avant leurs dix ans. Retiens surtout que **`ca.key` est le fichier le plus précieux du cluster** : qui l'a peut fabriquer un certificat `system:masters` et tout faire. On le sauvegarde (avec etcd, leçon 6), et on le protège.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), onglet ssh de `controlplane`.
+
+<Etapes>
+<Etape title="L'inventaire">
+`kubeadm certs check-expiration`, puis `openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -subject -issuer -dates -ext subjectAltName`.
+
+**À observer :** les dates (un an, dix ans pour les CA) et les noms acceptés par l'API server.
+</Etape>
+<Etape title="Ce que le serveur présente">
+Depuis le poste : `curl https://controlplane:6443/version`, puis `kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt` et `curl --cacert ca.crt https://controlplane:6443/version`.
+
+**À observer :** sans la CA, `curl: (60) SSL certificate problem: unable to get local issuer certificate` ; avec elle, la version du cluster. C'est la vérification que kubectl fait à chaque commande.
+</Etape>
+<Etape title="Renouveler">
+Sur `controlplane` : note la date `notAfter` de `apiserver.crt`, puis `kubeadm certs renew apiserver`, et relis la date. Puis `kubeadm certs renew all`, et le redémarrage des composants par le déplacement des manifestes.
+
+**À observer :** `crictl ps` montre les composants redémarrés, et `kubeadm certs check-expiration` affiche 364 jours partout… sauf pour les CA.
+</Etape>
+<Etape title="Le certificat d'un kubelet">
+Dans l'onglet ssh de `node01` : `ls -l /var/lib/kubelet/pki`, puis `openssl x509 -in /var/lib/kubelet/pki/kubelet-client-current.pem -noout -subject -dates`.
+
+**À observer :** l'identité `system:node:node01`, et le lien `kubelet-client-current.pem`.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+| Message | Cause | Solution |
+| --- | --- | --- |
+| `x509: certificate has expired or is not yet valid: current time … is after …` | le certificat **serveur** (souvent celui de l'API server) a expiré, ou l'horloge d'une machine est fausse | `kubeadm certs check-expiration`, puis `kubeadm certs renew all` et redémarrer les composants ; vérifier l'heure avec `date` |
+| `error: You must be logged in to the server (Unauthorized)` | le certificat **client** du kubeconfig a expiré (ou il n'est pas signé par la CA du cluster) | recopier le nouvel `/etc/kubernetes/admin.conf` après `renew` |
+| `x509: certificate is valid for controlplane, kubernetes, …, not api.exemple.fr` | le nom utilisé n'est pas dans les SAN du certificat de l'API server | ajouter le nom dans `apiServer.certSANs`, refaire le certificat avec `kubeadm init phase certs apiserver` |
+| `curl: (60) SSL certificate problem: unable to get local issuer certificate` | le client ne connaît pas la CA qui a signé le certificat du serveur | lui donner `ca.crt` (`--cacert` pour curl, `certificate-authority-data` dans un kubeconfig) |
+| Des erreurs `x509` apparaissent à l'ancienne date d'expiration, alors que `renew all` a été fait en avance | les composants n'ont pas été redémarrés et utilisent encore les anciens certificats, chargés à leur démarrage | toujours redémarrer après un renouvellement |
+
+## À retenir
+
+- Un cluster kubeadm a **trois CA** (`ca`, `etcd-ca`, `front-proxy-ca`), valables **dix ans**, et une douzaine de certificats de composants, valables **un an**.
+- Tout est dans `/etc/kubernetes/pki` et dans les kubeconfigs `/etc/kubernetes/*.conf`. `openssl x509 -noout -subject -issuer -dates -ext subjectAltName` lit un certificat.
+- **`kubeadm certs check-expiration`** liste tout, avec les jours restants.
+- **`kubeadm certs renew all`** (ou un seul certificat) renouvelle avec la même CA et les mêmes noms. Ensuite : **redémarrer** l'API server, le controller-manager, le scheduler et etcd (retirer les manifestes 20 secondes), et **recopier `admin.conf`**.
+- Chaque **`kubeadm upgrade apply`** renouvelle aussi les certificats : mettre à jour une fois par an suffit à ne jamais les voir expirer.
+- Le kubelet renouvelle **seul** son certificat client (`rotateCertificates`), par des CSR approuvées automatiquement.
+- Un nouveau nom pour l'API ? Les **SAN** du certificat : `apiServer.certSANs` dans `kubeadm-config`, puis `kubeadm init phase certs apiserver`.
+- `ca.key` est le fichier le plus précieux du cluster : à sauvegarder et à protéger.

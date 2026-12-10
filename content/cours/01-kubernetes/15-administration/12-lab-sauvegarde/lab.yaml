@@ -1,0 +1,190 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation :
+# - etcdctl et etcdutl sont installés dans /usr/local/bin sur controlplane, copiés depuis le conteneur
+#   d'etcd qui tourne (ils sont dans son image, à la même version que le serveur) : comme à la CKA ;
+# - le namespace boutique : un Deployment web (2 Pods) et une ConfigMap reglages.
+#
+# Les « solve » et certains « check » doivent agir ou lire sur le nœud, et l'API est coupée pendant
+# la restauration : un agent (namespace cursus-lab, hostNetwork, port 7777, créé AVANT la sauvegarde
+# pour survivre à la restauration) sert de petits scripts CGI qui s'exécutent dans le nœud (nsenter).
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl create namespace cursus-lab >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  data:
+    etat: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -- etcdutl snapshot status /opt/sauvegardes/etcd.db -w json 2>&1
+    manifeste: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -- cat /etc/kubernetes/manifests/etcd.yaml 2>&1
+    sauver: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -- mkdir -p /opt/sauvegardes
+      nsenter -t 1 -m -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/sauvegardes/etcd.db 2>&1 | tail -2
+    restaurer: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -- etcdutl snapshot restore /opt/sauvegardes/etcd.db --data-dir /var/lib/etcd-restaure --bump-revision 1000000000 --mark-compacted 2>&1 | tail -1
+      nsenter -t 1 -m -- sed -i 's#path: /var/lib/etcd$#path: /var/lib/etcd-restaure#' /etc/kubernetes/manifests/etcd.yaml
+      echo "manifeste modifié"
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: agent-controlplane
+    namespace: cursus-lab
+  spec:
+    nodeName: controlplane
+    hostNetwork: true
+    hostPID: true
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: agent
+        image: busybox:1.37
+        command: ["httpd", "-f", "-p", "7777", "-h", "/www"]
+        securityContext:
+          privileged: true
+        volumeMounts:
+          - name: cgi
+            mountPath: /www/cgi-bin
+    volumes:
+      - name: cgi
+        configMap:
+          name: agent
+          defaultMode: 0755
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: prep
+    namespace: cursus-lab
+  spec:
+    nodeName: controlplane
+    hostPID: true
+    restartPolicy: Never
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext:
+          privileged: true
+        command: ["nsenter", "-t", "1", "-m", "--", "sh", "-c"]
+        args:
+          - install -m 0755 /run/containerd/io.containerd.runtime.v2.task/k8s.io/*/rootfs/usr/local/bin/etcdctl /run/containerd/io.containerd.runtime.v2.task/k8s.io/*/rootfs/usr/local/bin/etcdutl /usr/local/bin/ && etcdctl version
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: boutique
+  EOF
+  until kubectl -n boutique get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n boutique create deployment web --image=nginx:1.27 --replicas=2 >/dev/null
+  kubectl -n boutique create configmap reglages --from-literal=couleur=bleu --from-literal=devise=EUR >/dev/null
+  kubectl wait -n cursus-lab --for=jsonpath='{.status.phase}'=Succeeded pod/prep --timeout=90s >/dev/null
+  kubectl delete pod -n cursus-lab prep --now >/dev/null
+  kubectl wait -n cursus-lab --for=condition=Ready pod/agent-controlplane --timeout=90s >/dev/null
+  kubectl -n boutique rollout status deployment/web --timeout=120s >/dev/null
+
+tasks:
+  - type: input
+    title: "Dans quel dossier du nœud controlplane etcd range-t-il ses données ?"
+    hint: "etcd est un Pod statique : ouvre son manifeste dans l'onglet « ssh controlplane » (/etc/kubernetes/manifests/etcd.yaml). Cherche l'option --data-dir, et le volume hostPath qui la monte depuis le nœud."
+    answer: /var/lib/etcd
+    solve: "true"
+    solution: |
+      # Dans l'onglet ssh controlplane :
+      grep data-dir /etc/kubernetes/manifests/etcd.yaml       # --data-dir=/var/lib/etcd
+      grep -B1 -A2 'hostPath' /etc/kubernetes/manifests/etcd.yaml
+
+  - title: "Sauvegarde etcd dans le fichier /opt/sauvegardes/etcd.db, sur controlplane."
+    hint: "Onglet « ssh controlplane ». etcdctl est installé. Il lui faut quatre options : --endpoints=https://127.0.0.1:2379, puis --cacert, --cert et --key, dont tu trouveras les chemins dans etcd.yaml (/etc/kubernetes/pki/etcd/…). Crée le dossier avant. Vérifie ensuite avec etcdutl snapshot status."
+    solution: |
+      # Dans l'onglet ssh controlplane :
+      mkdir -p /opt/sauvegardes
+      etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/sauvegardes/etcd.db
+      # Snapshot saved at /opt/sauvegardes/etcd.db
+      etcdutl snapshot status /opt/sauvegardes/etcd.db -w table
+    solve: |
+      curl -s -m 30 http://controlplane:7777/cgi-bin/sauver
+    check: |
+      grep -q '"revision"' <<<"$(curl -s -m 15 http://controlplane:7777/cgi-bin/etat)"
+
+  - title: "L'incident : supprime le namespace boutique, puis crée dans default une ConfigMap « apres-sauvegarde » (n'importe quel contenu)."
+    hint: "Fais-le bien APRÈS la sauvegarde. Deux commandes kubectl, depuis le terminal du poste : kubectl delete namespace …, kubectl create configmap … --from-literal=…"
+    solution: |
+      kubectl delete namespace boutique
+      kubectl create configmap apres-sauvegarde --from-literal=moment=apres
+    solve: |
+      kubectl delete namespace boutique --wait=false
+      kubectl create configmap apres-sauvegarde --from-literal=moment=apres
+    check: |
+      if grep -q Active <<<"$(kubectl get namespace boutique -o jsonpath='{.status.phase}' 2>/dev/null)"; then exit 1; fi
+      kubectl get configmap apres-sauvegarde >/dev/null
+
+  - title: "Restaure la sauvegarde dans le dossier /var/lib/etcd-restaure, et fais tourner etcd dessus. Le namespace boutique doit revenir, et la ConfigMap apres-sauvegarde disparaître."
+    hint: "Onglet « ssh controlplane ». 1) etcdutl snapshot restore /opt/sauvegardes/etcd.db --data-dir /var/lib/etcd-restaure --bump-revision 1000000000 --mark-compacted. 2) Copie etcd.yaml dans /root, puis change le hostPath du volume etcd-data : sed -i 's#path: /var/lib/etcd$#path: /var/lib/etcd-restaure#' /etc/kubernetes/manifests/etcd.yaml. 3) Attends une minute que kubectl réponde de nouveau."
+    solution: |
+      # Dans l'onglet ssh controlplane :
+      etcdutl snapshot restore /opt/sauvegardes/etcd.db --data-dir /var/lib/etcd-restaure --bump-revision 1000000000 --mark-compacted
+      cp /etc/kubernetes/manifests/etcd.yaml /root/etcd.yaml.avant
+      sed -i 's#path: /var/lib/etcd$#path: /var/lib/etcd-restaure#' /etc/kubernetes/manifests/etcd.yaml
+      diff /root/etcd.yaml.avant /etc/kubernetes/manifests/etcd.yaml
+      # Puis, depuis le poste, une minute plus tard :
+      kubectl get ns                               # boutique est revenu
+      kubectl get configmap apres-sauvegarde       # NotFound
+    solve: |
+      curl -s -m 30 http://controlplane:7777/cgi-bin/restaurer
+      for i in $(seq 1 25); do
+        if [ "$(kubectl get --raw /readyz 2>/dev/null)" = ok ]; then break; fi
+        sleep 3
+      done
+    check: |
+      grep -q 'path: /var/lib/etcd-restaure$' <<<"$(curl -s -m 15 http://controlplane:7777/cgi-bin/manifeste)"
+      test "$(kubectl get namespace boutique -o jsonpath='{.status.phase}')" = "Active"
+      kubectl -n boutique get configmap reglages >/dev/null
+      if kubectl get configmap apres-sauvegarde >/dev/null 2>&1; then exit 1; fi
+
+  - type: choice
+    title: "Après la restauration, la ConfigMap apres-sauvegarde n'existe plus. Pourquoi ?"
+    hint: "Compare le moment où tu as fait la sauvegarde et celui où tu as créé la ConfigMap."
+    options:
+      - "Elle a été créée après l'instantané : la restauration ramène tout le cluster à l'instant de la sauvegarde"
+      - "etcdutl supprime les ConfigMaps qui n'ont pas de propriétaire"
+      - "Elle existe toujours, mais le cache de l'API server la cache"
+      - "La restauration ne garde que le namespace boutique"
+    answer: "Elle a été créée après l'instantané : la restauration ramène tout le cluster à l'instant de la sauvegarde"
+    solve: "true"
+    solution: |
+      kubectl get configmap apres-sauvegarde    # NotFound : elle n'était pas dans l'instantané
+
+  - title: "Évite le piège du prochain kubeadm upgrade : dans la ConfigMap kubeadm-config, fais pointer le dossier de données d'etcd vers /var/lib/etcd-restaure."
+    hint: "kubectl -n kube-system edit configmap kubeadm-config, puis, dans ClusterConfiguration, la ligne dataDir sous etcd.local. Sans vim : kubectl -n kube-system get configmap kubeadm-config -o yaml | sed 's#dataDir: /var/lib/etcd$#dataDir: /var/lib/etcd-restaure#' | kubectl replace -f -"
+    solution: |
+      kubectl -n kube-system edit configmap kubeadm-config
+      # etcd:
+      #   local:
+      #     dataDir: /var/lib/etcd-restaure
+    solve: |
+      kubectl -n kube-system get configmap kubeadm-config -o yaml | sed 's#dataDir: /var/lib/etcd$#dataDir: /var/lib/etcd-restaure#' | kubectl replace -f -
+    check: |
+      grep -q 'dataDir: /var/lib/etcd-restaure$' <<<"$(kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}')"

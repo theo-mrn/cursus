@@ -1,0 +1,208 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation, dans cet ordre :
+# - node02 est cordonné quelques secondes, pour que paiement, cache et outil démarrent forcément sur node01 ;
+#   - paiement : Deployment d'un seul réplica, protégé par le PDB paiement-pdb (minAvailable 1) : le piège ;
+#   - cache    : Deployment d'un réplica avec un volume emptyDir ;
+#   - outil    : Pod nu (sans contrôleur), placé sur node01 ;
+# - node02 est rouvert, puis boutique (4 réplicas) est réparti deux par nœud (topologySpreadConstraints).
+# Les vérifications passent toutes par kubectl.
+
+cluster:
+  workers: 2
+
+setup: |
+  kubectl cordon node02 >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: paiement
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: paiement
+    template:
+      metadata:
+        labels:
+          app: paiement
+      spec:
+        containers:
+          - name: nginx
+            image: nginx:1.27
+  ---
+  apiVersion: policy/v1
+  kind: PodDisruptionBudget
+  metadata:
+    name: paiement-pdb
+  spec:
+    minAvailable: 1
+    selector:
+      matchLabels:
+        app: paiement
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: cache
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: cache
+    template:
+      metadata:
+        labels:
+          app: cache
+      spec:
+        containers:
+          - name: cache
+            image: busybox:1.37
+            command: ["sh", "-c", "trap 'exit 0' TERM; while true; do date >> /donnees/journal; sleep 5; done"]
+            volumeMounts:
+              - name: donnees
+                mountPath: /donnees
+        volumes:
+          - name: donnees
+            emptyDir: {}
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: outil
+    labels:
+      app: outil
+  spec:
+    nodeName: node01
+    containers:
+      - name: outil
+        image: busybox:1.37
+        command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 5; done"]
+  EOF
+  kubectl rollout status deployment/paiement --timeout=120s >/dev/null
+  kubectl rollout status deployment/cache --timeout=120s >/dev/null
+  kubectl wait --for=condition=Ready pod/outil --timeout=60s >/dev/null
+  kubectl uncordon node02 >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: boutique
+  spec:
+    replicas: 4
+    selector:
+      matchLabels:
+        app: boutique
+    template:
+      metadata:
+        labels:
+          app: boutique
+      spec:
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: DoNotSchedule
+            nodeTaintsPolicy: Honor
+            labelSelector:
+              matchLabels:
+                app: boutique
+        containers:
+          - name: nginx
+            image: nginx:1.27
+  EOF
+  kubectl rollout status deployment/boutique --timeout=120s >/dev/null
+
+tasks:
+  - title: "Mets node01 de côté : plus aucun nouveau Pod ne doit y être placé, mais les Pods qui y tournent doivent y rester pour l'instant."
+    hint: "Une seule commande, qui marque le nœud non planifiable sans toucher aux Pods. kubectl get nodes doit afficher SchedulingDisabled."
+    solution: |
+      kubectl cordon node01
+      kubectl get nodes          # node01   Ready,SchedulingDisabled
+      kubectl get pods -o wide   # les Pods de node01 sont toujours là
+    check: |
+      test "$(kubectl get node node01 -o jsonpath='{.spec.unschedulable}')" = "true"
+      test "$(kubectl get pods -l app=boutique --field-selector spec.nodeName=node01,status.phase=Running --no-headers | wc -l)" -ge 1
+      test "$(kubectl get pods -l app=paiement --field-selector spec.nodeName=node01,status.phase=Running --no-headers | wc -l)" -ge 1
+
+  - title: "Protège la boutique : crée un PodDisruptionBudget « boutique-pdb » qui garantit qu'au moins 3 Pods de boutique restent disponibles."
+    hint: "kubectl create pdb … --selector=… --min-available=…. Les Pods de boutique portent le label app=boutique. Vérifie avec kubectl get pdb : ALLOWED DISRUPTIONS doit valoir 1."
+    solution: |
+      kubectl create pdb boutique-pdb --selector=app=boutique --min-available=3
+      kubectl get pdb            # boutique-pdb   3   N/A   1
+    check: |
+      test "$(kubectl get pdb boutique-pdb -o jsonpath='{.spec.minAvailable}')" = "3"
+      test "$(kubectl get pdb boutique-pdb -o jsonpath='{.status.expectedPods}')" = "4"
+
+  - type: choice
+    title: "Lance kubectl drain node01, sans aucune option. Pourquoi refuse-t-il de vider le nœud ?"
+    hint: "Lis chaque ligne « cannot delete … » : chacune nomme des Pods et l'option qui permettrait de passer outre."
+    options:
+      - "Trois sortes de Pods posent problème : ceux des DaemonSets (kindnet, kube-proxy), cache (volume emptyDir) et outil (aucun contrôleur)"
+      - "Le PodDisruptionBudget boutique-pdb interdit de vider un nœud"
+      - "node01 est déjà cordonné, et drain ne marche que sur un nœud actif"
+      - "Il faut d'abord supprimer à la main tous les Pods du nœud"
+    answer: "Trois sortes de Pods posent problème : ceux des DaemonSets (kindnet, kube-proxy), cache (volume emptyDir) et outil (aucun contrôleur)"
+    solve: "true"
+    solution: |
+      kubectl drain node01
+      # cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore): …
+      # cannot delete Pods with local storage (use --delete-emptydir-data to override): default/cache-…
+      # cannot delete Pods that declare no controller (use --force to override): default/outil
+
+  - type: choice
+    title: "Le cache peut perdre son contenu, et outil était un test oublié. Relance : kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force --timeout=60s. Des Pods partent, puis le drain bloque. Quel objet l'empêche de terminer ?"
+    hint: "Lis les lignes « error when evicting pods/… » : quel Pod reste, et quel budget le protège ? kubectl get pdb te montre la colonne ALLOWED DISRUPTIONS."
+    options:
+      - "Le PodDisruptionBudget paiement-pdb : paiement n'a qu'un Pod et en exige un, aucune éviction n'est possible"
+      - "Le PodDisruptionBudget boutique-pdb : il interdit d'évincer des Pods de boutique"
+      - "Le DaemonSet kube-proxy, qui refuse de quitter le nœud"
+      - "Le Pod outil, qui n'a pas de contrôleur"
+    answer: "Le PodDisruptionBudget paiement-pdb : paiement n'a qu'un Pod et en exige un, aucune éviction n'est possible"
+    solve: "true"
+    solution: |
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force --timeout=60s
+      # error when evicting pods/"paiement-…" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+      # … global timeout reached: 60s
+      kubectl get pdb            # paiement-pdb   1   N/A   0
+
+  - title: "Termine la vidange de node01 sans jamais couper paiement, et sans supprimer ni modifier les PodDisruptionBudgets. À la fin, il ne doit rester sur node01 que les Pods des DaemonSets."
+    hint: "Pour que le budget de paiement autorise une éviction, il faut qu'un autre Pod de paiement soit prêt ailleurs : passe le Deployment à 2 réplicas (node01 étant cordonné, le nouveau Pod ira sur node02). Puis relance le même drain."
+    solution: |
+      kubectl scale deployment paiement --replicas=2
+      kubectl rollout status deployment paiement
+      kubectl get pdb paiement-pdb   # ALLOWED DISRUPTIONS 1
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force --timeout=120s
+      kubectl get pods -o wide       # plus rien sur node01, hors DaemonSets
+    solve: |
+      kubectl scale deployment paiement --replicas=2
+      kubectl rollout status deployment paiement --timeout=60s
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --force --timeout=80s
+    check: |
+      test "$(kubectl get node node01 -o jsonpath='{.spec.unschedulable}')" = "true"
+      reste=$(kubectl get pods -A --field-selector spec.nodeName=node01,status.phase!=Succeeded,status.phase!=Failed -o jsonpath='{range .items[*]}{.metadata.ownerReferences[0].kind}|{.metadata.namespace}/{.metadata.name}{"\n"}{end}' | grep -v '^DaemonSet|' | grep -v '^$' || true)
+      test -z "$reste"
+      test "$(kubectl get pdb paiement-pdb -o jsonpath='{.spec.minAvailable}')" = "1"
+      test "$(kubectl get pdb boutique-pdb -o jsonpath='{.spec.minAvailable}')" = "3"
+      test "$(kubectl get deployment paiement -o jsonpath='{.status.readyReplicas}')" -ge 2
+
+  - title: "La maintenance de node01 est terminée. Remets-le en service."
+    hint: "La commande inverse de celle de la première question. SchedulingDisabled doit disparaître de kubectl get nodes."
+    solution: |
+      kubectl uncordon node01
+      kubectl get nodes
+    check: |
+      test "$(kubectl get node node01 -o jsonpath='{.spec.unschedulable}')" != "true"
+
+  - type: choice
+    title: "node01 est de nouveau planifiable. Combien de Pods de boutique y tournent maintenant ?"
+    hint: "kubectl get pods -l app=boutique -o wide. Le scheduler décide-t-il à nouveau du nœud d'un Pod qui tourne déjà ?"
+    options:
+      - "Aucun : les Pods ne reviennent pas d'eux-mêmes, seuls les nouveaux Pods iront sur node01"
+      - "Deux : le Deployment les y renvoie dès l'uncordon"
+      - "Quatre : tous les Pods reviennent sur leur nœud d'origine"
+      - "Un : le PodDisruptionBudget en renvoie un à la fois"
+    answer: "Aucun : les Pods ne reviennent pas d'eux-mêmes, seuls les nouveaux Pods iront sur node01"
+    solution: |
+      kubectl get pods -l app=boutique -o wide      # tous sur node02
+      # Pour rééquilibrer : kubectl rollout restart deployment boutique
