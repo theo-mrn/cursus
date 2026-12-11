@@ -1,0 +1,214 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# Lab 4 du projet. Le setup recrée l'état de fin du lab 3 à partir de ~/projet (manifestes de référence,
+# l'état VOULU) : namespace livredor en restricted, db-auth, db, api (SA api, durcie), site, Ingress,
+# RBAC ci, NetworkPolicy. NGINX Ingress Controller 5.8.1 comme dans 12-ingress/lab-ingress, avec un délai
+# de connexion aux Pods ramené à 5 s (sinon un flux bloqué ne donne son 504 qu'au bout de 60 s).
+# metrics-server v0.9.1 comme dans 14-depannage/lab-autoscaling, déjà réparé (--kubelet-insecure-tls).
+# ~/outils/charge.yaml : un générateur de charge (namespace default, 0 réplica), créé par le setup.
+#
+# Puis les pannes, faites directement dans le cluster (dérive par rapport à ~/projet) :
+# 1. un rollout « v2 » de l'API (LISTEN_PORT=http) : le nouveau Pod plante (ValueError), les anciens restent ;
+# 2. le Service api sélectionne app=livredor-api : plus aucun endpoint ;
+# 3. site-allow-ingress cherche un label « name: nginx-ingress » qui n'existe pas : le site ne reçoit plus rien ;
+# 4. la base demande 16Gi de mémoire : le StatefulSet remplace db-0, qui reste Pending.
+#    Après correction du modèle, le StatefulSet attend toujours que l'ancien db-0 soit prêt : il faut
+#    supprimer db-0 (limite connue des StatefulSets, « forced rollback » dans la documentation).
+
+cluster:
+  workers: 1
+
+setup: |
+  NIC=https://raw.githubusercontent.com/nginx/kubernetes-ingress/v5.8.1
+  kubectl apply --server-side -f $NIC/deploy/crds.yaml >/dev/null
+  kubectl apply -f $NIC/deployments/common/ns-and-sa.yaml -f $NIC/deployments/rbac/rbac.yaml -f $NIC/deployments/common/nginx-config.yaml -f $NIC/deployments/common/ingress-class.yaml -f $NIC/deployments/deployment/nginx-ingress.yaml >/dev/null
+  kubectl -n nginx-ingress patch configmap nginx-config -p '{"data":{"proxy-connect-timeout":"5s"}}' >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: nginx-ingress
+    namespace: nginx-ingress
+  spec:
+    type: NodePort
+    selector:
+      app: nginx-ingress
+    ports:
+      - name: http
+        port: 80
+        nodePort: 30080
+      - name: https
+        port: 443
+        nodePort: 30443
+  YAML
+  curl -sSfL -o /tmp/metrics-server.yaml https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+  kubectl apply -f /tmp/metrics-server.yaml >/dev/null
+  kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
+  kubectl apply -f /root/projet/namespace.yaml >/dev/null
+  kubectl -n livredor create secret generic db-auth --from-literal=password=livredor-2026 >/dev/null
+  kubectl -n livredor create configmap api-code --from-file=/root/projet/src/api.py >/dev/null
+  kubectl -n livredor create configmap site-html --from-file=/root/projet/src/index.html >/dev/null
+  kubectl apply -f /root/projet/rbac.yaml >/dev/null
+  kubectl apply -f /root/projet/ >/dev/null
+  kubectl apply -f /root/outils/charge.yaml >/dev/null
+  kubectl config set-context --current --namespace=livredor >/dev/null
+  kubectl -n default run intrus --image=busybox:1.37 -- sleep 1d >/dev/null
+  echo "$(getent hosts node01 | awk '{print $1}') livredor.local" >> /etc/hosts
+  kubectl -n livredor rollout status statefulset db --timeout=120s >/dev/null
+  r="kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning"
+  $r LPUSH messages "Premier message" "Le site est en ligne !" "Bravo pour la mise en production" >/dev/null
+  $r SET visites 1280 >/dev/null
+  kubectl -n livredor rollout status deployment api --timeout=60s >/dev/null
+  kubectl -n livredor rollout status deployment site --timeout=60s >/dev/null
+  # Les pannes.
+  # La v2 : annotation et modèle changés d'un seul coup (sinon l'annotation serait recopiée sur la révision 1).
+  kubectl -n livredor patch deployment api -p '{"metadata":{"annotations":{"kubernetes.io/change-cause":"v2 : port d'"'"'écoute configurable"}},"spec":{"template":{"spec":{"containers":[{"name":"api","env":[{"name":"LISTEN_PORT","value":"http"},{"name":"VERSION","value":"2"}]}]}}}}' >/dev/null
+  kubectl -n livredor patch service api -p '{"spec":{"selector":{"app":"livredor-api"}}}' >/dev/null
+  kubectl -n livredor patch networkpolicy site-allow-ingress --type=json -p '[{"op":"replace","path":"/spec/ingress/0/from/0/namespaceSelector/matchLabels","value":{"name":"nginx-ingress"}}]' >/dev/null
+  kubectl -n livredor patch statefulset db --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/resources","value":{"requests":{"cpu":"50m","memory":"16Gi"},"limits":{"memory":"16Gi"}}}]' >/dev/null
+  kubectl -n nginx-ingress rollout status deployment/nginx-ingress --timeout=90s >/dev/null
+  kubectl -n kube-system rollout status deployment/metrics-server --timeout=60s >/dev/null
+  for p in $(kubectl -n kube-system get pods -l app=kindnet -o name); do
+    for i in $(seq 1 30); do
+      grep -q 'Policy engine is ready' <<<"$(kubectl -n kube-system logs $p 2>/dev/null)" && break
+      sleep 2
+    done
+  done
+
+tasks:
+  - type: choice
+    title: "Lundi matin, le livre d'or ne répond plus. Commence par l'état des Pods de livredor : db-0 est Pending. Pourquoi ?"
+    hint: "kubectl get pods, puis kubectl describe pod db-0 : la section Events, en bas, donne la raison du scheduler (chapitre 14, « Diagnostiquer un Pod »). Compare avec kubectl describe node node01 | grep -A 6 Allocatable."
+    options:
+      - "Il demande 16Gi de mémoire : aucun nœud n'en a autant d'allouable"
+      - "Son PVC data-db-0 n'est plus lié à aucun volume"
+      - "node01 porte une taint NoSchedule que db ne tolère pas"
+      - "Le profil restricted refuse le Pod de la base"
+    answer: "Il demande 16Gi de mémoire : aucun nœud n'en a autant d'allouable"
+    solve: "true"
+    solution: |
+      kubectl get pods
+      kubectl describe pod db-0 | tail -n 4
+      # Warning  FailedScheduling  … 0/2 nodes are available: 1 Insufficient memory,
+      #   1 node(s) had untolerated taint(s). …
+      kubectl get pod db-0 -o jsonpath='{.spec.containers[0].resources}'
+      # {"limits":{"memory":"16Gi"},"requests":{"cpu":"50m","memory":"16Gi"}}
+
+  - title: "Répare la base : rends-lui les ressources du cahier des charges (requests 50m et 64Mi, limit 128Mi). Valide quand db-0 tourne et que les messages du livre d'or sont toujours là."
+    hint: "~/projet/db.yaml décrit l'état voulu : kubectl diff -f ~/projet/db.yaml montre l'écart, kubectl apply le corrige. Puis regarde db-0 : le StatefulSet attend que le Pod raté devienne prêt avant de le remplacer, ce qui n'arrivera jamais. Il faut supprimer db-0 toi-même (chapitre 11, « StatefulSets et stockage »). Le PVC, lui, ne bouge pas."
+    solution: |
+      kubectl diff -f ~/projet/db.yaml          # requests/limits 16Gi en direct, 64Mi/128Mi dans le fichier
+      kubectl apply -f ~/projet/db.yaml
+      kubectl get pods                          # db-0 toujours Pending, avec l'ancien modèle
+      kubectl delete pod db-0                   # le StatefulSet le recrée avec le modèle corrigé
+      kubectl rollout status statefulset db
+      kubectl exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning LRANGE messages 0 -1
+    solve: |
+      kubectl -n livredor patch statefulset db --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/resources","value":{"requests":{"cpu":"50m","memory":"64Mi"},"limits":{"memory":"128Mi"}}}]'
+      sleep 2
+      kubectl -n livredor delete pod db-0 --wait=false
+      sleep 5
+      kubectl -n livredor rollout status statefulset db --timeout=80s
+    check: |
+      s="kubectl -n livredor get sts db -o jsonpath"
+      test "$($s='{.spec.template.spec.containers[0].resources.requests.memory}')" = "64Mi"
+      test "$($s='{.spec.template.spec.containers[0].resources.limits.memory}')" = "128Mi"
+      test "$(kubectl -n livredor get pod db-0 -o jsonpath='{.spec.containers[0].resources.requests.memory}')" = "64Mi"
+      test "$(kubectl -n livredor get pod db-0 -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      out=$(kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning lrange messages 0 -1)
+      grep -q 'Premier message' <<<"$out"
+
+  - title: "La base répond, mais l'API renvoie toujours une erreur par l'Ingress (curl -s -H 'Host: livredor.local' http://node01:30080/api/visites). Trouve la cause et répare-la."
+    hint: "Suis le chemin de la requête : Ingress, Service, endpoints, Pods (chapitre 14, « Diagnostiquer le réseau »). kubectl get endpointslices -l kubernetes.io/service-name=api, puis compare le sélecteur du Service (kubectl describe svc api) aux labels des Pods (kubectl get pods --show-labels)."
+    solution: |
+      curl -s -i -H 'Host: livredor.local' http://node01:30080/api/visites | head -1    # 503
+      kubectl get endpointslices -l kubernetes.io/service-name=api                       # ENDPOINTS <unset>
+      kubectl describe svc api | grep Selector                                           # app=livredor-api
+      kubectl get pods -l app=api --show-labels                                          # app=api
+      kubectl diff -f ~/projet/api.yaml     # -    app: livredor-api   +    app: api
+      kubectl patch svc api -p '{"spec":{"selector":{"app":"api"}}}'
+      # (kubectl apply -f ~/projet/api.yaml remettrait aussi le bon sélecteur. Il n'annulerait pas la v2 :
+      #  apply ne retire pas les variables ajoutées hors de ses manifestes, voir chapitre 3, « Comment marche apply ».)
+      curl -s -H 'Host: livredor.local' http://node01:30080/api/visites
+    solve: |
+      kubectl -n livredor patch service api -p '{"spec":{"selector":{"app":"api"}}}'
+    check: |
+      test "$(kubectl -n livredor get svc api -o jsonpath='{.spec.selector.app}')" = "api"
+      n=$(kubectl -n livredor get endpointslices -l kubernetes.io/service-name=api -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.addresses[0]}{"\n"}{end}' | grep -c . || true)
+      test "$n" -ge 1
+      out=$(curl -s -m 5 -H 'Host: livredor.local' http://node01:30080/api/visites)
+      grep -q '"visites"' <<<"$out"
+
+  - title: "L'API répond, mais la page d'accueil (/) finit en 504 Gateway Time-out. Trouve ce qui bloque et répare-le, sans ouvrir le site à tout le cluster."
+    hint: "Un 504 du contrôleur veut dire qu'il n'arrive pas à joindre le Pod à temps : pense aux NetworkPolicy (chapitre 14, « Diagnostiquer le réseau », et chapitre 13). kubectl describe netpol site-allow-ingress, puis kubectl get ns nginx-ingress --show-labels. Compare aussi avec api-allow-ingress, qui marche."
+    solution: |
+      curl -s -m 30 -H 'Host: livredor.local' http://node01:30080/ | head -3     # 504 Gateway Time-out, au bout de 10 s
+      kubectl describe netpol site-allow-ingress      # NamespaceSelector: name=nginx-ingress
+      kubectl get ns nginx-ingress --show-labels      # kubernetes.io/metadata.name=nginx-ingress, pas de label name
+      kubectl apply -f ~/projet/network-policies.yaml
+      curl -s -H 'Host: livredor.local' http://node01:30080/ | grep '<title>'
+    solve: |
+      kubectl -n livredor patch networkpolicy site-allow-ingress --type=json -p '[{"op":"replace","path":"/spec/ingress/0/from/0/namespaceSelector/matchLabels","value":{"kubernetes.io/metadata.name":"nginx-ingress"}}]'
+    check: |
+      kubectl -n livredor get netpol deny-all-ingress site-allow-ingress >/dev/null
+      test "$(kubectl -n livredor get netpol deny-all-ingress -o jsonpath='{.spec.podSelector}')" = "{}"
+      test -z "$(kubectl -n livredor get netpol deny-all-ingress -o jsonpath='{.spec.ingress}')"
+      ok() { for i in 1 2 3 4 5; do out=$(curl -s -m 6 -H 'Host: livredor.local' http://node01:30080/ || true); grep -q 'id="titre"' <<<"$out" && return 0; sleep 1; done; return 1; }
+      blocked() { for i in 1 2 3 4 5; do kubectl -n "$1" exec "$2" -- nc -z -w 2 "$3" "$4" >/dev/null 2>&1 || return 0; sleep 1; done; return 1; }
+      ok
+      blocked default intrus site.livredor 80
+
+  - title: "Hier soir, une v2 de l'API a été déployée, et son rollout est bloqué : un Pod neuf plante en boucle à côté des anciens. Reviens à la révision précédente de l'API, et vérifie que le rollout se termine."
+    hint: "kubectl get pods -l app=api, kubectl logs <pod-qui-plante> (ou -p) pour comprendre, puis kubectl rollout history deployment api et kubectl rollout undo (chapitre 5, « Stratégies, historique et rollout undo »). Vérifie avec kubectl rollout status et /api/infos, qui donne la version."
+    solution: |
+      kubectl get pods -l app=api                      # un Pod neuf en CrashLoopBackOff, les deux anciens Running
+      kubectl logs -l app=api --tail=3 --prefix | grep -A2 Traceback
+      # ValueError: invalid literal for int() with base 10: 'http'  (LISTEN_PORT=http)
+      kubectl rollout history deployment api
+      # REVISION  CHANGE-CAUSE
+      # 1         v1 : version initiale
+      # 2         v2 : port d'écoute configurable
+      kubectl rollout undo deployment api              # retour à la révision 1 (elle devient la 3)
+      # Warning: resource deployments/api was previously managed with 'kubectl apply'. Rolling back will not
+      # update the kubectl.kubernetes.io/last-applied-configuration annotation… : pense à garder ~/projet/api.yaml
+      # aligné sur ce qui tourne (il l'est déjà ici : c'est la v1).
+      kubectl rollout status deployment api
+      curl -s -H 'Host: livredor.local' http://node01:30080/api/infos    # "version": "1"
+    solve: |
+      kubectl -n livredor rollout undo deployment api
+      kubectl -n livredor rollout status deployment api --timeout=80s
+    check: |
+      d="kubectl -n livredor get deploy api -o jsonpath"
+      envs=$($d='{.spec.template.spec.containers[0].env[*].name}')
+      ! grep -qw LISTEN_PORT <<<"$envs"
+      test "$($d='{.status.observedGeneration}')" = "$($d='{.metadata.generation}')"
+      want=$($d='{.spec.replicas}')
+      test "$($d='{.status.updatedReplicas}')" = "$want"
+      test "$($d='{.status.readyReplicas}')" = "$want"
+      test "$($d='{.status.replicas}')" = "$want"
+      for i in 1 2 3 4; do
+        out=$(curl -s -m 5 -H 'Host: livredor.local' http://node01:30080/api/infos)
+        grep -q '"version": "1"' <<<"$out"
+      done
+
+  - title: "L'appli est réparée, et une campagne de pub arrive. Crée un HorizontalPodAutoscaler « api » (entre 2 et 6 Pods, cible 50 % de CPU), puis lance la charge (Deployment charge du namespace default, à 1 réplica). Valide quand l'API a au moins 3 Pods."
+    hint: "kubectl autoscale deployment api --min=2 --max=6 --cpu=50% (chapitre 14, « L'autoscaling horizontal »). metrics-server est déjà installé : kubectl top pods doit répondre. Puis kubectl -n default scale deployment charge --replicas=1, et suis le HPA avec kubectl get hpa api -w. Compte une à deux minutes."
+    solution: |
+      kubectl top pods                                       # metrics-server répond
+      kubectl autoscale deployment api --min=2 --max=6 --cpu=50%
+      kubectl get hpa api                                    # cpu: 2%/50% (après une minute)
+      kubectl -n default scale deployment charge --replicas=1
+      kubectl get hpa api -w                                 # TARGETS monte à plusieurs centaines de %, REPLICAS 4, puis 6
+      kubectl describe hpa api | tail -n 3                   # SuccessfulRescale … above target
+      curl -s -H 'Host: livredor.local' http://node01:30080/api/visites   # le compteur s'envole
+    solve: |
+      kubectl -n livredor autoscale deployment api --min=2 --max=6 --cpu=50%
+      kubectl -n default scale deployment charge --replicas=1
+    check: |
+      h="kubectl -n livredor get hpa api -o jsonpath"
+      test "$($h='{.spec.scaleTargetRef.kind}/{.spec.scaleTargetRef.name}')" = "Deployment/api"
+      test "$($h='{.spec.minReplicas}')" = "2"
+      test "$($h='{.spec.maxReplicas}')" = "6"
+      test "$($h='{.spec.metrics[?(@.resource.name=="cpu")].resource.target.averageUtilization}')" = "50"
+      test "$(kubectl -n default get deployment charge -o jsonpath='{.spec.replicas}')" -ge 1
+      test "$($h='{.status.currentReplicas}')" -ge 3

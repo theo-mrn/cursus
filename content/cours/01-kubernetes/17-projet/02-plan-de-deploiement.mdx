@@ -1,0 +1,216 @@
+---
+title: "Préparer le déploiement : découper, nommer, ordonner"
+description: "Avant de taper la première commande : ranger les manifestes un composant par fichier, appliquer des noms et des labels cohérents, déployer dans l'ordre des dépendances, et vérifier chaque étape avant de passer à la suivante."
+duration: 12
+---
+
+Tu as le cahier des charges : une quinzaine d'objets, trois composants, des noms imposés. La tentation est grande d'écrire un gros fichier, de lancer `kubectl apply`, et de voir ce qui se passe. Voici ce qui se passe.
+
+```bash
+$ kubectl apply -f api.yaml
+Error from server (NotFound): error when creating "api.yaml": namespaces "livredor" not found
+Error from server (NotFound): error when creating "api.yaml": namespaces "livredor" not found
+Error from server (NotFound): error when creating "api.yaml": namespaces "livredor" not found
+```
+
+Le namespace n'existait pas encore. Tu le crées, tu relances, et cette fois tout est accepté :
+
+```bash
+$ kubectl apply -f namespace.yaml
+namespace/livredor created
+$ kubectl apply -f api.yaml
+configmap/api-config created
+deployment.apps/api created
+service/api created
+$ kubectl -n livredor get pods
+NAME                   READY   STATUS              RESTARTS   AGE
+api-76f4dfb675-jh9j6   0/1     ContainerCreating   0          25s
+api-76f4dfb675-srmt6   0/1     ContainerCreating   0          25s
+```
+
+Accepté ne veut pas dire « qui marche ». Les Pods restent bloqués, et `kubectl describe pod` explique pourquoi :
+
+```bash
+$ kubectl -n livredor describe pod api-76f4dfb675-jh9j6
+…
+Events:
+  Warning  FailedMount  11s (x6 over 27s)  kubelet  MountVolume.SetUp failed for volume "code" : configmap "api-code" not found
+```
+
+Tu crées le ConfigMap du code. Les Pods avancent d'un cran… et tombent sur l'erreur suivante :
+
+```bash
+$ kubectl -n livredor get pods
+NAME                   READY   STATUS                       RESTARTS   AGE
+api-76f4dfb675-jh9j6   0/1     CreateContainerConfigError   0          64s
+api-76f4dfb675-srmt6   0/1     CreateContainerConfigError   0          64s
+$ kubectl -n livredor describe pod api-76f4dfb675-jh9j6 | tail -n 2
+  Warning  Failed  13s (x3 over 24s)  kubelet  spec.containers{api}: Error: secret "db-auth" not found
+```
+
+Puis, une fois le Secret créé, l'API démarre mais reste `0/1` : sa readiness probe répond 503, parce que la base n'existe pas encore. Quatre erreurs pour un seul fichier, découvertes l'une après l'autre. Avec quinze objets, ce jeu de piste devient vite un casse-tête.
+
+Cette leçon donne une méthode en trois mots : **découper**, **nommer**, **ordonner**. Plus une règle : **vérifier chaque étape** avant de passer à la suivante.
+
+## Ce que Kubernetes vérifie, et ce qu'il ne vérifie pas
+
+Ces erreurs ont une cause commune, qu'il faut comprendre une bonne fois.
+
+Quand tu crées un objet, l'API server vérifie qu'il est **bien formé** (les champs existent, les types sont bons) et que son **namespace existe**. C'est tout. Il ne vérifie pas que les objets **cités par leur nom** existent : le Secret d'un `secretKeyRef`, le ConfigMap d'un volume, le Service d'un Ingress, le `serviceName` d'un StatefulSet. Ces liens ne sont résolus que plus tard, par le composant qui en a besoin :
+
+| Lien | Résolu par… | Si l'objet manque |
+| --- | --- | --- |
+| Pod → namespace | l'API server, à la création | refus immédiat : `namespaces "…" not found` |
+| Pod → ConfigMap monté | le kubelet, au montage | `ContainerCreating`, event `FailedMount` |
+| Pod → Secret ou ConfigMap en variable | le kubelet, au démarrage | `CreateContainerConfigError` |
+| Pod → image | le kubelet (containerd) | `ErrImagePull`, puis `ImagePullBackOff` |
+| Service → Pods | le contrôleur des EndpointSlices | Service sans endpoint |
+| Ingress → Service | le contrôleur Ingress | `502 Bad Gateway` |
+| API → base | l'appli elle-même | readiness en échec, Pod `0/1` |
+
+C'est le modèle **déclaratif** du chapitre 3 : tu décris l'état voulu, et les contrôleurs s'en approchent sans fin. La bonne nouvelle, c'est qu'il n'y a **rien à relancer** : dès que le Secret existe, le kubelet réessaie et le conteneur démarre. Dans l'exemple ci-dessus, l'API a fini par passer `1/1` toute seule, dès que la base a répondu.
+
+Alors pourquoi s'embêter avec un ordre ? Parce qu'un déploiement dans le désordre **finit** par marcher, mais te noie sous des erreurs qui n'en sont pas. Si tu déploies dans l'ordre des dépendances, chaque erreur que tu vois est une **vraie** erreur, et elle concerne ce que tu viens de faire.
+
+## Découper : un fichier par composant
+
+Range tes manifestes dans un dossier `~/projet/`, un fichier par composant. C'est l'organisation proposée au chapitre 3 ([Organiser ses manifestes](/parcours/kubernetes/manifestes/organiser-ses-manifestes)), et celle que les labs utilisent :
+
+```
+~/projet/
+├── namespace.yaml           le namespace livredor (et, plus tard, ses labels Pod Security)
+├── db.yaml                  Service headless db + StatefulSet db
+├── api.yaml                 ConfigMap api-config + Deployment api + Service api
+├── site.yaml                Deployment site + Service site
+├── ingress.yaml             Ingress livredor
+├── rbac.yaml                ServiceAccounts, Role, RoleBinding (lab 3)
+├── network-policies.yaml    les quatre NetworkPolicy (lab 3)
+└── src/
+    ├── api.py               le code de l'API
+    └── index.html           la page du site
+```
+
+Dans un fichier, sépare les objets par une ligne `---`. Écris **`namespace: livredor`** dans chaque objet, plutôt que de compter sur `-n` ou sur le contexte : le fichier dit alors tout seul où il va.
+
+Deux choses ne vont **pas** dans ces fichiers :
+
+- **Le mot de passe.** Un dossier de manifestes finit dans Git, et un Secret en YAML n'est que du base64. Crée-le par une commande (`kubectl create secret generic db-auth --from-literal=…`) ; en entreprise, on passe par un coffre-fort et un outil comme External Secrets ou Sealed Secrets (chapitre 7, [Gérer les secrets en vrai](/parcours/kubernetes/configuration/gerer-les-secrets)).
+- **Le contenu de `api.py` et `index.html`.** Ils vivent dans `src/`, et deviennent des ConfigMaps par une commande : `kubectl create configmap api-code --from-file=src/api.py`. Recopier le code dans un YAML, c'est créer deux versions qui vont diverger. Pour aller plus loin, le `configMapGenerator` de Kustomize fait ce travail tout seul (chapitre 16).
+
+## Nommer : des noms et des labels prévisibles
+
+Le cahier des charges impose les noms, mais retiens la logique, pour tes futurs projets :
+
+- **Un composant, un nom**, porté par tous ses objets : le Deployment `api`, le Service `api`, le ConfigMap `api-config`. Quand tu cherches ce qui concerne l'API, `kubectl get all,cm -l app=api` ou un simple coup d'œil suffit.
+- **Un label `app` sur chaque Pod**, que le Service et les NetworkPolicy utilisent comme sélecteur. C'est le raccord le plus fragile du projet : une faute de frappe, et le Service est vide. Tu peux ajouter les labels recommandés du chapitre 4 ([Conventions de labels](/parcours/kubernetes/organisation/conventions-de-labels)), par exemple `app.kubernetes.io/part-of: livredor` sur tous les objets : `kubectl get all -A -l app.kubernetes.io/part-of=livredor` montre alors tout le projet d'un coup.
+- **Des ports nommés.** `name: http` sur le port 8080 du conteneur, puis `targetPort: http` dans le Service et `port: http` dans les probes. Si le port change un jour, une seule ligne bouge.
+
+Méfie-toi d'un piège de nommage bien réel : pour chaque Service, Kubernetes injecte dans les Pods du namespace des variables comme **`API_SERVICE_HOST`** et **`API_PORT`** (ici `tcp://10.96.118.4:80`). Une appli qui lirait elle-même une variable `API_PORT` recevrait cette valeur à la place d'un numéro de port. C'est pour ça que l'API du projet lit son port dans `LISTEN_PORT`, et pas dans `API_PORT` :
+
+```bash
+$ kubectl -n livredor logs api-76f4dfb675-jh9j6
+Traceback (most recent call last):
+  File "/app/api.py", line 24, in <module>
+    PORT = int(os.environ.get("API_PORT", "8080"))
+ValueError: invalid literal for int() with base 10: 'tcp://10.96.118.4:80'
+```
+
+(Une première version de l'API est tombée dedans pendant la préparation de ce projet. Si un jour tu ne peux pas renommer, `enableServiceLinks: false` dans le Pod coupe ces variables.)
+
+## Ordonner : suivre les dépendances
+
+Dessine les dépendances, et déploie des fondations vers le haut :
+
+| Étape | Objets | Pourquoi à ce moment-là | Lab |
+| --- | --- | --- | --- |
+| 1 | Namespace | tout le reste vit dedans | 1 |
+| 2 | Secret `db-auth` | la base et l'API le lisent au démarrage | 1 |
+| 3 | Service `db`, StatefulSet `db` | l'API ne sera jamais prête sans base | 1 |
+| 4 | ConfigMaps `api-code`, `api-config` | lus par les Pods de l'API au démarrage | 2 |
+| 5 | Deployment et Service `api` | le site appelle l'API (par le navigateur) | 2 |
+| 6 | ConfigMap `site-html`, Deployment et Service `site` | la page | 2 |
+| 7 | Ingress `livredor` | il pointe vers des Services qui existent et ont des Pods prêts | 2 |
+| 8 | RBAC, securityContext, Pod Security, NetworkPolicy | on durcit une appli qui marche, et on reteste après chaque cran | 3 |
+| 9 | HorizontalPodAutoscaler | il faut des requests de CPU et metrics-server | 4 |
+
+Deux remarques sur cet ordre.
+
+**Le Service headless avant le StatefulSet.** Le StatefulSet cite son Service dans `serviceName`, qui donne à chaque Pod son nom DNS (`db-0.db`). Sans lui, le Pod démarre quand même, mais sans ce nom (chapitre 11).
+
+**La sécurité en dernier, mais pas en option.** Durcir une appli qui ne marche pas encore, c'est ne plus savoir si une panne vient de l'appli ou de la règle qu'on vient d'ajouter. On construit, on vérifie, puis on ferme un cran à la fois, en revérifiant à chaque fois. En production, on ferait la même chose dans un environnement de test avant de toucher à la prod.
+
+## Vérifier chaque étape
+
+Une étape n'est finie que quand une commande **prouve** qu'elle marche. Pas « l'objet existe », mais « il fait son travail » :
+
+| Après… | La preuve | Résultat attendu |
+| --- | --- | --- |
+| la base | `kubectl exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning ping` | `PONG` |
+| l'API | `kubectl exec deploy/api -- wget -qO- 127.0.0.1:8080/api/visites` | `{"visites": …}` |
+| le Service api | `kubectl get endpointslices -l kubernetes.io/service-name=api` | deux adresses |
+| le site | `kubectl exec deploy/api -- wget -qO- http://site/` | du HTML |
+| l'Ingress | `curl -s -H 'Host: livredor.local' http://node01:30080/api/messages` | `{"messages": […]}` |
+| une NetworkPolicy | `kubectl exec deploy/site -- nc -zv -w 2 db 6379` | `Connection timed out` (bloqué) |
+
+Et pour chaque modification, la même boucle courte :
+
+<Etapes>
+<Etape title="Modifier le fichier">
+Dans l'éditeur, ou avec `vim`, jamais directement dans le cluster : le fichier reste la référence.
+</Etape>
+<Etape title="Regarder ce qui va changer">
+`kubectl diff -f ~/projet/api.yaml` montre la différence entre le cluster et le fichier, sans rien appliquer (chapitre 3, [Valider avant d'appliquer](/parcours/kubernetes/manifestes/valider-avant-d-appliquer)).
+</Etape>
+<Etape title="Appliquer">
+`kubectl apply -f ~/projet/api.yaml`.
+</Etape>
+<Etape title="Attendre que ce soit fini">
+`kubectl rollout status deployment api` (ou `statefulset db`) : la commande rend la main quand les nouveaux Pods sont prêts, ou signale un rollout bloqué.
+</Etape>
+<Etape title="Prouver que ça marche">
+La commande de preuve du tableau, puis un test de bout en bout par l'Ingress.
+</Etape>
+</Etapes>
+
+`kubectl diff` sert aussi au lab 4 : si quelqu'un a modifié le cluster à la main, il montre exactement quoi.
+
+## Essaie
+
+Rejoue le début de cette leçon dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), pour voir de tes yeux qu'un ordre approximatif finit par converger.
+
+<Etapes>
+<Etape title="Un Pod qui attend son Secret">
+`kubectl create namespace essai`, puis `kubectl -n essai create deployment web --image=nginx:1.27 --dry-run=client -o yaml > web.yaml`. Dans `web.yaml`, ajoute au conteneur une variable `MOT_DE_PASSE` lue dans le Secret `auth`, clé `password` (`env`, `valueFrom.secretKeyRef`). Applique.
+</Etape>
+<Etape title="Lire l'erreur">
+`kubectl -n essai get pods` : `CreateContainerConfigError`. `kubectl -n essai describe pod -l app=web` : `Error: secret "auth" not found`.
+</Etape>
+<Etape title="Créer la dépendance">
+`kubectl -n essai create secret generic auth --from-literal=password=test`, puis `kubectl -n essai get pods -w` (Ctrl+C pour arrêter).
+</Etape>
+<Etape title="Constater">
+Le Pod passe `Running` tout seul, sans rien relancer. Vérifie avec `kubectl -n essai exec deploy/web -- printenv MOT_DE_PASSE`. Fais le ménage : `kubectl delete namespace essai`.
+</Etape>
+</Etapes>
+
+**À observer :** l'objet est accepté alors que sa dépendance manque, le kubelet réessaie de lui-même, et l'erreur disparaît dès que le Secret existe. L'ordre ne change pas le résultat final ; il change la clarté des erreurs que tu croises en chemin.
+
+## Erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `namespaces "livredor" not found` | le namespace doit exister avant tout objet qui y vit : applique `namespace.yaml` en premier |
+| `MountVolume.SetUp failed for volume "code" : configmap "api-code" not found` | le ConfigMap monté n'existe pas (ou pas dans ce namespace) ; le Pod reste en `ContainerCreating` |
+| `Error: secret "db-auth" not found` | `CreateContainerConfigError` : une variable vient d'un Secret absent, ou d'une clé qui n'existe pas (`couldn't find key password in Secret`) |
+| `Readiness probe failed: HTTP probe failed with statuscode: 503` | l'API tourne mais ne joint pas la base : regarde `db-0` et le Service `db` |
+| `ValueError: invalid literal for int() …: 'tcp://…'` | une variable de l'appli porte le nom d'une variable injectée par un Service (`<SERVICE>_PORT`) |
+| `kubectl apply -f ~/projet/` crée `api.yaml` avant `namespace.yaml` | les fichiers d'un dossier sont lus par ordre alphabétique : applique le namespace à part, ou préfixe les fichiers (`00-namespace.yaml`) |
+
+## À retenir
+
+- L'API server ne vérifie que la forme d'un objet et l'existence de son namespace. Les objets **cités par leur nom** (Secret, ConfigMap, Service) ne sont cherchés que plus tard, par le kubelet ou un contrôleur, qui **réessaient** jusqu'à ce qu'ils existent.
+- Déployer **dans l'ordre des dépendances** ne change pas le résultat final, mais garantit que chaque erreur que tu vois est réelle et concerne ta dernière action.
+- **Découper** : un fichier par composant dans `~/projet/`, `namespace:` écrit dans chaque objet ; ni mot de passe ni code recopié dans les YAML.
+- **Nommer** : un nom par composant, un label `app` sur chaque Pod, des ports nommés ; attention aux variables `<SERVICE>_PORT` injectées par Kubernetes.
+- **Ordonner** : namespace, Secret, base, ConfigMaps, API, site, Ingress, puis la sécurité un cran à la fois, et l'autoscaling.
+- **Vérifier** chaque étape par une preuve de fonctionnement (une réponse, un endpoint, un blocage), avec la boucle modifier → `kubectl diff` → `apply` → `rollout status` → tester.

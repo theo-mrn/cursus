@@ -1,0 +1,180 @@
+---
+title: "Le projet : une appli web, son API et sa base"
+description: "Le cahier des charges du projet final : un livre d'or en trois morceaux (site, API, base Redis), son architecture, les noms imposés, les exigences de production et les critères de réussite, puis le déroulé des quatre labs."
+duration: 12
+video: /videos/kubernetes/projet-architecture.mp4
+---
+
+Seize chapitres plus tôt, tu lançais ton premier Pod. Depuis, tu as vu chaque brique une par une : les Deployments, les Services, les ConfigMaps, les volumes, les probes, l'Ingress, RBAC, les NetworkPolicy, le dépannage… Chaque lab isolait une notion, sur une petite appli faite pour l'occasion.
+
+Le vrai travail ne ressemble pas à ça. Une appli de production est faite de **plusieurs morceaux qui dépendent les uns des autres**, et toutes les notions s'y croisent en même temps. Le Service de l'API dépend de ses labels, sa readiness probe dépend de la base, la base dépend d'un Secret et d'un volume, et une NetworkPolicy trop stricte peut casser tout le reste.
+
+Ce chapitre ne t'apprend **rien de nouveau**. Il te fait **assembler** ce que tu sais, en autonomie, sur un projet complet. Cette leçon est le **cahier des charges** : ce qu'il faut construire, avec quels noms, et comment savoir que c'est réussi. La suivante t'aide à préparer le plan de déploiement. Ensuite, quatre labs.
+
+## L'appli : un livre d'or
+
+Le projet est un **livre d'or** : une page web où les visiteurs laissent un message, avec un compteur de visites. C'est volontairement simple, et c'est un clin d'œil : le « guestbook » est l'exemple historique de la documentation de Kubernetes.
+
+Vu du navigateur, c'est une seule page, à l'adresse `http://livredor.local:30080` : un titre, le nombre de visites, la liste des derniers messages et un champ pour signer. Derrière, il y a **trois composants** :
+
+| Composant | Rôle | Image | Port |
+| --- | --- | --- | --- |
+| **site** | sert la page HTML (fichier statique) | `nginxinc/nginx-unprivileged:1.28-alpine` | 8080 |
+| **api** | répond aux appels `/api/…` en JSON, lit et écrit dans la base | `python:3.13-alpine` | 8080 |
+| **db** | garde les messages et le compteur | `redis:7.4-alpine` | 6379 |
+
+Trois points méritent d'être soulignés.
+
+**Aucune image n'est construite pour le projet.** Les trois sont des images publiques, légères et maintenues. Ce qui fait de ces conteneurs un livre d'or vient de Kubernetes : la page HTML est un **ConfigMap** monté dans NGINX, le code de l'API est un **ConfigMap** monté dans l'image Python, le mot de passe de Redis est un **Secret**. Tu as appris pourquoi au chapitre 7 : la configuration ne vit pas dans l'image.
+
+**Le site ne parle pas à l'API.** La page est statique. C'est le **navigateur** qui, une fois la page chargée, appelle `/api/infos`, `/api/visites` et `/api/messages`, sur le même nom d'hôte. Le site n'a donc jamais besoin de joindre l'API : retiens-le pour les NetworkPolicy.
+
+**L'API est un petit programme fourni.** Une centaine de lignes de Python, sans bibliothèque externe : elle parle à Redis directement par le réseau. Tu n'as pas à la modifier, seulement à la configurer et à la déployer. Elle lit sa configuration dans des variables d'environnement (`DB_HOST`, `DB_PORT`, `DB_PASSWORD`, `TITRE`, plus `VERSION` et `LISTEN_PORT`, le port d'écoute, qui valent `1` et `8080` par défaut) et répond à ces routes :
+
+| Route | Ce qu'elle fait | Sert à… |
+| --- | --- | --- |
+| `GET /api/sante` | répond `{"etat": "ok"}` sans toucher à la base | la liveness probe |
+| `GET /api/pret` | interroge Redis (`PING`) ; erreur 503 s'il ne répond pas | la readiness probe |
+| `GET /api/infos` | le titre, la version, le nom du Pod qui répond | vérifier la config et la version |
+| `GET /api/visites` | ajoute 1 au compteur dans Redis et le renvoie | prouver que l'API parle à la base |
+| `GET /api/messages` | les 20 derniers messages | la page |
+| `POST /api/messages` | ajoute un message | la page |
+
+Voici ce qu'on obtient quand tout marche, depuis le poste des labs :
+
+```bash
+$ curl -s -H 'Host: livredor.local' http://node01:30080/api/infos
+{"titre": "Livre d'or du cluster", "version": "1", "pod": "api-6f947df7b8-jdmk9"}
+$ curl -s -H 'Host: livredor.local' http://node01:30080/api/visites
+{"visites": 2, "pod": "api-6f947df7b8-mqqkt"}
+$ curl -s -X POST -d 'Bonjour le cluster' -H 'Host: livredor.local' http://node01:30080/api/messages
+{"ajoute": "Bonjour le cluster", "pod": "api-6f947df7b8-jdmk9"}
+$ curl -s -H 'Host: livredor.local' http://node01:30080/api/messages
+{"messages": ["Bonjour le cluster", "Premier message"]}
+```
+
+Remarque le champ `pod` : deux appels de suite ne tombent pas forcément sur le même Pod. C'est le Service qui répartit (chapitre 6).
+
+## L'architecture
+
+La vidéo en haut de la page déroule le chemin d'une requête. Le schéma ci-dessous la résume.
+
+<Schema src="/schemas/kubernetes/cahier-des-charges.png" alt="Architecture du livre d'or. Le navigateur arrive sur le contrôleur Ingress (namespace nginx-ingress), qui envoie /api vers le Service api et tout le reste vers le Service site. Dans le namespace livredor : deux Pods site (NGINX, port 8080) avec le ConfigMap site-html ; deux Pods api (Python, port 8080) avec api-config, api-code et le Secret db-auth ; l'API joint la base par le Service headless db ; le Pod db-0 (Redis, port 6379) lit le Secret db-auth et garde ses données sur le PVC data-db-0." />
+
+Suis une visite de bout en bout :
+
+1. Le navigateur demande `http://livredor.local:30080/`. Le port 30080 est le **NodePort** du contrôleur Ingress, installé comme au chapitre 12.
+2. Le contrôleur lit l'**Ingress** `livredor` : le chemin `/` correspond à la règle du site. Il envoie la requête à l'un des Pods derrière le **Service** `site`, qui renvoie la page.
+3. La page appelle `/api/visites`. Même porte d'entrée, mais cette fois la règle `/api` gagne (le chemin le plus long l'emporte) : direction le Service `api`.
+4. Le Pod de l'API joint Redis par le **Service headless** `db` (chapitre 11), incrémente le compteur, et répond.
+5. Redis écrit chaque modification sur son volume, le **PVC** `data-db-0` : un Pod recréé retrouve tout.
+
+## Les noms imposés
+
+Les labs vérifient le résultat avec ces noms précis. Ils sont tous rangés dans le namespace **`livredor`**, sauf mention contraire.
+
+| Objet | Nom | Détails |
+| --- | --- | --- |
+| Namespace | `livredor` | namespace par défaut de ton contexte ; en fin de projet, profil Pod Security `restricted` |
+| Secret | `db-auth` | clé `password`, valeur `livredor-2026` |
+| Service | `db` | headless (`clusterIP: None`), port 6379 |
+| StatefulSet | `db` | 1 réplica, Redis avec `--appendonly yes` et `--requirepass` ; PVC `data` de 1Gi sur `/data` |
+| ConfigMap | `api-code` | le fichier `api.py` (clé `api.py`) |
+| ConfigMap | `api-config` | `DB_HOST=db`, `DB_PORT=6379`, `TITRE` |
+| Deployment | `api` | 2 réplicas, `python /app/api.py`, `api-code` monté sur `/app` |
+| Service | `api` | ClusterIP, port 80 vers 8080 |
+| ConfigMap | `site-html` | le fichier `index.html` |
+| Deployment | `site` | 2 réplicas, `site-html` monté sur `/usr/share/nginx/html` |
+| Service | `site` | ClusterIP, port 80 vers 8080 |
+| Ingress | `livredor` | classe `nginx`, hôte `livredor.local` : `/api` vers `api`, `/` vers `site` |
+| ServiceAccount | `ci` et `api` | le pipeline de déploiement ; l'identité de l'API, sans jeton |
+| Role, RoleBinding | `ci-deploy` | mettre à jour les Deployments, lire les Pods et leurs logs |
+| NetworkPolicy | `db-allow-api`, `deny-all-ingress`, `site-allow-ingress`, `api-allow-ingress` | voir ci-dessous |
+| HorizontalPodAutoscaler | `api` | de 2 à 6 Pods, 50 % de CPU |
+
+Les **labels** sont tout aussi imposés, parce que les Services et les NetworkPolicy les utilisent : les Pods portent **`app: site`**, **`app: api`** ou **`app: db`**.
+
+Les **ressources** réservées et plafonnées (chapitre 9) :
+
+| Composant | requests | limit de mémoire |
+| --- | --- | --- |
+| db | `50m` de CPU, `64Mi` | `128Mi` |
+| api | `50m` de CPU, `32Mi` | `64Mi` |
+| site | `20m` de CPU, `32Mi` | `64Mi` |
+
+## Les exigences de production
+
+Faire tourner l'appli ne suffit pas. Le cahier des charges demande aussi :
+
+- **Disponibilité.** Deux Pods pour le site et pour l'API. Une **readiness probe** sur `/api/pret` retire de la circulation une API qui ne joint plus la base ; une **liveness probe** sur `/api/sante` redémarre une API bloquée, sans dépendre de Redis (chapitre 10).
+- **Persistance.** Les messages survivent à la suppression du Pod de la base, et même du StatefulSet (chapitres 8 et 11).
+- **Secrets hors des manifestes.** Le mot de passe n'apparaît en clair dans aucun Deployment ni StatefulSet : il vient du Secret `db-auth` (chapitre 7).
+- **Moindre privilège.** Le pipeline `ci` peut mettre à jour les Deployments et lire les Pods, rien d'autre. L'API n'a pas de jeton pour l'API Kubernetes (chapitre 13).
+- **Conteneurs durcis.** Tous les Pods respectent le profil Pod Security `restricted`, avec en plus un système de fichiers racine en lecture seule (chapitre 13).
+- **Réseau fermé par défaut.** La base n'accepte que l'API sur 6379 ; le site et l'API n'acceptent que le contrôleur Ingress sur 8080 ; rien d'autre n'entre (chapitre 13).
+- **Tenue en charge.** L'API grossit seule sous la charge, de 2 à 6 Pods (chapitre 14).
+
+## Les critères de réussite
+
+Le projet est réussi quand ces vérifications passent, toutes en même temps :
+
+| Vérification | Résultat attendu |
+| --- | --- |
+| `curl -s -H 'Host: livredor.local' http://node01:30080/` | la page HTML du livre d'or |
+| `curl -s -H 'Host: livredor.local' http://node01:30080/api/visites` | `{"visites": …}`, qui augmente à chaque appel |
+| `kubectl delete pod db-0`, puis relire `/api/messages` | les mêmes messages |
+| `kubectl auth can-i get secrets --as=system:serviceaccount:livredor:ci -n livredor` | `no` |
+| `kubectl label --dry-run=server --overwrite ns livredor pod-security.kubernetes.io/enforce=restricted` | aucun `Warning` |
+| Depuis un Pod d'un autre namespace : `nc -zv -w 2 db.livredor 6379` | `Connection timed out` |
+| Sous la charge : `kubectl get hpa api` | 3 Pods ou plus |
+
+## Comment se déroule le projet
+
+Quatre labs, chacun sur un **cluster neuf** : son préparateur recrée l'état exact où le lab précédent s'est arrêté. Tu peux donc faire une pause entre deux labs, ou en reprendre un sans refaire les autres.
+
+| Lab | Ce que tu construis | Chapitres mobilisés |
+| --- | --- | --- |
+| 1 · La base | namespace, Secret, Service headless, StatefulSet, volume | 4, 7, 8, 11 |
+| 2 · Les applis | ConfigMaps, Deployments, probes, Services, Ingress | 2, 5, 6, 7, 9, 10, 12 |
+| 3 · La sécurité | RBAC, ServiceAccount, securityContext, Pod Security, NetworkPolicy | 13 |
+| 4 · L'incident | plusieurs pannes à diagnostiquer, un rollout à annuler, un HPA sous la charge | 5, 11, 13, 14 |
+
+Les manifestes de référence sont rangés dans `~/projet/` au début de chaque lab (sauf le premier, où tu pars de zéro). Les questions disent **quoi** obtenir, pas **comment**. Les **indices** renvoient à la leçon qui explique la notion, et les **solutions** donnent la démarche complète. Essaie toujours sans les ouvrir d'abord : c'est en cherchant que tout se met en place.
+
+## Essaie
+
+Avant de te lancer, fais l'inventaire des types d'objets du projet, dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo).
+
+<Etapes>
+<Etape title="Les objets rangés dans un namespace">
+Lance `kubectl api-resources --namespaced=true` et retrouve chaque type du tableau des noms imposés : `secrets`, `configmaps`, `services`, `statefulsets`, `deployments`, `ingresses`, `networkpolicies`… Note leurs noms courts (`cm`, `svc`, `sts`, `deploy`, `ing`, `netpol`), qui te feront gagner du temps.
+</Etape>
+<Etape title="Les objets du cluster entier">
+Lance `kubectl api-resources --namespaced=false`. Lesquels le projet utilise-t-il sans les créer ? Tu dois trouver `storageclasses` (le PVC de la base), `persistentvolumes` (créé pour lui) et `ingressclasses` (la classe `nginx`).
+</Etape>
+<Etape title="Les champs à écrire">
+Lance `kubectl explain statefulset.spec.volumeClaimTemplates` et `kubectl explain deployment.spec.template.spec.containers.envFrom`. Ce sont les deux champs les moins courants du projet.
+</Etape>
+</Etapes>
+
+**À observer :** tout le projet tient en une dizaine de types d'objets, tous vus dans le cours. Seuls trois d'entre eux vivent hors du namespace.
+
+## Erreurs fréquentes
+
+À l'échelle d'un projet, ce sont rarement les notions qui posent problème, mais les **raccords** entre les objets :
+
+- **Un label qui ne correspond pas.** Le Service `api` cherche `app: api`, le Deployment pose `app: livredor-api` : le Service n'a aucun endpoint, et l'Ingress répond `502 Bad Gateway`. Vérifie toujours `kubectl get endpointslices` après avoir créé un Service.
+- **Le mauvais port.** L'image NGINX du projet écoute sur **8080**, pas 80. Le Service garde le port 80, mais son `targetPort` doit viser 8080. Même chose pour la NetworkPolicy, qui voit le port du conteneur.
+- **Le mauvais namespace.** Un objet créé sans `-n livredor` (ni `namespace:` dans le manifeste) finit dans `default`, où personne ne le cherche. D'où la première question du lab 1 : faire de `livredor` le namespace par défaut.
+- **L'apostrophe du titre.** `TITRE=Livre d'or du cluster` contient une apostrophe : en ligne de commande, mets la valeur entre guillemets doubles, sinon le shell attend la fin d'une chaîne qui ne vient jamais.
+- **Tout appliquer d'un coup, puis chercher.** Quinze objets créés à la fois, c'est quinze sources d'erreur mêlées. Avance composant par composant, et teste chaque étape : c'est l'objet de la leçon suivante.
+
+## À retenir
+
+- Le projet est un **livre d'or** en trois composants : **site** (NGINX, page statique), **api** (Python, JSON) et **db** (Redis), dans le namespace **`livredor`**.
+- Seules des **images publiques** sont utilisées : la page, le code et les réglages arrivent par des **ConfigMaps**, le mot de passe par un **Secret**.
+- Un seul point d'entrée, l'**Ingress** `livredor` sur `livredor.local` : `/api` vers l'API, tout le reste vers le site. C'est le **navigateur** qui appelle l'API, pas le site.
+- L'API joint la base par le **Service headless** `db` ; la base garde ses données sur le **PVC** `data-db-0`.
+- Les **noms**, **labels** (`app: site|api|db`), **ports** (8080, 6379) et **ressources** sont imposés : les labs vérifient le résultat avec eux.
+- Les exigences de production : disponibilité (2 Pods, probes), persistance, secrets hors des manifestes, moindre privilège, profil `restricted`, réseau fermé par défaut, tenue en charge.
+- Quatre labs, chacun sur un cluster neuf remis dans l'état du précédent : la base, les applis, la sécurité, l'incident.
