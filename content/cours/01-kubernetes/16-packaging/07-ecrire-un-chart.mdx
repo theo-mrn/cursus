@@ -1,0 +1,513 @@
+---
+title: "Écrire son premier chart"
+description: Transformer les manifestes de la boutique en chart Helm, pas à pas. Chart.yaml, values.yaml, les objets intégrés (.Values, .Release, .Chart), les fonctions et les pipelines, if, with et range, les helpers de _helpers.tpl, NOTES.txt, puis helm lint, helm template, helm install et helm package.
+duration: 18
+---
+
+Jusqu'ici, tu as utilisé les charts des autres. Tu sais les installer, les configurer avec des values, les mettre à jour et revenir en arrière. Il est temps de passer de l'autre côté : **écrire ton propre chart**, pour la boutique.
+
+Pourquoi faire, alors que Kustomize marche très bien ? Parce que tu veux peut-être :
+
+- que d'autres équipes installent la boutique avec un simple `helm install`, sans lire tes manifestes ;
+- profiter des releases : `helm history`, `helm rollback`, `helm uninstall` qui nettoie tout ;
+- un vrai paramétrage, avec des conditions (« ajoute ce bloc seulement si… ») que Kustomize ne sait pas faire.
+
+On va partir des manifestes de la boutique (un Deployment `web`, son Service, sa ConfigMap) et les transformer en chart, étape par étape, en vérifiant le résultat à chaque fois.
+
+## helm create : un modèle complet, mais touffu
+
+Helm sait fabriquer un chart d'exemple :
+
+```bash
+$ helm create demo
+Creating demo
+$ find demo | sort
+demo
+demo/.helmignore
+demo/Chart.yaml
+demo/charts
+demo/templates
+demo/templates/NOTES.txt
+demo/templates/_helpers.tpl
+demo/templates/deployment.yaml
+demo/templates/hpa.yaml
+demo/templates/httproute.yaml
+demo/templates/ingress.yaml
+demo/templates/service.yaml
+demo/templates/serviceaccount.yaml
+demo/templates/tests
+demo/templates/tests/test-connection.yaml
+demo/values.yaml
+```
+
+C'est une excellente référence : Deployment, Service, ServiceAccount, Ingress, HTTPRoute (la Gateway API du chapitre 12, ajoutée au modèle dans les versions récentes), HPA (chapitre 14), un test. Mais pour apprendre, c'est trop d'un coup : des dizaines de conditions et de helpers. On va plutôt construire un chart **à partir de rien**, puis tu reliras celui de `helm create` en comprenant chaque ligne.
+
+## La structure minimale
+
+Un chart est un dossier qui porte son nom :
+
+```
+boutique/
+├── Chart.yaml          la carte d'identité du chart (obligatoire)
+├── values.yaml         les valeurs par défaut
+└── templates/          les modèles de manifestes
+    ├── configmap.yaml
+    ├── deployment.yaml
+    └── service.yaml
+```
+
+S'y ajoutent souvent `templates/_helpers.tpl` (des morceaux réutilisables), `templates/NOTES.txt` (le message affiché après l'installation), `charts/` (les charts dont celui-ci dépend) et `.helmignore` (les fichiers à exclure du paquet, comme un `.gitignore`).
+
+### Chart.yaml
+
+```yaml title="boutique/Chart.yaml"
+apiVersion: v2
+name: boutique
+description: La boutique en ligne, empaquetée avec Helm
+type: application
+version: 0.1.0
+appVersion: "1.27"
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `apiVersion` | Le format du chart : `v2` pour tous les charts récents. `v1` désigne l'ancien format de Helm 2, encore accepté (le chart podinfo l'utilise toujours) |
+| `name` | Le nom du chart, identique au nom du dossier |
+| `version` | La version **du chart**, au format SemVer (`MAJEUR.MINEUR.CORRECTIF`). Obligatoire |
+| `appVersion` | La version **de l'appli** installée, à titre d'information (entre guillemets : c'est un texte) |
+| `type` | `application` (installable) ou `library` (seulement des helpers, pour d'autres charts) |
+| `description` | Une phrase, affichée par `helm search` et `helm show chart` |
+
+La distinction entre `version` et `appVersion` est importante, et tu l'as vue avec `helm list` : le chart podinfo `6.17.0` installe podinfo `6.17.0`, mais le chart NGINX Ingress `2.9.1` installe le contrôleur `5.8.1`. **À chaque modification du chart**, même d'un template, on augmente `version`. `appVersion` ne change que quand l'appli change.
+
+## Étape 1 : des manifestes tels quels
+
+Premier pas, sans rien paramétrer : copie les trois manifestes dans `templates/`, crée un `values.yaml` vide, et regarde ce que Helm en fait.
+
+```bash
+$ helm template boutique/
+---
+# Source: boutique/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+…
+```
+
+Ça marche déjà : un chart sans aucun `{{ }}` est un chart valide. Helm affiche chaque manifeste précédé d'un commentaire `# Source:` qui dit de quel template il vient. Mais ce chart ne sert à rien de plus qu'un dossier : tout est figé. Et il a un défaut grave : installé deux fois dans le même namespace (deux releases), il créerait deux fois les mêmes noms, et la seconde installation échouerait.
+
+## Étape 2 : les objets intégrés
+
+Dans un template, tout ce qui est entre `{{` et `}}` est une **action** : Helm la remplace par une valeur au moment du rendu. Le moteur est celui des *templates* du langage Go. Les valeurs disponibles sont rangées dans quelques objets intégrés, qu'on lit avec un point :
+
+| Objet | Contenu | Exemple de rendu |
+| --- | --- | --- |
+| `.Values` | Les values : `values.yaml`, puis `-f` et `--set` | `.Values.replicaCount` → `3` |
+| `.Release.Name` | Le nom de la release | `prod` |
+| `.Release.Namespace` | Le namespace de la release | `boutique` |
+| `.Release.Revision` | Le numéro de révision | `1`, puis `2`… |
+| `.Release.Service` | Toujours `Helm` | `Helm` |
+| `.Chart.Name`, `.Chart.Version`, `.Chart.AppVersion` | Les champs de `Chart.yaml` | `boutique`, `0.1.0`, `1.27` |
+| `.Capabilities.KubeVersion` | La version de Kubernetes du cluster | `v1.36.4` |
+
+Le point de départ, `.`, désigne l'ensemble de ces objets. On écrit donc `.Values.image.tag` comme on suivrait un chemin dans un YAML : `values` → `image` → `tag`.
+
+On commence par les **noms**, pour que chaque release ait les siens :
+
+```yaml title="templates/service.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-boutique
+spec:
+  selector:
+    app.kubernetes.io/name: boutique
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: 80
+```
+
+Le label `app.kubernetes.io/instance` (chapitre 4) vaut le nom de la release : deux releases dans le même namespace ont ainsi des Pods distincts, et chaque Service trouve les siens.
+
+## Étape 3 : les values
+
+Ensuite, tout ce qui doit pouvoir changer d'une installation à l'autre devient une value, avec sa valeur par défaut dans `values.yaml` :
+
+```yaml title="boutique/values.yaml"
+# Nombre de Pods du Deployment
+replicaCount: 1
+
+image:
+  repository: nginx
+  tag: "1.27"
+
+# Niveau de journalisation, transmis à l'appli par la ConfigMap
+logLevel: info
+
+service:
+  port: 80
+
+# Requests et limits du conteneur (vide = aucune)
+resources: {}
+```
+
+Commente chaque value : ce fichier est la **documentation** de ton chart. C'est lui que les utilisateurs liront avec `helm show values`.
+
+Et le template de la ConfigMap s'en sert :
+
+```yaml title="templates/configmap.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-boutique
+data:
+  LOG_LEVEL: {{ .Values.logLevel | quote }}
+```
+
+### Les fonctions et les pipelines
+
+`{{ .Values.logLevel | quote }}` introduit une idée clé : le **pipeline**. Comme dans un terminal, `|` passe le résultat de gauche à la fonction de droite. `quote` l'entoure de guillemets : `info` devient `"info"`. Pourquoi ? Pour que YAML le lise toujours comme un texte. Sans `quote`, un utilisateur qui passe `--set logLevel=true` produirait `LOG_LEVEL: true`, un booléen, et une ConfigMap n'accepte que du texte (le piège du chapitre 3).
+
+Helm fournit plus de 60 fonctions (celles de Go, plus la bibliothèque Sprig). Celles que tu croiseras partout :
+
+| Fonction | Exemple | Résultat |
+| --- | --- | --- |
+| `quote` | `{{ "info" \| quote }}` | `"info"` |
+| `default` | `{{ .Values.image.tag \| default .Chart.AppVersion }}` | le tag, ou `1.27` s'il est vide |
+| `upper`, `lower` | `{{ "dev" \| upper }}` | `DEV` |
+| `toYaml` | `{{ toYaml .Values.resources }}` | un bloc YAML |
+| `nindent` | `{{ … \| nindent 12 }}` | un saut de ligne, puis tout le bloc indenté de 12 espaces |
+| `required` | `{{ required "image.tag est obligatoire" .Values.image.tag }}` | la valeur, ou une erreur avec ce message |
+| `sha256sum` | `{{ "abc" \| sha256sum }}` | une empreinte |
+
+### Le Deployment complet
+
+```yaml title="templates/deployment.yaml" {6,15,17-18,25-28}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-boutique
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: boutique
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: boutique
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      containers:
+        - name: web
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          ports:
+            - containerPort: 80
+          envFrom:
+            - configMapRef:
+                name: {{ .Release.Name }}-boutique
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+```
+
+Trois passages méritent une explication.
+
+**L'image** : `"{{ .Values.image.repository }}:{{ .Values.image.tag }}"` assemble deux values, entre guillemets pour que le résultat reste un texte.
+
+**L'annotation `checksum/config`** : c'est l'astuce annoncée au chapitre 7. `include` rend le template de la ConfigMap, et `sha256sum` en calcule l'empreinte. Si la configuration change, l'empreinte change, donc le template du Pod change, donc le Deployment fait un rollout. Sans elle, un `helm upgrade --set logLevel=debug` modifierait la ConfigMap, mais les Pods garderaient l'ancienne valeur (les variables d'environnement ne sont lues qu'au démarrage, chapitre 7).
+
+**Le bloc `with`** : `with .Values.resources` n'écrit son contenu **que si** `resources` n'est pas vide, et à l'intérieur, `.` désigne `resources` lui-même. `toYaml .` le transforme en YAML, et `nindent 12` l'indente de 12 espaces pour qu'il tombe sous `resources:`.
+
+### Les tirets `{{-` et `-}}`
+
+Une action qui n'écrit rien (`{{ with … }}`, `{{ end }}`) laisse quand même une ligne vide à sa place. Un **tiret collé à l'accolade** supprime les espaces et sauts de ligne de ce côté : `{{-` mange ce qui précède, `-}}` ce qui suit. C'est pourquoi on écrit `{{- with … }}` et `{{- end }}`.
+
+L'indentation est **le** piège des templates Helm. Une action mal indentée produit un YAML invalide, et le message parle du YAML produit, pas de ton template :
+
+```bash
+$ helm template boutique/
+Error: YAML parse error on boutique/templates/configmap.yaml: error converting YAML to JSON: yaml: line 5: mapping values are not allowed in this context
+
+Use --debug flag to render out invalid YAML
+```
+
+Ici, `indent 4` au lieu de `nindent 4` a collé le premier label sur la ligne de `labels:`. `helm template --debug boutique/` affiche le YAML fautif : la ligne 5 du **résultat** saute alors aux yeux.
+
+### Conditions et boucles
+
+`if` ajoute un bloc sous condition. Une value vide (`""`, `0`, `false`, une liste ou un dictionnaire vide, ou absente) compte comme fausse. `range` répète un bloc pour chaque élément d'une liste ou d'un dictionnaire. Exemple, pour laisser l'utilisateur ajouter des variables d'environnement :
+
+```yaml title="values.yaml (ajout)"
+# Variables d'environnement supplémentaires (nom: valeur)
+env: {}
+```
+
+```yaml title="templates/deployment.yaml (extrait)"
+          {{- if .Values.env }}
+          env:
+            {{- range $nom, $valeur := .Values.env }}
+            - name: {{ $nom }}
+              value: {{ $valeur | quote }}
+            {{- end }}
+          {{- end }}
+```
+
+Avec `env: {TZ: Europe/Paris, COULEUR: bleu}` dans un fichier de values :
+
+```yaml
+          env:
+            - name: COULEUR
+              value: "bleu"
+            - name: TZ
+              value: "Europe/Paris"
+```
+
+Sans rien, le bloc `env:` n'apparaît pas du tout. Note que `range` parcourt un dictionnaire **dans l'ordre alphabétique** des clés.
+
+## Étape 4 : les helpers
+
+Les mêmes lignes reviennent dans chaque template : le nom `{{ .Release.Name }}-boutique`, les deux labels de sélection, les labels communs. On les écrit une fois dans `templates/_helpers.tpl` :
+
+```yaml title="templates/_helpers.tpl"
+{{/* Nom complet des objets : <release>-<chart> */}}
+{{- define "boutique.fullname" -}}
+{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/* Labels de sélection : stables, ils ne changent jamais d'une version à l'autre */}}
+{{- define "boutique.selectorLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{/* Labels communs : ceux de sélection, plus la version du chart */}}
+{{- define "boutique.labels" -}}
+{{ include "boutique.selectorLabels" . }}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end -}}
+```
+
+- `define "nom"` … `end` déclare un morceau nommé. Par convention, on préfixe par le nom du chart (`boutique.`) pour éviter les collisions avec d'autres charts.
+- `{{/* … */}}` est un commentaire de template : il disparaît au rendu.
+- Le nom passe par `trunc 63` : un nom d'objet ne dépasse pas 63 caractères (chapitre 4, les noms DNS).
+- Un fichier dont le nom commence par `_` n'est **jamais rendu comme manifeste** : il ne sert qu'à contenir des définitions.
+
+On s'en sert avec `include`, en passant `.` (le contexte complet) :
+
+```yaml title="templates/service.yaml"
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "boutique.fullname" . }}
+  labels:
+    {{- include "boutique.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "boutique.selectorLabels" . | nindent 4 }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: 80
+```
+
+<Encadre type="attention" title="Pas de version dans les sélecteurs">
+Les labels de sélection (`selectorLabels`) ne contiennent jamais la version du chart ni celle de l'appli. Le sélecteur d'un Deployment est immuable (chapitre 5) : s'il contenait `helm.sh/chart: boutique-0.1.0`, le passage à `0.2.0` ferait échouer chaque `helm upgrade`. La version va dans les labels communs, sur les métadonnées.
+</Encadre>
+
+Tu verras aussi `{{ template "nom" . }}` dans de vieux charts. Préfère `include` : son résultat peut passer dans un pipeline (`| nindent 4`), celui de `template` non.
+
+## Étape 5 : NOTES.txt
+
+`templates/NOTES.txt` est rendu comme les autres templates, puis **affiché** à la fin de `helm install` et `helm upgrade` (et par `helm get notes`). On y met ce que l'utilisateur doit faire ensuite :
+
+```text title="templates/NOTES.txt"
+La boutique est installée : release {{ .Release.Name }}, namespace {{ .Release.Namespace }}.
+
+Pour la voir dans ton navigateur :
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "boutique.fullname" . }} 8080:{{ .Values.service.port }}
+```
+
+## Vérifier : helm lint et helm template
+
+Avant d'installer, deux commandes, à lancer après chaque modification.
+
+**`helm lint`** vérifie le chart : `Chart.yaml` complet, templates qui se rendent, YAML produit valide, bonnes pratiques.
+
+```bash
+$ helm lint boutique/
+==> Linting boutique/
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+```
+
+Les messages ont trois niveaux : `[INFO]` (une suggestion, ici une icône pour les catalogues), `[WARNING]` (à corriger), `[ERROR]` (le chart ne s'installera pas, par exemple `[ERROR] Chart.yaml: version is required` si tu oublies la version).
+
+**`helm template`** affiche les manifestes produits, avec les values que tu veux (leçon « Configurer un chart ») :
+
+```bash
+$ helm template prod boutique/ --set replicaCount=3 --set resources.limits.memory=128Mi --show-only templates/deployment.yaml
+---
+# Source: boutique/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prod-boutique
+  labels:
+    app.kubernetes.io/name: boutique
+    app.kubernetes.io/instance: prod
+    helm.sh/chart: boutique-0.1.0
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: boutique
+      app.kubernetes.io/instance: prod
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: boutique
+        app.kubernetes.io/instance: prod
+      annotations:
+        checksum/config: acfad3458b8fda6fdc021954de0e8c879875a36984b78bf3f5faddc77107fc48
+    spec:
+      containers:
+        - name: web
+          image: "nginx:1.27"
+          ports:
+            - containerPort: 80
+          envFrom:
+            - configMapRef:
+                name: prod-boutique
+          resources:
+            limits:
+              memory: 128Mi
+```
+
+`--show-only` n'affiche qu'un template. Sans nom de release (`helm template boutique/`), Helm utilise `release-name`.
+
+`helm lint` et `helm template` ne contactent pas le cluster : ils ne voient donc pas tout. Une faute de frappe dans un nom de champ (`replica:` au lieu de `replicas:`) passe sans erreur. Même `helm install --dry-run=server` l'a laissée passer lors de nos essais. Elle n'est refusée qu'à la vraie installation :
+
+```bash
+$ helm install bad boutique/ -n shop3 --create-namespace
+Error: INSTALLATION FAILED: server-side apply failed for object shop3/bad-boutique apps/v1, Kind=Deployment: failed to create typed patch object (shop3/bad-boutique; apps/v1, Kind=Deployment): .spec.replica: field not declared in schema
+```
+
+Pour l'attraper avant, fais valider le rendu par l'API server avec `kubectl apply --dry-run=server` (chapitre 3), qui refuse les champs inconnus :
+
+```bash
+$ helm template bad boutique/ | kubectl apply --dry-run=server -n shop3 -f -
+configmap/bad-boutique created (server dry run)
+service/bad-boutique created (server dry run)
+Error from server (BadRequest): error when creating "STDIN": Deployment in version "v1" cannot be handled as a Deployment: strict decoding error: unknown field "spec.replica"
+```
+
+## Installer ton chart
+
+Un chart local s'installe en donnant son **dossier** à la place d'un nom de chart :
+
+```bash
+$ helm install boutique boutique/ -n shop --create-namespace
+NAME: boutique
+LAST DEPLOYED: Sun Dec  6 01:04:19 2026
+NAMESPACE: shop
+STATUS: deployed
+REVISION: 1
+DESCRIPTION: Install complete
+TEST SUITE: None
+NOTES:
+La boutique est installée : release boutique, namespace shop.
+
+Pour la voir dans ton navigateur :
+  kubectl port-forward -n shop svc/boutique-boutique 8080:80
+```
+
+Le NOTES.txt s'affiche, rendu avec le nom de la release et son namespace. Tout le reste fonctionne comme avec podinfo : `helm list`, `helm get values`, `helm upgrade`, `helm rollback`. Vérifie l'astuce du checksum :
+
+```bash
+$ helm upgrade boutique boutique/ -n shop --set logLevel=debug
+Release "boutique" has been upgraded. Happy Helming!
+NAME: boutique
+LAST DEPLOYED: Sun Dec  6 01:04:20 2026
+NAMESPACE: shop
+STATUS: deployed
+REVISION: 2
+DESCRIPTION: Upgrade complete
+…
+$ kubectl get rs -n shop
+NAME                           DESIRED   CURRENT   READY   AGE
+boutique-boutique-6b7d96bbcb   1         1         1       1s
+boutique-boutique-b56c8d489    1         1         0       0s
+```
+
+Le changement de `logLevel` a modifié la ConfigMap **et** l'annotation du template : un nouveau ReplicaSet a été créé, les Pods redémarrent avec la nouvelle configuration.
+
+## Partager : helm package
+
+Pour distribuer ton chart, on l'empaquette en archive `.tgz` :
+
+```bash
+$ helm package boutique/
+Successfully packaged chart and saved it to: /root/boutique-0.1.0.tgz
+```
+
+Le nom de l'archive vient de `name` et `version` dans `Chart.yaml`. Cette archive s'installe directement (`helm install boutique ./boutique-0.1.0.tgz`), ou se publie dans un registre OCI (comme celui de podinfo) avec `helm push boutique-0.1.0.tgz oci://registry.example.com/charts`. Une version publiée ne se modifie plus : la moindre correction donne une nouvelle `version`.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), qui a `helm`, construis le chart `boutique/` de cette leçon. Lance `helm lint boutique/` et `helm template boutique/` **après chaque étape**.
+
+<Etapes>
+<Etape title="Un chart figé">
+`Chart.yaml`, un `values.yaml` vide, et trois manifestes ordinaires dans `templates/`. Lint, template.
+</Etape>
+<Etape title="Les noms et les values">
+Remplace les noms par `{{ .Release.Name }}-boutique`, et ajoute `replicaCount`, `image`, `logLevel`. Vérifie avec `helm template essai boutique/ --set replicaCount=2`.
+</Etape>
+<Etape title="Casser exprès">
+Écris `.Values.imag.tag` dans le Deployment, puis `| quot` au lieu de `| quote`, puis `indent` au lieu de `nindent` : lis chaque message de `helm lint`, et répare.
+</Etape>
+<Etape title="Helpers et NOTES">
+Ajoute `_helpers.tpl` et `NOTES.txt`. Installe : `helm install boutique boutique/ -n shop --create-namespace`.
+</Etape>
+<Etape title="Le checksum">
+`helm upgrade boutique boutique/ -n shop --set logLevel=debug`, puis `kubectl get rs -n shop`. Retire l'annotation `checksum/config`, réinstalle, et recommence avec `logLevel=warn` : cette fois, aucun nouveau ReplicaSet.
+</Etape>
+</Etapes>
+
+**À observer :** les messages d'erreur pointent vers un fichier et une ligne ; `--debug` montre le YAML produit ; l'annotation checksum déclenche le rollout.
+
+## Erreurs fréquentes
+
+**`Error: parse error at (boutique/templates/configmap.yaml:8): function "quot" not defined`** : une fonction mal orthographiée. Le fichier et la ligne sont donnés.
+
+**`Error: parse error at (boutique/templates/deployment.yaml:8): unexpected "}" in operand`** : une accolade oubliée, ici `{{ .Values.replicaCount }`.
+
+**`executing "boutique/templates/deployment.yaml" at <.Values.imag.tag>: nil pointer evaluating interface {}.tag`** : un chemin de values qui n'existe pas (`imag` au lieu de `image`). Helm ne trouve pas `imag`, et ne peut donc pas y lire `tag`.
+
+**`YAML parse error on boutique/templates/….yaml: error converting YAML to JSON: yaml: line 5: …`** : le YAML **produit** est invalide, presque toujours à cause de l'indentation (`indent` au lieu de `nindent`, un `{{-` qui mange un saut de ligne de trop). Relance avec `--debug`.
+
+**`validation: chart.metadata.version is required`** : il manque `version` dans `Chart.yaml`.
+
+**Une image `nginx:1.3` au lieu de `nginx:1.30`** : dans `values.yaml`, `tag: 1.30` sans guillemets est un nombre décimal pour YAML. Écris `tag: "1.30"`.
+
+**Un `helm upgrade` qui ne change rien aux Pods** alors que la ConfigMap a changé : il manque l'annotation de checksum (ou un redémarrage).
+
+**`spec.selector: … field is immutable`** au `helm upgrade` : la version du chart (ou une autre valeur qui change) est dans les labels de sélection.
+
+## À retenir
+
+- Un chart = un dossier avec `Chart.yaml` (`apiVersion: v2`, `name`, `version` du chart, `appVersion` de l'appli), `values.yaml` (les valeurs par défaut, commentées) et `templates/`.
+- Dans les templates, `{{ }}` lit les objets intégrés : `.Values`, `.Release.Name`, `.Release.Namespace`, `.Chart.Name`, `.Chart.Version`… Les noms d'objets incluent le nom de la release.
+- Les **pipelines** passent une valeur dans des fonctions : `quote`, `default`, `toYaml`, `nindent`, `required`, `sha256sum`. `if`, `with` et `range` ajoutent des conditions et des boucles ; `{{-` et `-}}` mangent les blancs.
+- `_helpers.tpl` contient des morceaux nommés (`define`), utilisés avec `include`. Les labels de sélection ne contiennent jamais de version.
+- L'annotation `checksum/config` déclenche un rollout quand la configuration change.
+- `helm lint` et `helm template` vérifient sans cluster ; `helm install nom ./dossier` installe ; `helm package` produit une archive versionnée. Chaque modification du chart augmente `version`.

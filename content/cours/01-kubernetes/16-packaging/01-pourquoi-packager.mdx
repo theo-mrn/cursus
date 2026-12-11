@@ -1,0 +1,237 @@
+---
+title: "Le problème : les mêmes YAML recopiés d'un environnement à l'autre"
+description: Pourquoi on ne garde pas une copie des manifestes par environnement, ce qui varie vraiment entre dev et prod, les limites du « chercher-remplacer », et les deux grandes familles de solutions, Kustomize et Helm.
+duration: 12
+---
+
+Au chapitre 3, tu as rangé l'appli « boutique » dans un dossier de manifestes, puis tu l'as appliqué avec `kubectl apply -f boutique/ -R`. Tant qu'il n'y a qu'un seul cluster et une seule version de l'appli, c'est parfait.
+
+Mais une vraie appli ne vit jamais dans un seul environnement. On la fait tourner :
+
+- en **dev** (développement), pour essayer les nouveautés : un seul Pod, des journaux très bavards, la dernière image ;
+- parfois en **staging** (préproduction), une répétition générale, aussi proche que possible de la prod ;
+- en **prod** (production), là où sont les vrais utilisateurs : plusieurs Pods, des ressources réservées, une image éprouvée.
+
+C'est la **même** appli partout. Seuls quelques réglages changent. Ce chapitre répond à une question simple : comment décrire ces environnements **sans recopier le YAML** ? C'est le fil rouge des huit leçons qui viennent.
+
+## Ce qui change vraiment d'un environnement à l'autre
+
+Commence par faire la liste. Pour la boutique, un Deployment `web`, son Service et sa ConfigMap, les différences tiennent en quelques lignes :
+
+| Réglage | dev | prod |
+| --- | --- | --- |
+| Namespace | `dev` | `prod` |
+| Nombre de réplicas | 1 | 3 |
+| Image | `nginx:1.27` (la version qu'on essaie) | `nginx:1.28` (la version validée) |
+| Configuration (`LOG_LEVEL`) | `debug` | `info` |
+| Requests et limits (chapitre 9) | aucune | `memory: 128Mi` |
+| Nom d'hôte de l'Ingress (chapitre 12) | `dev.boutique.local` | `boutique.example.com` |
+
+Tout le reste est identique : les labels, le sélecteur, les ports, les probes, le montage de la ConfigMap, le Service. En pratique, plus de 90 % des lignes sont les mêmes dans chaque environnement.
+
+Garde ce chiffre en tête : le problème n'est pas d'écrire des manifestes différents, c'est d'écrire **une seule fois** ce qui est commun, et **à part** ce qui varie.
+
+## Première idée : un dossier par environnement
+
+La solution la plus naturelle est de copier le dossier :
+
+```
+boutique/
+├── dev/
+│   ├── configmap.yaml
+│   └── deployment.yaml
+└── prod/
+    ├── configmap.yaml
+    └── deployment.yaml
+```
+
+On applique chaque dossier dans son cluster ou son namespace, `kubectl apply -f boutique/dev/` d'un côté, `kubectl apply -f boutique/prod/` de l'autre. Ça marche, et c'est même très lisible au début. Compare les deux dossiers avec `diff` :
+
+```bash
+$ diff -ru dev prod
+diff -ru dev/configmap.yaml prod/configmap.yaml
+--- dev/configmap.yaml	2026-12-06 00:29:55.232929795 +0000
++++ prod/configmap.yaml	2026-12-06 00:29:55.235084939 +0000
+@@ -2,6 +2,6 @@
+ kind: ConfigMap
+ metadata:
+   name: web-config
+-  namespace: dev
++  namespace: prod
+ data:
+-  LOG_LEVEL: debug
++  LOG_LEVEL: info
+diff -ru dev/deployment.yaml prod/deployment.yaml
+--- dev/deployment.yaml	2026-12-06 00:29:55.227620373 +0000
++++ prod/deployment.yaml	2026-12-06 00:29:55.231573991 +0000
+@@ -2,9 +2,9 @@
+ kind: Deployment
+ metadata:
+   name: web
+-  namespace: dev
++  namespace: prod
+ spec:
+-  replicas: 1
++  replicas: 3
+   selector:
+     matchLabels:
+       app: web
+@@ -15,7 +15,10 @@
+     spec:
+       containers:
+       - name: web
+-        image: nginx:1.27
++        image: nginx:1.28
+         envFrom:
+         - configMapRef:
+             name: web-config
++        resources:
++          limits:
++            memory: 128Mi
+```
+
+(`-r` compare les dossiers fichier par fichier, `-u` affiche quelques lignes de contexte autour de chaque écart. Les lignes en `-` sont celles de `dev`, les lignes en `+` celles de `prod`.)
+
+Les vraies différences sont là, noyées au milieu de lignes communes. Et c'est au fil des semaines que les ennuis commencent.
+
+### La dérive
+
+Un jour, tu ajoutes une **readiness probe** (chapitre 10) dans `dev/deployment.yaml`. Elle marche bien, tu passes à autre chose… et tu oublies de la reporter dans `prod/`. Un mois plus tard, quelqu'un corrige une faille en changeant le `securityContext` (chapitre 13) en prod, mais pas en dev. Les deux copies s'éloignent peu à peu : c'est la **dérive** (*drift* en anglais).
+
+Au bout d'un moment, plus personne ne sait quelles différences sont **voulues** (le nombre de réplicas) et lesquelles sont **des oublis** (la probe). Le `diff` ci-dessus ne fait pas la différence entre les deux. Et ce qui a été testé en dev n'est plus ce qui part en prod.
+
+### Le coût de chaque changement
+
+Chaque modification commune doit être faite autant de fois qu'il y a d'environnements. Avec trois environnements et cinq applis, une simple montée de version d'une probe, c'est quinze fichiers à modifier, à relire et à appliquer. Personne ne le fait de façon fiable très longtemps.
+
+## Deuxième idée : chercher et remplacer
+
+On peut garder **un seul** jeu de fichiers, avec des marqueurs, et les remplacer au moment du déploiement. Par exemple avec des variables de shell :
+
+```yaml title="deployment.yaml (avec des marqueurs)"
+spec:
+  replicas: ${REPLICAS}
+  template:
+    spec:
+      containers:
+      - name: web
+        image: nginx:${TAG}
+```
+
+Un outil comme `envsubst` (« environment substitute », livré avec gettext sur beaucoup de systèmes) remplace chaque `${…}` par la variable d'environnement du même nom, et on envoie le résultat à kubectl par un tube :
+
+```bash
+$ REPLICAS=3 TAG=1.28 envsubst < deployment.yaml | kubectl apply -f -
+```
+
+(Le `-` après `-f` veut dire « lis les manifestes sur l'entrée standard », donc ce qui arrive par le tube `|`.)
+
+C'est mieux, et beaucoup d'équipes ont commencé ainsi. Mais les limites arrivent vite :
+
+- **Le remplacement est aveugle.** L'outil ne connaît rien au YAML. Une configuration nginx qui contient `$host` dans une ConfigMap devient une ligne vide, parce que `envsubst` remplace aussi cette « variable » inconnue par rien. Un `sed 's/1.27/1.28/g'` modifie aussi un `1.27` qui n'avait rien à voir.
+- **Pas de structure.** Ajouter un bloc `resources:` en prod seulement, ou une variable d'environnement de plus, ne se fait pas avec un simple remplacement de valeur.
+- **Pas de mémoire.** Une fois appliqué, rien ne garde la trace de ce qui a été déployé, avec quelles valeurs. Revenir à la version d'avant, c'est retrouver les bonnes variables à la main.
+- **Pas de partage.** Ces fichiers à trous ne marchent qu'avec tes scripts : ils ne sont pas faits pour être distribués.
+
+## Le troisième besoin : installer les applis des autres
+
+Il y a un autre problème, voisin. Au chapitre 12, tu as installé NGINX Ingress Controller : des CRD (des types d'objets ajoutés à l'API), un namespace, des ServiceAccounts, des règles RBAC, une ConfigMap, une IngressClass, un Deployment, un Service. Le lab enchaînait six fichiers téléchargés à des adresses précises, plus un Service écrit à la main.
+
+Maintenant imagine que tu doives :
+
+- choisir **quelle version** installer, et passer à la suivante dans six mois ;
+- **changer deux réglages** (le nombre de réplicas, le type de Service) sans modifier les fichiers de l'éditeur, que tu devras de toute façon retélécharger à la prochaine version ;
+- **tout désinstaller proprement**, sans oublier un ClusterRole qui traîne.
+
+Les logiciels classiques ont réglé ce problème depuis longtemps avec des **gestionnaires de paquets** : `apt install` sur Debian, `brew install` sur macOS. Kubernetes a besoin de la même chose.
+
+## Deux familles de solutions
+
+Deux outils se partagent presque tout le terrain. Ils répondent au même problème avec deux idées opposées.
+
+### Superposer des différences : Kustomize
+
+**Kustomize** part d'une **base** : des manifestes ordinaires, complets et valides, qu'on pourrait appliquer tels quels. Pour chaque environnement, un **overlay** (« calque », en anglais) décrit seulement ce qui change : « mets 3 réplicas », « passe l'image en 1.28 », « range tout dans le namespace `prod` ». Kustomize superpose le calque sur la base et produit les manifestes finaux.
+
+L'image du calque est juste : un architecte garde **un** plan de la maison, et pose dessus un calque transparent pour l'électricité, un autre pour la plomberie. Il ne redessine jamais les murs.
+
+Points clés :
+
+- **Pas de modèle, pas de marqueur** : la base reste du YAML Kubernetes pur, lisible et testable seul.
+- **Intégré à kubectl** depuis des années : `kubectl apply -k dossier/`. Rien à installer.
+- **Pas de mémoire** des déploiements : Kustomize fabrique des manifestes, puis s'efface. C'est `kubectl apply` qui fait le reste, comme au chapitre 3.
+
+### Remplir un modèle : Helm
+
+**Helm** part de **modèles** (*templates*) : des manifestes avec des trous, comme `replicas: {{ .Values.replicaCount }}`. Un fichier de **valeurs** (*values*) remplit les trous. C'est le principe du publipostage : une lettre type, et une liste de destinataires pour la personnaliser.
+
+Mais Helm va beaucoup plus loin qu'un moteur de modèles. C'est le **gestionnaire de paquets** de Kubernetes :
+
+- les modèles et leurs valeurs par défaut sont empaquetés dans un **chart**, versionné, publié dans des **dépôts** que tout le monde peut utiliser ;
+- chaque installation est une **release** dont Helm garde l'historique dans le cluster : on la met à jour, on la liste, on revient à une version précédente, on la désinstalle d'une commande ;
+- presque tous les logiciels prévus pour Kubernetes (contrôleurs Ingress, bases de données, outils de supervision…) publient un chart officiel.
+
+<Schema src="/schemas/kubernetes/pourquoi-packager.png" alt="Trois façons de décrire dev et prod. À gauche, deux dossiers recopiés, presque identiques, qui dérivent. Au centre, Kustomize : une base commune et deux overlays qui ne contiennent que les différences. À droite, Helm : un template à trous et deux fichiers de valeurs. Dans les deux derniers cas, l'outil produit des manifestes ordinaires." />
+
+### Le point commun : à la fin, des manifestes ordinaires
+
+Retiens bien ceci : **Kubernetes ne connaît ni Kustomize ni Helm.** L'API server reçoit des manifestes tout à fait ordinaires, les mêmes que ceux que tu écris depuis le chapitre 3. Les deux outils travaillent **avant** l'envoi, sur ton poste :
+
+| Pour voir le résultat sans rien appliquer | Commande |
+| --- | --- |
+| Kustomize | `kubectl kustomize dossier/` |
+| Helm | `helm template nom chart/` |
+
+C'est une excellente nouvelle pour toi : tout ce que tu sais déjà (lire un manifeste, `kubectl diff`, `kubectl get`, `describe`, les rollouts…) reste valable. En cas de doute, on affiche toujours les manifestes produits, et on raisonne dessus.
+
+## Le programme du chapitre
+
+| Leçon | Ce que tu y apprends |
+| --- | --- |
+| Kustomize | Une base, des overlays, `kubectl apply -k` |
+| Kustomize en pratique | Les patches, les générateurs de ConfigMap et de Secret, les images, les composants |
+| Helm | Charts, dépôts et releases : installer, lister, désinstaller |
+| Configurer un chart | Les values, `--set`, `helm show values`, `helm template` |
+| Mettre à jour et revenir en arrière | `helm upgrade`, `helm rollback`, l'historique |
+| Écrire son premier chart | Templates, values, helpers, `helm lint` |
+| Helm ou Kustomize ? | Choisir, les combiner, et un mot de GitOps |
+
+Puis un QCM et trois labs : dev et prod avec Kustomize, une appli installée et mise à jour avec Helm, et des manifestes à transformer en chart.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), sens le problème avant de voir les solutions.
+
+<Etapes>
+<Etape title="Deux copies">
+Crée un dossier `dev/` avec un Deployment `web` (namespace `dev`, 1 réplica, `nginx:1.27`). Copie-le dans `prod/` avec `cp -r dev prod`, puis adapte la copie à la main : namespace `prod`, 3 réplicas, `nginx:1.28`.
+</Etape>
+<Etape title="Comparer">
+Lance `diff -ru dev prod`. Combien de lignes diffèrent, sur combien au total (`wc -l dev/*.yaml`) ?
+</Etape>
+<Etape title="Provoquer une dérive">
+Ajoute un label `tier: front` dans le template de `dev/` seulement, et relance le `diff`. Rien dans la sortie ne dit si cet écart est voulu ou oublié : c'est exactement la dérive.
+</Etape>
+<Etape title="Le remplacement aveugle">
+Essaie `sed 's/1/2/g' dev/deployment.yaml` (sans `-i`, ça n'écrit rien) : regarde tout ce qui change en plus du nombre de réplicas, `apiVersion: apps/v2` compris.
+</Etape>
+</Etapes>
+
+**À observer :** la plupart des lignes sont communes, les écarts voulus et les oublis se ressemblent, et un remplacement de texte ne comprend pas le YAML.
+
+## Erreurs fréquentes
+
+**« Ça marchait en dev, pas en prod »**, alors que c'est la même image : les manifestes ont dérivé. Compare-les (`diff -ru`) et cherche ce qui manque d'un côté : une probe, une variable, un volume.
+
+**Une ConfigMap de configuration nginx dont les `$host` ou `$uri` ont disparu** après un passage dans `envsubst` : le remplacement a pris ces mots pour des variables vides. C'est le prix d'un outil qui ne connaît pas le YAML.
+
+**`error: error validating "STDIN"`** ou un manifeste refusé après un `sed` : le remplacement a touché une ligne qu'il ne fallait pas (une `apiVersion`, une indentation). Affiche toujours le résultat avant de l'envoyer.
+
+## À retenir
+
+- Une même appli tourne dans plusieurs **environnements** (dev, staging, prod) qui ne diffèrent que par quelques réglages : namespace, réplicas, image, configuration, ressources.
+- **Recopier** les manifestes mène à la **dérive** : les copies s'éloignent, et on ne distingue plus les écarts voulus des oublis.
+- Le **chercher-remplacer** (`sed`, `envsubst`) ne comprend pas le YAML, ne sait pas ajouter un bloc et ne garde aucune trace.
+- **Kustomize** superpose des **overlays** (les différences) sur une **base** de YAML pur. Il est intégré à kubectl (`apply -k`).
+- **Helm** remplit des **templates** avec des **values**, empaquette le tout en **chart** et suit chaque installation (**release**) avec son historique. C'est le gestionnaire de paquets de Kubernetes.
+- Dans les deux cas, l'API server reçoit des **manifestes ordinaires** : `kubectl kustomize` et `helm template` les montrent.

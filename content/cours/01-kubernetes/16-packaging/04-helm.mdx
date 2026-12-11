@@ -1,0 +1,362 @@
+---
+title: "Helm : charts, dépôts, releases"
+description: Le gestionnaire de paquets de Kubernetes. Le vocabulaire (chart, dépôt, release, révision), trouver un chart dans un dépôt classique ou un registre OCI, l'installer, voir ce que Helm a créé et où il le note, puis lister, inspecter et désinstaller. Avec les différences de Helm 4.
+duration: 18
+---
+
+Au chapitre 12, installer NGINX Ingress Controller a demandé six fichiers téléchargés à des adresses précises, plus un Service écrit à la main. Et si demain tu dois passer à la version suivante, changer deux réglages, ou tout désinstaller proprement ? Il faudrait retrouver chaque fichier, chaque objet, et ne rien oublier.
+
+Sur ton ordinateur, ce problème est réglé depuis longtemps : `apt install nginx` sur Debian, `brew install nginx` sur macOS. Un **gestionnaire de paquets** sait où trouver le logiciel, dans quelle version, comment l'installer, le mettre à jour et le retirer. **Helm** est le gestionnaire de paquets de Kubernetes. C'est un projet diplômé de la CNCF, et l'outil le plus utilisé pour installer des applis dans un cluster.
+
+## Helm sur ton poste
+
+Helm est un programme qui tourne **sur ton poste**, comme kubectl. Il lit le même fichier kubeconfig (chapitre 1) : il parle au même cluster, dans le même contexte, **avec les mêmes droits** que toi. Il n'installe rien de permanent dans le cluster à part tes applis et quelques Secrets de suivi (on va les voir).
+
+Le poste des labs et des playgrounds a Helm :
+
+```bash
+$ helm version
+version.BuildInfo{Version:"v4.3.2", GitCommit:"8346aaa55e7161f7c547212d0a87f01367976727", GitTreeState:"clean", GoVersion:"go1.27.4", KubeClientVersion:"v1.37"}
+```
+
+<Encadre type="info" title="Helm 2, 3, 4">
+Tu croiseras trois générations de tutoriels. **Helm 2** avait un composant serveur, *Tiller*, installé dans le cluster : il a disparu avec **Helm 3** (2019). **Helm 4**, sorti fin 2025, est la version actuelle, et celle de ce cours. Pour un débutant, presque tout ce qui marche avec Helm 3 marche à l'identique : mêmes commandes, mêmes charts, et Helm 4 reprend les releases installées par Helm 3. Les quelques différences qui comptent sont signalées au fil du chapitre.
+</Encadre>
+
+## Le vocabulaire
+
+Quatre mots suffisent pour tout comprendre :
+
+| Mot | Ce que c'est | L'équivalent apt |
+| --- | --- | --- |
+| **chart** | Un paquet : des templates de manifestes, des valeurs par défaut, une carte d'identité. Il a une version | un paquet `.deb` |
+| **dépôt** (*repository*) | Un endroit d'où on télécharge des charts | un dépôt apt |
+| **release** | Une **installation** d'un chart dans un cluster, avec un nom et un namespace | un logiciel installé |
+| **révision** | Une version d'une release : 1 à l'installation, puis +1 à chaque mise à jour ou retour en arrière | — |
+
+La distinction **chart / release** est la plus importante. Un même chart peut être installé plusieurs fois, sous des noms différents : `front` et `back` sont deux releases du chart podinfo, indépendantes l'une de l'autre. Chaque commande Helm qui agit sur le cluster parle d'une **release**, par son nom.
+
+## Trouver un chart
+
+Un chart se télécharge depuis deux sortes de dépôts.
+
+### Les dépôts classiques : helm repo
+
+Un dépôt classique est un simple site web qui publie un fichier `index.yaml`, la liste de ses charts et de leurs versions. On l'enregistre une fois sous un nom court :
+
+```bash
+$ helm repo add podinfo https://stefanprodan.github.io/podinfo
+"podinfo" has been added to your repositories
+$ helm repo update
+Hang tight while we grab the latest from your chart repositories...
+...Successfully got an update from the "podinfo" chart repository
+Update Complete. ⎈Happy Helming!⎈
+```
+
+`helm repo update` télécharge l'index à jour de chaque dépôt enregistré, comme `apt update`. On peut ensuite chercher dans ces index :
+
+```bash
+$ helm search repo podinfo
+NAME           	CHART VERSION	APP VERSION	DESCRIPTION
+podinfo/podinfo	6.17.0       	6.17.0     	Podinfo Helm chart for Kubernetes
+$ helm search repo podinfo --versions
+NAME           	CHART VERSION	APP VERSION	DESCRIPTION
+podinfo/podinfo	6.17.0       	6.17.0     	Podinfo Helm chart for Kubernetes
+podinfo/podinfo	6.16.0       	6.16.0     	Podinfo Helm chart for Kubernetes
+podinfo/podinfo	6.15.0       	6.15.0     	Podinfo Helm chart for Kubernetes
+…
+```
+
+Deux versions par ligne :
+
+- **CHART VERSION** : la version **du chart** (ses templates, ses réglages) ;
+- **APP VERSION** : la version **du logiciel** qu'il installe.
+
+Pour podinfo, les deux sont identiques. Ce n'est pas toujours le cas : le chart NGINX Ingress `2.9.1` installe le contrôleur `5.8.1`. Avec Helm, c'est toujours la **version du chart** qu'on choisit, avec `--version`.
+
+Dans une commande, le chart d'un dépôt classique s'écrit `<dépôt>/<chart>` : `podinfo/podinfo`. `helm repo list` montre les dépôts enregistrés, `helm repo remove` en retire un.
+
+### Les registres OCI : oci://
+
+De plus en plus de projets publient leurs charts dans un **registre OCI**, c'est-à-dire le même genre de registre que pour les images de conteneurs (chapitre 2) : GitHub Container Registry, Docker Hub, le registre de ton entreprise. Pas de `helm repo add` : on donne directement l'adresse, préfixée par `oci://` :
+
+```bash
+$ helm show chart oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0
+Pulled: ghcr.io/stefanprodan/charts/podinfo:6.17.0
+Digest: sha256:258d0da545724b4eea8de5d5e724cd9a75aab3de79a87ba8d82ec402745cea58
+apiVersion: v1
+appVersion: 6.17.0
+description: Podinfo Helm chart for Kubernetes
+home: https://github.com/stefanprodan/podinfo
+kubeVersion: '>=1.23.0-0'
+maintainers:
+- email: stefanprodan@users.noreply.github.com
+  name: stefanprodan
+name: podinfo
+sources:
+- https://github.com/stefanprodan/podinfo
+version: 6.17.0
+```
+
+`helm show chart` affiche la carte d'identité du chart (son fichier `Chart.yaml`). La version d'un chart OCI est son **tag**, comme pour une image. Le **digest** (`sha256:…`) l'identifie octet pour octet. Dans ce chapitre, on utilise la version OCI de podinfo.
+
+### Où chercher des charts ?
+
+**Artifact Hub** (artifacthub.io) est le catalogue public des charts, tenu par la CNCF. `helm search hub` l'interroge depuis le terminal :
+
+```bash
+$ helm search hub podinfo
+URL                                               	CHART VERSION	APP VERSION	DESCRIPTION
+https://artifacthub.io/packages/helm/podinfo/po...	6.17.0       	6.17.0     	Podinfo Helm chart for Kubernetes
+https://artifacthub.io/packages/helm/flagger/po...	6.1.4        	6.1.3      	Flagger canary deployment demo application
+```
+
+<Encadre type="attention" title="Un chart, c'est du code que tu exécutes">
+Installer un chart, c'est créer dans ton cluster, avec tes droits, tout ce que ses templates décrivent : des Deployments, mais aussi des ClusterRoles ou des CRD. Préfère les charts **officiels**, publiés par le projet lui-même, et lis ce qu'ils vont créer (leçon suivante, `helm template`). Et fixe toujours la version : un catalogue peut changer. En 2025, Bitnami, l'un des fournisseurs de charts les plus utilisés, a fortement réduit son catalogue d'images gratuites : beaucoup d'installations ont cassé quand les images dont elles dépendaient ont été déplacées ou retirées.
+</Encadre>
+
+## Installer : helm install
+
+La forme générale est `helm install <nom de release> <chart>`. Installons podinfo, une petite appli web de démonstration, sous le nom `front`, dans le namespace `web` :
+
+```bash
+$ helm install front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.16.0 -n web --create-namespace --set ui.message=Bonjour
+Pulled: ghcr.io/stefanprodan/charts/podinfo:6.16.0
+Digest: sha256:0b04bf01034a91328a7906dd9dcdcbe426d030b6d097e69d774f235e9391f678
+NAME: front
+LAST DEPLOYED: Sun Dec  6 01:00:55 2026
+NAMESPACE: web
+STATUS: deployed
+REVISION: 1
+DESCRIPTION: Install complete
+NOTES:
+1. Get the application URL by running these commands:
+  echo "Visit http://127.0.0.1:8080 to use your application"
+  kubectl -n web port-forward deploy/front-podinfo 8080:9898
+```
+
+Décortiquons la commande :
+
+| Morceau | Rôle |
+| --- | --- |
+| `front` | Le nom de la release : en minuscules, 53 caractères au plus |
+| `oci://ghcr.io/stefanprodan/charts/podinfo` | Le chart (ou `podinfo/podinfo` avec le dépôt classique) |
+| `--version 6.16.0` | La version du chart. Sans elle, Helm prend la plus récente |
+| `-n web` | Le namespace de la release et de ses objets |
+| `--create-namespace` | Crée le namespace s'il n'existe pas |
+| `--set ui.message=Bonjour` | Change un réglage (une *value*), ici le message d'accueil. Toute la leçon suivante y est consacrée |
+
+Et la sortie :
+
+- `STATUS: deployed` : Helm a envoyé tous les objets au cluster, sans erreur ;
+- `REVISION: 1` : première révision de la release ;
+- `NOTES:` : un message écrit par l'auteur du chart, avec les commandes utiles pour la suite. Il est généré à partir des réglages : on y retrouve `front-podinfo` et le namespace `web`.
+
+<Encadre type="attention" title="deployed ne veut pas dire prêt">
+Par défaut, `helm install` rend la main dès que les objets sont **créés**, sans attendre que les Pods soient prêts : `deployed` signifie « envoyé au cluster ». Une image introuvable donnera quand même `deployed`. Pour attendre que tout soit prêt, ajoute `--wait` (avec `--timeout`, 5 minutes par défaut) : la leçon « Mettre à jour et revenir en arrière » s'en sert.
+</Encadre>
+
+## Ce que Helm a créé
+
+Les objets sont des objets Kubernetes ordinaires, qu'on lit avec kubectl :
+
+```bash
+$ kubectl get all -n web
+NAME                                 READY   STATUS              RESTARTS   AGE
+pod/front-podinfo-6fb498d9b5-qhd7l   0/1     ContainerCreating   0          0s
+
+NAME                    TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)             AGE
+service/front-podinfo   ClusterIP   10.96.232.72   <none>        9898/TCP,9999/TCP   0s
+
+NAME                            READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/front-podinfo   0/1     1            0           0s
+
+NAME                                       DESIRED   CURRENT   READY   AGE
+replicaset.apps/front-podinfo-6fb498d9b5   1         1         0       0s
+```
+
+Le chart a créé un Deployment, son ReplicaSet et son Pod, et un Service, tous nommés d'après la release (`front-podinfo`). Regarde leurs labels :
+
+```bash
+$ kubectl get deploy -n web --show-labels
+NAME            READY   UP-TO-DATE   AVAILABLE   AGE   LABELS
+front-podinfo   0/1     1            0           0s    app.kubernetes.io/managed-by=Helm,app.kubernetes.io/name=front-podinfo,app.kubernetes.io/version=6.16.0,helm.sh/chart=podinfo-6.16.0
+```
+
+On retrouve les labels recommandés du chapitre 4 : `app.kubernetes.io/managed-by: Helm` (l'outil qui gère l'objet), `helm.sh/chart: podinfo-6.16.0` (le chart et sa version), `app.kubernetes.io/version` (la version de l'appli). Helm pose aussi deux annotations sur chaque objet, `meta.helm.sh/release-name` et `meta.helm.sh/release-namespace` : c'est ainsi qu'il sait qu'un objet appartient à une release.
+
+### Où Helm note ses releases
+
+Helm n'a pas de base de données. Il range chaque révision de chaque release dans un **Secret** (chapitre 7) du namespace de la release :
+
+```bash
+$ kubectl get secrets -n web
+NAME                          TYPE                 DATA   AGE
+sh.helm.release.v1.front.v1   helm.sh/release.v1   1      0s
+```
+
+`sh.helm.release.v1.front.v1` : le format de stockage (`v1`), le nom de la release, le numéro de révision. Le type `helm.sh/release.v1` le distingue des Secrets ordinaires. Il contient, compressé, tout ce qu'il faut pour connaître la release : le chart utilisé, les values, le manifeste complet envoyé au cluster, le statut.
+
+Conséquences pratiques :
+
+- l'historique d'une release est **dans le cluster**, pas sur ton poste : un collègue avec les mêmes droits voit les mêmes releases ;
+- les releases sont **rangées par namespace** : `helm list` sans `-n` ne montre que le namespace du contexte ;
+- ne supprime jamais ces Secrets à la main : Helm perdrait la trace de la release.
+
+## Lister et inspecter
+
+`helm list` (ou `helm ls`) montre les releases d'un namespace :
+
+```bash
+$ helm list -n web
+NAME 	NAMESPACE	REVISION	UPDATED                                	STATUS  	CHART         	APP VERSION
+front	web      	1       	2026-12-06 01:00:55.983826972 +0000 UTC	deployed	podinfo-6.16.0	6.16.0
+```
+
+`-A` les montre dans tous les namespaces. La liste affiche les releases de tous les statuts : `deployed`, mais aussi `failed` (échouée) ou `uninstalled` (désinstallée en gardant l'historique). Pour filtrer : `--failed`, `--deployed`, `--uninstalled`. `helm status` affiche l'état d'une release, avec ses NOTES :
+
+```bash
+$ helm status front -n web
+NAME: front
+LAST DEPLOYED: Sun Dec  6 01:00:55 2026
+NAMESPACE: web
+STATUS: deployed
+REVISION: 1
+DESCRIPTION: Install complete
+RESOURCES:
+==> v1/Service
+NAME            TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)             AGE
+front-podinfo   ClusterIP   10.96.232.72   <none>        9898/TCP,9999/TCP   0s
+
+==> v1/Deployment
+NAME            READY   UP-TO-DATE   AVAILABLE   AGE
+front-podinfo   0/1     1            0           0s
+
+==> v1/Pod(related)
+NAME                             READY   STATUS              RESTARTS   AGE
+front-podinfo-6fb498d9b5-qhd7l   0/1     ContainerCreating   0          0s
+
+
+NOTES:
+1. Get the application URL by running these commands:
+  echo "Visit http://127.0.0.1:8080 to use your application"
+  kubectl -n web port-forward deploy/front-podinfo 8080:9898
+```
+
+`helm get` lit ce que Helm a noté dans le Secret de la release :
+
+| Commande | Ce qu'elle affiche |
+| --- | --- |
+| `helm get values front -n web` | Les values que tu as passées (`--all` : toutes, défauts compris) |
+| `helm get manifest front -n web` | Les manifestes exacts envoyés au cluster |
+| `helm get notes front -n web` | Les NOTES |
+| `helm get all front -n web` | Tout cela à la suite |
+
+```bash
+$ helm get values front -n web
+USER-SUPPLIED VALUES:
+ui:
+  message: Bonjour
+```
+
+`helm get manifest` est précieux : c'est la réponse exacte à « qu'est-ce que Helm a envoyé au cluster ? », sans avoir à lire les templates.
+
+```bash
+$ helm get manifest front -n web | head -26
+---
+# Source: podinfo/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: front-podinfo
+  namespace: web
+  labels:
+    helm.sh/chart: podinfo-6.16.0
+    app.kubernetes.io/name: front-podinfo
+    app.kubernetes.io/version: "6.16.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: ClusterIP
+  ports:
+    - port: 9898
+      targetPort: http
+      protocol: TCP
+      name: http
+    - port: 9999
+      targetPort: grpc
+      protocol: TCP
+      name: grpc
+  selector:
+    app.kubernetes.io/name: front-podinfo
+
+---
+```
+
+## Désinstaller : helm uninstall
+
+```bash
+$ helm uninstall front -n web
+release "front" uninstalled
+```
+
+Helm supprime **tous les objets** de la release, puis ses Secrets de suivi. Le namespace, lui, reste : Helm ne l'a pas créé comme objet de la release (`--create-namespace` le crée à part), il ne le supprime donc pas. Supprime-le avec `kubectl delete namespace web` si tu n'en as plus besoin.
+
+Avec `--keep-history`, Helm supprime les objets mais **garde l'historique** : la release passe au statut `uninstalled`, toujours visible dans `helm list`, et `helm history` reste lisible. Le nom reste alors réservé : pour réinstaller sous le même nom, il faut d'abord un `helm uninstall` sans l'option.
+
+<Encadre type="info" title="Ce qui change avec Helm 4">
+- **Server-side apply** : Helm 4 envoie les objets des nouvelles installations avec le *server-side apply* du chapitre 3 (« Comment marche apply »), comme `kubectl apply --server-side`. Les releases installées par Helm 3 gardent l'ancienne méthode lors de leurs mises à jour.
+- **Options renommées** : `--atomic` devient `--rollback-on-failure`, `--force` devient `--force-replace`. Les anciens noms marchent encore, avec un avertissement.
+- **`--wait`** surveille l'état réel des objets avec une méthode plus précise (*kstatus*), et `--dry-run` prend une valeur (`client` ou `server`), comme dans kubectl.
+- **Les messages** : certaines erreurs sont précédées d'une ligne de journal, comme `level=ERROR msg="release name check failed"`.
+- **`helm list -a` n'existe plus** : `helm list` montre déjà les releases de tous les statuts. Tu croiseras encore `-a` dans des tutoriels écrits pour Helm 3.
+- **Les post-renderers** (leçon « Helm ou Kustomize ? ») sont désormais des plugins.
+</Encadre>
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), qui a `helm` :
+
+<Etapes>
+<Etape title="Chercher">
+Ajoute le dépôt classique de podinfo, lance `helm search repo podinfo --versions`, puis compare avec `helm show chart oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0`.
+</Etape>
+<Etape title="Installer deux releases">
+Installe `front` (version 6.16.0, namespace `web`, `--create-namespace`, `--set ui.message=Bonjour`), puis `back`, le même chart sous un autre nom, dans le même namespace. Lance `helm list -n web` et `kubectl get deploy -n web`.
+</Etape>
+<Etape title="Fouiller">
+`kubectl get secrets -n web` : combien de Secrets de releases ? Lis `helm get values front -n web`, puis `helm get manifest front -n web | grep -A3 'kind: Service'`.
+</Etape>
+<Etape title="Les erreurs">
+Relance exactement le même `helm install front …` : lis l'erreur. Puis `helm status front` **sans** `-n web`.
+</Etape>
+<Etape title="Désinstaller">
+`helm uninstall back -n web --keep-history`, puis `helm list -n web` : quel statut pour `back` ? Essaie de réinstaller `back` sous le même nom. Désinstalle enfin `front` et `back` pour de bon.
+</Etape>
+</Etapes>
+
+**À observer :** un chart, deux releases indépendantes ; un Secret par révision ; les objets disparaissent au `uninstall`, le namespace reste.
+
+## Erreurs fréquentes
+
+**`Error: INSTALLATION FAILED: release name check failed: cannot reuse a name that is still in use`** : une release de ce nom existe déjà dans ce namespace (peut-être désinstallée avec `--keep-history`). Choisis un autre nom, ou utilise `helm upgrade` pour la modifier.
+
+**`Error: release: not found`** : la release n'est pas dans ce namespace. Il manque presque toujours `-n` : les releases sont rangées par namespace.
+
+**`Error: INSTALLATION FAILED: create: failed to create: namespaces "web" not found`** : le namespace n'existe pas. Ajoute `--create-namespace`.
+
+**`Error: INSTALLATION FAILED: release name check failed: release name "Front": invalid release name, must match regex …`** : le nom de release doit être en minuscules (chiffres, tirets et points acceptés), 53 caractères au plus.
+
+**`Error: INSTALLATION FAILED: failed to perform "FetchReference" on source: ghcr.io/stefanprodan/charts/podinfo:9.9.9: not found`** : cette version du chart n'existe pas dans le registre. Vérifie les versions disponibles.
+
+**`Error: kubernetes cluster unreachable: Get "http://localhost:8080/version": … connection refused`** : Helm ne trouve pas de kubeconfig, ou le cluster ne répond pas. Vérifie d'abord que `kubectl get nodes` marche : Helm utilise la même configuration.
+
+**`STATUS: deployed`, mais l'appli ne marche pas** : `deployed` veut dire « objets envoyés ». Regarde les Pods (`kubectl get pods -n web`) et dépanne comme au chapitre 14.
+
+## À retenir
+
+- **Helm** est le gestionnaire de paquets de Kubernetes. Il tourne sur ton poste, avec ton kubeconfig et tes droits. Helm 4 est la version actuelle.
+- Un **chart** est un paquet versionné ; un **dépôt** le distribue (dépôt classique avec `helm repo add`, ou registre `oci://`) ; une **release** est une installation nommée d'un chart dans un namespace ; chaque changement crée une **révision**.
+- `helm install <release> <chart> --version <v> -n <ns> --create-namespace` installe. Fixe toujours la version du chart. `deployed` veut dire « envoyé », pas « prêt ».
+- Helm range chaque révision dans un **Secret** `sh.helm.release.v1.<release>.v<N>` du namespace, et pose les labels `app.kubernetes.io/managed-by: Helm` et les annotations `meta.helm.sh/*` sur les objets.
+- `helm list` (`-A` pour tous les namespaces), `helm status`, `helm get values/manifest/notes` inspectent ; `helm uninstall` supprime les objets (`--keep-history` garde l'historique), pas le namespace.
+- N'oublie jamais **`-n`** : tout est rangé par namespace.

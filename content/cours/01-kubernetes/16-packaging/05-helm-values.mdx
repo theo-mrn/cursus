@@ -1,0 +1,308 @@
+---
+title: "Configurer un chart : values, --set, helm show values, helm template"
+description: Trouver les réglages d'un chart avec helm show values, les changer avec un fichier -f ou avec --set (et ses pièges de syntaxe), connaître l'ordre de priorité, voir le résultat avec helm template et --dry-run, et relire ce qu'une release a retenu avec helm get values.
+duration: 15
+---
+
+Dans la leçon précédente, tu as installé podinfo en changeant un seul réglage : `--set ui.message=Bonjour`. C'est tout l'intérêt d'un chart : tu ne modifies pas ses templates, tu lui donnes des **values**. Mais comment savoir quelles values existent ? Comment en passer vingt sans écrire une ligne de commande interminable ? Et comment vérifier le résultat **avant** de toucher au cluster ?
+
+Cette leçon répond à ces trois questions. On garde podinfo comme exemple, en version `6.17.0`.
+
+## Ce qu'est une value
+
+Un chart contient des **templates** (des manifestes avec des trous) et un fichier `values.yaml` qui donne une valeur par défaut à chaque trou. Au moment de l'installation, Helm fusionne ces valeurs par défaut avec les tiennes, puis remplit les templates.
+
+Dans le template du Deployment de podinfo, on trouve par exemple :
+
+```yaml title="podinfo/templates/deployment.yaml (extrait)"
+spec:
+  replicas: {{ .Values.replicaCount }}
+```
+
+`.Values.replicaCount` désigne la clé `replicaCount` du fichier de values. Une clé rangée sous une autre se lit avec des points : `ui.message` est la clé `message` sous `ui:`. Tu écriras toi-même ce genre de template dans la leçon « Écrire son premier chart ». Pour l'instant, retiens qu'**une value n'a d'effet que si un template la lit**.
+
+## Trouver les réglages : helm show
+
+La première chose à faire avec un chart inconnu, c'est de lire ses values par défaut :
+
+```bash
+$ helm show values oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0
+Pulled: ghcr.io/stefanprodan/charts/podinfo:6.17.0
+Digest: sha256:258d0da545724b4eea8de5d5e724cd9a75aab3de79a87ba8d82ec402745cea58
+# Default values for podinfo.
+
+replicaCount: 1
+logLevel: info
+host: #0.0.0.0
+backend: #http://backend-podinfo:9898/echo
+backends: []
+
+image:
+  repository: ghcr.io/stefanprodan/podinfo
+  tag: 6.17.0
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+prefix: /
+
+ui:
+  color: "#34577c"
+  message: ""
+  logo: ""
+…
+```
+
+C'est le fichier `values.yaml` du chart, tel quel, avec ses commentaires. Un bon chart y documente chaque réglage. Celui de podinfo fait près de 300 lignes : on le parcourt avec `grep` ou on l'enregistre pour le lire tranquillement.
+
+```bash
+$ helm show values oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 > podinfo-defauts.yaml
+$ helm show values oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 | grep -A5 '^resources'
+resources:
+  limits:
+  requests:
+    cpu: 1m
+    memory: 16Mi
+```
+
+Les lignes `Pulled:` et `Digest:` vont sur la sortie d'erreur : elles ne finissent pas dans le fichier.
+
+`helm show` a d'autres sous-commandes :
+
+| Commande | Ce qu'elle affiche |
+| --- | --- |
+| `helm show values <chart>` | Le `values.yaml` du chart |
+| `helm show chart <chart>` | Le `Chart.yaml` : nom, version, appVersion, description |
+| `helm show readme <chart>` | Le README du chart, souvent avec un tableau de toutes les values |
+| `helm show all <chart>` | Tout cela à la suite |
+
+## Passer ses values : -f, le moyen principal
+
+Pour plus de deux ou trois réglages, on écrit un **fichier de values** à soi. Il ne contient **que ce qu'on change**, avec la même structure que le `values.yaml` du chart :
+
+```yaml title="valeurs-prod.yaml"
+replicaCount: 2
+ui:
+  message: Bienvenue
+  color: "#b45309"
+```
+
+On le passe avec `-f` (ou `--values`) :
+
+```bash
+$ helm install front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --create-namespace -f valeurs-prod.yaml
+```
+
+Helm **fusionne** ce fichier avec les valeurs par défaut, clé par clé : `ui.message` et `ui.color` sont remplacés, `ui.logo` garde sa valeur par défaut, et tout le reste aussi.
+
+Le fichier de values est la méthode de référence, pour trois raisons :
+
+- il se **range dans Git**, à côté du reste : on sait toujours avec quels réglages la prod tourne ;
+- il se **relit** facilement, sans échappement de caractères ;
+- on en a un par environnement : `valeurs-dev.yaml`, `valeurs-prod.yaml`. C'est la façon de Helm de gérer les environnements, comme les overlays pour Kustomize.
+
+<Encadre type="attention" title="Une faute de frappe ne fait pas d'erreur">
+Si tu écris `replicacount: 3` (sans majuscule), Helm l'accepte sans broncher… et aucun template ne le lit : tu gardes 1 réplica. Une value inconnue est ignorée en silence. Seuls les charts qui fournissent un fichier `values.schema.json` (une description des values autorisées et de leurs types) refusent une value mal écrite ou du mauvais type. Vérifie toujours le résultat, avec `helm template` ou `helm get values`.
+</Encadre>
+
+## --set : pour un réglage ponctuel
+
+`--set` passe une value directement sur la ligne de commande. Pratique pour un essai, ou pour un seul réglage qui change à chaque déploiement (le tag d'une image, par exemple).
+
+| Syntaxe | Équivalent dans un fichier de values |
+| --- | --- |
+| `--set replicaCount=2` | `replicaCount: 2` |
+| `--set ui.message=Bonjour` | `ui:` puis `  message: Bonjour` |
+| `--set a=1,b=2` | `a: 1` et `b: 2` (la virgule sépare deux values) |
+| `--set "extraArgs={--level=debug}"` | `extraArgs: [--level=debug]` (une liste entre accolades) |
+| `--set "tolerations[0].key=gpu"` | le champ `key` du premier élément de la liste `tolerations` |
+| `--set-string port=8080` | `port: "8080"` (forcé en texte) |
+| `--set-file motd=accueil.txt` | `motd:` avec le contenu du fichier |
+
+On peut répéter `--set` autant de fois qu'on veut.
+
+### Les pièges de --set
+
+**La virgule.** Elle sépare deux values. Un message qui en contient une casse tout :
+
+```bash
+$ helm template front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 --set ui.message="Bonjour, le monde"
+Error: failed parsing --set data: key " le monde" has no value
+```
+
+Helm a compris deux values : `ui.message=Bonjour` et ` le monde` (sans `=`). Il faut échapper la virgule avec une barre oblique inverse : `--set ui.message="Bonjour\, le monde"`. C'est typiquement le genre de chose qu'un fichier de values évite.
+
+**Les types.** `--set` devine le type : `true` et `false` deviennent des booléens, `2` un nombre entier. Pour une valeur qui doit rester du texte (un mot de passe tout en chiffres, un code postal), utilise `--set-string`. À l'inverse, `--set image.tag=1.30` reste bien le texte `1.30` : `--set` ne transforme pas les nombres à virgule, contrairement à YAML, qui lirait `tag: 1.30` dans un fichier comme le nombre `1.3`. Dans un fichier de values, mets donc les tags **entre guillemets**.
+
+**Les guillemets du shell.** Les accolades et les crochets ont un sens pour le shell : entoure toute la value de guillemets (`--set "extraArgs={--level=debug}"`).
+
+## Qui gagne ? L'ordre de priorité
+
+Tu peux combiner plusieurs sources. Helm les fusionne dans cet ordre, **la dernière l'emporte** :
+
+<Etapes>
+<Etape title="Le values.yaml du chart">
+Les valeurs par défaut.
+</Etape>
+<Etape title="Les fichiers -f, dans l'ordre de la ligne de commande">
+`-f valeurs-prod.yaml -f urgence.yaml` : `urgence.yaml` l'emporte sur `valeurs-prod.yaml` pour les clés qu'ils ont en commun.
+</Etape>
+<Etape title="Les --set (et --set-string, --set-file…)">
+Ils passent après tous les fichiers, quelle que soit leur position sur la ligne.
+</Etape>
+</Etapes>
+
+Vérifions avec deux fichiers : `valeurs-prod.yaml` (ci-dessus) et `autre.yaml`, qui ne contient que `ui.message: Bonjour depuis la prod`.
+
+```bash
+$ helm template front ./podinfo --show-only templates/deployment.yaml -f valeurs-prod.yaml -f autre.yaml --set replicaCount=4 | grep -E -A1 "replicas:|name: PODINFO"
+  replicas: 4
+  strategy:
+--
+          - name: PODINFO_UI_MESSAGE
+            value: "Bonjour depuis la prod"
+          - name: PODINFO_UI_COLOR
+            value: "#b45309"
+```
+
+- `replicas: 4` : le `--set` l'emporte sur le `2` de `valeurs-prod.yaml` ;
+- le message vient d'`autre.yaml`, le dernier fichier ;
+- la couleur vient de `valeurs-prod.yaml` : `autre.yaml` n'en parle pas, la fusion garde la valeur précédente.
+
+(Ici, `./podinfo` est le chart téléchargé et décompressé avec `helm pull oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 --untar` : plus rapide pour des essais répétés.)
+
+<Schema src="/schemas/kubernetes/helm-values.png" alt="Les values du chart, puis les fichiers -f dans l'ordre, puis les --set sont fusionnés : la dernière source l'emporte. Le résultat remplit les templates, et Helm produit des manifestes ordinaires." />
+
+## Voir avant d'installer : helm template et --dry-run
+
+Comme `kubectl kustomize` pour Kustomize, **`helm template`** rend les templates et affiche les manifestes, **sans contacter le cluster** :
+
+```bash
+$ helm template front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 --set ui.message=Bonjour --set replicaCount=2 --show-only templates/deployment.yaml | grep -E -A1 "replicas:|name: PODINFO"
+  replicas: 2
+  strategy:
+--
+          - name: PODINFO_UI_MESSAGE
+            value: "Bonjour"
+          - name: PODINFO_UI_COLOR
+            value: "#34577c"
+```
+
+- Le premier argument est le **nom de release** (`front`) : les templates s'en servent pour nommer les objets (`front-podinfo`).
+- `--show-only templates/deployment.yaml` n'affiche que ce template. Sans cette option, tu obtiens tous les objets, séparés par `---`, chacun précédé d'un commentaire `# Source:` qui dit de quel template il vient.
+- On peut rediriger le tout vers un fichier, le relire, le comparer avec `diff`.
+
+Et voici la preuve qu'une faute de frappe passe inaperçue :
+
+```bash
+$ helm template front ./podinfo --show-only templates/deployment.yaml --set replicacount=3 | grep replicas:
+  replicas: 1
+```
+
+### helm install --dry-run
+
+`--dry-run` simule une installation (ou une mise à jour) et affiche ce qui serait fait. Avec Helm 4, il prend une valeur, comme le `--dry-run` de kubectl (chapitre 3) :
+
+| Option | Ce qui se passe |
+| --- | --- |
+| `--dry-run=client` | Rendu local, sans contacter le cluster |
+| `--dry-run=server` | Les manifestes sont envoyés à l'API server, qui les **valide** sans rien créer (champs inconnus, namespaces…) |
+
+```bash
+$ helm install front ./podinfo -n web --dry-run=client --set replicaCount=2
+NAME: front
+LAST DEPLOYED: Sun Dec  6 00:48:32 2026
+NAMESPACE: web
+STATUS: pending-install
+REVISION: 1
+DESCRIPTION: Dry run complete
+HOOKS:
+---
+# Source: podinfo/templates/tests/grpc.yaml
+apiVersion: v1
+kind: Pod
+…
+```
+
+La différence avec `helm template` : `--dry-run` affiche aussi l'en-tête de la release, les **hooks** (des objets que Helm crée à des moments précis, ici les Pods de test lancés par `helm test`) et les NOTES.
+
+## Relire ce qu'une release a retenu : helm get values
+
+Une fois la release installée, `helm get values` affiche les values **que tu as passées** :
+
+```bash
+$ helm get values front -n web
+USER-SUPPLIED VALUES:
+replicaCount: 2
+ui:
+  color: '#b45309'
+  message: Bienvenue
+```
+
+Avec `--all`, tu obtiens les values **complètes** (les défauts du chart fusionnés avec les tiennes), c'est-à-dire exactement ce que les templates ont reçu :
+
+```bash
+$ helm get values front -n web --all | grep -E -A4 '^(image|replicaCount|ui):'
+image:
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+  repository: ghcr.io/stefanprodan/podinfo
+  tag: 6.17.0
+--
+replicaCount: 2
+resources:
+  requests:
+    cpu: 1m
+    memory: 16Mi
+--
+ui:
+  color: '#b45309'
+  logo: ""
+  message: Bienvenue
+```
+
+`helm get values -o yaml > valeurs-actuelles.yaml` écrit ces values dans un fichier, réutilisable avec `-f`. Pratique pour reprendre une release installée par quelqu'un d'autre, sans deviner ses réglages.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), qui a `helm`. Commence par télécharger le chart une fois : `helm pull oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 --untar`.
+
+<Etapes>
+<Etape title="Lire les values">
+`helm show values ./podinfo | less`. Trouve les values qui règlent le message, la couleur, le nombre de réplicas et le type de Service.
+</Etape>
+<Etape title="Un fichier de values">
+Écris `valeurs-prod.yaml` (2 réplicas, un message, une couleur) et rends le Deployment avec `helm template front ./podinfo -f valeurs-prod.yaml --show-only templates/deployment.yaml`.
+</Etape>
+<Etape title="La priorité">
+Ajoute `-f autre.yaml --set replicaCount=4`, puis échange l'ordre des deux `-f`. Qui gagne à chaque fois ?
+</Etape>
+<Etape title="Les pièges">
+Essaie `--set ui.message="Bonjour, le monde"`, puis avec `\,`. Essaie `--set replicacount=3` et regarde `replicas:`. Essaie `--set service.type=NodePort` avec `--show-only templates/service.yaml`.
+</Etape>
+<Etape title="Installer et relire">
+Installe avec `-f valeurs-prod.yaml -n web --create-namespace`, puis compare `helm get values front -n web` et `helm get values front -n web --all | head -30`.
+</Etape>
+</Etapes>
+
+**À observer :** seules tes values apparaissent dans `helm get values` ; la dernière source l'emporte ; une value mal écrite ne change rien et ne dit rien.
+
+## Erreurs fréquentes
+
+**`Error: failed parsing --set data: key " le monde" has no value`** : une virgule dans une value passée par `--set`. Échappe-la (`\,`) ou passe par un fichier.
+
+**Un réglage sans effet** : faute de frappe dans le nom de la value (`replicacount`), mauvais niveau dans le fichier (`message:` au premier niveau au lieu de sous `ui:`), ou value qui n'existe pas dans **cette version** du chart. Relis `helm show values` de la version installée, et `helm get values`.
+
+**Une image `…:1.3` au lieu de `…:1.30`** : un tag non mis entre guillemets dans un fichier de values. Écris `tag: "1.30"`.
+
+**`Error: values don't meet the specifications of the schema(s) in the following chart(s):`** suivi de **`- at '/replicaCount': got string, want integer`** : le chart a un `values.schema.json`, et une de tes values a le mauvais type (ici `--set replicaCount=deux`) ou n'est pas autorisée. Le message dit laquelle. C'est le meilleur cas : l'erreur est détectée avant l'installation.
+
+**`Error: open valeurs-prod.yaml: no such file or directory`** : le chemin du fichier `-f` est relatif au dossier courant.
+
+## À retenir
+
+- Une **value** remplit un trou des templates ; le `values.yaml` du chart donne les valeurs par défaut, et `helm show values` les affiche avec leur documentation.
+- **`-f fichier.yaml`** est la méthode de référence : un fichier par environnement, rangé dans Git, qui ne contient que ce qui change. **`--set`** sert aux réglages ponctuels ; attention aux virgules (`\,`), aux types (`--set-string`) et aux guillemets du shell.
+- Ordre de priorité : `values.yaml` du chart, puis les `-f` dans l'ordre, puis les `--set`. **La dernière source l'emporte**, clé par clé.
+- Une value mal écrite est **ignorée en silence** (sauf schéma) : vérifie toujours.
+- **`helm template`** rend localement ; **`--dry-run=client`** ou **`--dry-run=server`** simulent une installation.
+- **`helm get values`** montre les values que tu as passées à une release ; `--all` montre les values complètes.

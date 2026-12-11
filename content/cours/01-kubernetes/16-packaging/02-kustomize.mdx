@@ -1,0 +1,492 @@
+---
+title: "Kustomize : une base, des overlays, kubectl apply -k"
+description: Le fichier kustomization.yaml, kubectl kustomize pour voir le résultat, kubectl apply -k pour l'appliquer, les réglages communs (namespace, préfixes, labels), puis une base et deux overlays pour dev et prod.
+duration: 18
+video: /videos/kubernetes/kustomize-overlays.mp4
+---
+
+La leçon précédente a posé le problème : la boutique doit tourner en dev et en prod, et recopier ses manifestes mène à la dérive. **Kustomize** (prononce « customize », avec un K pour Kubernetes) y répond avec une idée simple : on écrit une seule fois les manifestes communs, puis on décrit à part, pour chaque environnement, **seulement ce qui change**.
+
+Bonne nouvelle : tu n'as rien à installer. Kustomize est intégré à kubectl. Tu as d'ailleurs déjà vu sa version au chapitre 1 :
+
+```bash
+$ kubectl version --client
+Client Version: v1.36.5
+Kustomize Version: v5.8.1
+```
+
+Il existe aussi un programme `kustomize` séparé, un peu plus récent et avec quelques commandes en plus (`kustomize edit`, par exemple). Dans ce cours, on utilise uniquement la version intégrée à kubectl, la même sur le poste des labs et à la CKA.
+
+Avant tout, regarde la vidéo : elle montre en deux minutes tout ce que cette leçon détaille.
+
+## Le fichier kustomization.yaml
+
+Tout part d'un fichier nommé exactement `kustomization.yaml`, rangé dans un dossier à côté de tes manifestes. Il dit à Kustomize **quels fichiers prendre** et **quelles transformations leur appliquer**.
+
+Voici la boutique de la leçon précédente, réduite à son minimum : un Deployment `web`, un Service `web`, et un `kustomization.yaml`.
+
+```
+boutique/base/
+├── deployment.yaml
+├── kustomization.yaml
+└── service.yaml
+```
+
+```yaml title="base/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- deployment.yaml
+- service.yaml
+```
+
+- `apiVersion` et `kind` ressemblent à ceux d'un manifeste, mais **ce n'est pas un objet Kubernetes**. Ce fichier n'est jamais envoyé au cluster : il est lu par Kustomize, sur ton poste. Ces deux lignes sont d'ailleurs facultatives, mais on les écrit pour que ton éditeur reconnaisse le fichier.
+- `resources` liste ce qu'il faut assembler : des fichiers de manifestes, ou des **dossiers qui contiennent eux-mêmes un `kustomization.yaml`**. C'est ce second cas qui permet les overlays, plus bas.
+
+Les deux manifestes, eux, sont parfaitement ordinaires : le Deployment `web` en `nginx:1.27` avec 1 réplica et son Service, exactement comme au chapitre 5. Tu pourrais les appliquer avec `kubectl apply -f`. C'est la grande force de Kustomize : **pas de marqueurs, pas de modèle**, la base reste du YAML Kubernetes valide.
+
+## Voir le résultat : kubectl kustomize
+
+`kubectl kustomize <dossier>` lit le `kustomization.yaml`, assemble tout, et **affiche** les manifestes produits, sans rien envoyer au cluster. C'est l'équivalent du `--dry-run=client -o yaml` du chapitre 3, et c'est ton premier réflexe dès que tu touches à Kustomize.
+
+On ajoute tout de suite deux lignes à la base, pour voir Kustomize travailler :
+
+```yaml title="base/kustomization.yaml" {6-12}
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- deployment.yaml
+- service.yaml
+configMapGenerator:
+- name: web-config
+  literals:
+  - LOG_LEVEL=info
+labels:
+- pairs:
+    app.kubernetes.io/part-of: boutique
+```
+
+- `configMapGenerator` **fabrique** une ConfigMap `web-config` avec la clé `LOG_LEVEL` (le Deployment la lit avec `envFrom`, chapitre 7). La leçon suivante détaille les générateurs.
+- `labels` ajoute le label `app.kubernetes.io/part-of: boutique` (chapitre 4) à **tous** les objets.
+
+```bash
+$ kubectl kustomize boutique/base
+apiVersion: v1
+data:
+  LOG_LEVEL: info
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/part-of: boutique
+  name: web-config-hf678c7m2b
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/part-of: boutique
+  name: web
+spec:
+  ports:
+  - port: 80
+    targetPort: 80
+  selector:
+    app: web
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/part-of: boutique
+  name: web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - envFrom:
+        - configMapRef:
+            name: web-config-hf678c7m2b
+        image: nginx:1.27
+        name: web
+        ports:
+        - containerPort: 80
+```
+
+Lis cette sortie attentivement, elle t'apprend quatre choses :
+
+1. **Un seul flux de manifestes**, séparés par `---` (le YAML multi-documents du chapitre 3).
+2. **Les clés sont triées par ordre alphabétique** (`apiVersion`, `data`, `kind`, `metadata`) et les objets sont rangés par type : ConfigMap, puis Service, puis Deployment. Kustomize place toujours les Namespaces et les ConfigMaps avant les objets qui en ont besoin.
+3. **La ConfigMap a un suffixe** : `web-config-hf678c7m2b`. Ce suffixe est une empreinte (un *hash*) de son contenu. Et la référence dans le Deployment (`configMapRef`) a été **mise à jour toute seule**. C'est le mécanisme annoncé au chapitre 7, leçon « Mettre à jour la configuration » : une nouvelle config donne un nouveau nom, donc un rollout.
+4. **Le label a été posé sur les trois objets**, mais pas dans le sélecteur ni dans le template du Deployment. On verra pourquoi c'est voulu.
+
+<Encadre type="astuce" title="Enregistrer le résultat">
+`kubectl kustomize boutique/base > rendu.yaml` écrit le résultat dans un fichier. Pratique pour le relire tranquillement, le comparer avec `diff`, ou le joindre à une demande de relecture.
+</Encadre>
+
+## Appliquer : kubectl apply -k
+
+Pour envoyer le résultat au cluster, l'option `-k` (pour *kustomize*) remplace `-f` :
+
+```bash
+$ kubectl apply -k boutique/base
+configmap/web-config-hf678c7m2b created
+service/web created
+deployment.apps/web created
+```
+
+`kubectl apply -k dossier/` revient exactement à `kubectl kustomize dossier/ | kubectl apply -f -` : Kustomize fabrique les manifestes, puis `apply` fait son travail habituel, avec sa fusion à trois voies et son annotation `last-applied-configuration` (chapitre 3, leçon « Comment marche apply »). Rien de nouveau côté cluster.
+
+Le `-k` marche avec les autres commandes qui acceptent `-f` :
+
+| Commande | Effet |
+| --- | --- |
+| `kubectl kustomize dossier/` | Affiche le résultat, sans contacter le cluster |
+| `kubectl apply -k dossier/` | Crée ou met à jour tout ce que produit le dossier |
+| `kubectl diff -k dossier/` | Montre ce qu'un `apply -k` changerait (chapitre 3) |
+| `kubectl get -k dossier/` | Liste les objets produits, tels qu'ils sont dans le cluster |
+| `kubectl delete -k dossier/` | Supprime tous ces objets |
+
+<Encadre type="attention" title="-k, pas -f">
+Avec `kubectl apply -f boutique/base/`, kubectl ignore Kustomize et essaie d'appliquer chaque fichier du dossier, y compris `kustomization.yaml`, qu'il ne connaît pas. Les manifestes passent sans générateur ni transformation, et le dernier fichier échoue avec `no matches for kind "Kustomization" in version "kustomize.config.k8s.io/v1beta1"`. Dès qu'un dossier a un `kustomization.yaml`, utilise `-k`.
+</Encadre>
+
+## Les réglages qui s'appliquent à tout
+
+Avant de construire des overlays, voici les champs de `kustomization.yaml` qui transforment **tous** les objets d'un coup. Ce sont eux qu'on retrouve dans presque tous les overlays.
+
+### namespace
+
+```yaml
+namespace: dev
+```
+
+Pose `metadata.namespace: dev` sur tous les objets namespacés (chapitre 4), qu'ils en aient déjà un ou non. Si la liste des ressources contient un objet `Namespace`, Kustomize **renomme** cet objet : un `namespace.yaml` qui crée `boutique` créera `dev`.
+
+Attention, `namespace:` **ne crée pas** le namespace. Si personne ne l'a créé, l'apply échoue :
+
+```bash
+$ kubectl apply -k boutique/overlays/dev
+Error from server (NotFound): error when creating "boutique/overlays/dev": namespaces "dev" not found
+Error from server (NotFound): error when creating "boutique/overlays/dev": namespaces "dev" not found
+Error from server (NotFound): error when creating "boutique/overlays/dev": namespaces "dev" not found
+```
+
+Une ligne par objet : la ConfigMap, le Service et le Deployment.
+
+Deux solutions : créer le namespace à part (`kubectl create namespace dev`), ou ajouter un petit `namespace.yaml` dans les `resources` de l'overlay.
+
+### namePrefix et nameSuffix
+
+```yaml
+namePrefix: prod-
+nameSuffix: -v2
+```
+
+Ajoutent un préfixe ou un suffixe au nom de **chaque** objet : `web` devient `prod-web-v2`. Kustomize met aussi à jour les références connues : le nom d'une ConfigMap dans un `configMapRef`, un Secret dans un volume, un ServiceAccount dans un Pod… C'est utile pour faire cohabiter deux copies d'une appli dans le même namespace. Le plus souvent, on préfère un namespace par environnement, et des noms identiques partout.
+
+<Encadre type="attention" title="Les noms dans le code de l'appli">
+Kustomize ne lit pas le code de ton appli. Si elle appelle `http://web` en dur, ou si une variable d'environnement contient le nom d'un Service, un `namePrefix` casse ce lien sans prévenir. Les noms DNS du chapitre 6 changent avec le nom du Service.
+</Encadre>
+
+### labels (et l'ancien commonLabels)
+
+```yaml
+labels:
+- pairs:
+    app.kubernetes.io/part-of: boutique
+    environnement: prod
+```
+
+Ajoute ces labels à la **métadonnée** de tous les objets. Par défaut, ils ne vont **ni dans les sélecteurs ni dans les templates de Pods**. Deux options changent ce comportement :
+
+```yaml
+labels:
+- pairs:
+    environnement: prod
+  includeTemplates: true    # aussi sur les Pods (template des Deployments…)
+  includeSelectors: true    # aussi dans les sélecteurs : à éviter sur une appli déjà déployée
+```
+
+Pourquoi cette prudence ? Le sélecteur d'un Deployment est **immuable** (chapitre 5) : on ne peut pas le changer après la création. Tu croiseras dans de vieux tutoriels le champ `commonLabels`, qui ajoute les labels **partout, sélecteurs compris**. Kustomize l'accepte encore, mais l'a déclaré obsolète, et le dit en tête de sa sortie :
+
+```bash
+$ kubectl kustomize ajout-label/
+# Warning: 'commonLabels' is deprecated. Please use 'labels' instead. Run 'kustomize edit fix' to update your Kustomization automatically.
+```
+
+(La commande `kustomize edit fix` appartient au programme `kustomize` séparé : avec kubectl seul, tu remplaces `commonLabels` par `labels` à la main.) Si tu ajoutes un `commonLabels` à une appli déjà déployée, le sélecteur change, et l'API refuse :
+
+```bash
+$ kubectl apply -k ajout-label/
+# Warning: 'commonLabels' is deprecated. Please use 'labels' instead. Run 'kustomize edit fix' to update your Kustomization automatically.
+configmap/web-config-47668c6k28 configured
+service/web configured
+The Deployment "web" is invalid: spec.selector: Invalid value: {"matchLabels":{"app":"web","team":"front"}}: field is immutable
+```
+
+Le Service, lui, a accepté son nouveau sélecteur… et ne trouve plus aucun Pod, puisque les Pods existants n'ont pas ce label. Retiens donc : **`labels`, pas `commonLabels`**.
+
+Il existe aussi `commonAnnotations`, qui ajoute des annotations (chapitre 4) à tous les objets. Lui n'a pas ce problème : les annotations ne servent jamais de sélecteur.
+
+## Une base, des overlays
+
+Tu as tous les ingrédients. Voici l'organisation classique, utilisée dans la vidéo :
+
+```
+boutique/
+├── base/
+│   ├── deployment.yaml
+│   ├── kustomization.yaml
+│   └── service.yaml
+└── overlays/
+    ├── dev/
+    │   └── kustomization.yaml
+    └── prod/
+        ├── kustomization.yaml
+        └── resources.yaml
+```
+
+- `base/` contient tout ce qui est commun, et ne sait rien des environnements.
+- Chaque dossier de `overlays/` décrit un environnement. Son `kustomization.yaml` **pointe vers la base** dans ses `resources`, puis ajoute ses transformations.
+
+### L'overlay dev
+
+```yaml title="overlays/dev/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+namespace: dev
+configMapGenerator:
+- name: web-config
+  behavior: merge
+  literals:
+  - LOG_LEVEL=debug
+```
+
+- `resources: - ../../base` : le chemin est **relatif au dossier de l'overlay**. On remonte de deux niveaux, puis on entre dans `base`. Comme `base` contient un `kustomization.yaml`, Kustomize l'assemble d'abord, puis applique l'overlay sur le résultat.
+- `namespace: dev` range tout dans `dev`.
+- Le générateur, avec `behavior: merge`, **complète** la ConfigMap `web-config` de la base au lieu d'en créer une nouvelle : `LOG_LEVEL` passe à `debug`. On y revient à la leçon suivante.
+
+### L'overlay prod
+
+```yaml title="overlays/prod/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+namespace: prod
+replicas:
+- name: web
+  count: 3
+images:
+- name: nginx
+  newTag: "1.28"
+patches:
+- path: resources.yaml
+```
+
+Trois nouveaux champs, tous lisibles sans explication… ou presque :
+
+- `replicas` change le nombre de réplicas d'un Deployment (ou StatefulSet, ReplicaSet) **désigné par son nom** : `web` passe à 3.
+- `images` change l'image de **tous les conteneurs qui utilisent l'image `nginx`**, quel que soit l'objet : ici, le tag devient `1.28`. Mets le tag entre guillemets : sans eux, YAML lirait `1.28` comme un nombre (chapitre 3), et `1.30` deviendrait `1.3`.
+- `patches` modifie n'importe quel champ avec un morceau de manifeste. Ici, `resources.yaml` ajoute des requests et limits (chapitre 9) au conteneur `web` :
+
+```yaml title="overlays/prod/resources.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+      - name: web
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            memory: 128Mi
+```
+
+Ce morceau ne contient que le chemin jusqu'au champ à modifier, plus de quoi identifier l'objet (`kind`, `metadata.name`) et le conteneur (`name: web`). Kustomize le **fusionne** avec le Deployment de la base. Les patches ont toute la leçon suivante.
+
+Voici le Deployment produit pour la prod (la ConfigMap et le Service reçoivent eux aussi `namespace: prod`) :
+
+```bash
+$ kubectl kustomize boutique/overlays/prod
+…
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/part-of: boutique
+  name: web
+  namespace: prod
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - envFrom:
+        - configMapRef:
+            name: web-config-hf678c7m2b
+        image: nginx:1.28
+        name: web
+        ports:
+        - containerPort: 80
+        resources:
+          limits:
+            memory: 128Mi
+          requests:
+            cpu: 100m
+            memory: 64Mi
+```
+
+Le namespace, les 3 réplicas, l'image `1.28` et les ressources sont là. La base, elle, n'a pas bougé d'un caractère.
+
+### Appliquer les deux environnements
+
+```bash
+$ kubectl create namespace dev
+namespace/dev created
+$ kubectl create namespace prod
+namespace/prod created
+$ kubectl apply -k boutique/overlays/dev
+configmap/web-config-47668c6k28 created
+service/web created
+deployment.apps/web created
+$ kubectl apply -k boutique/overlays/prod
+configmap/web-config-hf678c7m2b created
+service/web created
+deployment.apps/web created
+```
+
+Note les deux suffixes : en dev, la ConfigMap contient `debug`, son empreinte est donc différente de celle de la prod. Vérifie avec un sélecteur sur le label commun :
+
+```bash
+$ kubectl get deploy,cm -A -l app.kubernetes.io/part-of=boutique
+NAMESPACE   NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+dev         deployment.apps/web   1/1     1            1           26s
+prod        deployment.apps/web   3/3     3            3           26s
+
+NAMESPACE   NAME                              DATA   AGE
+dev         configmap/web-config-47668c6k28   1      26s
+prod        configmap/web-config-hf678c7m2b   1      26s
+```
+
+Et `kubectl get -k` liste les objets d'un environnement, directement depuis le dossier (ici lancé juste après l'apply, avant que les Pods soient prêts) :
+
+```bash
+$ kubectl get -k boutique/overlays/prod
+NAME                              DATA   AGE
+configmap/web-config-hf678c7m2b   1      0s
+
+NAME          TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)   AGE
+service/web   ClusterIP   10.96.164.224   <none>        80/TCP    0s
+
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   0/3     3            0           0s
+```
+
+### Modifier un environnement
+
+Le travail au quotidien suit la boucle du chapitre 3 : modifier un fichier, regarder le diff, appliquer. Disons que la prod doit passer en `LOG_LEVEL=warn`. On ajoute un générateur à l'overlay prod :
+
+```yaml title="overlays/prod/kustomization.yaml (ajout)"
+configMapGenerator:
+- name: web-config
+  behavior: merge
+  literals:
+  - LOG_LEVEL=warn
+```
+
+```bash
+$ kubectl diff -k boutique/overlays/prod
+…
+-            name: web-config-hf678c7m2b
++            name: web-config-dfk4bdbtkk
+…
+$ kubectl apply -k boutique/overlays/prod
+configmap/web-config-dfk4bdbtkk created
+service/web unchanged
+deployment.apps/web configured
+$ kubectl get cm -n prod
+NAME                    DATA   AGE
+kube-root-ca.crt        1      28s
+web-config-dfk4bdbtkk   1      2s
+web-config-hf678c7m2b   1      28s
+```
+
+Le contenu change, donc le nom change, donc le template du Deployment change : un rollout démarre tout seul (chapitre 5), sans `rollout restart`. L'ancienne ConfigMap reste en place (`apply` ne supprime rien), ce qui permet un `kubectl rollout undo` propre. Tu feras le ménage de temps en temps.
+
+### Pourquoi un overlay ne peut pas sortir de son dossier
+
+Kustomize refuse de lire un **fichier** situé hors du dossier du `kustomization.yaml` (ou de ses sous-dossiers). Si un overlay `essai` référence directement `../../base/deployment.yaml` :
+
+```bash
+$ kubectl kustomize boutique/overlays/essai
+error: accumulating resources: accumulation err='accumulating resources from '../../base/deployment.yaml': security; file '/root/boutique/base/deployment.yaml' is not in or below '/root/boutique/overlays/essai'': must build at directory: '/root/boutique/base/deployment.yaml': file is not directory
+```
+
+Le message est long, mais il dit deux choses : le fichier n'est pas « dans ou sous » le dossier (`is not in or below`), et Kustomize attendait un **dossier** (`must build at directory`). La règle : un overlay référence la base **comme un dossier**, jamais ses fichiers un par un. C'est ce qui garantit qu'une base est un bloc cohérent, qu'on peut réutiliser tel quel.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), recrée l'arborescence `boutique/` de cette leçon (la base, l'overlay dev et l'overlay prod avec son `resources.yaml`). L'éditeur du poste est le plus pratique pour créer les fichiers.
+
+<Etapes>
+<Etape title="Voir avant d'appliquer">
+`kubectl kustomize boutique/base`, puis `kubectl kustomize boutique/overlays/prod`. Compare les deux avec `diff <(kubectl kustomize boutique/base) <(kubectl kustomize boutique/overlays/prod)`.
+</Etape>
+<Etape title="Appliquer dev et prod">
+Lance `kubectl apply -k boutique/overlays/dev` **sans** avoir créé le namespace : lis l'erreur. Crée `dev` et `prod`, applique les deux overlays, puis `kubectl get deploy,cm -A -l app.kubernetes.io/part-of=boutique`.
+</Etape>
+<Etape title="Changer la configuration de la prod">
+Ajoute le générateur `LOG_LEVEL=warn` à l'overlay prod. Lance `kubectl diff -k`, puis `kubectl apply -k`, et observe `kubectl get rs -n prod` : un nouveau ReplicaSet est apparu.
+</Etape>
+<Etape title="Le piège de commonLabels">
+Crée un dossier `essai/` dont le `kustomization.yaml` contient `resources: [../boutique/overlays/dev]` et `commonLabels: {team: front}`. Lance `kubectl kustomize essai/` (lis l'avertissement et regarde le sélecteur), puis `kubectl apply -k essai/` : lis l'erreur. Remplace `commonLabels` par `labels` (avec `pairs:`) et recommence.
+</Etape>
+</Etapes>
+
+**À observer :** les suffixes des ConfigMaps, le rollout déclenché par un changement de configuration, et la différence entre `labels` et `commonLabels`.
+
+## Erreurs fréquentes
+
+**`error: unable to find one of 'kustomization.yaml', 'kustomization.yml' or 'Kustomization' in directory '…'`** : `-k` attend un dossier qui contient un `kustomization.yaml`. Vérifie le chemin, et le nom exact du fichier (pas `kustomize.yaml`, pas `Kustomization.yaml`).
+
+**`no matches for kind "Kustomization" in version "kustomize.config.k8s.io/v1beta1"`** : tu as utilisé `-f` sur un dossier Kustomize. Remplace par `-k`.
+
+**`namespaces "dev" not found`** : le champ `namespace:` range les objets, il ne crée pas le namespace. Crée-le, ou ajoute un objet `Namespace` aux ressources.
+
+**`evalsymlink failure on '…/inexistant.yaml' : lstat …: no such file or directory`** : un fichier listé dans `resources` n'existe pas. Le chemin est relatif au dossier du `kustomization.yaml`.
+
+**`security; file '…' is not in or below '…'`** : un overlay référence un fichier hors de son dossier. Référence le **dossier** de la base.
+
+**`spec.selector: Invalid value: … field is immutable`** après un ajout de label : un `commonLabels` (ou `includeSelectors: true`) a modifié le sélecteur d'un Deployment existant. Utilise `labels`.
+
+**`# Warning: 'commonLabels' is deprecated`** ou **`'patchesStrategicMerge' is deprecated`** : des champs anciens, encore acceptés. Remplace-les par `labels` et `patches`.
+
+## À retenir
+
+- Kustomize est **intégré à kubectl** (Kustomize v5.8.1 dans kubectl 1.36). Tout part d'un fichier `kustomization.yaml`, lu sur ton poste et jamais envoyé au cluster.
+- `resources` liste des fichiers de manifestes ou des **dossiers Kustomize**. Les manifestes restent du YAML ordinaire.
+- `kubectl kustomize dossier/` **affiche** le résultat ; `kubectl apply -k dossier/` l'**applique** (comme `kustomize | apply -f -`). `diff -k`, `get -k` et `delete -k` existent aussi.
+- Réglages communs : `namespace` (qui ne crée pas le namespace), `namePrefix`/`nameSuffix`, `labels` (préfère-le à `commonLabels`, qui touche aux sélecteurs immuables), `commonAnnotations`.
+- Une **base** contient le commun ; chaque **overlay** pointe vers elle (`resources: [../../base]`) et ajoute ses différences : `namespace`, `replicas`, `images`, `configMapGenerator` avec `behavior: merge`, `patches`.
+- Une ConfigMap générée porte un **suffixe** calculé sur son contenu : changer la config change le nom, et déclenche un rollout.
