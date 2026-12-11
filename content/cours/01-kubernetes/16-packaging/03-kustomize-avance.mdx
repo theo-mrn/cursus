@@ -1,0 +1,368 @@
+---
+title: "Kustomize en pratique : patches, générateurs, images, composants"
+description: Modifier n'importe quel champ avec un patch (fusion stratégique ou JSON Patch), cibler plusieurs objets, générer des ConfigMaps et des Secrets depuis des fichiers, changer les images, et partager une option entre overlays avec un composant.
+duration: 15
+---
+
+La leçon précédente t'a donné le squelette : une base, des overlays, `kubectl apply -k`. Avec `namespace`, `replicas`, `images` et `labels`, tu couvres déjà les différences les plus courantes. Mais tôt ou tard, un environnement aura besoin d'un réglage qu'aucun de ces champs ne prévoit : des ressources, une variable d'environnement, une probe plus patiente, une annotation sur un seul objet.
+
+Cette leçon te donne les outils pour tout le reste :
+
+- les **patches**, qui modifient n'importe quel champ ;
+- les **générateurs**, qui fabriquent des ConfigMaps et des Secrets à partir de fichiers ;
+- le champ **images** dans le détail ;
+- les **composants**, pour partager une option entre plusieurs overlays.
+
+On repart de la boutique : `base/` (Deployment `web`, Service `web`, ConfigMap générée `web-config`) et ses overlays `dev` et `prod`.
+
+## Les patches : deux syntaxes
+
+Un **patch** est une modification décrite à part, que Kustomize applique sur un objet de la base. Le mot vient du raccommodage : une pièce cousue sur un vêtement. Tu as déjà croisé l'idée au chapitre 3 avec `kubectl patch`. Kustomize accepte deux syntaxes, dans le même champ `patches`.
+
+### La fusion stratégique : un morceau de manifeste
+
+C'est la syntaxe que tu as vue avec `resources.yaml` en prod. Tu écris un **morceau de manifeste** qui ne contient que :
+
+- de quoi identifier l'objet : `apiVersion`, `kind`, `metadata.name` ;
+- le chemin jusqu'aux champs à changer, avec leurs nouvelles valeurs.
+
+Kustomize le **fusionne** avec l'objet de la base. On l'appelle *strategic merge patch* (fusion stratégique) parce que la fusion connaît la structure des objets Kubernetes : elle sait par exemple que, dans une liste de conteneurs, chaque élément est identifié par son `name`.
+
+Le patch peut être dans un fichier (`path:`) ou écrit directement dans le `kustomization.yaml` (`patch:`, suivi d'un bloc de texte `|-`, chapitre 3) :
+
+```yaml title="overlays/prod/kustomization.yaml (extrait)"
+patches:
+- path: resources.yaml
+- patch: |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: web
+    spec:
+      template:
+        spec:
+          containers:
+          - name: web
+            readinessProbe:
+              httpGet:
+                path: /
+                port: 80
+              periodSeconds: 5
+```
+
+Ce second patch ajoute une readiness probe (chapitre 10) au conteneur `web`, en laissant tout le reste en place : image, ports, `envFrom` et les ressources du premier patch.
+
+Comment la fusion décide-t-elle ?
+
+| Dans le patch | Effet sur l'objet de la base |
+| --- | --- |
+| Un champ absent | Inchangé |
+| Un champ simple (`replicas: 3`) | Remplacé par la nouvelle valeur |
+| Un dictionnaire (`resources:`) | Fusionné clé par clé |
+| Un élément de `containers`, `env`, `ports`, `volumes`… | Fusionné avec l'élément **de même nom** (ou de même port), ajouté s'il n'existe pas |
+| Un champ à `null` (`ports: null`) | Supprimé |
+
+<Encadre type="danger" title="Un conteneur sans name efface tous les conteneurs">
+Dans un patch, la liste `containers` se fusionne par `name`. Si tu oublies le `name`, Kustomize ne sait pas quel conteneur modifier, et le résultat est catastrophique : un patch qui ne contient que `- image: nginx:1.29` produit `containers: []`. Kubernetes refuse ensuite le Deployment : `spec.template.spec.containers: Required value`. Regarde toujours le résultat avec `kubectl kustomize` avant d'appliquer.
+</Encadre>
+
+### JSON Patch : des opérations précises
+
+La seconde syntaxe, **JSON Patch** (une norme du web, la RFC 6902), décrit une liste d'**opérations** : ajouter, remplacer, supprimer une valeur à un **chemin** précis. Avec elle, on indique l'objet visé dans un bloc `target` :
+
+```yaml title="kustomization.yaml (extrait)"
+patches:
+- target:
+    kind: Deployment
+    name: web
+  patch: |-
+    - op: replace
+      path: /spec/replicas
+      value: 2
+    - op: add
+      path: /spec/template/spec/containers/0/env
+      value:
+      - name: TZ
+        value: Europe/Paris
+```
+
+- `op` : l'opération. Les plus utiles sont `add` (ajouter, ou remplacer si le champ existe), `replace` (remplacer un champ **qui existe déjà**) et `remove` (supprimer).
+- `path` : le chemin, chaque niveau séparé par `/`. Dans une liste, on donne la **position** en partant de 0 : `containers/0` est le premier conteneur.
+- `value` : la nouvelle valeur, pour `add` et `replace`.
+
+Un caractère `/` dans une clé (comme dans une annotation `example.com/equipe`) s'écrit `~1`, sinon il serait pris pour un séparateur :
+
+```yaml
+    - op: add
+      path: /metadata/annotations/example.com~1equipe
+      value: front
+```
+
+JSON Patch est précis mais fragile : `containers/0` désigne le premier conteneur, quel qu'il soit. Si la base ajoute un jour un sidecar en première position, ton patch modifiera le mauvais conteneur. Et `replace` échoue si le champ n'existe pas :
+
+```bash
+$ kubectl kustomize essai/
+error: replace operation does not apply: doc is missing path: /spec/template/spec/containers/0/resources/limits/memory: missing value
+```
+
+Le Deployment de la base n'a pas de `resources` : il fallait `add`.
+
+### Laquelle choisir ?
+
+| | Fusion stratégique | JSON Patch |
+| --- | --- | --- |
+| Forme | Un morceau de manifeste | Une liste d'opérations |
+| Lisibilité | Très bonne : ça ressemble au résultat | Moyenne : il faut suivre les chemins |
+| Listes | Par nom (`name: web`) : robuste | Par position (`/0`) : fragile |
+| Supprimer un champ | `champ: null` | `op: remove` |
+| Viser plusieurs objets | Non (un objet, par son nom) | Oui, avec `target` |
+
+En pratique : **fusion stratégique par défaut**, JSON Patch quand tu dois viser plusieurs objets d'un coup ou faire une opération très ciblée.
+
+### Viser plusieurs objets avec target
+
+Le bloc `target` sélectionne les objets à patcher. Il accepte `kind`, `name`, `namespace`, `labelSelector` et `annotationSelector`, combinables. Sans `name`, **tous** les objets qui correspondent sont patchés :
+
+```yaml
+patches:
+- target:
+    kind: Deployment
+    labelSelector: app.kubernetes.io/part-of=boutique
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/env
+      value:
+      - name: TZ
+        value: Europe/Paris
+```
+
+Tous les Deployments de la boutique reçoivent la variable `TZ`. `name` accepte aussi une expression régulière (`name: "web-.*"`).
+
+<Encadre type="info" title="patchesStrategicMerge et patchesJson6902">
+Les anciennes versions de Kustomize avaient un champ par syntaxe : `patchesStrategicMerge` et `patchesJson6902`. Les deux sont obsolètes ; `patches` les remplace et accepte les deux formes. Kustomize affiche `# Warning: 'patchesStrategicMerge' is deprecated. Please use 'patches' instead.` quand il en croise un.
+</Encadre>
+
+## Les générateurs de ConfigMap et de Secret
+
+Tu as vu `configMapGenerator` avec des `literals`. Il sait aussi lire des fichiers, exactement comme les options de `kubectl create configmap` du chapitre 7 :
+
+| Générateur | Équivalent kubectl (chapitre 7) | Résultat |
+| --- | --- | --- |
+| `literals: [CLE=valeur]` | `--from-literal` | Une clé par ligne |
+| `files: [default.conf]` | `--from-file` | Une clé par fichier, nommée comme le fichier, avec son contenu |
+| `files: [site.conf=default.conf]` | `--from-file=site.conf=…` | Pareil, avec un nom de clé choisi |
+| `envs: [app.env]` | `--from-env-file` | Une clé par ligne `CLE=valeur` du fichier |
+
+Exemple, avec un fichier `app.env` qui contient deux lignes (`LOG_LEVEL=debug` et `COULEUR=bleu`) et une configuration nginx :
+
+```yaml title="overlays/dev/kustomization.yaml (extrait)"
+configMapGenerator:
+- name: web-config
+  behavior: replace
+  envs:
+  - app.env
+- name: nginx-conf
+  files:
+  - default.conf
+```
+
+```bash
+$ kubectl kustomize boutique/overlays/dev
+apiVersion: v1
+data:
+  default.conf: |
+    server { listen 80; }
+kind: ConfigMap
+metadata:
+  name: nginx-conf-…
+  namespace: dev
+---
+apiVersion: v1
+data:
+  COULEUR: bleu
+  LOG_LEVEL: debug
+kind: ConfigMap
+…
+```
+
+### behavior : create, merge, replace
+
+Dans un overlay, un générateur qui porte le **même nom** qu'une ConfigMap générée par la base doit dire quoi faire d'elle :
+
+| `behavior` | Effet |
+| --- | --- |
+| `create` (défaut) | Crée une nouvelle ConfigMap. Erreur si la base en a déjà une de ce nom |
+| `merge` | Ajoute ou remplace des clés dans celle de la base, garde les autres |
+| `replace` | Remplace entièrement son contenu |
+
+`merge` et `replace` exigent que la ConfigMap existe dans la base. Sinon :
+
+```bash
+$ kubectl kustomize essai/
+error: merging from generator &{0x3facbcdedad0 <nil>}: id resid.ResId{Gvk:resid.Gvk{Group:"", Version:"v1", Kind:"ConfigMap", isClusterScoped:false}, Name:"autre-config", Namespace:""} does not exist; cannot merge or replace
+```
+
+Le message est verbeux, mais la fin dit tout : `autre-config` n'existe pas, impossible de la fusionner ou de la remplacer. Vérifie l'orthographe du nom.
+
+### Le suffixe, et comment s'en passer
+
+Le suffixe d'empreinte (`web-config-hf678c7m2b`) est la meilleure raison d'utiliser les générateurs : chaque changement de configuration donne un nouveau nom, Kustomize met à jour toutes les références (`envFrom`, `valueFrom`, volumes), et le Deployment fait un rollout. Les anciens Pods gardent l'ancienne config jusqu'au bout, et `kubectl rollout undo` remet image **et** configuration ensemble (chapitre 7).
+
+Si un outil extérieur a besoin d'un nom fixe, tu peux désactiver le suffixe, pour un générateur ou pour tous :
+
+```yaml
+configMapGenerator:
+- name: nginx-conf
+  files: [default.conf]
+  options:
+    disableNameSuffixHash: true   # pour ce générateur seulement
+
+generatorOptions:
+  disableNameSuffixHash: true     # pour tous les générateurs de ce fichier
+```
+
+Tu perds alors le rollout automatique : il faudra un `kubectl rollout restart` après chaque changement, comme au chapitre 7.
+
+<Encadre type="attention" title="Les Pods qui lisent un nom fixe">
+Le suffixe n'est mis à jour que dans les objets **produits par la même kustomization**. Un Pod créé à la main, ou un manifeste appliqué à part, qui référence `web-config` sans suffixe, ne trouvera rien : `configmap "web-config" not found` (chapitre 7). Fais générer et utiliser la ConfigMap par le même dossier.
+</Encadre>
+
+### secretGenerator
+
+`secretGenerator` fonctionne exactement pareil, et produit un Secret (chapitre 7) avec ses valeurs encodées en base64 et un suffixe :
+
+```yaml
+secretGenerator:
+- name: db
+  literals:
+  - password=s3cret
+```
+
+```bash
+$ kubectl kustomize essai/
+…
+apiVersion: v1
+data:
+  password: czNjcmV0
+kind: Secret
+metadata:
+  name: db-bf5fk5d75b
+type: Opaque
+```
+
+Le champ `type` (par défaut `Opaque`) permet de produire les autres types du chapitre 7, par exemple `kubernetes.io/tls` avec `files: [tls.crt, tls.key]`.
+
+<Encadre type="danger" title="Un secret en clair reste un secret en clair">
+Un `secretGenerator` avec `literals: [password=s3cret]`, ou un fichier `.env` de mots de passe, versionné dans Git, c'est un mot de passe en clair dans Git. Le générateur ne chiffre rien : base64 n'est pas un chiffrement. Pour la vraie vie, reprends les solutions du chapitre 7, leçon « Gérer les secrets en vrai » : Sealed Secrets, External Secrets, SOPS.
+</Encadre>
+
+## images en détail
+
+Le champ `images` remplace l'image de **tous les conteneurs** (init containers compris) dont l'image correspond au `name`, dans tous les types d'objets :
+
+```yaml
+images:
+- name: nginx                 # l'image telle qu'écrite dans la base
+  newName: registry.example.com/nginx   # autre dépôt (facultatif)
+  newTag: "1.28"              # autre tag (facultatif)
+- name: busybox
+  digest: sha256:0123…cdef    # une empreinte précise au lieu d'un tag
+```
+
+Avec `newName`, l'image `nginx:1.27` devient `registry.example.com/nginx:1.28` : utile quand la prod tire ses images d'un registre privé (chapitre 2). Avec `digest`, l'image devient `nginx@sha256:0123…` : une empreinte désigne une image précise, octet pour octet, alors qu'un tag peut être déplacé (chapitre 2, « Images et registres »).
+
+Le `name` est comparé au nom de l'image **sans son tag** : `name: nginx` attrape `nginx:1.27` et `nginx`, mais pas `registry.example.com/nginx`.
+
+## Les composants : une option à partager
+
+Imagine une option que **certains** environnements veulent, mais pas tous : la supervision (des annotations lues par Prometheus), un mode débogage, un sidecar de journalisation. Tu pourrais recopier les mêmes patches dans plusieurs overlays… et tu retrouverais la dérive.
+
+Un **composant** (*component*) est un morceau de kustomization réutilisable, qu'un overlay **inclut** s'il le veut. Il s'écrit dans son propre dossier, avec `kind: Component` :
+
+```yaml title="components/supervision/kustomization.yaml"
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+- target:
+    kind: Deployment
+  patch: |-
+    - op: add
+      path: /spec/template/metadata/annotations
+      value:
+        prometheus.io/scrape: "true"
+```
+
+Note l'`apiVersion` : `v1alpha1`. Les composants existent depuis des années et sont très utilisés, mais leur version d'API n'est jamais passée en `v1beta1`.
+
+Un overlay l'inclut avec le champ `components` :
+
+```yaml title="overlays/prod/kustomization.yaml (extrait)"
+resources:
+- ../../base
+components:
+- ../../components/supervision
+```
+
+```
+boutique/
+├── base/
+├── components/
+│   └── supervision/
+│       └── kustomization.yaml
+└── overlays/
+    ├── dev/        (sans supervision)
+    ├── staging/    (components: [../../components/supervision])
+    └── prod/       (components: [../../components/supervision])
+```
+
+Quelle différence avec une base ? Une base est un ensemble d'objets complet, qu'on prend en entier. Un composant est une **option** : il peut ajouter des objets, des générateurs, des patches, et il s'applique **sur** ce que l'overlay a déjà assemblé. On peut en combiner plusieurs dans un même overlay.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), reprends l'arborescence `boutique/` de la leçon précédente. Lance `kubectl kustomize` après chaque étape, sans rien appliquer.
+
+<Etapes>
+<Etape title="Un patch par fusion">
+Ajoute à l'overlay prod le patch inline de la readiness probe. Vérifie que l'image, les ports et les ressources sont toujours là.
+</Etape>
+<Etape title="Le piège du name">
+Retire `- name: web` du patch, en gardant `readinessProbe` sous un tiret. Regarde ce que devient `containers`. Remets le nom.
+</Etape>
+<Etape title="JSON Patch">
+Ajoute un patch JSON qui fait `replace` sur `/spec/template/spec/containers/0/resources/limits/memory` dans l'overlay **dev** : lis l'erreur, puis remplace `replace` par `add` et donne une valeur complète à `/spec/template/spec/containers/0/resources`.
+</Etape>
+<Etape title="Un générateur depuis un fichier">
+Dans l'overlay dev, crée `app.env` (deux lignes `CLE=valeur`) et remplace la ConfigMap de la base avec `behavior: replace` et `envs: [app.env]`. Change une valeur et observe le suffixe changer.
+</Etape>
+<Etape title="Un composant">
+Crée `components/supervision/` et inclus-le seulement dans l'overlay prod. Compare `kubectl kustomize` de dev et de prod.
+</Etape>
+</Etapes>
+
+**À observer :** la fusion par nom des conteneurs, l'échec de `replace` sur un champ absent, le suffixe qui suit le contenu, et l'annotation ajoutée par le composant en prod seulement.
+
+## Erreurs fréquentes
+
+**`no resource matches strategic merge patch "Deployment.v1.apps/front.[noNs]": no matches for Id Deployment.v1.apps/front.[noNs]; failed to find unique target for patch`** : le patch vise un objet qui n'existe pas. Ici, le patch parle d'un Deployment `front`, alors que la base s'appelle `web`. Le nom à utiliser est celui de la **base**, même si l'overlay ajoute un `namePrefix`.
+
+**`containers: []` dans le résultat**, puis **`spec.template.spec.containers: Required value`** à l'apply : un élément de `containers` sans `name` dans un patch de fusion.
+
+**`replace operation does not apply: doc is missing path: …`** : un JSON Patch `replace` sur un champ qui n'existe pas. Utilise `add`.
+
+**`… Name:"web-config", Namespace:""} exists; can not use behavior: 'unspecified', behavior must be merge or replace`** : l'overlay génère une ConfigMap qui porte le même nom que celle de la base, sans dire quoi en faire. Ajoute `behavior: merge` ou `behavior: replace`.
+
+**`… does not exist; cannot merge or replace`** : un générateur en `behavior: merge` ou `replace` dont le nom ne correspond à aucune ConfigMap générée par la base.
+
+**Une ConfigMap introuvable (`configmap "web-config" not found`)** alors qu'elle est dans le dossier : un objet hors de la kustomization la cherche sans son suffixe.
+
+**Le patch JSON a modifié le mauvais conteneur** : la position (`containers/0`) a changé dans la base. Préfère une fusion stratégique, qui vise le conteneur par son nom.
+
+## À retenir
+
+- `patches` accepte deux syntaxes : la **fusion stratégique** (un morceau de manifeste, fusionné champ par champ, les listes par `name`) et **JSON Patch** (des opérations `add`, `replace`, `remove` sur un chemin). Fichier (`path:`) ou inline (`patch: |-`).
+- Dans une fusion, un conteneur **sans `name`** efface la liste ; un champ à `null` est supprimé. En JSON Patch, `replace` exige que le champ existe, et `/0` désigne une position.
+- `target` (kind, name, labelSelector…) applique un patch à **plusieurs objets**.
+- `configMapGenerator` et `secretGenerator` lisent `literals`, `files` et `envs` ; en overlay, `behavior: merge` ou `replace`. Le **suffixe d'empreinte** déclenche un rollout à chaque changement ; `disableNameSuffixHash` le retire.
+- `secretGenerator` ne chiffre rien : pas de mot de passe en clair dans Git.
+- `images` change `newName`, `newTag` ou `digest` de tous les conteneurs qui utilisent une image.
+- Un **composant** (`kind: Component`, `v1alpha1`) est une option réutilisable, incluse par les overlays qui la veulent avec `components:`.

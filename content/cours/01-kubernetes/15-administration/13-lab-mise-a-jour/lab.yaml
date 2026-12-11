@@ -1,0 +1,253 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Un vrai kubeadm upgrade, de v1.36.4 (images de nœud kind) à v1.36.7.
+# Préparation (Pods privilégiés jetables, nsenter dans le nœud, en parallèle) :
+# - controlplane : kubeadm, kubelet et kubectl v1.36.7 téléchargés depuis dl.k8s.io dans /opt/mise-a-jour/v1.36.7,
+#                  puis les images du control plane v1.36.7 préchargées (kubeadm config images pull) ;
+# - node01       : kubeadm et kubelet v1.36.7 dans /opt/mise-a-jour/v1.36.7.
+# Sur une vraie machine, ces binaires viendraient du dépôt pkgs.k8s.io (apt-get install kubeadm=1.36.7-*).
+# Une appli web (3 Pods, PDB maxUnavailable 1) rend les vidanges réalistes ; node02 reste en v1.36.4.
+#
+# Les « solve » agissent sur les nœuds par un agent (DaemonSet du namespace cursus-lab, hostNetwork,
+# port 7777, CGI exécutés dans le nœud). C'est un DaemonSet : kubectl drain --ignore-daemonsets le laisse en place.
+# kubeadm upgrade apply est lancé en tâche de fond (systemd-run) : il dure environ 1 min 30.
+
+cluster:
+  workers: 2
+
+setup: |
+  kubectl create namespace cursus-lab >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  # prep <nœud> <nom> <script> : un Pod privilégié jetable qui exécute le script dans le nœud.
+  prep() {
+    kubectl apply -f - >/dev/null <<EOF
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: $2
+    namespace: cursus-lab
+  spec:
+    nodeName: $1
+    hostPID: true
+    restartPolicy: Never
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext:
+          privileged: true
+        command: ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c", "$3"]
+  EOF
+  }
+  ARCH='case $(uname -m) in aarch64|arm64) A=arm64 ;; *) A=amd64 ;; esac'
+  DL='https://dl.k8s.io/release/v1.36.7/bin/linux/$A'
+  D=/opt/mise-a-jour/v1.36.7
+  prep controlplane prep-cp "$ARCH; mkdir -p $D && cd $D && curl -sfLO $DL/kubeadm & curl -sfLo $D/kubelet $DL/kubelet & curl -sfLo $D/kubectl $DL/kubectl & wait; chmod +x $D/* && $D/kubeadm version -o short && $D/kubeadm config images pull --kubernetes-version v1.36.7"
+  prep node01 prep-n1 "$ARCH; mkdir -p $D && curl -sfLo $D/kubeadm $DL/kubeadm & curl -sfLo $D/kubelet $DL/kubelet & wait; chmod +x $D/* && $D/kubeadm version -o short && $D/kubelet --version"
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  data:
+    apply: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -u -i -n -p -- sh -c 'install -m 0755 /opt/mise-a-jour/v1.36.7/kubeadm /usr/bin/kubeadm && systemd-run --unit=cursus-upgrade --collect /usr/bin/kubeadm upgrade apply v1.36.7 --yes' 2>&1
+    kubelet: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -u -i -n -p -- sh -c 'D=/opt/mise-a-jour/v1.36.7; install -m 0755 $D/kubeadm /usr/bin/kubeadm; if [ "$(hostname)" != controlplane ]; then kubeadm upgrade node; fi; install -m 0755 $D/kubelet /usr/bin/kubelet; if [ -f $D/kubectl ]; then install -m 0755 $D/kubectl /usr/bin/kubectl; fi; systemctl daemon-reload; systemctl restart kubelet; kubelet --version' 2>&1
+    etat: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -- sh -c 'kubeadm version -o short; ls /etc/kubernetes/tmp 2>/dev/null' 2>&1
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  spec:
+    selector:
+      matchLabels:
+        app: agent
+    template:
+      metadata:
+        labels:
+          app: agent
+      spec:
+        hostNetwork: true
+        hostPID: true
+        tolerations:
+          - operator: Exists
+        containers:
+          - name: agent
+            image: busybox:1.37
+            command: ["httpd", "-f", "-p", "7777", "-h", "/www"]
+            securityContext:
+              privileged: true
+            volumeMounts:
+              - name: cgi
+                mountPath: /www/cgi-bin
+        volumes:
+          - name: cgi
+            configMap:
+              name: agent
+              defaultMode: 0755
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: web
+  spec:
+    replicas: 3
+    selector:
+      matchLabels:
+        app: web
+    template:
+      metadata:
+        labels:
+          app: web
+      spec:
+        containers:
+          - name: nginx
+            image: nginx:1.27
+  ---
+  apiVersion: policy/v1
+  kind: PodDisruptionBudget
+  metadata:
+    name: web-pdb
+  spec:
+    maxUnavailable: 1
+    selector:
+      matchLabels:
+        app: web
+  EOF
+  kubectl rollout status -n cursus-lab daemonset/agent --timeout=90s >/dev/null
+  kubectl rollout status deployment/web --timeout=120s >/dev/null
+  kubectl wait -n cursus-lab --for=jsonpath='{.status.phase}'=Succeeded pod/prep-cp pod/prep-n1 --timeout=150s >/dev/null
+  kubectl delete pod -n cursus-lab prep-cp prep-n1 --now >/dev/null
+
+tasks:
+  - type: choice
+    title: "Sur controlplane, installe le nouveau kubeadm (install -m 0755 /opt/mise-a-jour/v1.36.7/kubeadm /usr/bin/kubeadm), puis lance kubeadm upgrade plan. Quels composants devras-tu mettre à jour toi-même, après kubeadm upgrade apply ?"
+    hint: "Onglet « ssh controlplane ». Dans la sortie de kubeadm upgrade plan, lis le premier tableau : « Components that must be upgraded manually after you have upgraded the control plane with 'kubeadm upgrade apply' »."
+    options:
+      - "Le kubelet de chaque nœud"
+      - "etcd et CoreDNS"
+      - "kube-proxy"
+      - "Rien : kubeadm upgrade apply met tout le cluster à jour"
+    answer: "Le kubelet de chaque nœud"
+    solve: "true"
+    solution: |
+      # Dans l'onglet ssh controlplane :
+      install -m 0755 /opt/mise-a-jour/v1.36.7/kubeadm /usr/bin/kubeadm
+      kubeadm version -o short       # v1.36.7
+      kubeadm upgrade plan
+      # COMPONENT   NODE           CURRENT   TARGET
+      # kubelet     controlplane   v1.36.4   v1.36.7   (et node01, node02)
+
+  - title: "Mets à jour le control plane en v1.36.7 avec kubeadm."
+    hint: "Toujours sur controlplane, avec le nouveau kubeadm : kubeadm upgrade apply v1.36.7 (réponds y). Compte une minute et demie. Les images sont déjà téléchargées. La version doit être exactement v1.36.7 : c'est celle du kubeadm installé."
+    solution: |
+      # Dans l'onglet ssh controlplane :
+      kubeadm upgrade apply v1.36.7
+      # [upgrade] SUCCESS! A control plane node of your cluster was upgraded to "v1.36.7".
+      # Puis, depuis le poste :
+      kubectl -n kube-system get pods -o custom-columns=NOM:.metadata.name,IMAGE:.spec.containers[0].image
+    solve: |
+      # kubeadm upgrade apply dure environ 1 min 30 : on attend au plus 1 min ici, le check (réessayé 2 min) fait le reste.
+      curl -s -m 20 http://controlplane:7777/cgi-bin/apply
+      for i in $(seq 1 20); do
+        if grep -q 'v1.36.7$' <<<"$(kubectl -n kube-system get daemonset kube-proxy -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)"; then break; fi
+        sleep 3
+      done
+    check: |
+      for c in kube-apiserver kube-controller-manager kube-scheduler; do
+        test "$(kubectl -n kube-system get pod $c-controlplane -o jsonpath='{.spec.containers[0].image}')" = "registry.k8s.io/$c:v1.36.7"
+      done
+      grep -q 'v1.36.7$' <<<"$(kubectl -n kube-system get daemonset kube-proxy -o jsonpath='{.spec.template.spec.containers[0].image}')"
+
+  - type: choice
+    title: "Le control plane tourne en v1.36.7, mais kubectl get nodes affiche toujours v1.36.4 pour controlplane. Pourquoi ?"
+    hint: "D'où vient la colonne VERSION de kubectl get nodes ? Regarde kubectl get node controlplane -o jsonpath='{.status.nodeInfo.kubeletVersion}'."
+    options:
+      - "La colonne VERSION donne la version du kubelet du nœud, qui n'a pas encore été mis à jour"
+      - "La mise à jour a échoué : l'API server tourne toujours en v1.36.4"
+      - "kubectl garde l'ancienne version en cache pendant quelques minutes"
+      - "Il faut redémarrer etcd pour que la nouvelle version s'affiche"
+    answer: "La colonne VERSION donne la version du kubelet du nœud, qui n'a pas encore été mis à jour"
+    solution: |
+      kubectl get nodes                         # VERSION = version du kubelet
+      kubectl version                           # Server Version: v1.36.7
+
+  - title: "Mets à jour le kubelet et kubectl de controlplane en v1.36.7, sans coupure : vide le nœud d'abord, et remets-le en service à la fin."
+    hint: "Depuis le poste : kubectl drain controlplane --ignore-daemonsets. Sur controlplane : install -m 0755 des binaires kubelet et kubectl de /opt/mise-a-jour/v1.36.7 vers /usr/bin, puis systemctl daemon-reload et systemctl restart kubelet. Enfin, depuis le poste : kubectl uncordon controlplane."
+    solution: |
+      kubectl drain controlplane --ignore-daemonsets
+      # Dans l'onglet ssh controlplane :
+      install -m 0755 /opt/mise-a-jour/v1.36.7/kubelet /opt/mise-a-jour/v1.36.7/kubectl /usr/bin/
+      systemctl daemon-reload
+      systemctl restart kubelet
+      # Depuis le poste :
+      kubectl uncordon controlplane
+      kubectl get nodes                         # controlplane   Ready   control-plane   …   v1.36.7
+    solve: |
+      kubectl drain controlplane --ignore-daemonsets --delete-emptydir-data --timeout=60s
+      curl -s -m 30 http://controlplane:7777/cgi-bin/kubelet
+      for i in $(seq 1 15); do
+        if [ "$(kubectl get node controlplane -o jsonpath='{.status.nodeInfo.kubeletVersion}')" = v1.36.7 ]; then break; fi
+        sleep 2
+      done
+      kubectl uncordon controlplane
+    check: |
+      test "$(kubectl get node controlplane -o jsonpath='{.status.nodeInfo.kubeletVersion}')" = "v1.36.7"
+      test "$(kubectl get node controlplane -o jsonpath='{.spec.unschedulable}')" != "true"
+      test "$(kubectl get node controlplane -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = "True"
+
+  - title: "Mets à jour node01 en v1.36.7, sans coupure de l'appli web : kubeadm upgrade node, puis son kubelet."
+    hint: "Depuis le poste : kubectl drain node01 --ignore-daemonsets (le PDB web-pdb fait partir les Pods de web un par un). Dans l'onglet « ssh node01 » : installe le kubeadm de /opt/mise-a-jour/v1.36.7, lance kubeadm upgrade node, puis installe le kubelet, systemctl daemon-reload et systemctl restart kubelet. Enfin : kubectl uncordon node01."
+    solution: |
+      kubectl drain node01 --ignore-daemonsets
+      # Dans l'onglet ssh node01 :
+      install -m 0755 /opt/mise-a-jour/v1.36.7/kubeadm /usr/bin/kubeadm
+      kubeadm upgrade node
+      # [upgrade/kubelet-config] The kubelet configuration for this node was successfully upgraded!
+      install -m 0755 /opt/mise-a-jour/v1.36.7/kubelet /usr/bin/kubelet
+      systemctl daemon-reload
+      systemctl restart kubelet
+      # Depuis le poste :
+      kubectl uncordon node01
+      kubectl get nodes                         # node01   Ready   <none>   …   v1.36.7
+    solve: |
+      kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=60s
+      curl -s -m 30 http://node01:7777/cgi-bin/kubelet
+      for i in $(seq 1 15); do
+        if [ "$(kubectl get node node01 -o jsonpath='{.status.nodeInfo.kubeletVersion}')" = v1.36.7 ]; then break; fi
+        sleep 2
+      done
+      kubectl uncordon node01
+    check: |
+      test "$(kubectl get node node01 -o jsonpath='{.status.nodeInfo.kubeletVersion}')" = "v1.36.7"
+      test "$(kubectl get node node01 -o jsonpath='{.spec.unschedulable}')" != "true"
+      test "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = "True"
+      grep -q 'kubeadm-kubelet-config' <<<"$(curl -s -m 15 http://node01:7777/cgi-bin/etat)"
+
+  - type: choice
+    title: "Dans quatre mois, la version 1.38 sort. Le cluster est alors en v1.36.7. Peut-on passer directement en v1.38 ?"
+    hint: "Combien de versions mineures kubeadm accepte-t-il de franchir en une fois ? Que disait l'erreur quand on demande à un kubeadm 1.36 une version 1.37 ?"
+    options:
+      - "Non : on monte une version mineure à la fois, 1.36 vers 1.37, puis 1.37 vers 1.38, chaque fois avec le kubeadm de la version visée"
+      - "Oui, avec un kubeadm 1.38 : kubeadm upgrade apply v1.38.0 suffit"
+      - "Oui, à condition de mettre à jour les kubelets avant le control plane"
+      - "Non : il faut réinstaller le cluster à chaque version mineure"
+    answer: "Non : on monte une version mineure à la fois, 1.36 vers 1.37, puis 1.37 vers 1.38, chaque fois avec le kubeadm de la version visée"
+    solution: |
+      # Une mineure à la fois. Avec un kubeadm 1.36, demander v1.37.x donne :
+      # Specified version to upgrade to "v1.37.3" is at least one minor release higher than the kubeadm minor release (37 > 36). Such an upgrade is not supported

@@ -1,0 +1,369 @@
+---
+title: "Diagnostiquer le réseau : Service sans endpoints, DNS, mauvais port, NetworkPolicy"
+description: Six pannes réseau relevées sur un vrai cluster, de la faute de frappe dans un sélecteur jusqu'au DNS du cluster en panne, avec la signature de chacune et les commandes qui la confirment.
+duration: 18
+---
+
+Les Pods sont tous `Running` et `READY 1/1`, et pourtant l'appli ne répond pas. Le problème est **entre** les Pods : dans un Service, ses endpoints, le DNS, ou une règle qui filtre le trafic. La leçon [Dépanner le réseau : la méthode](/parcours/kubernetes/services/depanner-le-reseau) du chapitre 6 t'a donné l'ordre de vérification, couche par couche. Ici, on la met à l'épreuve sur six pannes, et on va plus loin sur un cas que le chapitre 6 n'a fait qu'effleurer : quand c'est le **DNS de tout le cluster** qui tombe.
+
+L'objectif : reconnaître chaque panne à sa **signature**, c'est-à-dire au message d'erreur et à une ou deux commandes qui la confirment, pour trouver la cause en une minute.
+
+## Le décor
+
+Toutes les sorties viennent d'un cluster de lab. Dans le namespace `boutique` : un Deployment `web` (deux Pods nginx, label `app=web`, port 80 nommé `http`), un Service `web` correct, et un Deployment `client` (busybox) pour tester de l'intérieur.
+
+```bash
+$ kubectl -n boutique get pods --show-labels
+NAME                     READY   STATUS    RESTARTS   AGE   LABELS
+client-b9d6798d5-fnnq9   1/1     Running   0          4s    app=client,pod-template-hash=b9d6798d5
+web-757d5d99fc-7jzml     1/1     Running   0          4s    app=web,pod-template-hash=757d5d99fc
+web-757d5d99fc-dkjxl     1/1     Running   0          4s    app=web,pod-template-hash=757d5d99fc
+```
+
+On teste toujours **depuis un Pod**, avec un délai court (`-T 3`), car les noms et les ClusterIP du cluster n'existent qu'à l'intérieur. `kubectl exec deploy/client` lance la commande dans un Pod du Deployment, sans avoir à copier son nom.
+
+Rappel des trois messages de `wget` (chapitre 6), qui orientent tout le diagnostic :
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `bad address 'web'` | le nom n'a pas été traduit en IP : DNS, ou nom faux |
+| `Connection refused` | l'IP répond « personne ici » : pas d'endpoint, ou mauvais port côté Pod |
+| `download timed out` | rien ne répond : port non déclaré, NetworkPolicy, réseau des Pods |
+
+## Panne 1 : un Service sans endpoints
+
+```bash
+$ kubectl -n boutique exec deploy/client -- wget -qO- -T 3 http://web-faux
+wget: can't connect to remote host (10.96.221.143): Connection refused
+command terminated with exit code 1
+```
+
+Le nom est résolu (on voit l'IP `10.96.221.143`), la connexion est refusée. Premier réflexe : les **EndpointSlices**, la liste des adresses de Pods derrière chaque Service (chapitre 6, [Endpoints et EndpointSlices](/parcours/kubernetes/services/endpoints-et-port-forward)) :
+
+```bash
+$ kubectl -n boutique get endpointslices
+NAME              ADDRESSTYPE   PORTS     ENDPOINTS                 AGE
+web-faux-55gbm    IPv4          <unset>   <unset>                   4s
+web-nomme-rpzsb   IPv4          <unset>   10.244.1.30,10.244.1.29   4s
+web-z2wgd         IPv4          80        10.244.1.30,10.244.1.29   4s
+```
+
+Une ligne par Service : `web` a deux adresses sur le port 80, comme attendu. `web-faux` n'a **aucune** adresse. On compare son sélecteur avec les labels des Pods :
+
+```bash
+$ kubectl -n boutique describe svc web-faux | grep -E 'Selector|Endpoints'
+Selector:                 app=webb
+Endpoints:                
+```
+
+`app=webb` : une faute de frappe, aucun Pod n'a ce label. Le Service existe, a une ClusterIP, mais ne mène nulle part. Quand un Service n'a aucun endpoint, kube-proxy fait **rejeter** les connexions vers lui, d'où le `Connection refused` immédiat.
+
+Deux causes possibles pour une liste vide, à départager avec une seule commande, `kubectl get pods -l <sélecteur>` :
+
+- elle ne renvoie **rien** : le sélecteur est faux (c'est le cas ici) ;
+- elle renvoie des Pods **`0/1`** : le sélecteur est bon, mais les Pods ne sont pas prêts, et un Pod pas prêt est retiré des endpoints (chapitre 10, [Readiness et trafic](/parcours/kubernetes/sante/readiness-et-trafic)).
+
+## Panne 2 : le piège du targetPort nommé
+
+Une variante plus sournoise, avec un Service qui vise un port **par son nom** :
+
+```yaml title="web-nomme.yaml" {9}
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-nomme
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: web-http
+```
+
+```bash
+$ kubectl -n boutique exec deploy/client -- wget -qO- -T 3 http://web-nomme
+wget: can't connect to remote host (10.96.101.23): Connection refused
+command terminated with exit code 1
+$ kubectl -n boutique describe svc web-nomme | grep -E 'TargetPort|Endpoints'
+TargetPort:               web-http/TCP
+Endpoints:                10.244.1.30,10.244.1.29
+```
+
+Cette fois, les endpoints **existent** : le sélecteur est bon. Regarde pourtant la ligne `Endpoints` : les adresses sont là, mais **sans port** (pour le Service `web`, on lirait `10.244.1.30:80`). Et dans la liste des EndpointSlices plus haut, la colonne `PORTS` de `web-nomme` vaut `<unset>`.
+
+Explication : `targetPort: web-http` désigne un port **nommé** du conteneur. Or le port de nginx s'appelle `http`, pas `web-http`. Kubernetes ne trouve pas de port à ce nom dans les Pods : il les liste, mais ne sait pas où envoyer le trafic. Correction : utiliser le bon nom (`targetPort: http`) ou un numéro (`targetPort: 80`). Le chapitre 6 détaille les ports nommés ([Les ports d'un Service](/parcours/kubernetes/services/ports-d-un-service)).
+
+La leçon à retenir : « des endpoints » ne suffit pas, il faut des endpoints **avec le bon port**.
+
+## Panne 3 : un port que le Service ne déclare pas
+
+```bash
+$ kubectl -n boutique exec deploy/client -- wget -qO- -T 3 http://web:8080
+wget: download timed out
+command terminated with exit code 1
+```
+
+Pas de refus cette fois, un **délai dépassé**. Le Service `web` ne déclare que le port 80 : sur 8080, la ClusterIP n'est associée à rien, les paquets partent et personne ne répond. `kubectl get svc web` montre `PORT(S) 80/TCP` : le client se trompe de port. C'est le cas typique d'une variable d'environnement de l'appli qui pointe vers `web:8080` alors que le Service écoute sur 80.
+
+## Panne 4 : le bon nom, dans le mauvais namespace
+
+Le même test, lancé depuis un Pod du namespace `default` :
+
+```bash
+$ kubectl exec deploy/client -- wget -qO- -T 3 http://web
+wget: bad address 'web'
+command terminated with exit code 1
+$ kubectl exec deploy/client -- nslookup web
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+** server can't find web.cluster.local: NXDOMAIN
+
+** server can't find web.svc.cluster.local: NXDOMAIN
+
+** server can't find web.default.svc.cluster.local: NXDOMAIN
+...
+command terminated with exit code 1
+```
+
+`nslookup` montre ce qui se passe : le nom court `web` est complété avec les suffixes de la ligne `search` du Pod, en commençant par **son propre namespace** (`web.default.svc.cluster.local`), et aucune variante n'existe (`NXDOMAIN` : le domaine n'existe pas) :
+
+```bash
+$ kubectl exec deploy/client -- cat /etc/resolv.conf
+search default.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+Le serveur DNS répond (on a une réponse `NXDOMAIN`, pas un silence) : le DNS **marche**, c'est le nom qui est incomplet. Avec le namespace, ça passe :
+
+```bash
+$ kubectl exec deploy/client -- wget -qO- -T 3 http://web.boutique
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+...
+```
+
+(Le chapitre 6 explique `search` et `ndots` en détail : [Le DNS du cluster](/parcours/kubernetes/services/dns-interne).)
+
+## Panne 5 : le DNS de tout le cluster
+
+Jusqu'ici, une seule appli était touchée. Quand **CoreDNS**, le serveur DNS du cluster, ne répond plus, ce sont **toutes** les applis qui cessent de se trouver par leur nom. Le symptôme est spectaculaire, et on peut l'obtenir de trois façons très différentes.
+
+### 5a. Plus aucun Pod CoreDNS
+
+CoreDNS est un Deployment de `kube-system`, avec deux Pods derrière le Service `kube-dns` (l'adresse `10.96.0.10` de `resolv.conf`). Quelqu'un l'a réduit à zéro réplica :
+
+```bash
+$ kubectl -n kube-system scale deployment coredns --replicas=0
+deployment.apps/coredns scaled
+$ kubectl -n boutique exec deploy/client -- nslookup web
+;; connection timed out; no servers could be reached
+
+nslookup: write to '10.96.0.10': Connection refused
+command terminated with exit code 1
+$ kubectl -n boutique exec deploy/client -- wget -qO- -T 3 http://web
+wget: bad address 'web'
+command terminated with exit code 1
+```
+
+La différence avec la panne 4 est essentielle : ici, **aucune réponse** du serveur DNS (`no servers could be reached`), pas même un `NXDOMAIN`. Et `wget` dit `bad address`, comme si le nom n'existait pas. Sans `nslookup`, on chercherait une faute de frappe qui n'existe pas.
+
+Le Service `kube-dns` n'a plus d'endpoint, c'est exactement la panne 1, mais sur un Service du système :
+
+```bash
+$ kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns
+NAME             ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+kube-dns-2sn8z   IPv4          <unset>   <unset>     3m22s
+```
+
+### 5b. Les Pods tournent, mais le Service ne les trouve plus
+
+Même symptôme, autre cause : le sélecteur du Service `kube-dns` a été modifié par erreur.
+
+```bash
+$ kubectl -n boutique exec deploy/client -- nslookup web
+nslookup: write to '10.96.0.10': Connection refused
+;; connection timed out; no servers could be reached
+
+command terminated with exit code 1
+$ kubectl -n kube-system get pods -l k8s-app=kube-dns
+NAME                       READY   STATUS    RESTARTS   AGE
+coredns-589f44dc88-77q5w   1/1     Running   0          6s
+coredns-589f44dc88-nkwnf   1/1     Running   0          6s
+$ kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns
+NAME             ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+kube-dns-2sn8z   IPv4          <unset>   <unset>     3m29s
+$ kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.selector}'
+{"k8s-app":"coredns"}
+```
+
+Les Pods CoreDNS sont `Running` et prêts, mais les endpoints sont vides. Le sélecteur demande `k8s-app=coredns`, alors que les Pods portent `k8s-app=kube-dns` (le nom historique, gardé pour la compatibilité). On remet le bon sélecteur :
+
+```bash
+$ kubectl -n kube-system patch svc kube-dns -p '{"spec":{"selector":{"k8s-app":"kube-dns"}}}'
+service/kube-dns patched
+$ kubectl -n boutique exec deploy/client -- nslookup web
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+...
+Name:	web.boutique.svc.cluster.local
+Address: 10.96.2.226
+```
+
+Les lignes `NXDOMAIN` qui accompagnent la bonne réponse sont normales : ce sont les autres suffixes de `search` essayés au passage. Ce qui compte, c'est la ligne `Name` avec l'adresse.
+
+### 5c. Une configuration CoreDNS cassée
+
+La configuration de CoreDNS, le **Corefile**, est rangée dans la ConfigMap `coredns` de `kube-system`. Une faute de frappe dans un mot-clé (`forwrd` au lieu de `forward`), puis un redémarrage de CoreDNS pour la prendre en compte :
+
+```bash
+$ kubectl -n kube-system rollout restart deployment coredns
+deployment.apps/coredns restarted
+$ kubectl -n kube-system get pods -l k8s-app=kube-dns
+NAME                       READY   STATUS             RESTARTS      AGE
+coredns-589f44dc88-77q5w   1/1     Running            0             36s
+coredns-59f47b946d-c4sm2   0/1     CrashLoopBackOff   2 (12s ago)   25s
+coredns-59f47b946d-kdmsk   0/1     CrashLoopBackOff   2 (13s ago)   25s
+$ kubectl -n kube-system logs coredns-59f47b946d-kdmsk
+maxprocs: Leaving GOMAXPROCS=10: CPU quota undefined
+/etc/coredns/Corefile:13 - Error during parsing: Unknown directive 'forwrd'
+```
+
+Le log est limpide : ligne 13 du Corefile, mot-clé inconnu. Mais regarde la première ligne de `get pods` : un **ancien** Pod CoreDNS tourne encore. La mise à jour progressive (chapitre 5, [Rolling update](/parcours/kubernetes/deployments/rolling-update)) a refusé de supprimer les derniers Pods sains tant que les nouveaux ne démarraient pas. Résultat : le DNS **marche encore**, et `nslookup` répond normalement.
+
+C'est une bombe à retardement : le jour où cet ancien Pod est supprimé (maintenance d'un nœud, redémarrage), le DNS du cluster tombe d'un coup. Leçon : après toute modification d'un composant du système, vérifie que **tous** ses Pods sont sains, pas seulement que le service rendu marche. Correction : remettre le bon Corefile dans la ConfigMap (`kubectl -n kube-system edit configmap coredns`), puis `kubectl -n kube-system rollout restart deployment coredns`.
+
+### Distinguer les trois
+
+| Commande | 5a (zéro Pod) | 5b (sélecteur) | 5c (Corefile) |
+| --- | --- | --- | --- |
+| `kubectl -n kube-system get pods -l k8s-app=kube-dns` | aucun Pod | Pods `Running` | Pods en `CrashLoopBackOff` |
+| endpoints de `kube-dns` | vides | vides | vides si plus aucun Pod sain |
+| `kubectl -n kube-system logs` | rien à lire | rien d'anormal | l'erreur du Corefile |
+
+Et un dernier test utile, pour séparer le DNS **interne** du DNS **externe** : si `nslookup web.boutique` marche mais pas `nslookup kubernetes.io`, CoreDNS va bien mais n'arrive pas à transmettre les noms extérieurs (le bloc `forward` du Corefile, ou le DNS du nœud lui-même).
+
+```bash
+$ kubectl exec deploy/client -- nslookup kubernetes.io
+Server:		10.96.0.10
+Address:	10.96.0.10:53
+
+Non-authoritative answer:
+Name:	kubernetes.io
+Address: 3.33.186.135
+...
+```
+
+## Panne 6 : une NetworkPolicy
+
+Tout est vert, et pourtant :
+
+```bash
+$ kubectl -n boutique exec deploy/client -- wget -qO- -T 3 http://web
+wget: download timed out
+command terminated with exit code 1
+$ kubectl get networkpolicy -A
+NAMESPACE   NAME        POD-SELECTOR   AGE
+boutique    web-ferme   app=web        8s
+$ kubectl -n boutique describe networkpolicy web-ferme
+Name:         web-ferme
+Namespace:    boutique
+...
+Spec:
+  PodSelector:     app=web
+  Allowing ingress traffic:
+    <none> (Selected pods are isolated for ingress connectivity)
+  Not affecting egress traffic
+  Policy Types: Ingress
+```
+
+Une **NetworkPolicy** est une règle de pare-feu entre Pods. Celle-ci sélectionne les Pods `app=web` et n'autorise **aucun** trafic entrant : `Selected pods are isolated for ingress connectivity`. Les paquets sont jetés en silence, d'où le délai dépassé. Le plugin réseau des labs (kindnet) applique bien ces règles.
+
+La signature : **tout est correct** (Pods prêts, endpoints avec le bon port, DNS qui répond), et pourtant `timed out`. Le réflexe : `kubectl get networkpolicy -A`. La façon d'écrire des règles qui ouvrent juste ce qu'il faut est l'objet du chapitre 13 ([NetworkPolicy](/parcours/kubernetes/securite/network-policies)).
+
+## Les composants réseau du cluster
+
+Quand plusieurs applis sans rapport ont des problèmes réseau en même temps, regarde les composants qui font le réseau sur **chaque nœud**. Ce sont des DaemonSets de `kube-system` (chapitre 11, [DaemonSets](/parcours/kubernetes/workloads/daemonsets)) :
+
+```bash
+$ kubectl -n kube-system get ds
+NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+kindnet      2         2         2       2            2           kubernetes.io/os=linux   5m48s
+kube-proxy   2         2         2       2            2           kubernetes.io/os=linux   5m49s
+$ kubectl -n kube-system get pods -l k8s-app=kube-proxy -o wide
+NAME               READY   STATUS    RESTARTS   AGE     IP           NODE           NOMINATED NODE   READINESS GATES
+kube-proxy-57s6x   1/1     Running   0          5m42s   172.22.0.2   controlplane   <none>           <none>
+kube-proxy-gdmxx   1/1     Running   0          5m37s   172.22.0.3   node01         <none>           <none>
+```
+
+- **kube-proxy** traduit les ClusterIP en adresses de Pods (chapitre 6, [kube-proxy](/parcours/kubernetes/services/kube-proxy)). S'il manque sur un nœud, les Pods de **ce nœud** ne joignent plus les Services, alors que les IP de Pods marchent.
+- **kindnet**, le plugin CNI des labs, relie les Pods entre nœuds et applique les NetworkPolicies. S'il manque, les nouveaux Pods du nœud ne reçoivent pas d'adresse, et le trafic entre nœuds peut échouer.
+
+`DESIRED` doit être égal à `READY` (un Pod par nœud). Leurs logs (`kubectl -n kube-system logs -l k8s-app=kube-proxy --tail=3 --prefix`) donnent la suite. Un problème de nœud entier (le nœud `NotReady`) relève de la leçon [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud).
+
+## Le tableau des signatures
+
+| Ce que tu vois | Ce qui le confirme | Cause |
+| --- | --- | --- |
+| `Connection refused`, endpoints vides | `get pods -l <sélecteur>` ne renvoie rien | sélecteur faux |
+| `Connection refused`, endpoints vides | Pods `0/1` | readiness |
+| `Connection refused`, endpoints sans port | `TargetPort` nommé, `PORTS <unset>` | nom de port faux |
+| `Connection refused`, endpoints `IP:port` | appel direct de l'IP du Pod refusé | `targetPort` ≠ port de l'appli |
+| `download timed out` vers un Service | `get svc` ne liste pas ce port | port non déclaré |
+| `download timed out`, tout le reste correct | `get networkpolicy -A` | NetworkPolicy |
+| `bad address`, `nslookup` répond `NXDOMAIN` | le Service est dans un autre namespace | nom incomplet |
+| `bad address`, `nslookup` : `no servers could be reached` | endpoints de `kube-dns` | CoreDNS (zéro Pod, sélecteur, Corefile) |
+| nom interne OK, nom externe KO | `nslookup kubernetes.io` | `forward` de CoreDNS, DNS du nœud |
+| problèmes sur un seul nœud | Pods kube-proxy/kindnet de ce nœud | composant réseau du nœud |
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), prépare le décor :
+
+```bash
+$ kubectl create deployment web --image=nginx:1.27 --replicas=2
+$ kubectl create deployment client --image=busybox:1.37 -- sleep infinity
+$ kubectl expose deployment web --port=80
+```
+
+<Etapes>
+<Etape title="Le targetPort nommé">
+`kubectl create service clusterip web-nomme --tcp=80:web-http`, puis `kubectl patch svc web-nomme -p '{"spec":{"selector":{"app":"web"}}}'`. Teste avec `kubectl exec deploy/client -- wget -qO- -T 3 http://web-nomme`.
+
+**À observer :** `Connection refused`, et `kubectl get endpointslices` qui montre des adresses avec `PORTS <unset>`.
+</Etape>
+<Etape title="Casse le DNS du cluster">
+`kubectl -n kube-system scale deployment coredns --replicas=0`, puis `kubectl exec deploy/client -- nslookup web` et `kubectl exec deploy/client -- wget -qO- -T 3 http://web`.
+
+**À observer :** `no servers could be reached` et `bad address`, alors que le Service `web` existe.
+</Etape>
+<Etape title="Répare et compare">
+`kubectl -n kube-system scale deployment coredns --replicas=2`. Relance `nslookup web` puis `nslookup web-inexistant` : compare un `NXDOMAIN` (le serveur répond « ce nom n'existe pas ») et le silence de l'étape précédente.
+</Etape>
+<Etape title="Fais le ménage">
+`kubectl delete deployment web client` et `kubectl delete svc web web-nomme`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Erreur | Conséquence |
+| --- | --- |
+| Conclure « le DNS marche » parce qu'un nom se résout | une autre appli, ou un nom externe, peut échouer : teste le nom exact qui pose problème |
+| Lire `bad address` comme « le nom est faux » | c'est peut-être le serveur DNS qui ne répond pas : `nslookup` tranche |
+| S'arrêter à « il y a des endpoints » | sans le bon port, ils ne servent à rien : regarde `PORTS` |
+| Tester depuis le poste au lieu d'un Pod | les noms et ClusterIP du cluster n'existent qu'à l'intérieur |
+| Oublier `-T 3` | une connexion qui ne répond pas bloque la commande de longues minutes |
+| Modifier CoreDNS et regarder seulement si le DNS répond | un ancien Pod peut masquer une configuration cassée : vérifie tous les Pods |
+
+## À retenir
+
+- Le message oriente : `Connection refused` (endpoints ou port côté Pod), `download timed out` (port non déclaré, NetworkPolicy), `bad address` (DNS ou nom).
+- **Endpoints** d'abord : vides, c'est le sélecteur ou la readiness ; présents **sans port**, c'est un `targetPort` nommé qui ne correspond à rien.
+- `nslookup` distingue un nom qui n'existe pas (`NXDOMAIN` : le serveur répond) d'un DNS en panne (`no servers could be reached`).
+- Le DNS du cluster, c'est le Service `kube-dns` et les Pods CoreDNS : zéro Pod, sélecteur cassé ou Corefile invalide donnent le même symptôme, `kubectl -n kube-system get pods,endpointslices` les départage.
+- Tout est correct et ça ne passe pas : `kubectl get networkpolicy -A`.
+- Un problème réseau limité à un nœud : les Pods **kube-proxy** et **kindnet** de ce nœud.

@@ -1,0 +1,457 @@
+---
+title: Mettre à jour un cluster avec kubeadm
+description: Les versions de Kubernetes et leur durée de vie, les écarts de version tolérés entre composants, puis une vraie mise à jour de v1.36.4 à v1.36.7 avec kubeadm upgrade plan et apply, suivie des kubelets, nœud par nœud.
+duration: 18
+---
+
+Ton cluster tourne depuis un an. Il marche, personne n'y touche. Puis un matin, une alerte de sécurité tombe : une faille dans l'API server, corrigée dans la dernière version corrective. Et en lisant la page des versions, tu découvres que la version de ton cluster n'est **plus maintenue** du tout : plus aucun correctif ne sortira pour elle.
+
+Mettre à jour un cluster n'est pas une option qu'on garde pour plus tard. C'est une tâche régulière, comme les sauvegardes. Bien faite, elle ne coupe aucune appli. Mal faite (dans le mauvais ordre, ou en sautant une version), elle peut casser le cluster.
+
+Cette leçon s'appuie sur une vraie mise à jour d'un cluster de lab, de **v1.36.4** à **v1.36.7**, avec les sorties réelles de chaque commande.
+
+## Les versions de Kubernetes
+
+Une version de Kubernetes s'écrit `v1.36.7` :
+
+| Partie | Ici | Ce qu'elle signifie |
+| --- | --- | --- |
+| majeure | `1` | n'a jamais changé |
+| **mineure** | `36` | une nouvelle version, avec des nouveautés et parfois des API retirées |
+| **corrective** (*patch*) | `7` | uniquement des corrections de bugs et de failles |
+
+Le rythme est régulier : une **mineure** environ tous les **quatre mois** (trois par an), et une **corrective** à peu près chaque mois pour les mineures encore maintenues. Le projet maintient en même temps les **trois dernières mineures**, chacune pendant environ **quatorze mois**. Passé ce délai, plus de correctifs.
+
+Concrètement : un cluster qu'on ne met jamais à jour devient non maintenu en un peu plus d'un an. Pour rester dans les clous, il faut passer une mineure au moins une fois par an, et appliquer les correctives entre deux.
+
+Deux sortes de mises à jour, donc :
+
+- **corrective** (`v1.36.4` → `v1.36.7`) : peu de risque, rien ne change dans les API. C'est celle de cette leçon et du lab ;
+- **mineure** (`v1.36` → `v1.37`) : même procédure, mais il faut lire les notes de version avant, pour vérifier qu'aucune API utilisée par tes manifestes n'est retirée.
+
+Pour savoir où tu en es :
+
+```bash
+$ kubectl version
+Client Version: v1.36.5
+Kustomize Version: v5.8.1
+Server Version: v1.36.4
+```
+
+`Server Version` est la version de l'API server. `Client Version` est celle de ton kubectl : elles ne sont pas forcément identiques, et c'est normal.
+
+## Les écarts de version tolérés
+
+Pendant une mise à jour, le cluster est forcément dans un état mélangé : l'API server est déjà en v1.36.7, les kubelets encore en v1.36.4. Kubernetes accepte ce mélange, mais dans des limites précises. Elles s'appellent la **politique d'écart de version** (*version skew policy*). La règle de base : **l'API server est toujours le plus récent**.
+
+| Composant | Par rapport à l'API server |
+| --- | --- |
+| kube-controller-manager, kube-scheduler | même version ou **1 mineure de moins** ; jamais plus récent |
+| **kubelet** | même version ou jusqu'à **3 mineures de moins** ; **jamais plus récent** |
+| kube-proxy | même règle que le kubelet |
+| kubectl | **1 mineure** de plus ou de moins |
+
+Quelques exemples, avec un API server en v1.37 :
+
+| Composant | Version | Accepté ? |
+| --- | --- | --- |
+| kubelet | v1.36, v1.35 ou v1.34 | oui |
+| kubelet | v1.33 | non : 4 mineures d'écart |
+| kubelet | v1.38 | non : plus récent que l'API server |
+| kube-scheduler | v1.36 | oui |
+| kubectl | v1.36 ou v1.38 | oui |
+
+De ces règles découle l'**ordre** de toute mise à jour :
+
+1. **le control plane d'abord** : l'API server, puis le controller-manager et le scheduler ;
+2. **les kubelets ensuite**, nœud par nœud.
+
+Dans l'autre sens, un kubelet se retrouverait plus récent que l'API server : c'est interdit.
+
+Deuxième règle, propre à kubeadm : on monte **une mineure à la fois**. Pour passer de v1.35 à v1.37, il faut deux mises à jour complètes : v1.35 → v1.36, puis v1.36 → v1.37. kubeadm refuse de sauter une mineure.
+
+<Encadre type="info" title="Les 3 mineures du kubelet">
+L'écart de 3 mineures permet de mettre à jour le control plane plusieurs fois sans toucher aux nœuds, quand ils sont nombreux ou difficiles à vider. Mais ça ne dispense pas de les mettre à jour : au passage suivant, ils sortiraient de la fenêtre.
+</Encadre>
+
+## Le plan d'ensemble
+
+Voici la procédure complète pour un cluster kubeadm, celle de la documentation officielle :
+
+| Où | Étape | Commande |
+| --- | --- | --- |
+| premier control plane | installer le **nouveau kubeadm** | paquet `kubeadm` |
+| premier control plane | voir ce qui va changer | `kubeadm upgrade plan` |
+| premier control plane | mettre à jour le control plane | `kubeadm upgrade apply v1.36.7` |
+| autres control planes | les mettre à jour à leur tour | `kubeadm upgrade node` |
+| chaque control plane | vider, mettre à jour **kubelet** et **kubectl**, rouvrir | `drain`, paquets, `systemctl restart kubelet`, `uncordon` |
+| chaque worker, un par un | vider, nouveau kubeadm, mettre à jour sa configuration, nouveau kubelet, rouvrir | `drain`, `kubeadm upgrade node`, paquets, `systemctl restart kubelet`, `uncordon` |
+
+Avant de commencer, deux précautions :
+
+- **une sauvegarde d'etcd** (leçon 6). kubeadm en fait une aussi, on le verra, mais une copie que tu maîtrises vaut mieux ;
+- vérifier que les nœuds pourront être vidés : des PodDisruptionBudgets trop stricts bloqueront `drain` (leçon 5).
+
+## Étape 1 : installer le nouveau kubeadm
+
+C'est **kubeadm** qui sait mettre à jour le cluster : un kubeadm v1.36.7 sait passer un cluster en v1.36.7, pas au-delà. On commence donc par lui, sur le control plane.
+
+Sur une vraie machine Debian ou Ubuntu, kubeadm, kubelet et kubectl viennent du dépôt officiel **pkgs.k8s.io**, installé en suivant la leçon 2. Ce dépôt a une particularité : **il y a un dépôt par mineure**. Le fichier `/etc/apt/sources.list.d/kubernetes.list` contient une ligne qui se termine par la mineure :
+
+```text
+deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.36/deb/ /
+```
+
+Pour une corrective, ce dépôt suffit. Pour une mineure, il faut d'abord remplacer `v1.36` par `v1.37` dans cette ligne (et refaire un `apt-get update`). Sinon, la nouvelle version n'apparaît tout simplement pas.
+
+Les paquets sont aussi « **retenus** » (*hold*) par apt, pour qu'un `apt-get upgrade` du système ne les mette pas à jour par surprise. On lève la retenue le temps de la mise à jour :
+
+```bash
+$ apt-mark unhold kubeadm
+$ apt-get update
+$ apt-get install -y kubeadm='1.36.7-*'
+$ apt-mark hold kubeadm
+```
+
+Dans les clusters des labs, les nœuds n'utilisent pas apt pour Kubernetes : les binaires sont posés directement dans `/usr/bin`. On télécharge donc le nouveau kubeadm depuis **dl.k8s.io**, le site officiel des binaires, et on le met à la place de l'ancien (c'est exactement ce que fait le paquet) :
+
+```bash
+$ curl -sfLo /root/kubeadm https://dl.k8s.io/release/v1.36.7/bin/linux/arm64/kubeadm
+$ install -m 0755 /root/kubeadm /usr/bin/kubeadm
+$ kubeadm version -o short
+v1.36.7
+```
+
+(`arm64` ou `amd64` selon le processeur de la machine : `uname -m` répond `aarch64` ou `x86_64`.)
+
+## Étape 2 : kubeadm upgrade plan
+
+`kubeadm upgrade plan` ne change rien. Il vérifie que le cluster est en bonne santé, regarde les versions disponibles sur Internet, et affiche ce qu'une mise à jour changerait :
+
+```bash
+$ kubeadm upgrade plan
+[preflight] Running pre-flight checks.
+[upgrade/config] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[upgrade/config] Use 'kubeadm init phase upload-config kubeadm --config your-config-file' to re-upload it.
+[upgrade] Running cluster health checks
+[upgrade] Fetching available versions to upgrade to
+[upgrade/versions] Cluster version: 1.36.4
+[upgrade/versions] kubeadm version: v1.36.7
+I1206 00:41:10.694695    2953 version.go:260] remote version is much newer: v1.37.3; falling back to: stable-1.36
+[upgrade/versions] Target version: v1.36.7
+[upgrade/versions] Latest version in the v1.36 series: v1.36.7
+
+Components that must be upgraded manually after you have upgraded the control plane with 'kubeadm upgrade apply':
+COMPONENT   NODE           CURRENT   TARGET
+kubelet     controlplane   v1.36.4   v1.36.7
+kubelet     node01         v1.36.4   v1.36.7
+kubelet     node02         v1.36.4   v1.36.7
+
+Upgrade to the latest version in the v1.36 series:
+
+COMPONENT                 NODE           CURRENT   TARGET
+kube-apiserver            controlplane   v1.36.4   v1.36.7
+kube-controller-manager   controlplane   v1.36.4   v1.36.7
+kube-scheduler            controlplane   v1.36.4   v1.36.7
+kube-proxy                               1.36.4    v1.36.7
+CoreDNS                                  v1.14.2   v1.14.2
+etcd                      controlplane   3.6.8-0   3.6.8-0
+
+You can now apply the upgrade by executing the following command:
+
+	kubeadm upgrade apply v1.36.7
+
+_____________________________________________________________________
+```
+
+(La sortie se termine par un tableau sur les fichiers de configuration des composants, sans intérêt ici.) Lis-la dans l'ordre :
+
+- **`Cluster version: 1.36.4`**, **`kubeadm version: v1.36.7`** : le cluster et l'outil ;
+- **`remote version is much newer: v1.37.3; falling back to: stable-1.36`** : la dernière version de Kubernetes est v1.37.3, mais ce kubeadm v1.36 ne sait pas y aller. Il propose donc la dernière de **sa** mineure ;
+- le premier tableau, **`Components that must be upgraded manually`** : les **kubelets**. `kubeadm upgrade apply` n'y touchera pas : c'est à toi de le faire, nœud par nœud, après ;
+- le second tableau : ce que `apply` va mettre à jour, lui. Les trois composants du control plane, **kube-proxy** (un DaemonSet, donc tous les nœuds d'un coup), **CoreDNS** et **etcd**. Ici, CoreDNS et etcd ne changent pas de version : une corrective de Kubernetes les garde souvent ;
+- et la commande à lancer.
+
+## Étape 3 : kubeadm upgrade apply
+
+On peut gagner du temps en téléchargeant les nouvelles images avant, pendant que tout tourne encore : `kubeadm config images pull --kubernetes-version v1.36.7` (une vingtaine de secondes dans le lab). Puis :
+
+```bash
+$ kubeadm upgrade apply v1.36.7 --yes
+[upgrade] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[upgrade] Use 'kubeadm init phase upload-config kubeadm --config your-config-file' to re-upload it.
+[upgrade/preflight] Running preflight checks
+[upgrade] Running cluster health checks
+[upgrade/preflight] You have chosen to upgrade the cluster version to "v1.36.7"
+[upgrade/versions] Cluster version: v1.36.4
+[upgrade/versions] kubeadm version: v1.36.7
+[upgrade/preflight] Pulling images required for setting up a Kubernetes cluster
+[upgrade/preflight] This might take a minute or two, depending on the speed of your internet connection
+[upgrade/preflight] You can also perform this action beforehand using 'kubeadm config images pull'
+[upgrade/control-plane] Upgrading your static Pod-hosted control plane to version "v1.36.7" (timeout: 5m0s)...
+[upgrade/staticpods] Writing new Static Pod manifests to "/etc/kubernetes/tmp/kubeadm-upgraded-manifests3707019976"
+[upgrade/staticpods] Preparing for "etcd" upgrade
+[upgrade/staticpods] Renewing etcd-server certificate
+[upgrade/staticpods] Renewing etcd-peer certificate
+[upgrade/staticpods] Renewing etcd-healthcheck-client certificate
+[upgrade/staticpods] Restarting the etcd static pod and backing up its manifest to "/etc/kubernetes/tmp/kubeadm-backup-manifests-2026-12-06-00-52-08/etcd.yaml"
+[upgrade/staticpods] Waiting for the kubelet to restart the component
+[upgrade/staticpods] This can take up to 5m0s
+[apiclient] Found 1 Pods for label selector component=etcd
+[upgrade/staticpods] Component "etcd" upgraded successfully!
+[upgrade/etcd] Waiting for etcd to become available
+[upgrade/staticpods] Preparing for "kube-apiserver" upgrade
+[upgrade/staticpods] Renewing apiserver certificate
+[upgrade/staticpods] Renewing apiserver-kubelet-client certificate
+[upgrade/staticpods] Renewing front-proxy-client certificate
+[upgrade/staticpods] Renewing apiserver-etcd-client certificate
+[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/kube-apiserver.yaml" and backing up old manifest to "/etc/kubernetes/tmp/kubeadm-backup-manifests-2026-12-06-00-52-08/kube-apiserver.yaml"
+[upgrade/staticpods] Waiting for the kubelet to restart the component
+[upgrade/staticpods] This can take up to 5m0s
+[apiclient] Found 1 Pods for label selector component=kube-apiserver
+[upgrade/staticpods] Component "kube-apiserver" upgraded successfully!
+[upgrade/staticpods] Preparing for "kube-controller-manager" upgrade
+...
+[upgrade/staticpods] Component "kube-controller-manager" upgraded successfully!
+[upgrade/staticpods] Preparing for "kube-scheduler" upgrade
+...
+[upgrade/staticpods] Component "kube-scheduler" upgraded successfully!
+[upgrade/control-plane] The control plane instance for this node was successfully upgraded!
+[upload-config] Storing the configuration used in ConfigMap "kubeadm-config" in the "kube-system" Namespace
+[kubelet] Creating a ConfigMap "kubelet-config" in namespace kube-system with the configuration for the kubelets in the cluster
+[upgrade/kubeconfig] The kubeconfig files for this node were successfully upgraded!
+[upgrade] Backing up kubelet config file to /etc/kubernetes/tmp/kubeadm-kubelet-config-2026-12-06-00-53-24/config.yaml
+[patches] Applied patch of type "application/strategic-merge-patch+json" to target "kubeletconfiguration"
+[kubelet-start] Writing kubelet configuration to file "/var/lib/kubelet/config.yaml"
+[upgrade/kubelet-config] The kubelet configuration for this node was successfully upgraded!
+[upgrade/bootstrap-token] Configuring bootstrap token and cluster-info RBAC rules
+...
+[addons] Applied essential addon: CoreDNS
+[addons] Applied essential addon: kube-proxy
+
+[upgrade] SUCCESS! A control plane node of your cluster was upgraded to "v1.36.7".
+
+[upgrade] Now please proceed with upgrading the rest of the nodes by following the right order.
+```
+
+(Sortie abrégée aux `...`.) Sans `--yes`, kubeadm demande une confirmation avant de commencer. Une minute et demie dans le lab. Ce qui s'est passé, dans l'ordre :
+
+1. **vérifications** : santé du cluster, version demandée compatible avec kubeadm, puis téléchargement des images manquantes ;
+2. **nouveaux manifestes** des Pods statiques, écrits d'abord dans `/etc/kubernetes/tmp/kubeadm-upgraded-manifests…` ;
+3. **un composant à la fois**, etcd, puis l'API server, le controller-manager, le scheduler : renouvellement de ses certificats, copie de l'ancien manifeste dans `/etc/kubernetes/tmp/kubeadm-backup-manifests-…`, remplacement du manifeste dans `/etc/kubernetes/manifests`, puis attente que le kubelet ait relancé le Pod statique (chapitre 11, [Les Pods statiques](/parcours/kubernetes/workloads/pods-statiques)). C'est tout le mécanisme : kubeadm ne fait que **réécrire des fichiers**, et le kubelet fait le reste ;
+4. **la configuration** : `kubeadm-config` (la nouvelle version du cluster), la ConfigMap `kubelet-config`, les kubeconfigs du nœud ;
+5. **les add-ons** : CoreDNS et kube-proxy, deux objets de l'API mis à jour comme n'importe quel Deployment ou DaemonSet.
+
+Pendant le redémarrage de l'API server, kubectl ne répond pas pendant quelques secondes. Les applis, elles, continuent de tourner : les Pods ne dépendent pas de l'API server pour servir leurs utilisateurs.
+
+Remarque aussi les lignes `Renewing … certificate` : chaque `kubeadm upgrade apply` **renouvelle les certificats** du control plane pour un an. Un cluster mis à jour au moins une fois par an n'a donc jamais de certificat expiré. La leçon 9 y revient.
+
+Et ce dossier `/etc/kubernetes/tmp` garde tout ce qu'il faut pour revenir en arrière à la main : les anciens manifestes, l'ancienne configuration du kubelet, et, selon les cas, une copie des données d'etcd (`kubeadm-backup-etcd-…`).
+
+### Ce qui a changé, et ce qui n'a pas changé
+
+```bash
+$ kubectl -n kube-system get pods -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image,NODE:.spec.nodeName
+NAME                                   IMAGE                                             NODE
+coredns-589f44dc88-6v67k               registry.k8s.io/coredns/coredns:v1.14.2           controlplane
+coredns-589f44dc88-vm4vs               registry.k8s.io/coredns/coredns:v1.14.2           node02
+etcd-controlplane                      registry.k8s.io/etcd:3.6.8-0                      controlplane
+kindnet-49xq4                          docker.io/kindest/kindnetd:v20260820-69b56db7     controlplane
+kindnet-sdrfk                          docker.io/kindest/kindnetd:v20260820-69b56db7     node01
+kindnet-vkgz7                          docker.io/kindest/kindnetd:v20260820-69b56db7     node02
+kube-apiserver-controlplane            registry.k8s.io/kube-apiserver:v1.36.7            controlplane
+kube-controller-manager-controlplane   registry.k8s.io/kube-controller-manager:v1.36.7   controlplane
+kube-proxy-8jlwp                       registry.k8s.io/kube-proxy:v1.36.7                node02
+kube-proxy-bbxnj                       registry.k8s.io/kube-proxy:v1.36.7                node01
+kube-proxy-mslb4                       registry.k8s.io/kube-proxy:v1.36.7                controlplane
+kube-scheduler-controlplane            registry.k8s.io/kube-scheduler:v1.36.7            controlplane
+```
+
+(Sortie sans deux Pods temporaires `upgrade-health-check-…`, que kubeadm crée pour ses vérifications.) Le control plane et kube-proxy sont en v1.36.7. Le plugin réseau (kindnet) n'a pas bougé : kubeadm ne s'en occupe pas, il se met à jour selon sa propre documentation. Et maintenant :
+
+```bash
+$ kubectl version
+Client Version: v1.36.5
+Kustomize Version: v5.8.1
+Server Version: v1.36.7
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE     VERSION
+controlplane   Ready    control-plane   4m56s   v1.36.4
+node01         Ready    <none>          4m47s   v1.36.4
+node02         Ready    <none>          4m47s   v1.36.4
+```
+
+L'API server est bien en v1.36.7, mais **tous les nœuds affichent encore v1.36.4**. Ce n'est pas un échec : la colonne **`VERSION`** de `kubectl get nodes` est la version du **kubelet** de chaque nœud, et `apply` ne touche pas aux kubelets. C'est l'étape suivante.
+
+## Étape 4 : le kubelet du control plane
+
+Mettre à jour un kubelet, c'est remplacer son binaire et le redémarrer. Pendant ce redémarrage, le nœud ne surveille plus ses Pods pendant quelques secondes : par prudence, on le **vide** avant (leçon 4). Depuis le poste :
+
+```bash
+$ kubectl drain controlplane --ignore-daemonsets
+node/controlplane cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-49xq4, kube-system/kube-proxy-mslb4
+node/controlplane drained
+```
+
+Les Pods statiques du control plane ne sont pas évincés : `drain` ne touche pas aux Pods miroirs (leçon 4). L'API server continue donc de tourner. Puis, sur le nœud, le nouveau kubelet et le nouveau kubectl. Avec apt, ce serait `apt-mark unhold kubelet kubectl`, `apt-get install -y kubelet='1.36.7-*' kubectl='1.36.7-*'`, puis `apt-mark hold kubelet kubectl`. Dans le lab :
+
+```bash
+$ install -m 0755 /opt/mise-a-jour/v1.36.7/kubelet /usr/bin/kubelet
+$ install -m 0755 /opt/mise-a-jour/v1.36.7/kubectl /usr/bin/kubectl
+$ systemctl daemon-reload
+$ systemctl restart kubelet
+$ kubelet --version
+Kubernetes v1.36.7
+```
+
+`systemctl daemon-reload` fait relire à systemd les fichiers de ses services : un paquet peut avoir modifié le service du kubelet (son fichier `10-kubeadm.conf`, leçon 1). On le lance par habitude, même quand rien n'a changé. Deux secondes plus tard, le kubelet s'est réenregistré avec sa nouvelle version. On rouvre le nœud :
+
+```bash
+$ kubectl uncordon controlplane
+node/controlplane uncordoned
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE     VERSION
+controlplane   Ready    control-plane   4m59s   v1.36.7
+node01         Ready    <none>          4m50s   v1.36.4
+node02         Ready    <none>          4m50s   v1.36.4
+```
+
+## Étape 5 : les workers, un par un
+
+Pour chaque worker, la même séquence, avec une étape de plus : **`kubeadm upgrade node`**. On commence par vider le nœud, depuis le poste :
+
+```bash
+$ kubectl drain node01 --ignore-daemonsets
+node/node01 cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-sdrfk, kube-system/kube-proxy-bbxnj
+evicting pod local-path-storage/local-path-provisioner-56c4685b7c-xnlmg
+evicting pod kube-system/coredns-589f44dc88-nzxjh
+evicting pod kube-system/coredns-589f44dc88-tl87g
+pod/local-path-provisioner-56c4685b7c-xnlmg evicted
+pod/coredns-589f44dc88-tl87g evicted
+pod/coredns-589f44dc88-nzxjh evicted
+node/node01 drained
+```
+
+Puis, sur `node01`, le nouveau kubeadm, et `kubeadm upgrade node` :
+
+```bash
+$ install -m 0755 /opt/mise-a-jour/v1.36.7/kubeadm /usr/bin/kubeadm
+$ kubeadm upgrade node
+[upgrade] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[upgrade] Use 'kubeadm init phase upload-config kubeadm --config your-config-file' to re-upload it.
+[upgrade/preflight] Running pre-flight checks
+[upgrade/preflight] Skipping prepull. Not a control plane node.
+[upgrade/control-plane] Skipping phase. Not a control plane node.
+[upgrade/kubeconfig] Skipping phase. Not a control plane node.
+[upgrade] Backing up kubelet config file to /etc/kubernetes/tmp/kubeadm-kubelet-config-2026-12-06-00-54-00/config.yaml
+[patches] Applied patch of type "application/strategic-merge-patch+json" to target "kubeletconfiguration"
+[kubelet-start] Writing kubelet configuration to file "/var/lib/kubelet/config.yaml"
+[upgrade/kubelet-config] The kubelet configuration for this node was successfully upgraded!
+[upgrade/addon] Skipping the addon/coredns phase. Not a control plane node.
+[upgrade/addon] Skipping the addon/kube-proxy phase. Not a control plane node.
+```
+
+(Sortie sans deux lignes d'avertissement `W1206…` sans conséquence.) Sur un worker, presque tout est sauté (`Skipping … Not a control plane node`) : il n'y a pas de control plane à mettre à jour. Il reste une chose, la plus importante : la **configuration du kubelet**. kubeadm relit la ConfigMap `kubelet-config` que `apply` vient de mettre à jour, et réécrit `/var/lib/kubelet/config.yaml` (avec une copie de l'ancien dans `/etc/kubernetes/tmp`). Sur un control plane supplémentaire (en haute disponibilité), la même commande mettrait aussi à jour ses Pods statiques.
+
+Ensuite, le kubelet, comme sur le control plane :
+
+```bash
+$ install -m 0755 /opt/mise-a-jour/v1.36.7/kubelet /usr/bin/kubelet
+$ systemctl daemon-reload
+$ systemctl restart kubelet
+```
+
+Et depuis le poste :
+
+```bash
+$ kubectl uncordon node01
+node/node01 uncordoned
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE     VERSION
+controlplane   Ready    control-plane   5m20s   v1.36.7
+node01         Ready    <none>          5m11s   v1.36.7
+node02         Ready    <none>          5m11s   v1.36.4
+```
+
+Il reste `node02`, avec exactement la même séquence. En attendant, le cluster tourne parfaitement avec un nœud en v1.36.4 : c'est l'écart de version toléré. Sur un cluster de cinquante nœuds, on enchaîne les nœuds un par un (ou par petits groupes, si les PodDisruptionBudgets et la capacité le permettent), et ça peut prendre une soirée entière.
+
+<Encadre type="attention" title="Un nœud à la fois">
+Vider deux nœuds en même temps, c'est retirer deux fois plus de capacité au cluster : les Pods évincés n'ont peut-être plus de place ailleurs, et ceux d'une appli peuvent se retrouver tous en attente. Termine un nœud (y compris `uncordon` et `Ready`) avant de passer au suivant.
+</Encadre>
+
+## Et pour une mineure ?
+
+La procédure est **la même**, avec trois différences :
+
+- **changer le dépôt de paquets** (la ligne `v1.36` → `v1.37`), sinon apt ne voit pas la nouvelle version ;
+- **lire les notes de version** : les API retirées dans cette mineure, et vérifier que tes manifestes, charts Helm et outils n'en dépendent pas ;
+- **une mineure à la fois**. Pour aller de v1.35 à v1.37, deux tours complets (control plane puis kubelets), v1.36 puis v1.37.
+
+Si tu essaies d'aller plus loin que ton kubeadm, il refuse. Avec kubeadm v1.36.7 et la cible v1.37.3, la fin de la sortie de `kubeadm upgrade apply v1.37.3` :
+
+```text
+	- Specified version to upgrade to "v1.37.3" is at least one minor release higher than the kubeadm minor release (37 > 36). Such an upgrade is not supported
+
+Please fix the misalignments highlighted above and try upgrading again
+To see the stack trace of this error execute with --v=5 or higher
+```
+
+Il faut d'abord installer kubeadm v1.37.
+
+## Et dans les offres managées ?
+
+Sur EKS, GKE ou AKS, le control plane se met à jour d'un clic ou d'une commande (`gcloud container clusters upgrade`, `az aks upgrade`…) : le fournisseur fait les étapes 1 à 3. Pour les nœuds, il crée en général de **nouvelles machines** à la nouvelle version, vide les anciennes une par une, puis les supprime. Les règles ne changent pas : control plane d'abord, une mineure à la fois, et des PodDisruptionBudgets raisonnables pour que les vidanges avancent. Certaines offres mettent même à jour d'office les clusters dont la version n'est plus maintenue.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), onglet ssh de `controlplane` (tu y es `root`). Le playground est jetable : tu peux aller jusqu'au bout.
+
+<Etapes>
+<Etape title="Les versions de départ">
+Depuis le poste : `kubectl version`, `kubectl get nodes`, puis la commande `custom-columns` de la leçon pour les images des Pods de `kube-system`.
+
+**À observer :** la colonne `VERSION` des nœuds et les tags des images du control plane.
+</Etape>
+<Etape title="Le nouveau kubeadm et le plan">
+Sur `controlplane` : `uname -m`, puis `curl -sfLo /root/kubeadm https://dl.k8s.io/release/v1.36.7/bin/linux/arm64/kubeadm` (remplace `arm64` par `amd64` si `uname -m` répond `x86_64`), `chmod +x /root/kubeadm`, puis `/root/kubeadm upgrade plan`. (Pas dans `/tmp` : sur ces nœuds, on ne peut pas y lancer de programme, `Permission denied`.)
+
+**À observer :** les deux tableaux, la ligne `falling back to: stable-1.36`, et le fait que **rien n'a changé** (`kubectl get nodes`).
+</Etape>
+<Etape title="La mise à jour">
+`install -m 0755 /root/kubeadm /usr/bin/kubeadm`, puis `kubeadm upgrade apply v1.36.7` (réponds `y` à la confirmation). Pendant ce temps, dans le terminal du poste : `kubectl get pods -n kube-system -w`.
+
+**À observer :** les Pods du control plane qui redémarrent un par un, puis le message `SUCCESS!`, et la colonne `VERSION` des nœuds… qui n'a pas bougé.
+</Etape>
+<Etape title="Un kubelet">
+Télécharge `kubelet` de la même façon dans `/root`, puis `kubectl drain controlplane --ignore-daemonsets` depuis le poste, `install -m 0755 /root/kubelet /usr/bin/kubelet`, `systemctl daemon-reload`, `systemctl restart kubelet` sur le nœud, et `kubectl uncordon controlplane`.
+
+**À observer :** `kubectl get nodes` : un nœud en v1.36.7, deux en v1.36.4, tous `Ready`.
+</Etape>
+</Etapes>
+
+## Erreurs fréquentes
+
+| Symptôme | Cause | Solution |
+| --- | --- | --- |
+| Après `kubeadm upgrade apply`, `kubectl get nodes` affiche encore l'ancienne version | la colonne `VERSION` est celle des **kubelets**, qu'`apply` ne touche pas | mettre à jour les kubelets, nœud par nœud |
+| `… is at least one minor release higher than the kubeadm minor release … Such an upgrade is not supported` | la cible est plus récente que kubeadm | installer d'abord le kubeadm de la mineure visée |
+| `kubeadm upgrade plan` ne propose pas la mineure suivante (`falling back to: stable-1.36`) | kubeadm est encore de l'ancienne mineure | changer le dépôt de paquets, installer le nouveau kubeadm |
+| `apt-get install` ne trouve pas `1.37.x` | le dépôt `pkgs.k8s.io` est celui de l'ancienne mineure | remplacer `v1.36` par `v1.37` dans `/etc/apt/sources.list.d/kubernetes.list`, puis `apt-get update` |
+| `E: Held packages were changed and -y was used without --allow-change-held-packages.` | les paquets sont retenus par `apt-mark hold` | `apt-mark unhold`, installer, puis `apt-mark hold` |
+| `drain` ne se termine pas pendant la mise à jour d'un nœud | un PodDisruptionBudget bloque l'éviction | voir la leçon 5 : ajouter des réplicas ou attendre que l'appli soit saine |
+| Après la mise à jour, le cluster revient à un état ancien | etcd avait été restauré dans un autre dossier sans mettre à jour `kubeadm-config` : kubeadm a régénéré le manifeste d'etcd avec l'ancien dossier | leçon 7 : corriger `etcd.local.dataDir` dans `kubeadm-config` **avant** toute mise à jour |
+
+Le dernier cas a été observé en préparant ce chapitre : après une restauration dans `/var/lib/etcd-restaure`, `kubeadm upgrade apply` a réécrit `etcd.yaml` à partir de `kubeadm-config`, qui disait encore `/var/lib/etcd`. etcd est reparti sur ses **anciennes** données, et le cluster est revenu à l'état d'avant la restauration.
+
+## À retenir
+
+- Kubernetes sort une **mineure** tous les quatre mois environ, maintenue environ quatorze mois : un cluster doit changer de mineure au moins une fois par an.
+- **L'API server est toujours le plus récent.** Le kubelet peut avoir jusqu'à 3 mineures de retard, jamais d'avance ; controller-manager et scheduler, 1 mineure de retard au plus.
+- L'ordre : **control plane d'abord, kubelets ensuite**, et **une mineure à la fois**.
+- Sur le premier control plane : nouveau **kubeadm**, `kubeadm upgrade plan`, puis `kubeadm upgrade apply v1.X.Y`. Il réécrit les manifestes des Pods statiques un par un, renouvelle les certificats, met à jour kube-proxy et CoreDNS.
+- La colonne `VERSION` de `kubectl get nodes` est celle du **kubelet** : `apply` ne la change pas.
+- Pour chaque nœud, un par un : `drain`, (`kubeadm upgrade node` sur les workers et les autres control planes), nouveau **kubelet**, `systemctl daemon-reload`, `systemctl restart kubelet`, `uncordon`.
+- Avec apt : un dépôt `pkgs.k8s.io` **par mineure**, et des paquets retenus (`apt-mark hold`).
+- Avant de commencer : une **sauvegarde d'etcd**, et des PodDisruptionBudgets qui laissent les vidanges avancer.

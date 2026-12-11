@@ -1,0 +1,277 @@
+---
+title: "La méthode : du symptôme à la cause"
+description: Une démarche en cinq temps pour dépanner n'importe quoi dans Kubernetes, les quatre couches où chercher (Pod, réseau, nœud, control plane), et les réflexes qui font gagner du temps.
+duration: 15
+---
+
+« Le site ne marche plus. » C'est rarement plus précis que ça. Devant un cluster que tu ne connais pas, ou un incident à 2 h du matin, la tentation est grande de tout supprimer et de tout recréer, ou de modifier trois choses au hasard en espérant que l'une d'elles marche. Parfois ça marche. Mais on ne sait pas pourquoi, la panne revient, et on a souvent effacé les indices au passage.
+
+Ce chapitre te donne une **méthode** : une façon d'aller du symptôme à la cause qui marche pour tous les problèmes, du Pod qui ne démarre pas jusqu'au control plane en panne. Tu as déjà vu des morceaux de cette méthode : pour un Pod au chapitre 2 ([Le cycle de vie d'un Pod](/parcours/kubernetes/pods/cycle-de-vie-pod)), pour le réseau au chapitre 6 ([Dépanner le réseau](/parcours/kubernetes/services/depanner-le-reseau)). Cette leçon les rassemble en une seule démarche. Les leçons suivantes l'appliquent couche par couche.
+
+## Le problème : chercher sans méthode
+
+Pense à un médecin. Un patient arrive en disant « j'ai mal ». Le médecin ne prescrit pas trois médicaments au hasard. Il pose des questions (où, depuis quand, comment), il examine, il formule une hypothèse, il la vérifie par un examen, et seulement alors il traite. Puis il vérifie que le traitement a marché.
+
+Le dépannage d'un cluster suit exactement le même chemin. Ce qui change, ce sont les outils d'examen : `kubectl get`, `kubectl describe`, les **events** (les messages que les composants de Kubernetes écrivent dans l'API, leçon [Les events](/parcours/kubernetes/depannage/events)) et les **logs** (ce que les programmes écrivent, leçon [Les logs](/parcours/kubernetes/depannage/logs)).
+
+Sans méthode, trois erreurs reviennent sans cesse :
+
+- **Corriger avant de comprendre.** On redémarre, on supprime le Pod, on augmente la mémoire… et le vrai problème reste là.
+- **Effacer les indices.** Supprimer un Pod en erreur efface ses events et ses logs. Le Pod recréé par le Deployment a le même problème, mais tu as perdu l'historique.
+- **Changer plusieurs choses à la fois.** Si ça remarche, tu ne sais pas laquelle des trois modifications a réparé. Si ça empire, tu ne sais pas laquelle a cassé.
+
+## Les quatre couches
+
+Un problème dans Kubernetes se trouve presque toujours dans l'une de ces quatre couches. Les identifier tôt évite de chercher au mauvais endroit.
+
+| Couche | Ce qui peut casser | Le symptôme typique |
+| --- | --- | --- |
+| **Le Pod** (l'application) | image, commande, configuration, ressources, probes | un Pod qui n'est pas `Running` et `READY 1/1`, des `RESTARTS` qui montent |
+| **Le réseau** | Service, endpoints, DNS, ports, NetworkPolicy | les Pods vont bien, mais on ne les joint pas |
+| **Le nœud** | kubelet, container runtime, plugin réseau, disque, mémoire | un nœud `NotReady`, tous les Pods d'un même nœud en difficulté |
+| **Le control plane** | API server, etcd, scheduler, controller manager | kubectl ne répond plus, des Pods `Pending` sans aucun message, des Deployments sans ReplicaSet |
+
+On cherche presque toujours **de haut en bas** : d'abord le Pod, car c'est là que se trouvent la plupart des pannes (une faute de frappe dans une image, une ConfigMap oubliée). Puis le réseau, puis le nœud, puis le control plane. Mais certains symptômes font sauter directement à la bonne couche : si `kubectl` lui-même ne répond plus, inutile de regarder les Pods, c'est le control plane.
+
+<Schema src="/schemas/kubernetes/methode-de-depannage.png" alt="Les quatre couches du dépannage, de haut en bas : le Pod (kubectl get pods, describe, logs), le réseau (endpoints, DNS, test depuis un Pod), le nœud (kubectl get nodes, puis sur le nœud systemctl, journalctl, crictl), le control plane (Pods de kube-system, et crictl sur le control plane si l'API ne répond plus). On cherche de haut en bas, sauf si le symptôme désigne directement une couche." />
+
+## La méthode en cinq temps
+
+<Etapes>
+<Etape title="1. Décrire le symptôme précisément">
+Avant toute commande, réponds à ces questions : **qu'est-ce qui** ne marche pas (une page, une API, un job), **depuis quand**, **pour qui** (tout le monde ou certains clients), et **quel message** exact s'affiche. « Le site ne marche plus » devient « depuis le déploiement de 14 h, la page /panier répond 502 ». La moitié du diagnostic est déjà là : un changement à 14 h, une seule page touchée.
+</Etape>
+<Etape title="2. Prendre une vue d'ensemble">
+Des commandes larges, qui montrent ce qui va mal sans que tu saches encore où chercher : `kubectl get pods -A`, `kubectl get nodes`, les events de type `Warning`. Tu cherches ce qui **sort du lot** : un Pod qui n'est pas `Running`, un nœud `NotReady`, un Deployment à `0/3`.
+</Etape>
+<Etape title="3. Zoomer sur l'objet suspect">
+`kubectl describe` sur l'objet repéré : son état, ses conditions, et surtout ses **events**, tout en bas. Puis les **logs** si un conteneur a démarré. C'est ici que le message d'erreur apparaît, presque toujours.
+</Etape>
+<Etape title="4. Formuler une hypothèse, et la vérifier">
+Le message te donne une piste : « la ConfigMap n'existe pas ». Vérifie-la avant de corriger : `kubectl get configmap`. Une hypothèse vérifiée vaut mieux que trois hypothèses essayées.
+</Etape>
+<Etape title="5. Corriger une seule chose, au bon endroit, puis vérifier">
+Une seule modification, sur l'objet qui **porte** l'erreur (le Deployment, pas le Pod qu'il a créé). Puis tu vérifies que le symptôme du point 1 a disparu, pas seulement que le Pod est `Running`.
+</Etape>
+</Etapes>
+
+## Un incident, de bout en bout
+
+Voyons la méthode sur un vrai cas, relevé sur un cluster de lab. Un collègue a déployé une boutique en ligne :
+
+```yaml title="boutique.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: boutique
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: boutique
+  template:
+    metadata:
+      labels:
+        app: boutique
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27
+          envFrom:
+            - configMapRef:
+                name: boutique-config
+```
+
+### 1. Le symptôme
+
+Le collègue dit : « J'ai fait `kubectl apply`, mais le déploiement ne se termine jamais. » `kubectl rollout status` attend que les nouveaux Pods soient prêts (chapitre 5, [Piloter un rollout](/parcours/kubernetes/deployments/piloter-un-rollout)) :
+
+```bash
+$ kubectl rollout status deployment/boutique --timeout=25s
+Waiting for deployment "boutique" rollout to finish: 0 of 3 updated replicas are available...
+error: timed out waiting for the condition
+```
+
+`0 of 3 updated replicas are available` : aucun des trois Pods n'est disponible. Le symptôme est précis : le Deployment ne démarre aucun Pod.
+
+### 2. La vue d'ensemble
+
+On descend la chaîne des objets : le Deployment, puis ses Pods.
+
+```bash
+$ kubectl get deployment boutique
+NAME       READY   UP-TO-DATE   AVAILABLE   AGE
+boutique   0/3     3            0           25s
+$ kubectl get pods -l app=boutique
+NAME                        READY   STATUS                       RESTARTS   AGE
+boutique-558bbb6f66-2hbqw   0/1     CreateContainerConfigError   0          25s
+boutique-558bbb6f66-72snm   0/1     CreateContainerConfigError   0          25s
+boutique-558bbb6f66-sxw7j   0/1     CreateContainerConfigError   0          25s
+```
+
+Les trois Pods existent (le ReplicaSet a fait son travail), ils ont été placés, mais leur conteneur ne peut pas être créé. `CreateContainerConfigError` veut dire : le kubelet n'arrive pas à **préparer la configuration** du conteneur. Les trois Pods ont la même erreur : c'est le modèle de Pod du Deployment qui est en cause, pas un nœud ni un Pod en particulier.
+
+### 3. Le zoom
+
+```bash
+$ kubectl describe pod boutique-558bbb6f66-2hbqw
+Name:             boutique-558bbb6f66-2hbqw
+Namespace:        default
+...
+Node:             node01/172.22.0.3
+Status:           Pending
+Controlled By:  ReplicaSet/boutique-558bbb6f66
+Containers:
+  web:
+    Image:          nginx:1.27
+    State:          Waiting
+      Reason:       CreateContainerConfigError
+    Ready:          False
+    Restart Count:  0
+    Environment Variables from:
+      boutique-config  ConfigMap  Optional: false
+...
+Events:
+  Type     Reason     Age              From               Message
+  ----     ------     ----             ----               -------
+  Normal   Scheduled  25s              default-scheduler  Successfully assigned default/boutique-558bbb6f66-2hbqw to node01
+  Normal   Pulling    25s              kubelet            spec.containers{web}: Pulling image "nginx:1.27"
+  Normal   Pulled     7s               kubelet            spec.containers{web}: Successfully pulled image "nginx:1.27" in 17.668s (17.668s including waiting). Image size: 68857691 bytes.
+  Warning  Failed     7s (x2 over 7s)  kubelet            spec.containers{web}: Error: configmap "boutique-config" not found
+```
+
+Les events racontent l'histoire dans l'ordre : le scheduler a placé le Pod sur `node01`, le kubelet a téléchargé l'image, puis il a échoué : `configmap "boutique-config" not found`. La section `Environment Variables from` confirme que le conteneur attend cette ConfigMap, avec `Optional: false` (elle est obligatoire, chapitre 7, [Variables d'environnement](/parcours/kubernetes/configuration/variables-d-environnement)).
+
+Et les logs ? Il n'y en a pas : le conteneur n'a jamais démarré.
+
+```bash
+$ kubectl logs boutique-558bbb6f66-2hbqw
+Error from server (BadRequest): container "web" in pod "boutique-558bbb6f66-2hbqw" is waiting to start: CreateContainerConfigError
+```
+
+C'est une règle à retenir : **tant qu'un conteneur n'a pas démarré, tout est dans les events** ; les logs ne servent qu'une fois que le programme a tourné.
+
+### 4. L'hypothèse, vérifiée
+
+Hypothèse : la ConfigMap `boutique-config` n'existe pas dans le namespace `default`. On vérifie avant de corriger :
+
+```bash
+$ kubectl get configmap boutique-config
+Error from server (NotFound): configmaps "boutique-config" not found
+```
+
+Confirmé. Deux corrections possibles : créer la ConfigMap, ou retirer la référence du Deployment. Ici, l'appli a besoin de sa configuration : on crée la ConfigMap.
+
+### 5. La correction, puis la vérification
+
+```bash
+$ kubectl create configmap boutique-config --from-literal=DEVISE=EUR
+configmap/boutique-config created
+$ kubectl get pods -l app=boutique
+NAME                        READY   STATUS                       RESTARTS   AGE
+boutique-558bbb6f66-2hbqw   1/1     Running                      0          33s
+boutique-558bbb6f66-72snm   1/1     Running                      0          33s
+boutique-558bbb6f66-sxw7j   0/1     CreateContainerConfigError   0          33s
+$ kubectl rollout status deployment/boutique --timeout=60s
+Waiting for deployment "boutique" rollout to finish: 2 of 3 updated replicas are available...
+deployment "boutique" successfully rolled out
+```
+
+Pas besoin de supprimer les Pods : le kubelet réessaie tout seul, et chaque Pod démarre dès sa tentative suivante. On revient enfin au **symptôme de départ** : le rollout se termine. C'est lui qu'on vérifie, pas seulement l'état d'un Pod.
+
+## Suivre la chaîne des propriétaires
+
+Dans l'incident, l'erreur se voyait sur les Pods, mais la correction portait sur un autre objet. C'est le cas le plus fréquent, et il faut savoir remonter la chaîne : un **Deployment** crée un **ReplicaSet**, qui crée des **Pods**, qui contiennent des **conteneurs** (chapitre 5, [Des Pods nus aux contrôleurs](/parcours/kubernetes/deployments/pods-nus-et-controleurs)).
+
+Chaque maillon peut porter l'erreur, et chacun a ses propres events :
+
+| Ce que tu vois | Où se trouve l'explication |
+| --- | --- |
+| Deployment `0/3`, et **aucun Pod** | les events du **ReplicaSet** (`kubectl describe rs`) : création refusée, par un quota par exemple |
+| Deployment `0/3`, Pods `Pending` | les events des **Pods** : le scheduler ne trouve pas de nœud |
+| Pods créés, conteneurs en erreur | les events des Pods, puis les logs des conteneurs |
+| Deployment sans aucun ReplicaSet | le **controller manager** (control plane) ne tourne plus |
+
+La ligne `Controlled By: ReplicaSet/boutique-558bbb6f66` de `describe` indique le propriétaire d'un Pod. Elle vient du champ `metadata.ownerReferences`. Tu remontes ainsi jusqu'à l'objet que tu dois corriger, **toujours le plus haut** : modifier un Pod géré par un ReplicaSet ne sert à rien, il sera remplacé par une copie du modèle.
+
+## Les commandes du premier coup d'œil
+
+Quand tu arrives sur un cluster en difficulté sans savoir où chercher, ces commandes donnent la vue d'ensemble en quelques secondes :
+
+```bash
+$ kubectl get nodes
+$ kubectl get pods -A --field-selector=status.phase!=Running
+$ kubectl get events -A --field-selector type=Warning
+$ kubectl get pods -n kube-system
+```
+
+- `kubectl get nodes` : tous les nœuds sont-ils `Ready` ?
+- `--field-selector=status.phase!=Running` filtre les Pods dont la **phase** n'est pas `Running` (chapitre 4, [Les field selectors](/parcours/kubernetes/organisation/field-selectors)). Dans l'incident, elle trouvait bien les trois Pods :
+
+```bash
+$ kubectl get pods -A --field-selector=status.phase!=Running
+NAMESPACE   NAME                        READY   STATUS                       RESTARTS   AGE
+default     boutique-558bbb6f66-2hbqw   0/1     CreateContainerConfigError   0          25s
+default     boutique-558bbb6f66-72snm   0/1     CreateContainerConfigError   0          25s
+default     boutique-558bbb6f66-sxw7j   0/1     CreateContainerConfigError   0          25s
+```
+
+<Encadre type="attention" title="La phase n'est pas la colonne STATUS">
+Un Pod en `CrashLoopBackOff` a la phase `Running` (son conteneur a déjà tourné, chapitre 2, [Redémarrages](/parcours/kubernetes/pods/redemarrages-et-crashloop)) : ce filtre ne le montre **pas**. De même, un Pod `Running` mais `0/1` (pas prêt) passe inaperçu. Complète toujours par un coup d'œil aux colonnes `READY` et `RESTARTS` de `kubectl get pods -A`, ou par `kubectl get pods -A | grep -v Running` qui, lui, filtre sur le texte affiché.
+</Encadre>
+
+- Les events `Warning` de tous les namespaces : la liste de tout ce qui a échoué récemment, avec le message.
+- Les Pods de `kube-system` : le control plane, CoreDNS, kube-proxy et le plugin réseau. S'ils ne sont pas tous `Running`, la panne est peut-être là.
+
+## Garder les indices
+
+Avant de corriger, garde une trace de ce que tu vois. Ce n'est pas de la paperasse : c'est ce qui te permettra de comprendre si la correction ne marche pas, et d'expliquer l'incident ensuite.
+
+```bash
+$ kubectl describe pod boutique-558bbb6f66-2hbqw > incident-pod.txt
+$ kubectl get events --sort-by=.lastTimestamp > incident-events.txt
+$ kubectl logs deploy/boutique --all-containers --previous > incident-logs.txt
+```
+
+Les events disparaissent au bout d'une heure, et les logs d'un conteneur avec son Pod : une fois le Pod supprimé, c'est trop tard.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), reproduis l'incident puis applique la méthode sans regarder la leçon.
+
+<Etapes>
+<Etape title="Provoquer la panne">
+Crée le fichier `boutique.yaml` ci-dessus, puis `kubectl apply -f boutique.yaml`.
+</Etape>
+<Etape title="Dérouler les cinq temps">
+`kubectl rollout status`, `kubectl get deployment`, `kubectl get pods`, `kubectl describe pod`. Note le message exact de l'event `Failed`.
+
+**À observer :** les trois Pods ont la même erreur, `kubectl logs` ne renvoie rien d'utile.
+</Etape>
+<Etape title="Comparer deux filtres">
+Lance `kubectl get pods -A --field-selector=status.phase!=Running`, puis `kubectl get pods -A | grep -v Running`. Les deux trouvent les Pods de la boutique. Tu verras plus loin un cas où seul le second les trouve.
+</Etape>
+<Etape title="Corriger et vérifier">
+Crée la ConfigMap, puis relance `kubectl rollout status deployment/boutique`. Fais le ménage : `kubectl delete -f boutique.yaml` et `kubectl delete configmap boutique-config`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Réflexe | Pourquoi c'est un piège | À la place |
+| --- | --- | --- |
+| Supprimer le Pod en erreur « pour voir » | ses events et ses logs disparaissent, et le Pod recréé a le même problème | lire `describe` et `logs --previous` d'abord |
+| Modifier un Pod géré par un Deployment | le ReplicaSet le remplace par une copie du modèle, sans ta modification | corriger le Deployment |
+| Lire seulement la colonne `STATUS` | `Running` ne veut pas dire « prêt », ni « l'appli marche » | regarder `READY`, `RESTARTS`, puis tester le service |
+| Chercher dans le mauvais namespace | `NotFound` alors que l'objet existe ailleurs | `-A`, ou `-n <namespace>` |
+| Changer trois réglages d'un coup | impossible de savoir ce qui a réparé (ou cassé) | une modification, une vérification |
+| S'arrêter quand le Pod est `Running` | le symptôme d'origine peut persister (mauvais port, mauvaise config) | revérifier le symptôme décrit au départ |
+
+## À retenir
+
+- Une méthode en cinq temps : **décrire** le symptôme, **vue d'ensemble**, **zoom** (`describe`, events, logs), **hypothèse vérifiée**, **une seule correction** puis vérification du symptôme de départ.
+- Quatre couches : **Pod**, **réseau**, **nœud**, **control plane**. On cherche de haut en bas, sauf quand le symptôme désigne directement une couche (kubectl muet : control plane).
+- Tant qu'un conteneur n'a pas démarré, l'explication est dans les **events** ; après, dans les **logs**.
+- On remonte la chaîne des propriétaires (`Controlled By`) et on corrige l'objet **le plus haut** : le Deployment, pas le Pod.
+- Premier coup d'œil : `get nodes`, `get pods -A`, events `Warning`, Pods de `kube-system`. La phase (`status.phase`) n'est pas la colonne `STATUS`.
+- On garde les indices (`describe`, events, logs) avant de corriger : ils disparaissent avec le Pod, et les events au bout d'une heure.

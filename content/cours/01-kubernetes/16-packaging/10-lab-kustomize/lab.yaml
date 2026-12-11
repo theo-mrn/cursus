@@ -1,0 +1,216 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# La base de la boutique (Deployment web, Service web, ConfigMap générée web-config) est dans
+# ~/boutique/base ; les overlays dev et prod sont à compléter. Les namespaces existent déjà.
+setup: |
+  kubectl create namespace dev >/dev/null
+  kubectl create namespace prod >/dev/null
+
+tasks:
+  - type: choice
+    title: "Sans rien appliquer, affiche ce que produit la base avec kubectl kustomize ~/boutique/base. Quel est le nom de la ConfigMap produite ?"
+    hint: "kubectl kustomize affiche les manifestes assemblés, sans contacter le cluster. Cherche le kind: ConfigMap et son metadata.name."
+    options:
+      - "web-config"
+      - "web-config-hf678c7m2b"
+      - "boutique-web-config"
+      - "web-config-dev"
+    answer: "web-config-hf678c7m2b"
+    solve: "true"
+    solution: |
+      kubectl kustomize ~/boutique/base | grep -B2 -A4 'kind: ConfigMap'
+      # name: web-config-hf678c7m2b : le générateur ajoute une empreinte du contenu,
+      # et le configMapRef du Deployment est mis à jour avec ce nom.
+
+  - title: "Complète l'overlay ~/boutique/overlays/dev : tout doit être rangé dans le namespace dev, et LOG_LEVEL doit valoir debug dans la ConfigMap web-config (sans modifier la base). Applique-le avec kubectl apply -k."
+    hint: "Deux champs dans overlays/dev/kustomization.yaml : namespace: dev, et un configMapGenerator nommé web-config avec behavior: merge et literals: [LOG_LEVEL=debug]. Vérifie avec kubectl kustomize avant d'appliquer."
+    solution: |
+      # ~/boutique/overlays/dev/kustomization.yaml
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+      - ../../base
+      namespace: dev
+      configMapGenerator:
+      - name: web-config
+        behavior: merge
+        literals:
+        - LOG_LEVEL=debug
+
+      kubectl kustomize ~/boutique/overlays/dev
+      kubectl apply -k ~/boutique/overlays/dev
+    solve: |
+      cat > /root/boutique/overlays/dev/kustomization.yaml <<'EOF'
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+      - ../../base
+      namespace: dev
+      configMapGenerator:
+      - name: web-config
+        behavior: merge
+        literals:
+        - LOG_LEVEL=debug
+      EOF
+      kubectl apply -k /root/boutique/overlays/dev
+    check: |
+      cm=$(kubectl get deploy web -n dev -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].configMapRef.name}')
+      [[ "$cm" == web-config-* ]]
+      test "$(kubectl get configmap "$cm" -n dev -o jsonpath='{.data.LOG_LEVEL}')" = "debug"
+      grep -q 'LOG_LEVEL=info' /root/boutique/base/kustomization.yaml
+      grep -q 'namespace: dev' <<<"$(kubectl kustomize /root/boutique/overlays/dev)"
+
+  - title: "Complète l'overlay ~/boutique/overlays/prod : namespace prod, 3 réplicas pour le Deployment web, et l'image nginx en tag 1.28. La base doit rester en nginx:1.27 et 1 réplica. Applique l'overlay."
+    hint: "Trois champs : namespace: prod ; replicas (name: web, count: 3) ; images (name: nginx, newTag: \"1.28\", entre guillemets). Ne touche pas aux fichiers de la base."
+    solution: |
+      # ~/boutique/overlays/prod/kustomization.yaml
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+      - ../../base
+      namespace: prod
+      replicas:
+      - name: web
+        count: 3
+      images:
+      - name: nginx
+        newTag: "1.28"
+
+      kubectl apply -k ~/boutique/overlays/prod
+      kubectl get deploy web -n prod
+    solve: |
+      cat > /root/boutique/overlays/prod/kustomization.yaml <<'EOF'
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+      - ../../base
+      namespace: prod
+      replicas:
+      - name: web
+        count: 3
+      images:
+      - name: nginx
+        newTag: "1.28"
+      EOF
+      kubectl apply -k /root/boutique/overlays/prod
+    check: |
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.spec.replicas}')" = "3"
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.spec.template.spec.containers[0].image}')" = "nginx:1.28"
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.status.readyReplicas}')" = "3"
+      grep -q 'image: nginx:1.27' /root/boutique/base/deployment.yaml
+      grep -q 'replicas: 1' /root/boutique/base/deployment.yaml
+      test "$(kubectl get deploy web -n dev -o jsonpath='{.spec.template.spec.containers[0].image}')" = "nginx:1.27"
+
+  - title: "En prod seulement, le conteneur web doit réserver 100m de CPU et 64Mi de mémoire (requests), avec une limite de 128Mi de mémoire. Ajoute un patch à l'overlay prod, sans toucher à la base, et applique."
+    hint: "Un patch de fusion stratégique : un fichier (par exemple overlays/prod/ressources.yaml) avec apiVersion, kind, metadata.name: web, puis spec.template.spec.containers avec - name: web et resources. Référence-le dans patches: - path: ressources.yaml. N'oublie pas le name du conteneur !"
+    solution: |
+      # ~/boutique/overlays/prod/ressources.yaml
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: web
+      spec:
+        template:
+          spec:
+            containers:
+            - name: web
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+
+      # à ajouter dans ~/boutique/overlays/prod/kustomization.yaml :
+      patches:
+      - path: ressources.yaml
+
+      kubectl kustomize ~/boutique/overlays/prod | grep -A6 resources:
+      kubectl apply -k ~/boutique/overlays/prod
+    solve: |
+      cat > /root/boutique/overlays/prod/ressources.yaml <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: web
+      spec:
+        template:
+          spec:
+            containers:
+            - name: web
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+      EOF
+      printf 'patches:\n- path: ressources.yaml\n' >> /root/boutique/overlays/prod/kustomization.yaml
+      kubectl apply -k /root/boutique/overlays/prod
+    check: |
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}')" = "128Mi"
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.spec.template.spec.containers[0].resources.requests.cpu}')" = "100m"
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.spec.template.spec.containers[0].resources.requests.memory}')" = "64Mi"
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.spec.template.spec.containers[0].image}')" = "nginx:1.28"
+      test "$(grep -c 'resources:' /root/boutique/base/deployment.yaml || true)" = "0"
+      test -z "$(kubectl get deploy web -n dev -o jsonpath='{.spec.template.spec.containers[0].resources.limits}')"
+
+  - title: "Ajoute le label environnement=prod à tous les objets de la prod (ConfigMap, Service, Deployment), sur leurs métadonnées, sans modifier le sélecteur du Deployment. Applique."
+    hint: "Le champ labels de kustomization.yaml, avec pairs:. Par défaut, il ne touche ni aux sélecteurs ni aux templates. commonLabels, lui, modifierait le sélecteur, qui est immuable : l'apply serait refusé."
+    solution: |
+      # à ajouter dans ~/boutique/overlays/prod/kustomization.yaml :
+      labels:
+      - pairs:
+          environnement: prod
+
+      kubectl apply -k ~/boutique/overlays/prod
+      kubectl get deploy,svc,cm -n prod -l environnement=prod
+    solve: |
+      printf 'labels:\n- pairs:\n    environnement: prod\n' >> /root/boutique/overlays/prod/kustomization.yaml
+      kubectl apply -k /root/boutique/overlays/prod
+    check: |
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.metadata.labels.environnement}')" = "prod"
+      test "$(kubectl get svc web -n prod -o jsonpath='{.metadata.labels.environnement}')" = "prod"
+      test "$(kubectl get deploy web -n prod -o jsonpath='{.spec.selector.matchLabels}')" = '{"app":"web"}'
+      cm=$(kubectl get deploy web -n prod -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].configMapRef.name}')
+      test "$(kubectl get configmap "$cm" -n prod -o jsonpath='{.metadata.labels.environnement}')" = "prod"
+
+  - title: "La prod doit passer en LOG_LEVEL=warn. Fais-le dans l'overlay prod (la base garde info), applique, et vérifie que les Pods de prod ont bien redémarré avec la nouvelle valeur, sans kubectl rollout restart."
+    hint: "Un configMapGenerator web-config avec behavior: merge dans l'overlay prod. Le contenu change, donc le suffixe aussi, donc le template du Deployment : le rollout part tout seul. Vérifie avec kubectl exec deploy/web -n prod -- printenv LOG_LEVEL."
+    solution: |
+      # à ajouter dans ~/boutique/overlays/prod/kustomization.yaml :
+      configMapGenerator:
+      - name: web-config
+        behavior: merge
+        literals:
+        - LOG_LEVEL=warn
+
+      kubectl diff -k ~/boutique/overlays/prod
+      kubectl apply -k ~/boutique/overlays/prod
+      kubectl rollout status deployment/web -n prod
+      kubectl exec deploy/web -n prod -- printenv LOG_LEVEL
+    solve: |
+      printf 'configMapGenerator:\n- name: web-config\n  behavior: merge\n  literals:\n  - LOG_LEVEL=warn\n' >> /root/boutique/overlays/prod/kustomization.yaml
+      kubectl apply -k /root/boutique/overlays/prod
+      kubectl rollout status deployment/web -n prod --timeout=80s
+    check: |
+      cm=$(kubectl get deploy web -n prod -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].configMapRef.name}')
+      test "$(kubectl get configmap "$cm" -n prod -o jsonpath='{.data.LOG_LEVEL}')" = "warn"
+      grep -q 'LOG_LEVEL=info' /root/boutique/base/kustomization.yaml
+      kubectl rollout status deployment/web -n prod --timeout=5s >/dev/null
+      test "$(kubectl exec deploy/web -n prod -- printenv LOG_LEVEL)" = "warn"
+
+  - type: choice
+    title: "Combien de ConfigMaps dont le nom commence par web-config y a-t-il maintenant dans le namespace prod ?"
+    hint: "kubectl get configmaps -n prod. Chaque contenu différent (les données) a produit un nouveau nom, et kubectl apply ne supprime jamais rien."
+    options: ["1", "2", "3", "4", "5"]
+    answer_cmd: kubectl get configmaps -n prod --no-headers | grep -c '^web-config-'
+    solve: "true"
+    solution: |
+      kubectl get configmaps -n prod
+      # Une ConfigMap par contenu appliqué : web-config-hf678c7m2b (info), puis celle en warn.
+      # L'empreinte ne dépend que des données : le label environnement n'a pas changé le nom.
+      # apply ne supprime pas l'ancienne : elle permet un rollout undo propre.

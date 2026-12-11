@@ -1,0 +1,55 @@
+---
+title: "Lab : durcir un Pod et respecter le profil restricted"
+description: Lire l'utilisateur réel d'un conteneur, fixer UID, GID et fsGroup, réparer un Pod bloqué par runAsNonRoot et un autre par readOnlyRootFilesystem, écrire un Pod durci, puis configurer Pod Security et faire tourner un Deployment refusé par le profil restricted.
+duration: 20
+---
+
+Trois namespaces t'attendent :
+
+- **`boutique`** : les Pods `legacy`, `web` et `cache`, dont deux vont mal ;
+- **`staging`** : vide, sans règle de sécurité ;
+- **`prod`** : protégé par Pod Security en `enforce=restricted`, avec un Deployment `front` qui n'arrive pas à démarrer.
+
+Les manifestes sont dans ton dossier (`~/legacy.yaml`, `~/web.yaml`, `~/cache.yaml`, `~/front.yaml`) : ouvre-les dans l'onglet **éditeur**.
+
+## Le securityContext
+
+| Champ | Niveau | Effet |
+| --- | --- | --- |
+| `runAsUser`, `runAsGroup` | Pod ou conteneur | UID et GID du processus |
+| `runAsNonRoot: true` | Pod ou conteneur | le kubelet refuse de démarrer un conteneur qui tournerait en root |
+| `fsGroup` | Pod | groupe propriétaire des volumes, ajouté aux groupes des processus |
+| `seccompProfile.type: RuntimeDefault` | Pod ou conteneur | filtre les appels système |
+| `allowPrivilegeEscalation: false` | conteneur | pas d'escalade (`NoNewPrivs: 1`) |
+| `capabilities.drop: ["ALL"]` | conteneur | aucune capacité Linux |
+| `readOnlyRootFilesystem: true` | conteneur | image en lecture seule (prévoir des `emptyDir`) |
+
+Quand un champ est fixé au niveau du Pod **et** du conteneur, celui du **conteneur** l'emporte.
+
+## Vérifier depuis le conteneur
+
+| Pour… | Commande |
+| --- | --- |
+| UID, GID, groupes | `kubectl -n <ns> exec <pod> -- id` |
+| Capacités, escalade, seccomp | `kubectl -n <ns> exec <pod> -- grep -E '^(CapEff\|CapBnd\|NoNewPrivs\|Seccomp):' /proc/1/status` |
+| Propriétaire d'un dossier | `kubectl -n <ns> exec <pod> -- ls -ld <dossier>` |
+| Pourquoi un conteneur ne démarre pas | `kubectl -n <ns> describe pod <pod>` (en bas, les événements) |
+| Pourquoi il plante | `kubectl -n <ns> logs <pod>` |
+
+Codes d'erreur Linux à reconnaître dans les journaux : **13** `Permission denied` (droits), **30** `Read-only file system` (lecture seule).
+
+Sur un Pod existant, presque rien ne se modifie, sauf l'image : `kubectl set image pod/<pod> <conteneur>=<image>`. Pour le reste (volumes, securityContext), corrige le fichier puis `kubectl replace --force -f <fichier>`.
+
+L'image `nginxinc/nginx-unprivileged:1.27` tourne avec l'UID 101, écoute sur le port **8080**, et écrit ses fichiers temporaires dans **`/tmp`**.
+
+## Pod Security
+
+```
+pod-security.kubernetes.io/enforce: <profil>   refuse
+pod-security.kubernetes.io/warn: <profil>      avertit
+pod-security.kubernetes.io/audit: <profil>     journalise
+```
+
+Profils : `privileged`, `baseline`, `restricted`. Le profil `restricted` exige `runAsNonRoot: true`, `seccompProfile.type: RuntimeDefault`, `allowPrivilegeEscalation: false` et `capabilities.drop: ["ALL"]`.
+
+Un Deployment non conforme est **accepté**, mais ses Pods sont refusés : `kubectl describe rs` montre les événements `FailedCreate`.

@@ -1,0 +1,303 @@
+---
+title: "Restaurer etcd (nouveau répertoire de données, manifeste statique, vérifications)"
+description: Ramener le cluster à l'état d'un instantané. etcdutl snapshot restore dans un nouveau répertoire, modification du manifeste statique d'etcd, vérifications, et les deux pièges relevés sur un vrai cluster (les caches qui ne voient pas le retour en arrière, et kubeadm upgrade qui réécrit le chemin).
+duration: 15
+---
+
+La leçon précédente a mis un instantané d'etcd à l'abri. Le jour de l'incident est arrivé : le namespace `boutique` a été supprimé par erreur. Cette leçon le fait revenir, sur un vrai cluster de lab, en racontant aussi ce qui a mal tourné la première fois. Car une restauration d'etcd a deux pièges que la plupart des tutoriels passent sous silence.
+
+## Une restauration est un voyage dans le temps
+
+Avant de taper quoi que ce soit, comprends bien ce que fait une restauration : elle remplace **toute** la base du cluster par l'instantané. Ce n'est pas une restauration sélective, objet par objet.
+
+- Ce qui a été **supprimé** après l'instantané revient (c'est ce qu'on veut).
+- Ce qui a été **créé ou modifié** après l'instantané disparaît : un Deployment déployé l'après-midi, un mot de passe changé, un nœud ajouté.
+- L'état du **monde réel** (les conteneurs qui tournent sur les nœuds) ne recule pas, lui : les contrôleurs et les kubelets vont devoir réconcilier l'ancien état déclaré avec ce qu'ils trouvent.
+
+C'est donc une opération de dernier recours, pour un incident grave : un namespace entier supprimé, une base corrompue, un control plane perdu. Pour un seul objet supprimé, réappliquer son YAML est plus simple et moins brutal.
+
+Pour le prouver, on a préparé la scène sur le cluster de lab :
+
+<Etapes>
+<Etape title="L'état sauvegardé">
+un namespace `boutique` avec un Deployment `web` (2 Pods) et une ConfigMap `reglages` ; puis l'instantané `/opt/sauvegardes/etcd.db`.
+</Etape>
+<Etape title="La vie continue">
+on crée une ConfigMap `apres-sauvegarde` dans `default`.
+</Etape>
+<Etape title="L'incident">
+`kubectl delete namespace boutique`.
+</Etape>
+</Etapes>
+
+Objectif : `boutique` doit revenir, et `apres-sauvegarde` doit disparaître, puisqu'elle est postérieure à l'instantané.
+
+```bash
+$ kubectl create configmap apres-sauvegarde --from-literal=moment=apres
+configmap/apres-sauvegarde created
+$ kubectl delete namespace boutique
+namespace "boutique" deleted
+$ kubectl get ns
+NAME                 STATUS   AGE
+default              Active   6m7s
+kube-node-lease      Active   6m7s
+kube-public          Active   6m7s
+kube-system          Active   6m7s
+local-path-storage   Active   6m4s
+```
+
+## Étape 1 : restaurer dans un nouveau répertoire
+
+La restauration se fait avec **etcdutl**, sur le control plane. Elle ne touche pas à etcd qui tourne : elle fabrique, à partir de l'instantané, un **nouveau dossier de données** complet, prêt à être utilisé.
+
+D'abord, deux erreurs courantes. La commande des anciennes versions :
+
+```bash
+$ etcdctl snapshot restore /opt/sauvegardes/etcd.db --data-dir /var/lib/etcd-restaure
+Error: unknown flag: --data-dir
+```
+
+Depuis etcd 3.6, la restauration n'existe plus dans etcdctl (le message est suivi de l'aide de la commande, qui ne propose que `save`). Et restaurer par-dessus le dossier en service :
+
+```bash
+$ etcdutl snapshot restore /opt/sauvegardes/etcd.db --data-dir /var/lib/etcd
+Error: data-dir "/var/lib/etcd" not empty or could not be read
+```
+
+etcdutl refuse d'écraser un dossier non vide. Heureusement : etcd est en train de s'en servir. On restaure **à côté**, dans un dossier neuf :
+
+```bash
+$ etcdutl snapshot restore /opt/sauvegardes/etcd.db --data-dir /var/lib/etcd-restaure --bump-revision 1000000000 --mark-compacted
+...
+2026-12-06T00:37:34Z	info	snapshot/v3_snapshot.go:333	restored snapshot	{"path": "/opt/sauvegardes/etcd.db", "wal-dir": "/var/lib/etcd-restaure/member/wal", "data-dir": "/var/lib/etcd-restaure", "snap-dir": "/var/lib/etcd-restaure/member/snap", "initial-memory-map-size": 10737418240}
+$ ls /var/lib/etcd-restaure/member
+snap  wal
+```
+
+Le dossier a la même structure que `/var/lib/etcd` (leçon 1). Les deux options `--bump-revision` et `--mark-compacted` sont importantes : on verra plus bas pourquoi, en racontant ce qui se passe sans elles.
+
+## Étape 2 : faire pointer etcd sur le nouveau dossier
+
+etcd est un Pod statique : pour changer son dossier de données, on modifie son manifeste. Dans `etcd.yaml`, le chemin apparaît à trois endroits :
+
+```yaml title="/etc/kubernetes/manifests/etcd.yaml (extraits)"
+    - --data-dir=/var/lib/etcd          # chemin DANS le conteneur
+...
+    volumeMounts:
+    - mountPath: /var/lib/etcd          # chemin DANS le conteneur
+      name: etcd-data
+...
+  volumes:
+  - hostPath:
+      path: /var/lib/etcd               # chemin SUR LE NŒUD
+      type: DirectoryOrCreate
+    name: etcd-data
+```
+
+Le seul qui désigne le disque du nœud est le **`hostPath`** du volume `etcd-data`. Il suffit de changer celui-là : le conteneur continue de voir ses données sous `/var/lib/etcd`, mais ce sont maintenant celles du nouveau dossier.
+
+On garde une copie du manifeste **hors du dossier des manifestes** (chapitre 14), puis on modifie :
+
+```bash
+$ cp /etc/kubernetes/manifests/etcd.yaml /root/etcd.yaml.avant
+$ sed -i 's#path: /var/lib/etcd$#path: /var/lib/etcd-restaure#' /etc/kubernetes/manifests/etcd.yaml
+$ diff /root/etcd.yaml.avant /etc/kubernetes/manifests/etcd.yaml
+91c91
+<       path: /var/lib/etcd
+---
+>       path: /var/lib/etcd-restaure
+```
+
+Le `$` du motif `sed` signifie « fin de ligne » : il évite de modifier une ligne qui contiendrait `/var/lib/etcd` suivi d'autre chose. Le `diff` confirme qu'une seule ligne a changé. (Changer aussi `--data-dir` et `mountPath` marche, à condition de changer les trois de façon cohérente ; ne changer que `hostPath` est plus court et moins risqué.)
+
+## Étape 3 : attendre
+
+Le kubelet voit le manifeste modifié, arrête l'ancien etcd et démarre le nouveau, sur le dossier restauré. Pendant ce temps, l'API server n'a plus de base :
+
+```bash
+$ kubectl get --raw /readyz
+Error from server (InternalError): an error on the server ("[+]ping ok
+[+]log ok
+[-]etcd failed: reason withheld
+[-]etcd-readiness failed: reason withheld
+...
+readyz check failed") has prevented the request from succeeding
+```
+
+`[-]etcd failed` : l'API server tourne, mais sa base ne répond pas encore. Sur le cluster de lab, `/readyz` est revenu à `ok` **entre 35 et 45 secondes** après la modification du manifeste, selon les essais. Le controller manager et le scheduler redémarrent souvent une fois ou deux à ce moment (ils ont perdu leur bail de leader) ; ils se rétablissent seuls.
+
+## Étape 4 : vérifier
+
+```bash
+$ kubectl get ns
+NAME                 STATUS   AGE
+boutique             Active   9m31s
+default              Active   12m
+kube-node-lease      Active   12m
+kube-public          Active   12m
+kube-system          Active   12m
+local-path-storage   Active   12m
+$ kubectl get configmap apres-sauvegarde
+Error from server (NotFound): configmaps "apres-sauvegarde" not found
+$ kubectl -n boutique get pods -o wide
+NAME                   READY   STATUS    RESTARTS   AGE     IP           NODE     NOMINATED NODE   READINESS GATES
+web-7d876db474-4v75r   1/1     Running   1          9m31s   10.244.1.7   node01   <none>           <none>
+web-7d876db474-cqjtz   1/1     Running   1          9m31s   10.244.2.4   node02   <none>           <none>
+```
+
+`boutique` est revenu, avec son âge d'origine (il date d'avant l'instantané). `apres-sauvegarde` a disparu. Les Pods de `web` portent leur nom d'origine et tournent : leurs conteneurs avaient été arrêtés par la suppression du namespace, et les kubelets les ont relancés (`RESTARTS 1`). Sur `node01`, `crictl ps --name nginx` montre bien un conteneur `nginx` démarré quelques secondes plus tôt.
+
+Côté etcd, le membre a changé :
+
+```bash
+$ etcdctl member list -w table
++------------------+---------+--------------+-----------------------+-------------------------+------------+
+|        ID        | STATUS  |     NAME     |      PEER ADDRS       |      CLIENT ADDRS       | IS LEARNER |
++------------------+---------+--------------+-----------------------+-------------------------+------------+
+| 8e9e05c52164694d | started | controlplane | http://localhost:2380 | https://172.22.0.2:2379 |      false |
++------------------+---------+--------------+-----------------------+-------------------------+------------+
+```
+
+Un nouvel identifiant, et une adresse de pair `http://localhost:2380` : ce sont les valeurs par défaut d'etcdutl, qui crée un **nouveau cluster etcd** à un membre à partir des données. Pour un control plane unique, c'est sans conséquence (personne n'utilise l'adresse de pair). Pour plusieurs membres, il faut préciser ces valeurs (voir plus bas).
+
+## Le piège n° 1 : les caches ne voient pas le retour en arrière
+
+La première restauration faite pour cette leçon n'utilisait pas `--bump-revision` ni `--mark-compacted`. Après le retour de l'API, voici ce qu'on a vu :
+
+```bash
+$ kubectl get ns
+NAME                 STATUS   AGE
+default              Active   7m29s
+kube-node-lease      Active   7m29s
+kube-public          Active   7m29s
+kube-system          Active   7m29s
+local-path-storage   Active   7m26s
+$ kubectl get ns boutique
+NAME       STATUS   AGE
+boutique   Active   4m59s
+```
+
+`boutique` est **absent de la liste**… mais présent quand on le demande **par son nom**. Et `etcdctl get /registry/namespaces --prefix --keys-only` le montrait bien dans etcd. Pire : les Pods de `web` s'affichaient `Running`, alors qu'aucun conteneur `nginx` ne tournait sur les nœuds.
+
+L'explication tient au numéro de **révision** vu à la leçon précédente. Les composants du cluster ne relisent pas toute la base à chaque fois : ils la **suivent** (les *watch* du chapitre 1). L'API server garde une copie en mémoire (son cache, qui sert les listes), les kubelets et les contrôleurs aussi. Chacun retient « j'ai tout vu jusqu'à la révision 1300 », et demande à etcd « préviens-moi des changements après 1300 ».
+
+Or l'instantané s'arrêtait à la révision **1120**. La base restaurée repart de là : ses nouvelles écritures portent des numéros que les composants croient avoir déjà vus. Ils attendent la révision 1301, qui n'arrivera pas avant longtemps, et gardent leur vision d'avant la restauration : un monde où `boutique` n'existe plus et où les Pods tournent.
+
+Deux remèdes :
+
+- **`--bump-revision 1000000000 --mark-compacted`** à la restauration (c'est ce que recommande la documentation de Kubernetes). `--bump-revision` fait sauter le compteur d'un milliard : la base restaurée repart **après** tout ce que les composants ont vu. `--mark-compacted` déclare les anciennes révisions effacées : chaque composant qui demande « les changements après 1300 » reçoit une erreur qui l'oblige à **tout relire**. C'est ce qu'on a fait plus haut : tout est rentré dans l'ordre en une quarantaine de secondes, sans rien redémarrer.
+- **Redémarrer** les composants qui suivent la base, s'ils ne sont pas revenus d'eux-mêmes : l'API server, le controller manager et le scheduler sur le control plane (`crictl stop` sur leurs conteneurs, le kubelet les relance), puis le kubelet de **chaque** nœud (`systemctl restart kubelet`). Sur le cluster de lab, c'est ce qui a remis d'aplomb la première restauration.
+
+<Encadre type="astuce" title="La commande complète, à retenir">
+`etcdutl snapshot restore <instantané> --data-dir <nouveau dossier> --bump-revision 1000000000 --mark-compacted`, puis changer le `hostPath` du volume `etcd-data` dans `etcd.yaml`.
+</Encadre>
+
+## Le piège n° 2 : kubeadm se souvient de l'ancien chemin
+
+Quelques minutes après une restauration réussie, on a lancé une mise à jour du cluster avec `kubeadm upgrade apply` (leçon suivante). Le cluster est aussitôt **revenu en arrière**, à un état plus ancien encore que l'instantané : des Pods évincés depuis longtemps réapparaissaient.
+
+La raison est dans la ConfigMap `kubeadm-config` (leçon 1) :
+
+```yaml
+etcd:
+  local:
+    dataDir: /var/lib/etcd
+```
+
+`kubeadm upgrade` régénère les manifestes statiques **à partir de cette configuration**. Il a donc réécrit `etcd.yaml` avec `path: /var/lib/etcd`, l'**ancien** dossier, resté sur le disque avec les données d'avant la restauration. La sauvegarde du manifeste que kubeadm range dans `/etc/kubernetes/tmp` le confirmait (dans cet essai, le dossier restauré s'appelait `etcd-restaure2`) :
+
+```bash
+$ diff /etc/kubernetes/tmp/kubeadm-backup-manifests-*/etcd.yaml /etc/kubernetes/manifests/etcd.yaml
+91c91
+<       path: /var/lib/etcd-restaure2
+---
+>       path: /var/lib/etcd
+```
+
+Pour éviter ça, après une restauration dans un nouveau dossier, mets aussi à jour **`kubeadm-config`** :
+
+```bash
+$ kubectl -n kube-system edit configmap kubeadm-config
+```
+
+et remplace `dataDir: /var/lib/etcd` par le nouveau chemin. Autre solution, plus discrète : une fois le cluster rétabli, arrêter etcd, remettre les données restaurées à l'emplacement d'origine, et rétablir le manifeste. Dans tous les cas, ne laisse pas un vieux `/var/lib/etcd` traîner sous le nom que kubeadm attend.
+
+## Plusieurs membres etcd
+
+Avec trois control planes, etcd a trois membres, et la restauration se fait sur **tous** :
+
+<Etapes>
+<Etape title="Arrêter les API servers">
+sur chaque control plane, sortir `kube-apiserver.yaml` du dossier des manifestes, pour que plus personne n'écrive.
+</Etape>
+<Etape title="Restaurer partout le même instantané">
+sur chaque control plane, avec son nom et les adresses de tous : `etcdutl snapshot restore … --name cp1 --initial-cluster cp1=https://10.0.0.1:2380,cp2=https://10.0.0.2:2380,cp3=https://10.0.0.3:2380 --initial-advertise-peer-urls https://10.0.0.1:2380 --data-dir …` (avec les mêmes options de révision).
+</Etape>
+<Etape title="Pointer les manifestes et redémarrer">
+changer le `hostPath` d'`etcd.yaml` sur chaque nœud, attendre que les trois membres forment le cluster, puis remettre les manifestes de l'API server.
+</Etape>
+</Etapes>
+
+Le principe est le même qu'avec un seul membre ; il faut juste que tous repartent du même instantané, avec une description cohérente du nouveau cluster.
+
+## La démarche, résumée
+
+<Etapes>
+<Etape title="Restaurer">
+`etcdutl snapshot restore /opt/sauvegardes/etcd.db --data-dir /var/lib/etcd-restaure --bump-revision 1000000000 --mark-compacted`
+</Etape>
+<Etape title="Copier puis modifier le manifeste">
+`cp /etc/kubernetes/manifests/etcd.yaml /root/`, puis changer le `hostPath` du volume `etcd-data` vers le nouveau dossier.
+</Etape>
+<Etape title="Attendre">
+une minute environ : `kubectl get --raw /readyz` finit par répondre `ok`.
+</Etape>
+<Etape title="Vérifier">
+les objets attendus sont revenus, ceux d'après l'instantané ont disparu, les Pods tournent vraiment (`kubectl get pods -A`, `crictl ps` sur un nœud).
+</Etape>
+<Etape title="Prévenir kubeadm">
+mettre à jour `etcd.local.dataDir` dans la ConfigMap `kubeadm-config`.
+</Etape>
+</Etapes>
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), onglet ssh de `controlplane`, avec `etcdctl` et `etcdutl` installés comme à la leçon précédente, les quatre variables `ETCDCTL_…` exportées, et `export KUBECONFIG=/etc/kubernetes/admin.conf`.
+
+<Etapes>
+<Etape title="Préparer la scène">
+`kubectl create namespace boutique`, `kubectl -n boutique create deployment web --image=nginx:1.27 --replicas=2`, puis `etcdctl snapshot save /opt/etcd.db`. Ensuite : `kubectl create configmap apres-sauvegarde --from-literal=a=b` et `kubectl delete namespace boutique`.
+</Etape>
+<Etape title="Restaurer">
+`etcdutl snapshot restore /opt/etcd.db --data-dir /var/lib/etcd-restaure --bump-revision 1000000000 --mark-compacted`, copie du manifeste dans `/root/`, puis le `sed` de la leçon.
+</Etape>
+<Etape title="Attendre et vérifier">
+`kubectl get --raw /readyz` jusqu'à `ok`, puis `kubectl get ns`, `kubectl get configmap apres-sauvegarde`, `kubectl -n boutique get pods`.
+
+**À observer :** `boutique` est revenu, `apres-sauvegarde` est `NotFound`, les Pods de `web` sont `Running`.
+</Etape>
+<Etape title="Prévenir kubeadm">
+`kubectl -n kube-system get configmap kubeadm-config -o yaml | grep dataDir`, puis corrige le chemin avec `kubectl -n kube-system edit configmap kubeadm-config`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `Error: unknown flag: --data-dir` avec `etcdctl snapshot restore` | depuis etcd 3.6, la restauration se fait avec `etcdutl` |
+| `Error: data-dir "/var/lib/etcd" not empty or could not be read` | on ne restaure pas par-dessus un dossier existant : choisis un dossier neuf |
+| `[-]etcd failed: reason withheld` dans `/readyz` | etcd redémarre : attends une minute ; sinon, `crictl ps -a --name etcd` et ses logs (chapitre 14) |
+| Un objet absent de `kubectl get …` mais présent par son nom | caches de l'API server en retard : restaure avec `--bump-revision … --mark-compacted`, ou redémarre l'API server |
+| Des Pods `Running` sans conteneur sur le nœud après la restauration | kubelets en retard : `systemctl restart kubelet` sur chaque nœud |
+| Après un `kubeadm upgrade`, le cluster revient à un vieil état | `kubeadm-config` pointait encore vers `/var/lib/etcd` : corrige `etcd.local.dataDir` |
+| etcd en `CrashLoopBackOff` après la modification | faute de frappe dans le manifeste ou dossier inexistant : compare avec ta copie (`diff`) |
+
+## À retenir
+
+- Restaurer etcd ramène **tout** le cluster à l'instant de la sauvegarde : ce qui a été créé depuis est perdu.
+- **`etcdutl snapshot restore <instantané> --data-dir <nouveau dossier>`** fabrique un dossier de données neuf ; on ne restaure jamais par-dessus `/var/lib/etcd`.
+- On fait pointer etcd dessus en changeant le **`hostPath`** du volume `etcd-data` dans `/etc/kubernetes/manifests/etcd.yaml` (après une copie hors du dossier). L'API revient en une minute environ.
+- Ajoute **`--bump-revision 1000000000 --mark-compacted`** : sans eux, l'API server, les contrôleurs et les kubelets gardent leur vision d'avant (listes incomplètes, Pods fantômes) et il faut les redémarrer.
+- Mets à jour **`etcd.local.dataDir`** dans `kubeadm-config`, sinon le prochain `kubeadm upgrade` repointe etcd vers l'ancien dossier.
+- Vérifie : les objets attendus sont là, ceux d'après l'instantané ont disparu, et les Pods tournent vraiment.

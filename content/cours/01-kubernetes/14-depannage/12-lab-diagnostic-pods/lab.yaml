@@ -1,0 +1,266 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Namespace boutique, cinq Deployments d'un réplica, chacun cassé d'une façon différente :
+# - recherche : requests de mémoire impossibles (64Gi au lieu de 64Mi)       → Pending
+# - catalogue : monte une ConfigMap « catalogue-pages » qui n'existe pas     → ContainerCreating
+# - panier    : lit la clé « mot-de-passe » d'un Secret qui ne l'a pas        → CreateContainerConfigError
+# - paiement  : s'arrête (code 1) faute de variable DB_HOST                   → CrashLoopBackOff
+# - avis      : charge 60 Mo au démarrage avec une limite de 32Mi            → OOMKilled
+# Les vérifications demandent un rollout terminé (et, pour avis, un conteneur stable depuis 15 s).
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl create namespace boutique >/dev/null
+  kubectl apply -n boutique -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: panier-db
+  stringData:
+    utilisateur: panier
+    motdepasse: s3cr3t
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: recherche
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: recherche
+    template:
+      metadata:
+        labels:
+          app: recherche
+      spec:
+        containers:
+          - name: recherche
+            image: nginx:1.27
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Gi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalogue
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalogue
+    template:
+      metadata:
+        labels:
+          app: catalogue
+      spec:
+        containers:
+          - name: catalogue
+            image: nginx:1.27
+            volumeMounts:
+              - name: pages
+                mountPath: /usr/share/nginx/html
+        volumes:
+          - name: pages
+            configMap:
+              name: catalogue-pages
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: panier
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: panier
+    template:
+      metadata:
+        labels:
+          app: panier
+      spec:
+        containers:
+          - name: panier
+            image: nginx:1.27
+            env:
+              - name: DB_USER
+                valueFrom:
+                  secretKeyRef:
+                    name: panier-db
+                    key: utilisateur
+              - name: DB_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: panier-db
+                    key: mot-de-passe
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: paiement
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: paiement
+    template:
+      metadata:
+        labels:
+          app: paiement
+      spec:
+        containers:
+          - name: paiement
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                echo "paiement v2.3 : démarrage"
+                if [ -z "$DB_HOST" ]; then
+                  echo "erreur : la variable DB_HOST est obligatoire (adresse de la base)" >&2
+                  exit 1
+                fi
+                echo "connexion à la base $DB_HOST"
+                trap 'exit 0' TERM
+                while true; do sleep 5; done
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: avis
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: avis
+    template:
+      metadata:
+        labels:
+          app: avis
+      spec:
+        containers:
+          - name: avis
+            image: busybox:1.37
+            command:
+              - sh
+              - -c
+              - |
+                echo "avis : chargement du cache (60 Mo)..."
+                head -c 60m /dev/zero | tail > /dev/null
+                echo "avis : cache prêt"
+                trap 'exit 0' TERM
+                while true; do sleep 5; done
+            resources:
+              requests:
+                memory: 32Mi
+              limits:
+                memory: 32Mi
+  EOF
+  # On attend que le Pod « avis » ait été tué au moins une fois, pour commencer avec les cinq pannes visibles.
+  for i in $(seq 1 60); do
+    r=$(kubectl -n boutique get pods -l app=avis -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}' 2>/dev/null || true)
+    [ "${r:-0}" -ge 1 ] 2>/dev/null && break
+    sleep 2
+  done
+
+tasks:
+  - type: choice
+    title: "Les cinq Deployments du namespace boutique sont en panne. L'un d'eux a un conteneur tué parce qu'il dépasse sa limite de mémoire. Lequel ?"
+    hint: "Un OOMKilled ne s'affiche que quelques secondes dans la colonne STATUS (entre deux relances, tu verras plutôt CrashLoopBackOff). Regarde Last State, Reason et Exit Code dans kubectl -n boutique describe pod, pour les Pods qui ont des RESTARTS."
+    options: [recherche, catalogue, panier, paiement, avis]
+    answer: avis
+    solution: |
+      kubectl -n boutique get pods
+      kubectl -n boutique describe pod -l app=avis | grep -A3 'Last State'
+      # Last State: Terminated · Reason: OOMKilled · Exit Code: 137
+
+  - title: "Le Pod de « recherche » reste Pending. Trouve pourquoi et répare le Deployment : les développeurs voulaient réserver 64Mi de mémoire."
+    hint: "kubectl -n boutique describe pod -l app=recherche : lis l'event FailedScheduling. Compare avec les requests du conteneur. kubectl set resources modifie les requests d'un Deployment."
+    solution: |
+      kubectl -n boutique describe pod -l app=recherche | grep -A3 Events
+      # FailedScheduling : 0/2 nodes are available: … Insufficient memory …
+      kubectl -n boutique get deployment recherche -o jsonpath='{.spec.template.spec.containers[0].resources}'
+      # {"requests":{"cpu":"50m","memory":"64Gi"}} : 64 Gio au lieu de 64 Mio
+      kubectl -n boutique set resources deployment recherche --requests=memory=64Mi
+      kubectl -n boutique rollout status deployment recherche
+    check: |
+      test "$(kubectl -n boutique get deployment recherche -o jsonpath='{.spec.template.spec.containers[0].resources.requests.memory}')" != "64Gi"
+      kubectl -n boutique rollout status deployment recherche --timeout=5s >/dev/null
+
+  - title: "Le Pod de « catalogue » reste bloqué en ContainerCreating. Répare-le sans modifier le Deployment : nginx doit servir une page d'accueil (index.html), avec le contenu de ton choix."
+    hint: "kubectl -n boutique describe pod -l app=catalogue : l'event FailedMount dit quel objet manque. Le kubelet réessaie tout seul : il suffit de créer cet objet, avec une clé index.html (kubectl create configmap … --from-literal=index.html=…)."
+    solution: |
+      kubectl -n boutique describe pod -l app=catalogue | grep FailedMount
+      # MountVolume.SetUp failed for volume "pages" : configmap "catalogue-pages" not found
+      kubectl -n boutique create configmap catalogue-pages --from-literal=index.html='<h1>Catalogue</h1>'
+      kubectl -n boutique rollout status deployment catalogue
+      kubectl -n boutique exec deploy/catalogue -- cat /usr/share/nginx/html/index.html
+    check: |
+      grep -q . <<<"$(kubectl -n boutique get configmap catalogue-pages -o jsonpath='{.data.index\.html}')"
+      kubectl -n boutique rollout status deployment catalogue --timeout=5s >/dev/null
+      grep -q . <<<"$(kubectl -n boutique exec deploy/catalogue -- cat /usr/share/nginx/html/index.html)"
+
+  - title: "Le Pod de « panier » affiche CreateContainerConfigError. Répare-le : le conteneur doit recevoir le mot de passe déjà rangé dans le Secret panier-db."
+    hint: "L'event Failed de kubectl -n boutique describe pod -l app=panier dit quelle clé manque. Compare avec les clés réellement présentes : kubectl -n boutique describe secret panier-db. Corrige la référence dans le Deployment (kubectl -n boutique edit deployment panier)."
+    solution: |
+      kubectl -n boutique describe pod -l app=panier | grep Failed
+      # Error: couldn't find key mot-de-passe in Secret boutique/panier-db
+      kubectl -n boutique describe secret panier-db
+      # Data : motdepasse, utilisateur → la clé s'appelle « motdepasse »
+      kubectl -n boutique edit deployment panier
+      # key: mot-de-passe  →  key: motdepasse
+    solve: |
+      kubectl -n boutique patch deployment panier --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/env/1/valueFrom/secretKeyRef/key","value":"motdepasse"}]'
+    check: |
+      kubectl -n boutique rollout status deployment panier --timeout=5s >/dev/null
+      test "$(kubectl -n boutique exec deploy/panier -- printenv DB_PASSWORD)" = "s3cr3t"
+
+  - type: choice
+    title: "Le Pod de « paiement » redémarre en boucle. Pourquoi s'arrête-t-il ?"
+    hint: "Son conteneur a tourné : ses logs donnent la raison. kubectl -n boutique logs deploy/paiement (pendant l'attente avant la relance, ce sont les logs de l'exécution qui vient de planter)."
+    options:
+      - "Il manque la variable d'environnement DB_HOST"
+      - "Il dépasse sa limite de mémoire"
+      - "Sa liveness probe échoue"
+      - "L'image busybox:1.37 est introuvable"
+      - "La commande sh n'existe pas dans l'image"
+    answer: "Il manque la variable d'environnement DB_HOST"
+    solution: |
+      kubectl -n boutique describe pod -l app=paiement | grep -A3 'Last State'
+      # Reason: Error · Exit Code: 1 → c'est le programme qui s'est arrêté : lire ses logs
+      kubectl -n boutique logs deploy/paiement
+      # erreur : la variable DB_HOST est obligatoire (adresse de la base)
+
+  - title: "Répare « paiement » : sa base de données est joignable à l'adresse postgres.boutique."
+    hint: "kubectl set env ajoute une variable d'environnement au modèle de Pod d'un Deployment, ce qui déclenche un rollout."
+    solution: |
+      kubectl -n boutique set env deployment/paiement DB_HOST=postgres.boutique
+      kubectl -n boutique rollout status deployment paiement
+      kubectl -n boutique logs deploy/paiement
+      # connexion à la base postgres.boutique
+    check: |
+      grep -q '^postgres' <<<"$(kubectl -n boutique get deployment paiement -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="DB_HOST")].value}')"
+      kubectl -n boutique rollout status deployment paiement --timeout=5s >/dev/null
+
+  - title: "Répare « avis » : son cache occupe 60 Mo, porte sa limite (et sa request) de mémoire à 128Mi. Son conteneur doit ensuite tourner sans être relancé."
+    hint: "kubectl set resources modifie les requests et les limits d'un Deployment. Vérifie ensuite que RESTARTS reste à 0 et que les logs affichent « cache prêt »."
+    solution: |
+      kubectl -n boutique set resources deployment avis --requests=memory=128Mi --limits=memory=128Mi
+      kubectl -n boutique rollout status deployment avis
+      kubectl -n boutique get pods -l app=avis      # RESTARTS 0
+      kubectl -n boutique logs deploy/avis          # avis : cache prêt
+    check: |
+      test "$(kubectl -n boutique get deployment avis -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}')" = "128Mi"
+      kubectl -n boutique rollout status deployment avis --timeout=5s >/dev/null
+      # Un seul Pod (hors suppression), prêt, jamais relancé, démarré depuis au moins 15 s.
+      pod=$(kubectl -n boutique get pods -l app=avis -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null)] | if length == 1 then .[0].metadata.name else "" end')
+      test -n "$pod"
+      test "$(kubectl -n boutique get pod "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')" = "0"
+      started=$(kubectl -n boutique get pod "$pod" -o jsonpath='{.status.containerStatuses[0].state.running.startedAt}')
+      test -n "$started"
+      test $(( $(date +%s) - $(date -d "$started" +%s) )) -ge 15
+      grep -q 'cache prêt' <<<"$(kubectl -n boutique logs "$pod")"

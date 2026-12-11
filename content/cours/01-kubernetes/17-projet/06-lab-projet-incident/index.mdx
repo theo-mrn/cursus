@@ -1,0 +1,64 @@
+---
+title: "Lab 4 : l'incident de production"
+description: "Dernière étape du projet : le livre d'or est tombé pendant le week-end. Diagnostiquer et réparer plusieurs pannes empilées (base, Service, NetworkPolicy), revenir en arrière sur un rollout raté, puis tenir une montée en charge avec un HPA."
+duration: 30
+---
+
+Le livre d'or est en production depuis le lab 3 : sécurisé, en profil `restricted`, derrière ses NetworkPolicy. Puis le week-end est passé. Plusieurs personnes sont intervenues « vite fait », directement dans le cluster, sans rien noter. Lundi matin, plus rien ne marche :
+
+```bash
+$ curl -s -H 'Host: livredor.local' http://node01:30080/api/visites
+<html>
+<head><title>502 Bad Gateway</title></head>
+…
+```
+
+Ton travail : remettre le service debout, **une panne après l'autre**, puis tenir la charge d'une campagne de pub.
+
+## La méthode
+
+Reprends celle du chapitre 14, [La méthode : du symptôme à la cause](/parcours/kubernetes/depannage/methode-de-depannage) :
+
+<Etapes>
+<Etape title="Regarder l'état d'ensemble">
+`kubectl get pods`, `kubectl get deploy,sts,svc,ingress,netpol`. Ce qui n'est pas `Running` et `READY` saute aux yeux.
+</Etape>
+<Etape title="Descendre sur ce qui cloche">
+`kubectl describe` (les Events, en bas), `kubectl logs` (et `-p` pour le conteneur précédent), `kubectl get endpointslices`.
+</Etape>
+<Etape title="Comparer à l'état voulu">
+Les manifestes de `~/projet/` décrivent l'état **voulu**, celui de la fin du lab 3. **`kubectl diff -f ~/projet/`** affiche tout ce qui a été changé à la main depuis. C'est souvent le chemin le plus court vers la cause.
+</Etape>
+<Etape title="Corriger, puis revérifier">
+Une correction à la fois, et un test de bout en bout après chacune : une panne peut en cacher une autre.
+</Etape>
+</Etapes>
+
+## Commandes utiles
+
+| Pour… | Commande |
+| --- | --- |
+| Tester l'appli | `curl -s -i -H 'Host: livredor.local' http://node01:30080/api/visites` (`-i` affiche le code HTTP) |
+| Les events récents | `kubectl events --types=Warning` |
+| Les adresses derrière un Service | `kubectl get endpointslices -l kubernetes.io/service-name=api` |
+| Les labels des Pods | `kubectl get pods --show-labels` |
+| Une NetworkPolicy en clair | `kubectl describe netpol <nom>` |
+| Les labels d'un namespace | `kubectl get ns nginx-ingress --show-labels` |
+| L'historique d'un rollout | `kubectl rollout history deployment api` |
+| Revenir en arrière | `kubectl rollout undo deployment api` |
+| La consommation des Pods | `kubectl top pods` |
+| Le HPA en direct | `kubectl get hpa api -w` (Ctrl+C pour arrêter) |
+
+## Ce qui est déjà en place
+
+- **metrics-server** tourne et répond (`kubectl top nodes`), comme à la fin du lab « Faire grossir une appli sous la charge » du chapitre 14.
+- Un générateur de charge, le Deployment **`charge`** du namespace `default` (fichier `~/outils/charge.yaml`), à **0 réplica**. Il appelle `/api/visites` en boucle **en passant par le contrôleur Ingress**, comme de vrais visiteurs.
+- Le Pod **`intrus`** (namespace `default`) ne fait rien : il sert à vérifier que le site n'est pas ouvert à tout le cluster.
+- Le contrôleur Ingress abandonne une connexion vers un Pod au bout de **5 secondes**, puis essaie le Pod suivant : un flux bloqué vers les deux Pods du site donne son `504 Gateway Time-out` en 10 secondes (au lieu de 2 minutes avec le réglage par défaut).
+
+## Rappels
+
+- **502 Bad Gateway** : le contrôleur a trouvé la règle, mais aucun Pod prêt derrière le Service. **504 Gateway Time-out** : il n'a pas réussi à joindre le Pod à temps (souvent une NetworkPolicy).
+- Après une modification ratée du modèle de Pod, un **StatefulSet** attend que le Pod raté devienne prêt avant d'appliquer la correction. Quand il ne le deviendra jamais, il faut supprimer ce Pod à la main (chapitre 11, [StatefulSets et stockage](/parcours/kubernetes/workloads/statefulsets-et-stockage)).
+- `kubectl rollout undo` revient à la révision précédente du Deployment ; l'ancienne révision prend un nouveau numéro (chapitre 5, [Stratégies, historique et rollout undo](/parcours/kubernetes/deployments/strategies-et-rollback)).
+- Un HPA calcule un pourcentage de la **request** de CPU : sans request, pas de chiffre (chapitre 14, [L'autoscaling horizontal](/parcours/kubernetes/depannage/hpa)).

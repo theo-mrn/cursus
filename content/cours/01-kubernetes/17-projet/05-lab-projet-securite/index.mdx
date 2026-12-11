@@ -1,0 +1,42 @@
+---
+title: "Lab 3 : sécuriser l'appli"
+description: "Troisième étape du projet : un compte de déploiement aux droits minimaux, une identité sans jeton pour l'API, des Pods durcis qui respectent le profil restricted, puis le réseau fermé et rouvert flux par flux avec des NetworkPolicy."
+duration: 30
+---
+
+L'appli marche : le cluster est dans l'état où le lab 2 s'est arrêté. Le livre d'or répond sur `http://livredor.local:30080`, dans l'onglet navigateur comme avec `curl` (le nom est déjà dans `/etc/hosts` du poste).
+
+Mais tout est ouvert. N'importe quel Pod du cluster peut parler à la base, les conteneurs tournent en root, et chaque Pod reçoit un jeton pour l'API Kubernetes dont il n'a pas besoin. Ce lab referme tout, en quatre temps :
+
+1. **qui parle à l'API Kubernetes** : un compte `ci` pour le pipeline de déploiement, avec juste les droits nécessaires, et une identité `api` sans jeton ;
+2. **ce que font les conteneurs** : utilisateur non root, capacités retirées, système de fichiers en lecture seule ;
+3. **ce que le namespace accepte** : le profil Pod Security `restricted`, imposé ;
+4. **qui parle à qui** : la base n'accepte que l'API, et le site et l'API n'acceptent que le contrôleur Ingress.
+
+À chaque étape, l'appli doit continuer de répondre. **Teste après chaque changement** : c'est tout l'enjeu d'un durcissement.
+
+## Tes fichiers
+
+`~/projet/` contient les manifestes de référence des labs 1 et 2 : `namespace.yaml`, `db.yaml`, `api.yaml`, `site.yaml`, `ingress.yaml`, et le code dans `src/`. Modifie-les, puis réapplique-les avec `kubectl apply -f`. Range les nouveaux objets dans `~/projet/rbac.yaml` et `~/projet/network-policies.yaml`.
+
+## Tester
+
+| Pour… | Commande | Ce qu'on attend |
+| --- | --- | --- |
+| L'appli, de bout en bout | `curl -s -H 'Host: livredor.local' http://node01:30080/api/visites` | `{"visites": …}` |
+| Les droits d'un compte | `kubectl auth can-i <verbe> <ressource> --as=system:serviceaccount:livredor:ci` | `yes` ou `no` |
+| Le profil restricted, à blanc | `kubectl label --dry-run=server --overwrite ns livredor pod-security.kubernetes.io/enforce=restricted` | aucun `Warning` |
+| L'utilisateur d'un conteneur | `kubectl exec deploy/api -- id` | `uid=10001` |
+| Un port TCP | `kubectl exec deploy/site -- nc -zv -w 2 db 6379` | `open` ou `Connection timed out` |
+| Depuis un autre namespace | `kubectl -n default exec intrus -- wget -qO- -T 2 http://site.livredor` | la page ou `download timed out` |
+
+Le Pod **`intrus`** (busybox, namespace `default`) ne fait rien : il sert à tester ce qu'un Pod quelconque du cluster peut joindre.
+
+## Rappels
+
+- `kubectl create role` accepte plusieurs `--verb` et `--resource`, mais pose les mêmes verbes sur toutes les ressources. Pour deux règles différentes, écris le Role en YAML (chapitre 13, [RBAC](/parcours/kubernetes/securite/rbac)).
+- Pour un sous-objet comme les logs : `resources: ["pods/log"]`, et `kubectl auth can-i get pods --subresource=log`.
+- Le profil **restricted** exige `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]` et `seccompProfile.type: RuntimeDefault`, **écrits** dans le Pod ou le conteneur (chapitre 13, [Pod Security](/parcours/kubernetes/securite/pod-security)). `readOnlyRootFilesystem` n'en fait pas partie : c'est un cran de plus, que le projet impose.
+- Un Pod existant n'est jamais chassé par un nouveau label `enforce` : seuls les Pods créés ensuite sont contrôlés. D'où le test à blanc avant, et le remplacement des Pods après.
+- Le réseau du cluster est **kindnet**, qui applique les NetworkPolicy en une seconde environ. Une connexion bloquée ne reçoit pas de refus : elle **dépasse le délai** (chapitre 13, [NetworkPolicy en pratique](/parcours/kubernetes/securite/network-policies-avance)).
+- Le contrôleur Ingress joint directement les **Pods**, sur le port du **conteneur** (8080), pas celui du Service. C'est ce port-là que la NetworkPolicy doit ouvrir.

@@ -1,0 +1,337 @@
+---
+title: "Capacités Linux, mode privilégié, lecture seule et seccomp"
+description: Découper les pouvoirs de root en capacités et n'en garder aucune, comprendre le danger du mode privilégié, figer le système de fichiers avec readOnlyRootFilesystem, bloquer allowPrivilegeEscalation et filtrer les appels système avec seccomp.
+duration: 15
+---
+
+La leçon précédente a changé **qui** fait tourner le conteneur : un utilisateur ordinaire plutôt que root. Mais ce n'est qu'une partie du tableau. Même en root, un conteneur n'a pas *tous* les pouvoirs de root, et même sans root, il garde quelques portes ouvertes. Cette leçon passe en revue les autres réglages du `securityContext` d'un conteneur, ceux qui disent **ce que** le processus a le droit de faire :
+
+- les **capacités Linux** : quels morceaux des pouvoirs de root il garde ;
+- le **mode privilégié** : le réglage qui retire presque toutes les protections ;
+- **`readOnlyRootFilesystem`** : peut-il modifier les fichiers de son image ?
+- **`allowPrivilegeEscalation`** : peut-il regagner des droits en cours de route ?
+- **seccomp** : quels appels au noyau peut-il faire ?
+
+À la fin, tu sauras écrire le `securityContext` « durci » que réclame le profil `restricted` de la leçon suivante.
+
+## Les capacités : root découpé en morceaux
+
+Historiquement, Linux avait deux catégories : root, qui peut tout, et les autres, qui ne peuvent presque rien. Depuis longtemps, le noyau découpe les pouvoirs de root en une quarantaine de **capacités** (*capabilities*), qu'on peut donner ou retirer une par une. Quelques exemples :
+
+| Capacité | Elle permet de… |
+| --- | --- |
+| `CHOWN` | changer le propriétaire de n'importe quel fichier |
+| `DAC_OVERRIDE` | ignorer les permissions des fichiers (lire et écrire partout) |
+| `KILL` | envoyer un signal à n'importe quel processus |
+| `NET_BIND_SERVICE` | écouter sur un port inférieur à 1024 |
+| `NET_RAW` | fabriquer des paquets réseau bruts (`ping`, mais aussi usurper des adresses) |
+| `NET_ADMIN` | configurer le réseau : interfaces, routes, règles de pare-feu |
+| `SYS_TIME` | changer l'horloge **du nœud** |
+| `SYS_ADMIN` | un fourre-tout énorme : monter des systèmes de fichiers, et bien plus. Presque équivalent à root |
+
+Un processus root dans un conteneur n'a pas toutes les capacités : le runtime (containerd) lui en donne **une liste par défaut**, assez courte. Le fichier `/proc/1/status` du conteneur les montre, sous forme de masque hexadécimal (chaque bit est une capacité) :
+
+```bash
+$ kubectl -n sc exec root -- grep -E '^Cap' /proc/1/status
+CapInh:	0000000000000000
+CapPrm:	00000000a80425fb
+CapEff:	00000000a80425fb
+CapBnd:	00000000a80425fb
+CapAmb:	0000000000000000
+```
+
+`CapEff` (*effective*) contient les capacités actives, `CapBnd` (*bounding*) le plafond qu'aucun processus du conteneur ne pourra dépasser. Le masque `a80425fb` correspond aux 14 capacités par défaut de containerd : `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `SETGID`, `SETUID`, `SETPCAP`, `NET_BIND_SERVICE`, `NET_RAW`, `SYS_CHROOT`, `MKNOD`, `AUDIT_WRITE`, `SETFCAP`. Pas de `NET_ADMIN`, pas de `SYS_ADMIN`, pas de `SYS_TIME` : un root de conteneur ne peut pas toucher au réseau ni à l'horloge du nœud.
+
+```bash
+$ kubectl -n sc exec root -- chown 1234 /tmp && echo chown-ok
+chown-ok
+$ kubectl -n sc exec root -- ip link add dummy0 type dummy
+ip: RTNETLINK answers: Operation not permitted
+command terminated with exit code 2
+```
+
+Changer un propriétaire : oui (`CHOWN`). Créer une interface réseau : non (pas de `NET_ADMIN`).
+
+Et l'utilisateur 1000 de la leçon précédente ? Son `CapEff` vaut `0000000000000000` : un processus qui n'est pas root n'a **aucune** capacité active, même si le plafond `CapBnd` en contient. C'est l'une des raisons pour lesquelles ne pas être root protège autant.
+
+### Tout retirer, puis ajouter le strict nécessaire
+
+Le champ `capabilities` du `securityContext` d'un conteneur a deux listes, `drop` (retirer) et `add` (ajouter). La bonne pratique tient en une ligne : **`drop: ["ALL"]`**, puis ajouter seulement ce dont l'appli a vraiment besoin.
+
+```yaml title="dropall.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dropall
+  namespace: sc
+spec:
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: ["sleep", "1d"]
+      securityContext:
+        capabilities:
+          drop: ["ALL"]
+```
+
+```bash
+$ kubectl -n sc exec dropall -- grep -E '^Cap(Eff|Bnd)' /proc/1/status
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+$ kubectl -n sc exec dropall -- id
+uid=0(root) gid=0(root) groups=0(root),10(wheel)
+$ kubectl -n sc exec dropall -- chown 1234 /tmp
+chown: /tmp: Operation not permitted
+command terminated with exit code 1
+$ kubectl -n sc exec dropall -- ping -c1 -W1 10.96.0.1
+PING 10.96.0.1 (10.96.0.1): 56 data bytes
+ping: permission denied (are you root?)
+command terminated with exit code 1
+```
+
+Le processus est toujours root (`uid=0`), mais un root sans aucune capacité : il ne peut plus changer de propriétaire, ni faire de `ping` (qui demande `NET_RAW`). La question de `ping`, `are you root?`, est amusante : il est root, mais ça ne suffit plus.
+
+Une appli qui a vraiment besoin d'un pouvoir le reçoit nommément :
+
+```yaml
+      securityContext:
+        capabilities:
+          drop: ["ALL"]
+          add: ["NET_ADMIN"]
+```
+
+```bash
+$ kubectl -n sc exec netadmin -- grep CapEff /proc/1/status
+CapEff:	0000000000001000
+$ kubectl -n sc exec netadmin -- ip link add dummy0 type dummy
+$ kubectl -n sc exec netadmin -- ip link show dummy0
+12: dummy0: <BROADCAST,NOARP> mtu 1500 qdisc noop qlen 1000
+    link/ether 0a:de:88:de:05:1f brd ff:ff:ff:ff:ff:ff
+```
+
+Un seul bit (`0x1000`, la capacité numéro 12, `NET_ADMIN`), et l'interface est créée. Les noms s'écrivent **sans** le préfixe `CAP_` des pages de manuel Linux : `NET_ADMIN`, pas `CAP_NET_ADMIN`.
+
+<Encadre type="attention" title="Une faute dans un nom de capacité ne fait aucune erreur">
+Avec `add: ["CAP_NET_ADMIN"]`, le Pod démarre sans le moindre message… et sans `NET_ADMIN` : le masque reste celui par défaut. Vérifie toujours avec `grep CapEff /proc/1/status`.
+</Encadre>
+
+## Le mode privilégié : presque plus de conteneur
+
+`privileged: true` est le réglage le plus dangereux de Kubernetes. Un conteneur privilégié reçoit **toutes** les capacités, aucun filtrage seccomp, et voit **tous les périphériques du nœud** :
+
+```yaml
+      securityContext:
+        privileged: true
+```
+
+```bash
+$ kubectl -n sc exec priv -- grep -E '^(CapEff|Seccomp):' /proc/1/status
+CapEff:	000001ffffffffff
+Seccomp:	0
+$ kubectl -n sc exec root -- ls /dev | wc -l
+16
+$ kubectl -n sc exec priv -- ls /dev | wc -l
+170
+```
+
+Toutes les capacités (`1ffffffffff`), et 170 périphériques au lieu de 16 : les disques du nœud, sa console, sa mémoire noyau (`/dev/kmsg`)… Avec ça, sortir du conteneur et prendre le contrôle du nœud est une affaire de minutes. Un conteneur privilégié, c'est root sur le nœud.
+
+Qui en a besoin ? Des composants système très particuliers : certains plugins réseau (CNI) ou de stockage (CSI), des outils de supervision du noyau. Les nœuds des labs eux-mêmes sont des conteneurs Docker privilégiés, pour faire tourner Kubernetes dedans. Une appli métier, **jamais**.
+
+## readOnlyRootFilesystem : une image qu'on ne peut pas modifier
+
+Une fois dans un conteneur, un attaquant aime déposer des fichiers : un outil, un script, une version modifiée d'un programme de l'image. **`readOnlyRootFilesystem: true`** monte le système de fichiers de l'image en **lecture seule** :
+
+```yaml title="ro.yaml (extrait)"
+    - name: c
+      image: busybox:1.37
+      command: ["sleep", "1d"]
+      securityContext:
+        readOnlyRootFilesystem: true
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir: {}
+```
+
+```bash
+$ kubectl -n sc exec ro -- touch /etc/essai
+touch: /etc/essai: Read-only file system
+command terminated with exit code 1
+$ kubectl -n sc exec ro -- touch /tmp/essai && echo tmp-ok
+tmp-ok
+```
+
+Plus rien ne s'écrit dans l'image, sauf dans les **volumes** montés par-dessus. C'est le schéma habituel : lecture seule partout, et un `emptyDir` (chapitre 8) pour chaque dossier où l'appli doit vraiment écrire (fichiers temporaires, cache, fichier PID).
+
+Le difficile est de trouver ces dossiers. Le journal de l'appli te les donne, un par un :
+
+```bash
+$ kubectl -n sc logs nginx-ro | tail -1
+nginx: [emerg] mkdir() "/var/cache/nginx/client_temp" failed (30: Read-only file system)
+```
+
+Le code d'erreur **30** (`Read-only file system`) distingue ce cas du **13** (`Permission denied`) de la leçon précédente. Pour l'image `nginx`, il faut des volumes sur `/var/cache/nginx` et `/var/run` ; pour `nginxinc/nginx-unprivileged`, un seul sur `/tmp`, où elle range tout :
+
+```yaml title="extrait : nginx-unprivileged en lecture seule"
+    - name: nginx
+      image: nginxinc/nginx-unprivileged:1.27
+      securityContext:
+        readOnlyRootFilesystem: true
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir: {}
+```
+
+Bonus : une appli qui ne peut écrire que dans quelques dossiers connus est aussi plus facile à comprendre et à déboguer.
+
+## allowPrivilegeEscalation : pas de retour en arrière
+
+Sous Linux, un processus peut **gagner** des droits en cours de route, en lançant un programme marqué *setuid* (comme `sudo` ou `passwd`, qui s'exécutent avec les droits de root quel que soit l'utilisateur qui les lance). Ton conteneur démarre en UID 1000, mais si l'image contient un tel programme, un attaquant peut s'en servir pour redevenir root.
+
+**`allowPrivilegeEscalation: false`** l'interdit : le noyau pose le drapeau `no_new_privs` sur le processus, et plus aucun programme lancé ensuite ne pourra obtenir plus de droits que lui. Le drapeau se voit dans `/proc/1/status` (`NoNewPrivs: 1`, voir l'exemple complet plus bas).
+
+Ce champ ne coûte rien et ne casse presque jamais une appli : mets-le partout. (Il est incompatible avec `privileged: true`, l'API refuse la combinaison : `cannot set allowPrivilegeEscalation to false and privileged to true`.)
+
+## seccomp : filtrer les appels au noyau
+
+Un processus demande tout au noyau par des **appels système** (*syscalls*) : ouvrir un fichier, créer un processus, monter un disque, charger un module… Linux en compte plus de 300. Une appli web en utilise quelques dizaines. Les autres sont autant de portes pour exploiter une faille du noyau.
+
+**seccomp** (*secure computing*) est un filtre du noyau qui bloque les appels système non autorisés. Le profil **`RuntimeDefault`** est la liste par défaut du runtime : il bloque plusieurs dizaines d'appels dangereux et rarement utiles, sans gêner les applis normales.
+
+Le piège : **par défaut, Kubernetes n'applique aucun filtre** (`Unconfined`). Il faut le demander :
+
+```yaml
+  securityContext:          # niveau Pod, pour tous les conteneurs
+    seccompProfile:
+      type: RuntimeDefault
+```
+
+```bash
+$ kubectl -n sc exec root -- grep Seccomp: /proc/1/status
+Seccomp:	0
+$ kubectl -n sc exec durci -- grep Seccomp: /proc/1/status
+Seccomp:	2
+```
+
+`0` : aucun filtre. `2` : filtre actif. Les trois valeurs possibles de `type` :
+
+| `type` | Effet |
+| --- | --- |
+| `Unconfined` | aucun filtre (le défaut) |
+| `RuntimeDefault` | le profil par défaut du runtime : le bon choix pour presque tout |
+| `Localhost` | un profil sur mesure, écrit dans un fichier sur le nœud (`localhostProfile: <chemin>`) |
+
+Un voisin de seccomp, **AppArmor** (`appArmorProfile`), limite les fichiers et les opérations d'un programme ; il n'est disponible que sur les nœuds où AppArmor est activé (Ubuntu, Debian), et son profil `RuntimeDefault` est appliqué automatiquement là où il existe.
+
+## Tout ensemble : un conteneur durci
+
+Voici le `securityContext` qu'il faut savoir écrire les yeux fermés. Il cumule tout ce que tu as vu dans cette leçon et la précédente :
+
+```yaml title="durci.yaml" {7-11,16-20}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: durci
+  namespace: sc
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: ["sleep", "1d"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+```
+
+```bash
+$ kubectl -n sc exec durci -- grep -E '^(Cap|NoNewPrivs|Seccomp)' /proc/1/status
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	1
+$ kubectl -n sc exec durci -- id
+uid=1000 gid=0(root) groups=0(root)
+```
+
+Un utilisateur ordinaire, aucune capacité (même pas dans le plafond), aucune escalade possible, un filtre seccomp actif, et une image en lecture seule. Si un attaquant entre dans ce conteneur, il n'y trouve presque rien à faire.
+
+| Réglage | Niveau | Pourquoi |
+| --- | --- | --- |
+| `runAsNonRoot: true` (+ `runAsUser`) | Pod ou conteneur | jamais root |
+| `seccompProfile.type: RuntimeDefault` | Pod ou conteneur | filtre les appels système dangereux |
+| `allowPrivilegeEscalation: false` | conteneur | pas de retour vers root (setuid) |
+| `capabilities.drop: ["ALL"]` | conteneur | aucun morceau de root |
+| `readOnlyRootFilesystem: true` | conteneur | image non modifiable (prévoir des `emptyDir`) |
+| pas de `privileged: true` | conteneur | sinon, plus aucune des protections ci-dessus |
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Les capacités par défaut">
+
+```bash
+$ kubectl run cap --image=busybox:1.37 -- sleep 1d
+$ kubectl exec cap -- grep CapEff /proc/1/status
+$ kubectl exec cap -- ping -c1 -W1 10.96.0.1
+```
+
+`a80425fb`, et le ping part (même s'il n'obtient pas de réponse de cette adresse).
+</Etape>
+<Etape title="Tout retirer">
+Écris `dropall.yaml` comme dans la leçon, applique-le, puis :
+
+```bash
+$ kubectl exec dropall -- grep CapEff /proc/1/status
+$ kubectl exec dropall -- ping -c1 -W1 10.96.0.1
+$ kubectl exec dropall -- chown 1234 /tmp
+```
+
+Masque à zéro, et deux `permission denied` / `Operation not permitted`.
+</Etape>
+<Etape title="Lecture seule">
+Crée un Pod `nginx:1.27` avec `readOnlyRootFilesystem: true`, sans volume. Regarde-le planter (`kubectl logs`), puis ajoute deux `emptyDir` sur `/var/cache/nginx` et `/var/run` jusqu'à ce qu'il soit `Running`.
+</Etape>
+<Etape title="Le conteneur durci">
+Applique `durci.yaml` et vérifie les cinq lignes `CapEff`, `CapBnd`, `NoNewPrivs`, `Seccomp` et `id`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Explication |
+| --- | --- |
+| `Operation not permitted` sur une action système (`chown`, `ip link`, `mount`, `date -s`) | Il manque une capacité. Ajoute **seulement** celle-là dans `add`, après `drop: ["ALL"]`. |
+| `ping: permission denied (are you root?)` | Il manque `NET_RAW`. Pour un simple test réseau, préfère `wget`, `nc` ou `curl`, qui n'en ont pas besoin. |
+| Une capacité ajoutée n'a aucun effet | Nom avec le préfixe `CAP_` (ignoré en silence), ou processus non root (ses capacités restent inactives). |
+| `… failed (30: Read-only file system)` dans les logs | `readOnlyRootFilesystem: true` : monte un `emptyDir` sur ce dossier. |
+| `cannot set allowPrivilegeEscalation to false and privileged to true` | Combinaison contradictoire, refusée par l'API. |
+| `Seccomp: 0` alors que tu croyais être protégé | Kubernetes n'applique pas seccomp par défaut : ajoute `seccompProfile.type: RuntimeDefault`. |
+
+## À retenir
+
+- Les pouvoirs de root sont découpés en **capacités**. containerd en donne 14 par défaut à un conteneur root ; un processus non root n'en a aucune d'active.
+- **`capabilities.drop: ["ALL"]`**, puis `add` du strict nécessaire, sans le préfixe `CAP_`. Vérifie avec `grep CapEff /proc/1/status`.
+- **`privileged: true`** donne toutes les capacités, tous les périphériques, aucun filtre : c'est root sur le nœud. Jamais pour une appli.
+- **`readOnlyRootFilesystem: true`** fige l'image ; les dossiers où l'appli écrit reçoivent un `emptyDir`.
+- **`allowPrivilegeEscalation: false`** empêche de regagner des droits (`NoNewPrivs: 1`).
+- **seccomp** filtre les appels système, mais n'est **pas actif par défaut** : `seccompProfile.type: RuntimeDefault` (`Seccomp: 2`).
+- Le conteneur durci : `runAsNonRoot`, `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, et si possible `readOnlyRootFilesystem`.

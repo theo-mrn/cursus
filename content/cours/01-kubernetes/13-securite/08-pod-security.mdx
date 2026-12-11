@@ -1,0 +1,312 @@
+---
+title: "Pod Security Standards et Pod Security Admission"
+description: Les trois profils de sécurité des Pods (privileged, baseline, restricted), les trois modes d'application par namespace (enforce, warn, audit), les vrais messages de refus, et le piège des Deployments qui ne créent aucun Pod.
+duration: 15
+---
+
+Les deux leçons précédentes t'ont appris à **durcir** un Pod : pas de root, aucune capacité, pas d'escalade, seccomp. Très bien… si tout le monde le fait. Mais dans un cluster partagé, qui garantit que l'équipe d'à côté ne lance pas un Pod `privileged: true` avec un volume `hostPath: /` ? Rappelle-toi la leçon 5 : quiconque peut créer un Pod peut lui donner ces réglages. RBAC dit **qui** peut créer des Pods, pas **quels** Pods.
+
+Il faut une règle appliquée **par le cluster**, au moment de la création : la porte 3, l'**admission** (leçon 1). Kubernetes en fournit une, prête à l'emploi et activée par défaut : **Pod Security Admission**. Elle s'appuie sur trois profils standard, les **Pod Security Standards**.
+
+## Trois profils : privileged, baseline, restricted
+
+Les **Pod Security Standards** (PSS) sont trois listes de règles, définies par le projet Kubernetes, de la plus permissive à la plus stricte :
+
+| Profil | En une phrase | Pour qui |
+| --- | --- | --- |
+| **`privileged`** | aucune restriction | les composants système qui en ont vraiment besoin (réseau, stockage, supervision du nœud) |
+| **`baseline`** | bloque les **escalades connues** : ce qui permet évidemment de sortir du conteneur | les applis ordinaires, sans effort particulier |
+| **`restricted`** | applique **toutes les bonnes pratiques** de durcissement | les applis sensibles, et idéalement toutes |
+
+Ce que chaque profil interdit (les règles principales) :
+
+| Règle | `baseline` | `restricted` |
+| --- | --- | --- |
+| `privileged: true` | interdit | interdit |
+| `hostNetwork`, `hostPID`, `hostIPC` (partager le réseau ou les processus du nœud) | interdits | interdits |
+| volumes `hostPath` | interdits | interdits |
+| `hostPort` | interdit | interdit |
+| capacités ajoutées hors d'une petite liste sûre (`NET_ADMIN`, `SYS_ADMIN`…) | interdites | interdites |
+| `capabilities.drop: ["ALL"]` | — | **obligatoire** (seul ajout permis : `NET_BIND_SERVICE`) |
+| `allowPrivilegeEscalation: false` | — | **obligatoire** |
+| `runAsNonRoot: true` (et pas de `runAsUser: 0`) | — | **obligatoire** |
+| `seccompProfile.type` : `RuntimeDefault` ou `Localhost` | — (seul `Unconfined` explicite est interdit) | **obligatoire** |
+| types de volumes | tous sauf `hostPath` | seulement les volumes « sûrs » (`emptyDir`, `configMap`, `secret`, `persistentVolumeClaim`, `projected`, `downwardAPI`…) |
+
+Tu reconnais la colonne `restricted` : c'est exactement le conteneur durci de la leçon précédente. (`readOnlyRootFilesystem` n'en fait pas partie : il reste une bonne pratique, pas une obligation.)
+
+## Pod Security Admission : un label sur le namespace
+
+Le contrôleur d'admission **`PodSecurity`** applique ces profils. Il est actif par défaut dans tout cluster récent ; il n'y a rien à installer. On le règle **par namespace**, avec des **labels** (chapitre 4) de la forme :
+
+```
+pod-security.kubernetes.io/<MODE>: <PROFIL>
+pod-security.kubernetes.io/<MODE>-version: <VERSION>     (facultatif)
+```
+
+Trois **modes**, combinables :
+
+| Mode | Effet sur un Pod qui ne respecte pas le profil |
+| --- | --- |
+| **`enforce`** | le Pod est **refusé** |
+| **`warn`** | le Pod est accepté, mais kubectl affiche un **avertissement** |
+| **`audit`** | le Pod est accepté, et une mention est ajoutée au **journal d'audit** de l'API server (s'il est activé) |
+
+Sans aucun label, un namespace n'a aucune restriction : c'est l'équivalent de `privileged`. Les namespaces d'un cluster neuf, `kube-system` compris, n'ont que leur label de nom :
+
+```bash
+$ kubectl get ns kube-system --show-labels
+NAME          STATUS   AGE     LABELS
+kube-system   Active   6m12s   kubernetes.io/metadata.name=kube-system
+```
+
+## enforce et warn, avec les vrais messages
+
+Prenons un namespace `psa` où l'on **refuse** ce qui ne respecte pas `baseline`, et où l'on **avertit** pour ce qui ne respecte pas `restricted`. C'est une configuration très courante pendant une migration :
+
+```bash
+$ kubectl create ns psa
+namespace/psa created
+$ kubectl label ns psa pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/warn=restricted
+namespace/psa labeled
+```
+
+Un Pod nginx ordinaire respecte `baseline` (rien d'évidemment dangereux), mais pas `restricted` :
+
+```bash
+$ kubectl -n psa run web --image=nginx:1.27
+pod/web created
+Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "web" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "web" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "web" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "web" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+```
+
+Le Pod est **créé** (`pod/web created`), avec un **avertissement** qui est une vraie liste de choses à faire. Lis-le bien, il suit toujours le même format : `would violate PodSecurity "<profil>:<version>"`, puis chaque règle enfreinte, et entre parenthèses **le champ exact à régler**. Ici, les quatre réglages `restricted` de la leçon précédente.
+
+Un Pod privilégié, en revanche, enfreint `baseline`, le niveau `enforce` :
+
+```bash
+$ kubectl -n psa run priv --image=busybox:1.37 --privileged -- sleep 1d
+Error from server (Forbidden): pods "priv" is forbidden: violates PodSecurity "baseline:latest": privileged (container "priv" must not set securityContext.privileged=true)
+```
+
+**Refusé** : `is forbidden: violates PodSecurity`. Même chose pour un volume `hostPath` :
+
+```bash
+$ kubectl apply -f hostpath.yaml
+Error from server (Forbidden): error when creating "hostpath.yaml": pods "hostpath" is forbidden: violates PodSecurity "baseline:latest": hostPath volumes (volume "h")
+```
+
+Et dans un namespace `strict` en `enforce=restricted`, le simple nginx est refusé à son tour :
+
+```bash
+$ kubectl create ns strict
+namespace/strict created
+$ kubectl label ns strict pod-security.kubernetes.io/enforce=restricted
+namespace/strict labeled
+$ kubectl -n strict run web --image=nginx:1.27
+Error from server (Forbidden): pods "web" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "web" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "web" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "web" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "web" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+```
+
+## Un Pod conforme au profil restricted
+
+Pour passer, il faut les quatre réglages **et** une image qui tourne sans root (sinon, `runAsNonRoot` fera échouer le démarrage, leçon 6). Avec `nginxinc/nginx-unprivileged`, qui écoute sur le port 8080 :
+
+```yaml title="conforme.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: conforme
+  namespace: strict
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: web
+      image: nginxinc/nginx-unprivileged:1.27
+      ports:
+        - containerPort: 8080
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+```
+
+```bash
+$ kubectl apply -f conforme.yaml
+pod/conforme created
+$ kubectl -n strict get pod conforme
+NAME       READY   STATUS    RESTARTS   AGE
+conforme   1/1     Running   0          1s
+```
+
+Oublie un seul réglage, et le message ne cite plus que celui-là. Sans `seccompProfile`, par exemple :
+
+```bash
+$ kubectl apply -f presque.yaml
+Error from server (Forbidden): error when creating "presque.yaml": pods "presque" is forbidden: violates PodSecurity "restricted:latest": seccompProfile (pod or container "web" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+```
+
+D'autres messages que tu croiseras avec `restricted` :
+
+```
+violates PodSecurity "restricted:v1.36": runAsUser=0 (pod must not set runAsUser=0)
+violates PodSecurity "restricted:v1.36": unrestricted capabilities (container "c" must not include "NET_RAW" in securityContext.capabilities.add)
+violates PodSecurity "restricted:latest": host namespaces (hostNetwork=true), …
+```
+
+## Le piège : un Deployment qui ne crée aucun Pod
+
+Voici l'erreur qui fait perdre le plus de temps. Dans le namespace `strict`, crée un **Deployment** non conforme :
+
+```bash
+$ kubectl -n strict create deployment web --image=nginx:1.27
+Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "nginx" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (container "nginx" must set securityContext.capabilities.drop=["ALL"]), runAsNonRoot != true (pod or container "nginx" must set securityContext.runAsNonRoot=true), seccompProfile (pod or container "nginx" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")
+deployment.apps/web created
+```
+
+Le Deployment est **créé**. Pod Security Admission ne refuse que des **Pods** ; pour un Deployment (ou un Job, un DaemonSet…), il se contente d'un avertissement, poli, que l'on manque facilement dans un `kubectl apply` de dix fichiers. Puis le contrôleur de ReplicaSet (chapitre 5) essaie de créer les Pods… et l'admission les refuse :
+
+```bash
+$ kubectl -n strict get deploy,rs,pods
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   0/1     0            0           3s
+
+NAME                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-7d876db474   1         0         0       3s
+```
+
+`READY 0/1`, un ReplicaSet à `CURRENT 0`, et **aucun Pod**. Rien dans `kubectl get pods` : il n'y a pas de Pod en erreur à décrire, puisqu'aucun n'a été créé. L'explication est dans les **événements du ReplicaSet** :
+
+```bash
+$ kubectl -n strict describe rs -l app=web | tail -2
+  Warning  FailedCreate  2s    replicaset-controller  Error creating: pods "web-7d876db474-hbjvg" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false (container "nginx" must set securityContext.allowPrivilegeEscalation=false), unrestricted capabilities (…), runAsNonRoot != true (…), seccompProfile (…)
+  Warning  FailedCreate  1s    replicaset-controller  (combined from similar events): Error creating: pods "web-7d876db474-zd2sc" is forbidden: violates PodSecurity "restricted:latest": …
+$ kubectl -n strict describe deploy web | grep -A4 Conditions
+Conditions:
+  Type             Status  Reason
+  ----             ------  ------
+  Progressing      True    NewReplicaSetCreated
+  Available        False   MinimumReplicasUnavailable
+  ReplicaFailure   True    FailedCreate
+```
+
+La condition **`ReplicaFailure … FailedCreate`** du Deployment est l'indice à retenir. Réflexe : un Deployment sans Pod → `kubectl describe rs` (ou `kubectl get events`). Tu as vu le même symptôme au chapitre 9 avec un quota dépassé, et dans la leçon 3 avec un ServiceAccount inexistant : c'est la signature d'un **refus d'admission** pour des Pods créés par un contrôleur.
+
+La correction se fait dans le **modèle de Pod** du Deployment (`spec.template.spec`) : les mêmes réglages qu'au-dessus, et une image non root. Le Deployment crée alors un nouveau ReplicaSet, dont les Pods passent.
+
+## Appliquer un profil à un namespace existant
+
+Poser `enforce` sur un namespace qui contient déjà des Pods non conformes **ne les supprime pas** : l'admission ne contrôle que les créations. Mais kubectl te prévient :
+
+```bash
+$ kubectl label --overwrite ns psa pod-security.kubernetes.io/enforce=restricted
+Warning: existing pods in namespace "psa" violate the new PodSecurity enforce level "restricted:latest"
+Warning: web: allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/psa labeled
+$ kubectl -n psa get pods
+NAME   READY   STATUS    RESTARTS   AGE
+web    1/1     Running   0          5s
+```
+
+Le Pod `web` tourne toujours… jusqu'à son prochain remplacement (un rollout, un nœud qui tombe) : son remplaçant sera refusé. D'où la méthode recommandée : **tester avant d'appliquer**, avec `--dry-run=server`. L'API server fait tout le travail, affiche les avertissements, et n'enregistre rien :
+
+```bash
+$ kubectl label --dry-run=server --overwrite ns default pod-security.kubernetes.io/enforce=restricted
+namespace/default labeled (server dry run)
+Warning: existing pods in namespace "default" violate the new PodSecurity enforce level "restricted:latest"
+Warning: curl (and 5 other pods): allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+```
+
+La démarche habituelle pour durcir un namespace en production :
+
+<Etapes>
+<Etape title="Observer">
+`warn=restricted` et `audit=restricted` : rien n'est bloqué, mais chaque déploiement affiche ce qui coince.
+</Etape>
+<Etape title="Corriger">
+Les équipes ajoutent les réglages à leurs manifestes, jusqu'à ce que les avertissements disparaissent.
+</Etape>
+<Etape title="Vérifier">
+`kubectl label --dry-run=server … enforce=restricted` ne doit plus afficher d'avertissement.
+</Etape>
+<Etape title="Appliquer">
+`enforce=restricted`. Garde `warn` et `audit` au même niveau.
+</Etape>
+</Etapes>
+
+### La version du profil
+
+Les messages disent `restricted:latest` : par défaut, c'est la dernière version des règles, celle de la version de Kubernetes du cluster. Les règles évoluent un peu d'une version à l'autre ; le label `-version` fige celle qu'on veut, pour qu'une mise à jour du cluster ne bloque pas soudain des Pods :
+
+```bash
+$ kubectl label ns strict pod-security.kubernetes.io/enforce-version=v1.36
+namespace/strict labeled
+```
+
+Les messages disent alors `restricted:v1.36`.
+
+<Encadre type="info" title="Et PodSecurityPolicy ?">
+Tu croiseras dans de vieux tutoriels l'objet **PodSecurityPolicy** (PSP). Il a été **supprimé** de Kubernetes en version 1.25 (2022), remplacé par Pod Security Admission. Pour des règles plus fines que les trois profils (images autorisées, labels obligatoires…), on utilise une ValidatingAdmissionPolicy (leçon 1) ou un outil comme Kyverno.
+</Encadre>
+
+Enfin, un administrateur peut configurer des **exemptions** (des utilisateurs, des namespaces ou des RuntimeClasses que PodSecurity ignore) et un niveau par défaut pour tout le cluster, dans un fichier `AdmissionConfiguration` donné à l'API server. Ce n'est pas fait sur les clusters kubeadm par défaut, ni dans les labs.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Avertir sans bloquer">
+
+```bash
+$ kubectl create ns essai
+$ kubectl label ns essai pod-security.kubernetes.io/warn=restricted
+$ kubectl -n essai run web --image=nginx:1.27
+```
+
+Le Pod est créé, avec la liste des quatre réglages manquants.
+</Etape>
+<Etape title="Bloquer">
+
+```bash
+$ kubectl label ns essai pod-security.kubernetes.io/enforce=baseline
+$ kubectl -n essai run priv --image=busybox:1.37 --privileged -- sleep 1d
+$ kubectl label --overwrite ns essai pod-security.kubernetes.io/enforce=restricted
+```
+
+Le Pod privilégié est refusé ; le passage à `restricted` t'avertit que `web` ne respecte pas le nouveau niveau.
+</Etape>
+<Etape title="Le Deployment fantôme">
+
+```bash
+$ kubectl -n essai create deployment app --image=nginx:1.27
+$ kubectl -n essai get deploy,rs,pods
+$ kubectl -n essai describe rs -l app=app | tail -1
+```
+
+Repère `FailedCreate` et `violates PodSecurity`.
+</Etape>
+<Etape title="Le réparer">
+Avec `kubectl -n essai edit deployment app`, remplace l'image par `nginxinc/nginx-unprivileged:1.27` et ajoute dans le modèle de Pod les réglages de `conforme.yaml`. Vérifie `kubectl -n essai get deploy app` : `1/1`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Explication |
+| --- | --- |
+| `Warning: would violate PodSecurity "restricted:latest": …` | Mode `warn` : le Pod est créé, mais ne respecte pas le profil. Chaque parenthèse donne le champ à régler. |
+| `pods "x" is forbidden: violates PodSecurity "baseline:latest": …` | Mode `enforce` : le Pod est refusé. |
+| Deployment à `0/N`, aucun Pod, condition `ReplicaFailure` | Les Pods du Deployment sont refusés par l'admission : `kubectl describe rs`, événement `FailedCreate`. Corrige le modèle de Pod. |
+| Le Pod passe l'admission, puis `CreateContainerConfigError` | `runAsNonRoot: true` est respecté sur le papier, mais l'image tourne en root (leçon 6) : change d'image ou ajoute `runAsUser`. |
+| `metadata.labels[pod-security.kubernetes.io/enforce]: Invalid value: "strict": must be one of privileged, baseline, restricted` | Faute dans le nom du profil. |
+| Pods non conformes toujours là après `enforce` | Normal : seules les créations sont contrôlées. Ils seront refusés à leur remplacement. |
+
+## À retenir
+
+- Les **Pod Security Standards** : trois profils, **`privileged`** (aucune restriction), **`baseline`** (bloque les escalades évidentes : privileged, hostPath, hostNetwork…), **`restricted`** (exige le conteneur durci : `runAsNonRoot`, `allowPrivilegeEscalation: false`, `drop: ["ALL"]`, `seccompProfile`).
+- **Pod Security Admission** les applique par **namespace**, avec des labels `pod-security.kubernetes.io/<mode>: <profil>`. Modes : **`enforce`** (refuse), **`warn`** (avertit), **`audit`** (journalise). Sans label : aucune restriction.
+- Les messages `violates PodSecurity "<profil>:<version>"` donnent, pour chaque règle, le **champ exact** à régler.
+- Seuls les **Pods** sont refusés : un Deployment non conforme est accepté, et ses Pods échouent en silence (**`FailedCreate`** dans `kubectl describe rs`).
+- Durcir un namespace : `warn` et `audit` d'abord, `kubectl label --dry-run=server` ensuite, `enforce` enfin. `-version` fige la version des règles.

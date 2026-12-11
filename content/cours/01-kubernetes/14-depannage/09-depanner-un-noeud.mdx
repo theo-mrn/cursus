@@ -1,0 +1,423 @@
+---
+title: "Dépanner un nœud : NotReady, kubelet, journalctl, crictl"
+description: Ce que veut dire NotReady, ce que deviennent les Pods du nœud, et comment trouver la cause sur la machine elle-même, du kubelet arrêté au container runtime en panne, avec systemctl, journalctl et crictl.
+duration: 18
+---
+
+Jusqu'ici, toutes les pannes se lisaient avec kubectl : un Pod, un Service, un event. Mais parfois, c'est la **machine** qui va mal. Un matin, `kubectl get nodes` affiche ceci :
+
+```bash
+$ kubectl get nodes
+NAME           STATUS     ROLES           AGE     VERSION
+controlplane   Ready      control-plane   2m36s   v1.36.4
+node01         NotReady   <none>          2m22s   v1.36.4
+```
+
+`node01` est **NotReady**. Que s'est-il passé ? Les Pods qui tournaient dessus sont-ils perdus ? Et surtout, où chercher, puisque le problème est en dessous de Kubernetes ?
+
+Cette leçon répond avec des pannes réelles, provoquées sur un cluster de lab : un kubelet arrêté, un kubelet mal configuré, un container runtime arrêté. Tu y retrouveras les pièces du chapitre 1 ([Les nœuds en détail](/parcours/kubernetes/fondamentaux/noeuds-en-detail)) : le **kubelet**, l'agent de Kubernetes sur chaque nœud, et **containerd**, le container runtime qui lance réellement les conteneurs.
+
+## Qui décide qu'un nœud est NotReady ?
+
+Un nœud n'envoie pas de message « je suis en panne ». C'est le **silence** qui le trahit.
+
+<Etapes>
+<Etape title="Le kubelet donne des nouvelles">
+Toutes les 10 secondes environ, le kubelet de chaque nœud renouvelle un petit objet **Lease** (un « bail ») dans l'API, et publie régulièrement l'état du nœud : ses **conditions** (`Ready`, `MemoryPressure`, `DiskPressure`, `PIDPressure`).
+</Etape>
+<Etape title="Le controller manager surveille">
+Dans le controller manager, le **node controller** vérifie ces nouvelles. Si un nœud se tait trop longtemps (environ **40 secondes**), il passe ses conditions à `Unknown` : le nœud devient `NotReady`.
+</Etape>
+<Etape title="Le nœud reçoit des taints">
+Le node controller pose des **taints** sur le nœud (chapitre 9, [Taints et tolerations](/parcours/kubernetes/scheduling/taints-tolerations)) : plus aucun nouveau Pod n'y est placé, et les Pods existants sont menacés d'éviction.
+</Etape>
+</Etapes>
+
+Le nœud peut aussi être `NotReady` alors que le kubelet parle encore : c'est lui qui annonce qu'il ne peut pas faire son travail (`Ready False`, avec une raison). On verra que cette différence, `Unknown` ou `False`, est le premier indice.
+
+## Panne 1 : le kubelet est arrêté
+
+Sur `node01`, quelqu'un a arrêté le kubelet (`systemctl stop kubelet`, à 23:51:52). Voici `kubectl get nodes`, relevé toutes les 10 secondes :
+
+```text
+23:52:03   node01   Ready      <none>   102s   v1.36.4
+23:52:13   node01   Ready      <none>   112s   v1.36.4
+23:52:23   node01   Ready      <none>   2m2s   v1.36.4
+23:52:33   node01   Ready      <none>   2m12s  v1.36.4
+23:52:43   node01   NotReady   <none>   2m22s  v1.36.4
+```
+
+Pendant **43 secondes**, rien ne se voit : le nœud reste `Ready`. Puis il bascule. Un nœud qui vient de tomber peut donc paraître sain pendant près d'une minute.
+
+### Ce que dit describe node
+
+```bash
+$ kubectl describe node node01
+...
+Taints:             node.kubernetes.io/unreachable:NoExecute
+                    node.kubernetes.io/unreachable:NoSchedule
+Unschedulable:      false
+Conditions:
+  Type             Status    LastHeartbeatTime                 LastTransitionTime                Reason              Message
+  ----             ------    -----------------                 ------------------                ------              -------
+  MemoryPressure   Unknown   Sat, 05 Dec 2026 23:50:52 +0000   Sat, 05 Dec 2026 23:52:35 +0000   NodeStatusUnknown   Kubelet stopped posting node status.
+  DiskPressure     Unknown   Sat, 05 Dec 2026 23:50:52 +0000   Sat, 05 Dec 2026 23:52:35 +0000   NodeStatusUnknown   Kubelet stopped posting node status.
+  PIDPressure      Unknown   Sat, 05 Dec 2026 23:50:52 +0000   Sat, 05 Dec 2026 23:52:35 +0000   NodeStatusUnknown   Kubelet stopped posting node status.
+  Ready            Unknown   Sat, 05 Dec 2026 23:50:52 +0000   Sat, 05 Dec 2026 23:52:35 +0000   NodeStatusUnknown   Kubelet stopped posting node status.
+...
+Events:
+  Type    Reason          Age    From             Message
+  ----    ------          ----   ----             -------
+  Normal  RegisteredNode  2m38s  node-controller  Node node01 event: Registered Node node01 in Controller
+  Normal  NodeNotReady    28s    node-controller  Node node01 status is now: NodeNotReady
+```
+
+Trois indices :
+
+- **`Status Unknown`** et le message **`Kubelet stopped posting node status`** : ce n'est pas le kubelet qui dit qu'il va mal, c'est le node controller qui constate qu'il ne dit plus rien. Le kubelet est arrêté, bloqué, ou le nœud est injoignable (machine éteinte, réseau coupé).
+- **`LastHeartbeatTime`** : la dernière nouvelle reçue (23:50:52). Ça date le début de la panne.
+- **Les taints `unreachable`** : `NoSchedule` empêche d'y placer de nouveaux Pods, `NoExecute` menace ceux qui y sont.
+
+### Et les Pods du nœud ?
+
+```bash
+$ kubectl get pods -o wide
+NAME                   READY   STATUS    RESTARTS   AGE     IP            NODE     NOMINATED NODE   READINESS GATES
+journal                1/1     Running   0          2m40s   10.244.1.6    node01   <none>           <none>
+web-7d876db474-5qq9c   1/1     Running   0          91s     10.244.1.10   node01   <none>           <none>
+web-7d876db474-ljprc   1/1     Running   0          91s     10.244.1.11   node01   <none>           <none>
+```
+
+Toujours `Running`. C'est trompeur : l'API affiche le **dernier état connu**, que plus personne ne met à jour. Sur le nœud, les conteneurs tournent bel et bien encore (containerd ne dépend pas du kubelet), mais Kubernetes ne peut plus rien pour eux. Les commandes qui passent par le kubelet échouent :
+
+```bash
+$ kubectl exec deploy/web -- true
+error: unable to upgrade connection: error dialing backend: dial tcp 172.22.0.3:10250: connect: connection refused
+$ kubectl logs web-7d876db474-5qq9c --tail=1
+Error from server: Get "https://172.22.0.3:10250/containerLogs/default/web-7d876db474-5qq9c/nginx?tailLines=1": dial tcp 172.22.0.3:10250: connect: connection refused
+```
+
+Le port **10250** est celui du kubelet : c'est lui qui sert `kubectl logs` et `kubectl exec`. `connection refused` sur ce port, c'est presque une signature de kubelet arrêté.
+
+Que deviennent ces Pods ensuite ? Chaque Pod reçoit automatiquement deux tolerations :
+
+```bash
+$ kubectl get pod -l app=web -o jsonpath='{.items[0].spec.tolerations}' | jq
+[
+  {
+    "effect": "NoExecute",
+    "key": "node.kubernetes.io/not-ready",
+    "operator": "Exists",
+    "tolerationSeconds": 300
+  },
+  {
+    "effect": "NoExecute",
+    "key": "node.kubernetes.io/unreachable",
+    "operator": "Exists",
+    "tolerationSeconds": 300
+  }
+]
+```
+
+`tolerationSeconds: 300` : un Pod supporte la taint `unreachable` pendant **5 minutes**. Ensuite, il est évincé. Les Pods d'un Deployment sont alors recréés sur un autre nœud par leur ReplicaSet ; un Pod nu, comme `journal`, est simplement perdu. Les Pods d'un DaemonSet, eux, tolèrent ces taints sans limite : ils restent attachés à leur nœud.
+
+### Sur le nœud
+
+Maintenant, il faut aller sur la machine : l'onglet **ssh node01** dans les labs, ou `kubectl debug node/node01` (leçon [kubectl debug](/parcours/kubernetes/depannage/debug)), ou un vrai SSH. Le kubelet est un **service systemd** : `systemctl` dit dans quel état il est.
+
+```bash
+$ systemctl status kubelet --no-pager
+○ kubelet.service - kubelet: The Kubernetes Node Agent
+     Loaded: loaded (/etc/systemd/system/kubelet.service; enabled; preset: enabled)
+    Drop-In: /etc/systemd/system/kubelet.service.d
+             └─10-kubeadm.conf, 11-kind.conf
+     Active: inactive (dead) since Sat 2026-12-05 23:51:52 UTC; 1min 11s ago
+   Duration: 1min 31.782s
+   Main PID: 244 (code=exited, status=0/SUCCESS)
+...
+Dec 05 23:51:52 node01 systemd[1]: Stopping kubelet.service - kubelet: The Kubernetes Node Agent...
+Dec 05 23:51:52 node01 systemd[1]: kubelet.service: Deactivated successfully.
+Dec 05 23:51:52 node01 systemd[1]: Stopped kubelet.service - kubelet: The Kubernetes Node Agent.
+```
+
+Lis la ligne **`Active`** :
+
+| Active | Ce que ça veut dire |
+| --- | --- |
+| `active (running)` | il tourne (le problème est ailleurs : réseau, runtime, certificats) |
+| `inactive (dead)` | il est arrêté, proprement : quelqu'un l'a arrêté, ou il n'a jamais été démarré |
+| `activating (auto-restart) (Result: exit-code)` | il démarre, plante, et systemd le relance en boucle : une erreur de configuration |
+
+Et la ligne **`Loaded`** : `enabled` veut dire qu'il démarrera tout seul au prochain démarrage de la machine. S'il est `disabled`, il faudra l'activer aussi.
+
+Ici, `inactive (dead)` et `Stopped kubelet.service` : il a été arrêté. La réparation :
+
+```bash
+$ systemctl start kubelet
+$ kubectl get nodes
+NAME           STATUS   ROLES           AGE     VERSION
+controlplane   Ready    control-plane   3m12s   v1.36.4
+node01         Ready    <none>          2m58s   v1.36.4
+```
+
+Si le service était aussi `disabled`, `systemctl enable --now kubelet` l'active et le démarre d'un coup.
+
+## Panne 2 : le kubelet ne démarre plus
+
+Plus sournois : le kubelet est censé tourner, mais il plante à chaque démarrage. Ici, quelqu'un a modifié son fichier de configuration et s'est trompé d'un caractère dans un chemin.
+
+```bash
+$ systemctl status kubelet --no-pager
+● kubelet.service - kubelet: The Kubernetes Node Agent
+     Loaded: loaded (/etc/systemd/system/kubelet.service; enabled; preset: enabled)
+    Drop-In: /etc/systemd/system/kubelet.service.d
+             └─10-kubeadm.conf, 11-kind.conf
+     Active: activating (auto-restart) (Result: exit-code) since Sat 2026-12-05 23:54:36 UTC; 902ms ago
+    Process: 3800 ExecStart=/usr/bin/kubelet $KUBELET_KUBECONFIG_ARGS $KUBELET_CONFIG_ARGS $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS (code=exited, status=1/FAILURE)
+   Main PID: 3800 (code=exited, status=1/FAILURE)
+```
+
+`activating (auto-restart)` et `status=1/FAILURE` : il démarre, échoue, et systemd réessaie. Pourquoi ? `systemctl status` ne le dit pas toujours. Le **journal** de systemd, lui, garde tout ce que le kubelet a écrit :
+
+```bash
+$ journalctl -u kubelet --no-pager -n 12
+Dec 05 23:54:36 node01 systemd[1]: kubelet.service: Scheduled restart job, restart counter is at 9.
+Dec 05 23:54:36 node01 systemd[1]: Starting kubelet.service - kubelet: The Kubernetes Node Agent...
+Dec 05 23:54:36 node01 systemd[1]: Started kubelet.service - kubelet: The Kubernetes Node Agent.
+Dec 05 23:54:36 node01 kubelet[3800]: I1205 23:54:36.835194    3800 server.go:545] "Kubelet version" kubeletVersion="v1.36.4"
+Dec 05 23:54:36 node01 kubelet[3800]: I1205 23:54:36.835795    3800 server.go:985] "Client rotation is on, will bootstrap in background"
+Dec 05 23:54:36 node01 kubelet[3800]: I1205 23:54:36.836546    3800 certificate_store.go:147] "Loading cert/key pair from a file" filePath="/var/lib/kubelet/pki/kubelet-client-current.pem"
+Dec 05 23:54:36 node01 kubelet[3800]: E1205 23:54:36.836853    3800 run.go:72] "command failed" err="failed to run Kubelet: open /etc/kubernetes/pki/ca.cert: no such file or directory"
+Dec 05 23:54:36 node01 systemd[1]: kubelet.service: Main process exited, code=exited, status=1/FAILURE
+Dec 05 23:54:36 node01 systemd[1]: kubelet.service: Failed with result 'exit-code'.
+```
+
+`journalctl -u kubelet` lit le journal d'un seul service (`-u` pour *unit*), `-n 12` les 12 dernières lignes, et `--no-pager` affiche tout d'un coup. Dans les lignes du kubelet, la première lettre donne la gravité : `I` (info), `W` (avertissement), `E` (erreur). La ligne qui compte est celle qui contient **`command failed`** : `open /etc/kubernetes/pki/ca.cert: no such file or directory`. Le kubelet cherche un fichier qui n'existe pas. Le vrai fichier s'appelle `ca.crt`.
+
+Une erreur de syntaxe dans le même fichier donne un message tout aussi clair :
+
+```text
+Dec 05 23:54:49 node01 kubelet[4058]: E1205 23:54:49.082521    4058 run.go:72] "command failed" err="failed to load kubelet config file, path: /var/lib/kubelet/config.yaml, error: failed to load Kubelet config file /var/lib/kubelet/config.yaml, error failed to decode: yaml: line 16: could not find expected ':'"
+```
+
+Le fichier et la ligne sont donnés : `/var/lib/kubelet/config.yaml`, ligne 16. Ici, quelqu'un avait écrit `cgroupDriver systemd` au lieu de `cgroupDriver: systemd`.
+
+<Encadre type="astuce" title="Filtrer un journal bavard">
+Le kubelet écrit beaucoup, et beaucoup de lignes `E` sont sans gravité. Pour aller à l'essentiel : `journalctl -u kubelet --no-pager -n 50 | grep -E 'command failed|E[0-9]{4}'`, ou seulement les dernières minutes avec `--since '-5min'`. Quand il plante au démarrage, la ligne `command failed` juste avant `Main process exited` donne presque toujours la cause.
+</Encadre>
+
+### Où le kubelet prend sa configuration
+
+Pour corriger, il faut savoir quels fichiers il lit. `systemctl cat kubelet` affiche le service et ses compléments (les *drop-in*) :
+
+```bash
+$ systemctl cat kubelet
+# /etc/systemd/system/kubelet.service
+...
+[Service]
+ExecStart=/usr/bin/kubelet
+Restart=always
+...
+# /etc/systemd/system/kubelet.service.d/10-kubeadm.conf
+[Service]
+Environment="KUBELET_KUBECONFIG_ARGS=--bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf"
+Environment="KUBELET_CONFIG_ARGS=--config=/var/lib/kubelet/config.yaml"
+EnvironmentFile=-/var/lib/kubelet/kubeadm-flags.env
+EnvironmentFile=-/etc/default/kubelet
+ExecStart=
+ExecStart=/usr/bin/kubelet $KUBELET_KUBECONFIG_ARGS $KUBELET_CONFIG_ARGS $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
+```
+
+Sur un nœud installé avec kubeadm, quatre fichiers comptent :
+
+| Fichier | Ce qu'il contient |
+| --- | --- |
+| `/var/lib/kubelet/config.yaml` | la configuration principale (objet `KubeletConfiguration`) : runtime, DNS du cluster, certificats, dossier des Pods statiques |
+| `/etc/kubernetes/kubelet.conf` | le kubeconfig du kubelet : l'adresse de l'API server et son certificat client |
+| `/var/lib/kubelet/kubeadm-flags.env` | des options en ligne de commande ajoutées par kubeadm (vide dans les labs) |
+| `/etc/default/kubelet` | des options ajoutées à la main (`KUBELET_EXTRA_ARGS`), en dernier recours |
+
+Quelques lignes de `config.yaml` à connaître :
+
+```yaml
+authentication:
+  x509:
+    clientCAFile: /etc/kubernetes/pki/ca.crt      # le certificat de l'autorité du cluster
+cgroupDriver: systemd
+clusterDNS:
+- 10.96.0.10                                     # l'adresse du Service kube-dns
+containerRuntimeEndpoint: unix:///run/containerd/containerd.sock
+staticPodPath: /etc/kubernetes/manifests         # les Pods statiques (chapitre 11)
+```
+
+On corrige le fichier, puis on relance : `systemctl restart kubelet`. Avant de modifier un de ces fichiers, garde-en une copie (`cp config.yaml /root/config.yaml.avant`) : c'est la façon la plus sûre de revenir en arrière.
+
+<Encadre type="info" title="Le kubelet a aussi un point de santé">
+Sur le nœud, `curl -s http://localhost:10248/healthz` répond `ok` quand le kubelet tourne. Depuis le poste, `kubectl get --raw /api/v1/nodes/node01/proxy/healthz` pose la même question à travers l'API server.
+</Encadre>
+
+## Panne 3 : le container runtime est arrêté
+
+Cette fois, le kubelet tourne, mais **containerd** est arrêté. Le nœud passe `NotReady`, mais describe raconte une autre histoire :
+
+```bash
+$ kubectl describe node node01
+...
+Conditions:
+  Type             Status  LastHeartbeatTime                 LastTransitionTime                Reason                       Message
+  ----             ------  -----------------                 ------------------                ------                       -------
+  MemoryPressure   False   Sat, 05 Dec 2026 23:55:41 +0000   Sat, 05 Dec 2026 23:53:04 +0000   KubeletHasSufficientMemory   kubelet has sufficient memory available
+  DiskPressure     False   Sat, 05 Dec 2026 23:55:41 +0000   Sat, 05 Dec 2026 23:53:04 +0000   KubeletHasNoDiskPressure     kubelet has no disk pressure
+  PIDPressure      False   Sat, 05 Dec 2026 23:55:41 +0000   Sat, 05 Dec 2026 23:53:04 +0000   KubeletHasSufficientPID      kubelet has sufficient PID available
+  Ready            False   Sat, 05 Dec 2026 23:55:41 +0000   Sat, 05 Dec 2026 23:55:41 +0000   KubeletNotReady              container runtime is down
+```
+
+`Ready False`, et non `Unknown`. Le `LastHeartbeatTime` est récent : le kubelet donne toujours des nouvelles. Il dit lui-même ce qui ne va pas : **`container runtime is down`**.
+
+Sur le nœud, `crictl` (qui parle au runtime) échoue aussitôt :
+
+```bash
+$ crictl ps
+time="2026-12-05T23:55:50Z" level=fatal msg="validate service connection: validate CRI v1 runtime API for endpoint \"unix:///run/containerd/containerd.sock\": rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial unix /run/containerd/containerd.sock: connect: no such file or directory\""
+```
+
+Le **socket** de containerd (le fichier par lequel on lui parle) n'existe plus. `systemctl status containerd` confirme :
+
+```bash
+$ systemctl status containerd --no-pager
+○ containerd.service - containerd container runtime
+     Loaded: loaded (/etc/systemd/system/containerd.service; enabled; preset: enabled)
+     Active: inactive (dead) since Sat 2026-12-05 23:55:05 UTC; 45s ago
+...
+Dec 05 23:55:05 node01 systemd[1]: containerd.service: Unit process 414 (containerd-shim) remains running after unit stopped.
+Dec 05 23:55:05 node01 systemd[1]: Stopped containerd.service - containerd container runtime.
+```
+
+Remarque `containerd-shim … remains running` : chaque conteneur est surveillé par un petit processus, le *shim*, qui survit à l'arrêt de containerd. Les conteneurs continuent donc de tourner ; c'est la gestion qui est coupée. Et le journal du kubelet répète la même erreur :
+
+```text
+Dec 05 23:55:50 node01 kubelet[4102]: E1205 23:55:50.178665    4102 kubelet.go:3247] "Container runtime sanity check failed" err="rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial unix /run/containerd/containerd.sock: connect: no such file or directory\""
+```
+
+La réparation : `systemctl start containerd`. Vingt secondes plus tard, le nœud était `Ready`, et `crictl ps` montrait les mêmes conteneurs, toujours là.
+
+## Les autres causes, en bref
+
+| Condition ou message | Cause probable | Où regarder |
+| --- | --- | --- |
+| `Ready False` … `container runtime network not ready` … `cni plugin not initialized` | le plugin réseau (CNI) n'est pas prêt : son DaemonSet est en panne, ou sa configuration manque | `ls /etc/cni/net.d`, les Pods du plugin dans `kube-system` |
+| `DiskPressure True` | disque presque plein : le kubelet évince des Pods et supprime des images | `df -h`, `crictl images`, `/var/log` |
+| `MemoryPressure True` | mémoire presque épuisée | `kubectl top node`, `kubectl describe node` (Allocated resources) |
+| `Unknown` sur tout le nœud, machine injoignable | machine éteinte ou réseau coupé | la console du fournisseur, l'hyperviseur |
+| `Unauthorized` ou `x509` dans le journal du kubelet | certificat du kubelet expiré, ou kubeconfig faux | `/etc/kubernetes/kubelet.conf`, `/var/lib/kubelet/pki/` |
+
+Pour le CNI, la configuration se trouve dans `/etc/cni/net.d` et les programmes dans `/opt/cni/bin`. Dans les labs, le plugin s'appelle kindnet :
+
+```bash
+$ ls -l /etc/cni/net.d
+total 4
+-rw-r--r-- 1 root root 409 Dec  5 23:50 10-kindnet.conflist
+$ ls /opt/cni/bin
+host-local
+loopback
+portmap
+ptp
+```
+
+## crictl : voir les conteneurs sans l'API
+
+`crictl` est l'outil du dépannage de nœud : il interroge directement le runtime, sans passer par l'API server ni par le kubelet. Il est configuré par `/etc/crictl.yaml` :
+
+```bash
+$ cat /etc/crictl.yaml
+runtime-endpoint: unix:///run/containerd/containerd.sock
+```
+
+Les commandes à connaître :
+
+| Commande | Ce qu'elle montre |
+| --- | --- |
+| `crictl pods` | les Pods (leur « bac à sable ») du nœud, `Ready` ou `NotReady` |
+| `crictl ps` | les conteneurs qui tournent |
+| `crictl ps -a` | aussi les conteneurs arrêtés, avec leur tentative (`ATTEMPT`) |
+| `crictl logs <id>` | les logs d'un conteneur, même si l'API ne répond plus |
+| `crictl inspect <id>` | tout son état, en JSON (code de sortie, chemin des logs) |
+| `crictl images` | les images présentes sur le nœud |
+
+Par exemple, juste après un `kubectl debug node/…` :
+
+```bash
+$ crictl ps -a
+CONTAINER           IMAGE               CREATED                  STATE               NAME                     ATTEMPT             POD ID              POD                                       NAMESPACE
+10aff03ddec21       7791402a0bf56       Less than a second ago   Running             nginx                    0                   b1753d51f961e       web-7d876db474-ljprc                      default
+db7c79d3389f5       ad4f11f7c85f8       27 seconds ago           Exited              debugger                 0                   ba35cb154a126       node-debugger-node01-l875v                default
+cd6a138fa0131       ad4f11f7c85f8       About a minute ago       Running             journal                  0                   85fe26cba63e0       journal                                   default
+50a4dca2b2164       8e13ccc0aaa68       About a minute ago       Running             kindnet-cni              0                   88a5aa3d6788e       kindnet-4vmhk                             kube-system
+3194cd0d80187       34c98de4a5ef4       About a minute ago       Running             kube-proxy               0                   1aa86b842ca7d       kube-proxy-vm4kp                          kube-system
+```
+
+(Liste raccourcie.) `crictl` ne connaît ni les Deployments ni les Services : seulement des Pods et des conteneurs. Il ne remplace pas kubectl, il le relaie quand kubectl ne peut plus rien voir. La leçon suivante s'en sert pour le control plane.
+
+## La démarche, résumée
+
+<Etapes>
+<Etape title="kubectl describe node">
+`Unknown` + `Kubelet stopped posting node status` : le kubelet ne parle plus (arrêté, planté, machine injoignable). `False` + un message : le kubelet parle, et il dit ce qui manque (runtime, réseau, ressources).
+</Etape>
+<Etape title="Sur le nœud : systemctl status kubelet">
+`inactive (dead)` : le démarrer (`systemctl enable --now kubelet`). `activating (auto-restart)` : il plante, lire son journal.
+</Etape>
+<Etape title="journalctl -u kubelet">
+Chercher `command failed` (une erreur de configuration, avec le fichier et la ligne) ou une erreur répétée (`runtime`, `x509`, `cni`).
+</Etape>
+<Etape title="Le runtime : systemctl status containerd, crictl ps">
+Si `crictl` échoue, le runtime est en panne : `systemctl status containerd`, `journalctl -u containerd`.
+</Etape>
+<Etape title="Vérifier">
+`kubectl get nodes` : `Ready`. Puis les Pods du nœud : `kubectl get pods -A -o wide --field-selector spec.nodeName=node01`.
+</Etape>
+</Etapes>
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), avec l'onglet ssh de `node01` :
+
+<Etapes>
+<Etape title="Arrêter le kubelet">
+Dans le terminal du poste, crée un Deployment de deux Pods (`kubectl create deployment web --image=nginx:1.27 --replicas=2`). Sur node01 : `systemctl stop kubelet`. Sur le poste, lance `kubectl get nodes -w`.
+
+**À observer :** combien de secondes avant `NotReady` ? Puis `kubectl describe node node01` (conditions, taints), et `kubectl logs` d'un Pod de node01.
+</Etape>
+<Etape title="Attendre l'éviction (facultatif)">
+Laisse le kubelet arrêté plus de 5 minutes, avec `kubectl get pods -o wide -w` : les Pods de node01 sont remplacés ailleurs. Puis `systemctl start kubelet`.
+</Etape>
+<Etape title="Casser sa configuration">
+Sur node01 : `cp /var/lib/kubelet/config.yaml /root/config.yaml.avant`, puis remplace `ca.crt` par `ca.cert` dans `/var/lib/kubelet/config.yaml` (avec `sed -i`), et `systemctl restart kubelet`. Lis `systemctl status kubelet`, puis `journalctl -u kubelet -n 20 --no-pager`. Répare avec la copie.
+</Etape>
+<Etape title="Arrêter containerd">
+`systemctl stop containerd`, attends une minute, et compare `kubectl describe node node01` avec la panne du kubelet. Essaie `crictl ps`. Puis `systemctl start containerd`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `Kubelet stopped posting node status.` (conditions `Unknown`) | le kubelet ne donne plus de nouvelles : arrêté, planté, ou nœud injoignable |
+| `dial tcp <ip>:10250: connect: connection refused` avec `kubectl logs` ou `exec` | le kubelet de ce nœud ne répond pas |
+| `Active: inactive (dead)` | le kubelet est arrêté : `systemctl start kubelet` (et `enable` s'il est `disabled`) |
+| `Active: activating (auto-restart) (Result: exit-code)` | il plante au démarrage : `journalctl -u kubelet`, chercher `command failed` |
+| `"command failed" err="failed to run Kubelet: open …: no such file or directory"` | un chemin faux dans sa configuration |
+| `failed to decode: yaml: line N: …` | une erreur de syntaxe dans `config.yaml`, à la ligne N |
+| `container runtime is down` (condition `Ready False`) | containerd est arrêté : `systemctl start containerd` |
+| `crictl` : `connect: no such file or directory` sur `containerd.sock` | même cause, vue depuis le nœud |
+| les Pods du nœud restent `Running` dans kubectl | dernier état connu, plus mis à jour ; éviction au bout de 5 minutes |
+
+## À retenir
+
+- Un nœud devient `NotReady` quand le kubelet se tait (environ 40 secondes) ou quand il signale lui-même un problème. Le node controller pose alors des taints `unreachable` ou `not-ready`.
+- Les Pods tolèrent ces taints **5 minutes** (`tolerationSeconds: 300`) avant d'être évincés. Pendant ce temps, kubectl les affiche `Running` : c'est le dernier état connu.
+- `Unknown` = le kubelet ne parle plus. `False` + message = le kubelet parle et explique (runtime, réseau, ressources).
+- Sur le nœud : `systemctl status kubelet` (`inactive` ou `auto-restart`), puis `journalctl -u kubelet` (la ligne `command failed`). Configuration : `/var/lib/kubelet/config.yaml`, `/etc/kubernetes/kubelet.conf`, et le service lui-même (`systemctl cat kubelet`).
+- `crictl` parle directement au runtime : `crictl ps -a`, `crictl logs`. S'il échoue, c'est containerd qui est en panne (`systemctl status containerd`).
+- Garde une copie d'un fichier avant de le modifier, puis `systemctl restart kubelet` après chaque correction.

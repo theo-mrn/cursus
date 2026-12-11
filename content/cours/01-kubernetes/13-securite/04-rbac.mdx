@@ -1,0 +1,409 @@
+---
+title: "RBAC : Role et RoleBinding, verbes et ressources"
+description: Donner des droits précis dans un namespace avec un Role (verbes, ressources, groupes d'API, sous-ressources, noms) et un RoleBinding (utilisateur, groupe, ServiceAccount), puis les vérifier avec kubectl auth can-i.
+duration: 18
+---
+
+Alice a maintenant une identité (leçon 2), et l'appli `lecteur` aussi (leçon 3). Mais pour l'instant, elles ne peuvent rien faire : la porte 2, l'**autorisation**, refuse tout ce qui n'a pas été explicitement permis.
+
+```bash
+$ kubectl --context=alice@cursus get pods
+Error from server (Forbidden): pods is forbidden: User "alice" cannot list resource "pods" in API group "" in the namespace "dev"
+```
+
+Le mécanisme qui donne des droits s'appelle **RBAC** (*Role-Based Access Control*, contrôle d'accès par rôles). Tu l'as aperçu au chapitre 7 pour protéger les Secrets, et dans la leçon précédente pour le ServiceAccount `lecteur`. Cette leçon le détaille pour un namespace ; la suivante l'étend à tout le cluster.
+
+## L'idée : on ne donne pas des droits à une personne, mais un rôle
+
+Imagine un hôtel. On ne programme pas chaque badge porte par porte. On définit des **rôles** : « femme de chambre » (les chambres de son étage), « technicien » (les locaux techniques), « réception » (le hall et le bureau). Puis on **attribue** un rôle à chaque employé. Quand un nouveau technicien arrive, on lui attribue le rôle existant ; quand il part, on retire l'attribution. Le rôle, lui, ne change pas.
+
+RBAC fonctionne exactement ainsi, avec deux objets :
+
+| Objet | Dit | Analogie |
+| --- | --- | --- |
+| **Role** | **quoi** : une liste de droits (verbes sur des ressources), dans un namespace | le rôle « technicien » et les portes qu'il ouvre |
+| **RoleBinding** | **à qui** : relie un Role à des sujets (utilisateurs, groupes, ServiceAccounts) | l'attribution du rôle à un employé |
+
+Les deux sont **namespacés** : un Role et un RoleBinding du namespace `dev` ne donnent des droits **que dans `dev`**. Et le principe de base ne change pas : **tout est interdit par défaut, les droits s'additionnent, et il n'existe pas de règle « interdire »**. Si une identité reçoit trois rôles, elle a l'union des trois.
+
+## Le Role : des règles
+
+Commençons par la commande impérative, la plus rapide :
+
+```bash
+$ kubectl create role pod-reader -n dev --verb=get,list,watch --resource=pods
+role.rbac.authorization.k8s.io/pod-reader created
+$ kubectl get role pod-reader -n dev -o yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  creationTimestamp: "2026-12-05T23:23:09Z"
+  name: pod-reader
+  namespace: dev
+  resourceVersion: "947"
+  uid: 459219a0-a3e4-48dd-b268-2b2311e2eb59
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+```
+
+Un Role n'a pas de `spec` : il a une liste **`rules`**. Chaque règle combine trois listes, et autorise **tous les verbes de la liste sur toutes les ressources de la liste, dans tous les groupes de la liste**. Voyons chacune.
+
+### Les verbes
+
+Le verbe, c'est l'action. Les verbes de RBAC ne sont pas les commandes de kubectl, mais les opérations de l'API qu'elles déclenchent :
+
+| Verbe RBAC | Ce qu'il permet | Commandes kubectl qui l'utilisent |
+| --- | --- | --- |
+| `get` | lire **un** objet par son nom | `kubectl get pod web`, `kubectl describe pod web` |
+| `list` | lister les objets (avec leur contenu complet) | `kubectl get pods` |
+| `watch` | suivre les changements en direct | `kubectl get pods -w` |
+| `create` | créer | `kubectl create`, `kubectl run`, `kubectl apply` (nouvel objet) |
+| `update` | remplacer un objet entier | `kubectl replace`, `kubectl edit`, `kubectl apply` (objet existant) |
+| `patch` | modifier une partie | `kubectl patch`, `kubectl label`, `kubectl scale`, `kubectl apply` |
+| `delete` | supprimer un objet | `kubectl delete pod web` |
+| `deletecollection` | supprimer plusieurs objets d'un coup | `kubectl delete pods --all` |
+
+L'étoile `*` veut dire « tous les verbes ». À éviter, sauf pour un administrateur.
+
+<Encadre type="attention" title="list révèle le contenu">
+`list` ne renvoie pas que les noms : il renvoie les objets **complets**. Pouvoir lister les Secrets, c'est pouvoir lire tous les mots de passe du namespace (chapitre 7). Pour les Secrets, `list` et `watch` sont aussi sensibles que `get`.
+</Encadre>
+
+### Les ressources et les groupes d'API
+
+`resources` contient des noms de ressources au **pluriel et en minuscules**, tels que les affiche `kubectl api-resources` : `pods`, `services`, `deployments`, `configmaps`… Et chaque ressource appartient à un **groupe d'API** (chapitre 1, leçon *Les objets et l'API*), à indiquer dans `apiGroups` :
+
+| Ressources | Groupe (`apiGroups`) |
+| --- | --- |
+| `pods`, `services`, `configmaps`, `secrets`, `serviceaccounts`, `persistentvolumeclaims` | `""` (le groupe de base, une chaîne vide) |
+| `deployments`, `replicasets`, `statefulsets`, `daemonsets` | `apps` |
+| `jobs`, `cronjobs` | `batch` |
+| `ingresses`, `networkpolicies` | `networking.k8s.io` |
+| `roles`, `rolebindings` | `rbac.authorization.k8s.io` |
+
+La colonne `APIVERSION` de `kubectl api-resources` te donne le groupe : `apps/v1` → groupe `apps` ; `v1` tout court → groupe `""`. Avec `kubectl create role`, tu peux écrire `deployments` ou `deployments.apps` : kubectl trouve le groupe tout seul.
+
+```bash
+$ kubectl create role deployer2 -n dev --verb=get --resource=deployments
+role.rbac.authorization.k8s.io/deployer2 created
+$ kubectl get role deployer2 -n dev -o yaml | sed -n '/rules/,$p'
+rules:
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+```
+
+Dans un manifeste écrit à la main, en revanche, un mauvais groupe ne provoque **aucune erreur** : la règle est acceptée, et elle n'autorise simplement rien. C'est l'erreur RBAC la plus courante : `deployments` dans le groupe `""`.
+
+### Les sous-ressources
+
+Certaines actions portent sur une **sous-ressource** d'un objet, notée `ressource/sous-ressource` :
+
+| Sous-ressource | Pour |
+| --- | --- |
+| `pods/log` | `kubectl logs` (verbe `get`) |
+| `pods/exec` | `kubectl exec` (verbe `create`) |
+| `pods/portforward` | `kubectl port-forward` (verbe `create`) |
+| `deployments/scale` | `kubectl scale` (verbes `get`, `patch`, `update`) |
+
+Le droit sur `pods` **ne donne pas** le droit sur `pods/log` ni sur `pods/exec`. Alice, avec son rôle `pod-reader`, voit les Pods mais pas leurs journaux :
+
+```bash
+$ kubectl --context=alice@cursus logs nginx
+Error from server (Forbidden): pods "nginx" is forbidden: User "alice" cannot get resource "pods/log" in API group "" in the namespace "dev"
+```
+
+C'est voulu : `pods/exec` permet d'ouvrir un shell dans un conteneur, donc de lire ses fichiers, ses variables d'environnement et ses Secrets montés. C'est un droit puissant, à donner avec parcimonie.
+
+### Limiter à certains objets : resourceNames
+
+Une règle peut viser des objets précis, par leur nom :
+
+```bash
+$ kubectl create role cm-one -n dev --verb=get,update --resource=configmaps --resource-name=app-config
+role.rbac.authorization.k8s.io/cm-one created
+$ kubectl get role cm-one -n dev -o yaml | sed -n '/rules/,$p'
+rules:
+- apiGroups:
+  - ""
+  resourceNames:
+  - app-config
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - update
+```
+
+Ce rôle permet de lire et de modifier la seule ConfigMap `app-config`. Attention : `resourceNames` ne marche pas avec `list`, `watch` ni `create` (une liste ne vise pas un nom, et un objet à créer n'existe pas encore).
+
+### Un Role complet, en YAML
+
+Voici le rôle d'un développeur qui déploie son appli dans `dev` : il gère les Deployments, voit et supprime les Pods, lit leurs journaux, mais ne touche pas aux Secrets.
+
+```yaml title="role-developpeur.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: developpeur
+  namespace: dev
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+```
+
+Une règle par groupe de ressources qui ont les mêmes verbes. Remarque l'écriture `["a", "b"]` : c'est une liste YAML sur une ligne (chapitre 3), très utilisée pour les règles RBAC.
+
+## Le RoleBinding : relier un rôle à des sujets
+
+```bash
+$ kubectl create rolebinding alice-pod-reader -n dev --role=pod-reader --user=alice
+rolebinding.rbac.authorization.k8s.io/alice-pod-reader created
+$ kubectl get rolebinding alice-pod-reader -n dev -o yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  creationTimestamp: "2026-12-05T23:23:09Z"
+  name: alice-pod-reader
+  namespace: dev
+  resourceVersion: "948"
+  uid: 0d4b77e2-a0ad-4785-a712-3c99d83e0be3
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pod-reader
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: User
+  name: alice
+```
+
+Deux parties :
+
+- **`roleRef`** : le rôle donné. **Un seul** par RoleBinding. `kind: Role` désigne un Role du **même namespace** que le RoleBinding.
+- **`subjects`** : la liste de ceux qui le reçoivent. Trois sortes de sujets :
+
+| `kind` | Option de `kubectl create rolebinding` | Exemple |
+| --- | --- | --- |
+| `User` | `--user=alice` | un utilisateur humain (le `CN` de son certificat) |
+| `Group` | `--group=dev` | tous les utilisateurs du groupe (le `O` de leur certificat) |
+| `ServiceAccount` | `--serviceaccount=dev:ci` | un ServiceAccount, avec son namespace |
+
+Dans le YAML, un sujet ServiceAccount s'écrit sans `apiGroup`, mais avec son namespace :
+
+```yaml
+subjects:
+  - kind: ServiceAccount
+    name: ci
+    namespace: dev
+```
+
+Et ça marche aussitôt :
+
+```bash
+$ kubectl --context=alice@cursus get pods
+NAME    READY   STATUS              RESTARTS   AGE
+nginx   0/1     ContainerCreating   0          1s
+$ kubectl --context=alice@cursus delete pod nginx
+Error from server (Forbidden): pods "nginx" is forbidden: User "alice" cannot delete resource "pods" in API group "" in the namespace "dev"
+$ kubectl --context=alice@cursus get pods -n default
+Error from server (Forbidden): pods is forbidden: User "alice" cannot list resource "pods" in API group "" in the namespace "default"
+$ kubectl --context=alice@cursus get deployments
+Error from server (Forbidden): deployments.apps is forbidden: User "alice" cannot list resource "deployments" in API group "apps" in the namespace "dev"
+```
+
+Alice lit les Pods de `dev`, et c'est tout : pas de suppression, pas d'autre namespace, pas d'autre ressource. Exactement ce qu'on lui a donné.
+
+`kubectl get rolebindings -o wide` résume qui a reçu quoi dans un namespace :
+
+```bash
+$ kubectl get rolebindings -n dev -o wide
+NAME               ROLE              AGE   USERS   GROUPS   SERVICEACCOUNTS
+alice-pod-reader   Role/pod-reader   2s    alice            
+ci-deployer        Role/deployer     0s                     dev/ci
+dev-group          Role/pod-reader   1s            dev      
+```
+
+### Donner à un groupe plutôt qu'à chacun
+
+Donner le rôle au **groupe** `dev` le donne à tous ceux dont le certificat contient `O=dev`, présents et futurs. L'option `--as-group` de `kubectl auth can-i` simule un membre du groupe :
+
+```bash
+$ kubectl create rolebinding dev-group -n dev --role=pod-reader --group=dev
+rolebinding.rbac.authorization.k8s.io/dev-group created
+$ kubectl auth can-i list pods -n dev --as=bob --as-group=dev
+yes
+$ kubectl auth can-i list pods -n dev --as=bob
+no
+```
+
+## Vérifier : kubectl auth can-i
+
+`kubectl auth can-i <verbe> <ressource>` répond `yes` ou `no`, pour toi ou, avec `--as`, pour quelqu'un d'autre. C'est l'outil indispensable pour vérifier un rôle **sans** avoir les clés de la personne :
+
+```bash
+$ kubectl auth can-i list pods -n dev --as=alice
+yes
+$ kubectl auth can-i delete pods -n dev --as=alice
+no
+$ kubectl auth can-i create deployments -n dev --as=system:serviceaccount:dev:ci
+yes
+$ kubectl auth can-i create deployments -n default --as=system:serviceaccount:dev:ci
+no
+```
+
+Pour un ServiceAccount, `--as` prend le nom complet `system:serviceaccount:<namespace>:<nom>`.
+
+`--list` affiche tout ce qu'une identité peut faire dans un namespace :
+
+```bash
+$ kubectl auth can-i --list -n dev --as=alice
+Resources                                       Non-Resource URLs   Resource Names   Verbs
+selfsubjectreviews.authentication.k8s.io        []                  []               [create]
+selfsubjectaccessreviews.authorization.k8s.io   []                  []               [create]
+selfsubjectrulesreviews.authorization.k8s.io    []                  []               [create]
+pods                                            []                  []               [get list watch]
+                                                [/api/*]            []               [get]
+                                                [/api]              []               [get]
+…
+```
+
+Les trois premières lignes sont données à tout utilisateur authentifié : se demander qui on est (`auth whoami`) et ce qu'on peut faire (`auth can-i`). Les lignes `/api`, `/healthz`… sont des adresses de l'API sans objet derrière (*non-resource URLs*), ouvertes à tous.
+
+<Encadre type="danger" title="Le piège de pods/log avec can-i">
+`kubectl auth can-i get pods/log --as=alice` répond `yes`, alors qu'Alice ne peut pas lire les journaux ! kubectl comprend `pods/log` comme « le Pod nommé `log` ». La bonne syntaxe pour une sous-ressource est `--subresource` :
+
+```bash
+$ kubectl auth can-i get pods --subresource=log -n dev --as=alice
+no
+```
+</Encadre>
+
+## Les garde-fous de RBAC
+
+### On ne peut pas donner ce qu'on n'a pas
+
+Si Alice a le droit de créer des Roles et des RoleBindings, peut-elle s'offrir tous les droits ? Non : Kubernetes refuse à quiconque de **donner des permissions qu'il ne possède pas lui-même** (on parle de prévention de l'escalade de privilèges). Avec le droit de gérer les rôles dans `dev`, voici ce qu'obtient Alice :
+
+```bash
+$ kubectl --context=alice@cursus create role tout -n dev --verb='*' --resource=secrets
+Error from server (Forbidden): roles.rbac.authorization.k8s.io "tout" is forbidden: user "alice" (groups=["dev" "system:authenticated"]) is attempting to grant RBAC permissions not currently held:
+{APIGroups:[""], Resources:["secrets"], Verbs:["*"]}
+$ kubectl --context=alice@cursus create role lecteur2 -n dev --verb=get,list --resource=pods
+role.rbac.authorization.k8s.io/lecteur2 created
+```
+
+Elle peut créer un rôle qui ne dépasse pas ses propres droits (`lecteur2`), mais pas un rôle plus puissant. Le message liste exactement les permissions qui lui manquent.
+
+### roleRef ne change pas
+
+On ne peut pas modifier le rôle d'un RoleBinding existant :
+
+```bash
+$ kubectl patch rolebinding alice-pod-reader -n dev --type=merge -p '{"roleRef":{"name":"deployer"}}'
+The RoleBinding "alice-pod-reader" is invalid: roleRef: Invalid value: {"APIGroup":"rbac.authorization.k8s.io","Kind":"Role","Name":"deployer"}: cannot change roleRef
+```
+
+Pour changer de rôle, supprime le RoleBinding et recrée-le. Les `subjects`, eux, se modifient librement.
+
+### Un rôle inexistant ne fait pas d'erreur
+
+```bash
+$ kubectl create rolebinding fantome -n dev --role=nexistepas --user=alice
+rolebinding.rbac.authorization.k8s.io/fantome created
+$ kubectl auth can-i list secrets -n dev --as=alice
+no - RBAC: role.rbac.authorization.k8s.io "nexistepas" not found
+```
+
+Le RoleBinding est accepté, même si le rôle n'existe pas (il pourrait être créé plus tard). `can-i` signale le problème dans sa réponse. Une faute de frappe dans un nom de rôle passe donc inaperçue jusqu'au premier refus.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Un namespace et un rôle">
+
+```bash
+$ kubectl create namespace dev
+$ kubectl -n dev create deployment web --image=nginx:1.27
+$ kubectl create role pod-reader -n dev --verb=get,list,watch --resource=pods
+$ kubectl create rolebinding bob-pod-reader -n dev --role=pod-reader --user=bob
+```
+
+</Etape>
+<Etape title="Ce que bob peut faire">
+
+```bash
+$ kubectl get pods -n dev --as=bob
+$ kubectl delete pod -n dev --all --as=bob
+$ kubectl get deployments -n dev --as=bob
+$ kubectl logs -n dev -l app=web --as=bob
+```
+
+Repère, dans chaque refus, le verbe, la ressource et le groupe d'API.
+</Etape>
+<Etape title="Ajouter les journaux">
+
+```bash
+$ kubectl create role log-reader -n dev --verb=get --resource=pods/log
+$ kubectl create rolebinding bob-log-reader -n dev --role=log-reader --user=bob
+$ kubectl auth can-i get pods --subresource=log -n dev --as=bob
+$ kubectl logs -n dev -l app=web --as=bob
+```
+
+Deux rôles, deux RoleBindings : les droits s'additionnent.
+</Etape>
+<Etape title="Tout ce que bob peut faire">
+
+```bash
+$ kubectl auth can-i --list -n dev --as=bob
+$ kubectl auth can-i --list -n default --as=bob
+```
+
+Dans `default`, il ne reste que les droits donnés à tout le monde.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Symptôme ou message | Cause |
+| --- | --- |
+| Le rôle existe, le RoleBinding aussi, et c'est toujours `Forbidden` | Mauvais `apiGroups` (`deployments` dans `""` au lieu de `apps`), ressource au singulier (`pod`), RoleBinding dans un autre namespace que celui de la requête, ou sujet mal écrit (`alice` au lieu du nom exact du certificat). `kubectl auth can-i … --as=…` pour tester. |
+| `cannot get resource "pods/log"` alors que `get pods` est autorisé | Les sous-ressources sont à part : ajoute `pods/log` (et `pods/exec` pour `kubectl exec`). |
+| `Warning: 'lire' is not a standard resource verb` | Faute de frappe dans un verbe : le rôle est créé quand même, mais n'autorise rien d'utile. |
+| `the server doesn't have a resource type "pomme"` | Ressource inconnue avec `kubectl create role`. |
+| `no - RBAC: role.rbac.authorization.k8s.io "x" not found` | Le RoleBinding pointe vers un rôle qui n'existe pas (faute de frappe, autre namespace). |
+| `cannot change roleRef` | Supprime et recrée le RoleBinding. |
+| `is attempting to grant RBAC permissions not currently held` | Tu essaies de donner plus de droits que tu n'en as. |
+| `error: serviceaccount must be <namespace>:<name>` | `--serviceaccount=dev:ci`, pas `--serviceaccount=ci`. |
+
+## À retenir
+
+- **RBAC** : tout est interdit par défaut ; les droits s'**additionnent** ; il n'y a pas de règle « interdire ».
+- Un **Role** liste des règles : **verbes** (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`…), **ressources** au pluriel, **groupes d'API** (`""`, `apps`, `batch`…), éventuellement **sous-ressources** (`pods/log`, `pods/exec`) et **resourceNames**.
+- Un **RoleBinding** relie **un** Role (`roleRef`, immuable) à des **sujets** : `User`, `Group`, `ServiceAccount` (avec son namespace). Les deux objets sont namespacés : les droits ne valent que dans leur namespace.
+- **`kubectl auth can-i <verbe> <ressource> -n <ns> --as=<identité>`** vérifie un droit ; `--list` les liste tous ; `--subresource=log` pour les sous-ressources.
+- On ne peut pas donner de droits qu'on n'a pas ; un mauvais groupe d'API ou un rôle inexistant n'affichent aucune erreur à la création.
+
+<Schema src="/schemas/kubernetes/rbac.png" alt="La chaîne RBAC : à gauche, trois sortes de sujets (User alice, Group dev, ServiceAccount dev/ci) ; au milieu, un RoleBinding qui les relie à un seul rôle par son roleRef ; à droite, le Role et ses règles (verbes get, list, watch sur les pods). Le RoleBinding et le Role vivent dans le namespace dev, où les droits s'appliquent ; les sujets, eux, sont dessinés hors du namespace." />

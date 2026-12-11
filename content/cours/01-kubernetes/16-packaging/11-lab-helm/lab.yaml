@@ -1,0 +1,103 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Rien à préparer : le chart podinfo est téléchargé depuis son registre OCI (ghcr.io), aux versions
+# figées 6.16.0 puis 6.17.0. Mesuré sur un cluster kind v1.36.4 (helm 4.3.2) : install ~1 s
+# (+ ~12 s pour que le Pod soit prêt, image comprise), upgrade --wait ~22 s, upgrade en échec
+# = le --timeout (30 s), rollback ~2 s.
+
+tasks:
+  - type: input
+    title: "Sans rien installer, lis les values par défaut du chart oci://ghcr.io/stefanprodan/charts/podinfo en version 6.16.0. Sur quel port le Service expose-t-il l'appli (service.externalPort) ?"
+    hint: "helm show values <chart> --version <version> affiche le values.yaml du chart, avec ses commentaires. Cherche la section service:."
+    answer: "9898"
+    solution: |
+      helm show values oci://ghcr.io/stefanprodan/charts/podinfo --version 6.16.0 | grep -A12 '^service:'
+      # externalPort: 9898
+
+  - title: "Installe le chart podinfo 6.16.0 : release front, dans le namespace web (créé par Helm), avec le message d'accueil (value ui.message) « Bonjour ». Le Pod doit être prêt."
+    hint: "helm install <release> <chart> --version <version> -n <namespace> --create-namespace --set ui.message=Bonjour. Puis helm list -n web et kubectl get pods -n web."
+    solution: |
+      helm install front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.16.0 -n web --create-namespace --set ui.message=Bonjour
+      helm list -n web
+      kubectl get pods -n web
+    solve: |
+      helm install front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.16.0 -n web --create-namespace --set ui.message=Bonjour
+    check: |
+      test "$(helm list -n web -o json | jq -r '.[] | select(.name=="front") | .chart')" = "podinfo-6.16.0"
+      test "$(helm status front -n web -o json | jq -r '.info.status')" = "deployed"
+      test "$(helm get values front -n web -o json | jq -r '.ui.message')" = "Bonjour"
+      test "$(kubectl get deploy front-podinfo -n web -o jsonpath='{.status.readyReplicas}')" = "1"
+
+  - title: "Mets la release front à jour : chart podinfo 6.17.0, avec les values du fichier ~/valeurs-front.yaml. Les 2 Pods doivent être prêts, en image 6.17.0."
+    hint: "helm upgrade front <chart> --version 6.17.0 -n web -f ~/valeurs-front.yaml. Le fichier contient replicaCount, ui.message et ui.color."
+    solution: |
+      helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web -f ~/valeurs-front.yaml
+      helm get values front -n web
+      kubectl get pods -n web
+    solve: |
+      helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web -f /root/valeurs-front.yaml
+    check: |
+      test "$(helm list -n web -o json | jq -r '.[] | select(.name=="front") | .chart')" = "podinfo-6.17.0"
+      test "$(helm get values front -n web -o json | jq -r '.ui.color')" = "#b45309"
+      test "$(kubectl get deploy front-podinfo -n web -o jsonpath='{.spec.template.spec.containers[0].image}')" = "ghcr.io/stefanprodan/podinfo:6.17.0"
+      test "$(kubectl get deploy front-podinfo -n web -o jsonpath='{.status.readyReplicas}')" = "2"
+
+  - type: choice
+    title: "Lance helm get values front -n web. Le message passé à l'installation (« Bonjour ») a été remplacé par celui du fichier. Et si le fichier n'avait pas contenu de ui.message, qu'aurait affiché l'appli après ce helm upgrade avec -f ?"
+    hint: "Dès que tu passes des values (-f ou --set) à helm upgrade, Helm repart des valeurs par défaut du chart, plus ce que tu passes cette fois. Sauf avec --reuse-values."
+    options:
+      - "Le message par défaut du chart (vide) : les values de l'installation sont oubliées"
+      - "« Bonjour » : Helm garde toujours les values de la révision précédente"
+      - "Une erreur : helm upgrade exige toutes les values"
+      - "Le message du fichier values.yaml de la révision 1"
+    answer: "Le message par défaut du chart (vide) : les values de l'installation sont oubliées"
+    solve: "true"
+    solution: |
+      helm get values front -n web
+      # Avec -f ou --set, helm upgrade part des valeurs par défaut du (nouveau) chart,
+      # plus ce que tu passes cette fois. --reuse-values reprend en plus les values précédentes.
+      # Sans aucune value, helm upgrade reprend celles de la révision précédente.
+
+  - title: "Un collègue veut passer l'image en 6.99.0, qui n'existe pas. Lance sa commande : helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --reuse-values --set image.tag=6.99.0 --wait --timeout 30s. Elle échoue. Reviens ensuite à la dernière révision qui fonctionnait, avec helm rollback : la release doit être deployed, en image 6.17.0, avec 2 Pods prêts."
+    hint: "Après l'échec, helm history front -n web montre une révision failed. helm rollback front -n web (sans numéro) revient à l'avant-dernière révision : vérifie dans l'historique que c'est bien une révision saine, ou donne directement son numéro."
+    solution: |
+      helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --reuse-values --set image.tag=6.99.0 --wait --timeout 30s
+      # Error: UPGRADE FAILED: … (les Pods restent en ImagePullBackOff)
+      helm history front -n web
+      helm rollback front -n web
+      helm history front -n web
+      kubectl get pods -n web
+    solve: |
+      helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --reuse-values --set image.tag=6.99.0 --wait --timeout 30s || true
+      helm rollback front -n web
+    check: |
+      helm history front -n web -o json | jq -e 'map(select(.status=="failed")) | length > 0' >/dev/null
+      test "$(helm status front -n web -o json | jq -r '.info.status')" = "deployed"
+      grep -q '^Rollback to' <<<"$(helm status front -n web -o json | jq -r '.info.description')"
+      test "$(kubectl get deploy front-podinfo -n web -o jsonpath='{.spec.template.spec.containers[0].image}')" = "ghcr.io/stefanprodan/podinfo:6.17.0"
+      test "$(kubectl get deploy front-podinfo -n web -o jsonpath='{.status.readyReplicas}')" = "2"
+      test "$(kubectl get deploy front-podinfo -n web -o jsonpath='{.status.updatedReplicas}')" = "2"
+
+  - type: input
+    title: "Quel est maintenant le numéro de la dernière révision de la release front ?"
+    hint: "helm history front -n web. Un rollback ne revient pas à un ancien numéro : il crée une nouvelle révision, copie de l'ancienne."
+    answer_cmd: helm history front -n web -o json | jq -r '.[-1].revision'
+    solution: |
+      helm history front -n web
+      # 1 install, 2 upgrade, 3 upgrade en échec, 4 rollback (copie de la 2)
+
+  - title: "Désinstalle la release front, mais garde son historique, pour pouvoir encore le consulter. Plus aucun objet de podinfo ne doit tourner dans le namespace web."
+    hint: "helm uninstall a une option pour garder l'historique. Ensuite, helm list -n web montre encore la release, avec le statut uninstalled."
+    solution: |
+      helm uninstall front -n web --keep-history
+      helm list -n web
+      helm history front -n web
+      kubectl get all -n web
+    solve: |
+      helm uninstall front -n web --keep-history
+    check: |
+      test "$(helm list -n web -o json | jq -r '.[] | select(.name=="front") | .status')" = "uninstalled"
+      test -z "$(kubectl get deploy,svc -n web -l app.kubernetes.io/name=front-podinfo -o name)"

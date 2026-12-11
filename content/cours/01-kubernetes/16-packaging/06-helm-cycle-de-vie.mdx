@@ -1,0 +1,331 @@
+---
+title: "Mettre à jour et revenir en arrière : upgrade, rollback, historique"
+description: Faire évoluer une release avec helm upgrade (nouvelle version du chart, nouvelles values), comprendre ce que deviennent les values à chaque mise à jour, lire helm history, détecter un échec avec --wait, revenir en arrière avec helm rollback, et savoir ce qui se passe quand quelqu'un modifie le cluster à la main.
+duration: 15
+---
+
+Une appli installée ne reste jamais figée. Le chart sort une nouvelle version, l'équipe veut deux Pods au lieu d'un, un réglage change. Et un jour, une mise à jour tourne mal. Au chapitre 5, tu as appris à gérer tout cela pour **un** Deployment, avec `kubectl rollout` et `rollout undo`. Helm fait la même chose pour **toute une release** : tous ses objets, et toutes ses values, d'un coup.
+
+On repart de la release `front` de la leçon « Helm », réinstallée : chart podinfo `6.16.0`, namespace `web`, avec `--set ui.message=Bonjour`.
+
+## helm upgrade
+
+`helm upgrade` prend les mêmes arguments que `helm install` : le nom de la release, le chart, la version, les values.
+
+```bash
+$ helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web
+Pulled: ghcr.io/stefanprodan/charts/podinfo:6.17.0
+Digest: sha256:258d0da545724b4eea8de5d5e724cd9a75aab3de79a87ba8d82ec402745cea58
+Release "front" has been upgraded. Happy Helming!
+NAME: front
+LAST DEPLOYED: Sun Dec  6 01:01:07 2026
+NAMESPACE: web
+STATUS: deployed
+REVISION: 2
+DESCRIPTION: Upgrade complete
+…
+```
+
+`REVISION: 2` : la release a une nouvelle révision. Que s'est-il passé ?
+
+<Etapes>
+<Etape title="Helm rend le nouveau chart">
+Avec la nouvelle version (`6.17.0`) et les values de cette mise à jour, il produit les nouveaux manifestes.
+</Etape>
+<Etape title="Il compare avec la révision précédente">
+Il connaît le manifeste de la révision 1 (il l'a noté dans son Secret). Il en déduit ce qui change, ce qui apparaît… et ce qui disparaît.
+</Etape>
+<Etape title="Il applique les différences">
+Il met à jour les objets modifiés, crée les nouveaux, et **supprime** ceux qui ne sont plus dans le chart. Puis il enregistre la révision 2 dans un nouveau Secret.
+</Etape>
+</Etapes>
+
+Pour le Deployment, le changement d'image modifie le template des Pods : Kubernetes lance un **rollout** ordinaire, avec `maxSurge` et `maxUnavailable` (chapitre 5). Helm ne remplace pas les Pods lui-même : il modifie le Deployment, et le contrôleur fait le reste. Un nouveau ReplicaSet apparaît :
+
+```bash
+$ kubectl get rs -n web
+NAME                       DESIRED   CURRENT   READY   AGE
+front-podinfo-6fb498d9b5   0         0         0       29s
+front-podinfo-86595bccf4   1         1         1       18s
+```
+
+<Encadre type="astuce" title="helm upgrade --install">
+`helm upgrade --install` (ou `-i`) installe la release si elle n'existe pas, et la met à jour sinon. Une seule commande, qu'on peut relancer sans se demander si c'est la première fois : c'est celle qu'on écrit dans les pipelines de déploiement.
+</Encadre>
+
+## Ce que deviennent les values
+
+C'est **le** piège de `helm upgrade`, et il surprend tout le monde une fois. Regarde ce qu'il advient du message passé à l'installation.
+
+Après la mise à jour ci-dessus, **sans aucune value** :
+
+```bash
+$ helm get values front -n web
+USER-SUPPLIED VALUES:
+ui:
+  message: Bonjour
+```
+
+Le message est toujours là. Maintenant, une mise à jour avec **une** value, pour passer à 2 réplicas :
+
+```bash
+$ helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --set replicaCount=2
+…
+REVISION: 3
+DESCRIPTION: Upgrade complete
+…
+$ helm get values front -n web
+USER-SUPPLIED VALUES:
+replicaCount: 2
+```
+
+Le message a disparu ! La règle est la suivante :
+
+| Ce que tu passes à `helm upgrade` | Values utilisées |
+| --- | --- |
+| Aucune value (ni `-f` ni `--set`) | Celles de la révision précédente |
+| Des values (`-f` ou `--set`) | Les **défauts du chart**, plus **seulement** ce que tu passes cette fois |
+| `--reuse-values` + tes values | Celles de la révision précédente, plus les tiennes par-dessus |
+| `--reset-values` | Les défauts du chart, plus ce que tu passes |
+| `--reset-then-reuse-values` | Les défauts du **nouveau** chart, puis celles de la révision précédente, puis les tiennes |
+
+Pour retrouver le message en gardant les 2 réplicas :
+
+```bash
+$ helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --reuse-values --set ui.message=Bonjour
+…
+REVISION: 4
+DESCRIPTION: Upgrade complete
+…
+$ helm get values front -n web
+USER-SUPPLIED VALUES:
+replicaCount: 2
+ui:
+  message: Bonjour
+```
+
+Comment éviter le piège pour de bon ? **Passe toujours toutes tes values**, avec le même fichier : `helm upgrade front … -f valeurs-front.yaml`. Le fichier, rangé dans Git, contient la configuration complète de la release, et chaque mise à jour repart de lui. `--reuse-values` est pratique pour un dépannage, mais il a un défaut : il ne prend pas les nouvelles valeurs par défaut d'une nouvelle version du chart (c'est ce que corrige `--reset-then-reuse-values`).
+
+## L'historique : helm history
+
+```bash
+$ helm history front -n web
+REVISION	UPDATED                 	STATUS    	CHART         	APP VERSION	DESCRIPTION
+1       	Sun Dec  6 01:00:55 2026	superseded	podinfo-6.16.0	6.16.0     	Install complete
+2       	Sun Dec  6 01:01:07 2026	superseded	podinfo-6.17.0	6.17.0     	Upgrade complete
+3       	Sun Dec  6 01:01:26 2026	superseded	podinfo-6.17.0	6.17.0     	Upgrade complete
+4       	Sun Dec  6 01:01:27 2026	deployed  	podinfo-6.17.0	6.17.0     	Upgrade complete
+```
+
+| Colonne | Contenu |
+| --- | --- |
+| `REVISION` | Le numéro de révision |
+| `UPDATED` | La date |
+| `STATUS` | `deployed` pour la révision active ; `superseded` (remplacée) pour les anciennes |
+| `CHART`, `APP VERSION` | Le chart et la version de l'appli de cette révision |
+| `DESCRIPTION` | Ce qui s'est passé : `Install complete`, `Upgrade complete`, `Rollback to 2`, ou un message d'erreur |
+
+Une seule révision est `deployed` à la fois. Helm garde les **10 dernières** révisions par défaut (`--history-max` de `helm upgrade`) : chacune est un Secret, et on ne veut pas en accumuler des centaines.
+
+## Une mise à jour qui échoue
+
+Un collègue veut passer l'image en `6.99.0`, une version qui n'existe pas. Sans précaution particulière :
+
+```bash
+$ helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --reuse-values --set image.tag=6.99.0
+…
+Release "front" has been upgraded. Happy Helming!
+NAME: front
+LAST DEPLOYED: Sun Dec  6 01:01:30 2026
+NAMESPACE: web
+STATUS: deployed
+REVISION: 5
+DESCRIPTION: Upgrade complete
+…
+$ kubectl get pods -n web
+NAME                             READY   STATUS             RESTARTS   AGE
+front-podinfo-755f46c4cb-kb4f4   0/1     ImagePullBackOff   0          20s
+front-podinfo-755f46c4cb-x84q8   0/1     ImagePullBackOff   0          20s
+front-podinfo-86595bccf4-s95vq   1/1     Running            0          43s
+```
+
+C'est le piège de la leçon « Helm » : `deployed` veut dire « objets envoyés ». Helm a modifié le Deployment, puis a rendu la main. Les nouveaux Pods sont en `ImagePullBackOff` (chapitre 2), et le rollout est bloqué (chapitre 5) : un ancien Pod sert encore, mais la release se croit en bonne santé. Retiens bien cette révision 5 : elle est `deployed`, et pourtant cassée.
+
+### --wait : attendre que tout soit prêt
+
+Avec `--wait`, Helm attend que les objets soient **prêts** (Pods prêts, Deployments à jour, Services avec leurs adresses…), jusqu'à `--timeout` (5 minutes par défaut). S'ils ne le sont pas à temps, la révision est marquée `failed`. Le collègue retente sa mise à jour, avec `--wait` cette fois :
+
+```bash
+$ helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --reuse-values --set image.tag=6.99.0 --wait --timeout 45s
+Pulled: ghcr.io/stefanprodan/charts/podinfo:6.17.0
+Digest: sha256:258d0da545724b4eea8de5d5e724cd9a75aab3de79a87ba8d82ec402745cea58
+level=WARN msg="upgrade failed" name=front error="resource Deployment/web/front-podinfo not ready. status: InProgress, message: Pending termination: 1\ncontext deadline exceeded"
+Error: UPGRADE FAILED: resource Deployment/web/front-podinfo not ready. status: InProgress, message: Pending termination: 1
+context deadline exceeded
+```
+
+Lis l'historique :
+
+```bash
+$ helm history front -n web
+REVISION	UPDATED                 	STATUS    	CHART         	APP VERSION	DESCRIPTION
+1       	Sun Dec  6 01:00:55 2026	superseded	podinfo-6.16.0	6.16.0     	Install complete
+2       	Sun Dec  6 01:01:07 2026	superseded	podinfo-6.17.0	6.17.0     	Upgrade complete
+3       	Sun Dec  6 01:01:26 2026	superseded	podinfo-6.17.0	6.17.0     	Upgrade complete
+4       	Sun Dec  6 01:01:27 2026	superseded	podinfo-6.17.0	6.17.0     	Upgrade complete
+5       	Sun Dec  6 01:01:30 2026	deployed  	podinfo-6.17.0	6.17.0     	Upgrade complete
+6       	Sun Dec  6 01:01:51 2026	failed    	podinfo-6.17.0	6.17.0     	Upgrade "front" failed: resource Deployment/web/front-podinfo not ready. status: InProgress, message: Pending termination...
+```
+
+Helm 4 explique ce qu'il attendait : le Deployment est resté `InProgress`, son rollout n'a jamais fini. La révision 6 est `failed`. Attention : **Helm ne défait rien tout seul**. Le Deployment est toujours modifié dans le cluster, ses nouveaux Pods sont toujours en échec. C'est à toi de corriger (une nouvelle mise à jour avec une bonne image) ou de revenir en arrière.
+
+## Revenir en arrière : helm rollback
+
+```bash
+$ helm rollback front 4 -n web
+Rollback was a success! Happy Helming!
+```
+
+Pourquoi le numéro `4` ? Sans numéro, `helm rollback` revient à la révision **juste avant la dernière**, ici la 5… celle qui a été `deployed` sans `--wait` avec l'image introuvable. Le retour en arrière aurait réussi, et l'appli serait restée cassée. Lis toujours `helm history` avant un rollback, et choisis la dernière révision **réellement saine**. Relis l'historique :
+
+```bash
+$ helm history front -n web
+REVISION	UPDATED                 	STATUS    	CHART         	APP VERSION	DESCRIPTION
+…
+4       	Sun Dec  6 01:01:27 2026	superseded	podinfo-6.17.0	6.17.0     	Upgrade complete
+5       	Sun Dec  6 01:01:30 2026	superseded	podinfo-6.17.0	6.17.0     	Upgrade complete
+6       	Sun Dec  6 01:01:51 2026	failed    	podinfo-6.17.0	6.17.0     	Upgrade "front" failed: resource Deployment/web/front-podinfo not ready. status: InProgress, message: Pending termination...
+7       	Sun Dec  6 01:02:36 2026	deployed  	podinfo-6.17.0	6.17.0     	Rollback to 4
+$ kubectl get pods -n web
+NAME                             READY   STATUS    RESTARTS   AGE
+front-podinfo-86595bccf4-8xbg4   1/1     Running   0          12s
+front-podinfo-86595bccf4-s95vq   1/1     Running   0          101s
+```
+
+Comme `kubectl rollout undo` au chapitre 5, **un rollback crée une nouvelle révision**, copie de l'ancienne : sa description le dit (`Rollback to …`). La révision ratée reste dans l'historique, pour qu'on puisse comprendre ce qui s'est passé.
+
+Le schéma résume le cas le plus courant, celui que tu feras en lab : une installation, une mise à jour réussie, une mise à jour ratée avec `--wait`, puis un `helm rollback` sans numéro, qui revient ici à la bonne révision.
+
+<Schema src="/schemas/kubernetes/helm-cycle-de-vie.png" alt="Quatre révisions de la release front : 1 install en 6.16.0 (superseded), 2 upgrade en 6.17.0 (superseded), 3 upgrade vers une image introuvable (failed), 4 rollback, copie de la révision 2 (deployed). Chaque révision est un Secret sh.helm.release.v1.front.vN." />
+
+### --rollback-on-failure : annuler automatiquement
+
+Avec `--rollback-on-failure`, Helm revient tout seul à la dernière révision réussie si la mise à jour échoue. L'option active `--wait` d'office :
+
+```bash
+$ helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --reuse-values --set image.tag=6.99.0 --rollback-on-failure --timeout 45s
+Pulled: ghcr.io/stefanprodan/charts/podinfo:6.17.0
+Digest: sha256:258d0da545724b4eea8de5d5e724cd9a75aab3de79a87ba8d82ec402745cea58
+level=WARN msg="upgrade failed" name=front error="resource Deployment/web/front-podinfo not ready. status: InProgress, message: Pending termination: 1\ncontext deadline exceeded"
+Error: UPGRADE FAILED: release front failed, and has been rolled back due to rollback-on-failure being set: resource Deployment/web/front-podinfo not ready. status: InProgress, message: Pending termination: 1
+context deadline exceeded
+$ helm history front -n web
+REVISION	UPDATED                 	STATUS    	CHART         	APP VERSION	DESCRIPTION
+…
+7       	Sun Dec  6 01:02:36 2026	superseded	podinfo-6.17.0	6.17.0     	Rollback to 4
+8       	Sun Dec  6 01:02:49 2026	failed    	podinfo-6.17.0	6.17.0     	Upgrade "front" failed: resource Deployment/web/front-podinfo not ready. status: InProgress, message: Pending termination...
+9       	Sun Dec  6 01:03:34 2026	deployed  	podinfo-6.17.0	6.17.0     	Rollback to 7
+```
+
+La commande échoue toujours (code de sortie non nul, utile dans un script), mais la release est saine : la révision 8 a échoué, et Helm a créé tout seul la 9, copie de la dernière révision `deployed` (`Rollback to 7`). C'est l'option qu'on met dans un pipeline : une mise à jour ratée ne laisse pas la release à moitié cassée. Elle s'appelait `--atomic` avant Helm 4 ; l'ancien nom marche encore, avec un avertissement.
+
+### helm rollback ou kubectl rollout undo ?
+
+| | `kubectl rollout undo` (chapitre 5) | `helm rollback` |
+| --- | --- | --- |
+| Portée | Un Deployment (ou DaemonSet, StatefulSet) | Toute la release : Deployments, Services, ConfigMaps, Ingress… |
+| Ce qui revient | Le template des Pods | Les manifestes complets **et** les values |
+| Historique | Les ReplicaSets du Deployment | Les révisions Helm |
+
+Sur un objet installé par Helm, utilise **`helm rollback`**. Un `kubectl rollout undo` modifierait le Deployment derrière le dos de Helm : la release dirait encore « image 6.99.0 », et la prochaine mise à jour risquerait de se heurter à un conflit (dernière partie de cette leçon).
+
+## Et si quelqu'un modifie le cluster à la main ?
+
+Pour le voir sur un cas simple, repars d'une release `front` neuve, installée avec 2 réplicas. Un collègue la passe à 4 avec `kubectl scale`, puis quelqu'un relance un `helm upgrade` avec les mêmes values :
+
+```bash
+$ helm install front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --create-namespace --set replicaCount=2 --wait --timeout 120s
+…
+STATUS: deployed
+REVISION: 1
+…
+$ kubectl scale deploy front-podinfo -n web --replicas=4
+deployment.apps/front-podinfo scaled
+$ helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --set replicaCount=2
+Pulled: ghcr.io/stefanprodan/charts/podinfo:6.17.0
+Digest: sha256:258d0da545724b4eea8de5d5e724cd9a75aab3de79a87ba8d82ec402745cea58
+level=WARN msg="upgrade failed" name=front error="conflict occurred while applying object web/front-podinfo apps/v1, Kind=Deployment: Apply failed with 1 conflict: conflict with \"kubectl\" with subresource \"scale\" using apps/v1: .spec.replicas"
+Error: UPGRADE FAILED: conflict occurred while applying object web/front-podinfo apps/v1, Kind=Deployment: Apply failed with 1 conflict: conflict with "kubectl" with subresource "scale" using apps/v1: .spec.replicas
+```
+
+La mise à jour **échoue**, et la révision 2 est `failed`. Helm 4 envoie les objets en *server-side apply* (chapitre 3, « Comment marche apply ») : l'API server note, champ par champ, **qui** a écrit quoi. Le champ `.spec.replicas` appartenait à Helm ; `kubectl scale` se l'est approprié. Au moment de le réécrire, Helm tombe sur un champ qui a changé de propriétaire, et l'API server refuse plutôt que d'écraser en silence le travail de quelqu'un d'autre. Un `kubectl set image` produirait la même erreur, sur `.spec.template.spec.containers[name="podinfo"].image` (propriétaire `kubectl-set`). `helm rollback` échoue de la même façon.
+
+C'est une protection : Helm te signale qu'on a touché au cluster à la main. À toi de trancher.
+
+- **La modification à la main était une erreur** : reprends la main avec `--force-conflicts`. Helm réécrit les champs en conflit et en redevient propriétaire :
+
+```bash
+$ helm upgrade front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web --set replicaCount=2 --force-conflicts
+…
+STATUS: deployed
+REVISION: 3
+DESCRIPTION: Upgrade complete
+…
+$ kubectl get deploy front-podinfo -n web -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}'
+2 ghcr.io/stefanprodan/podinfo:6.17.0
+```
+
+- **La modification était voulue** (il fallait vraiment 4 Pods) : reporte-la dans les values (`replicaCount: 4` dans ton fichier), puis lance `helm upgrade … --force-conflicts` une fois, pour que Helm reprenne la propriété du champ.
+
+`helm rollback` accepte la même option : `helm rollback front -n web --force-conflicts`.
+
+La règle du chapitre 3 reste vraie avec Helm : **le fichier fait foi**. Ici, le fichier, c'est ton fichier de values (et la version du chart). Une modification à la main se reporte dans les values, puis passe par un `helm upgrade`.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), qui a `helm` :
+
+<Etapes>
+<Etape title="Installer puis mettre à jour">
+Installe `front` (podinfo `6.16.0`, `-n web --create-namespace`, `--set ui.message=Bonjour`). Mets à jour en `6.17.0` sans value, puis lis `helm get values front -n web`.
+</Etape>
+<Etape title="Le piège des values">
+`helm upgrade … --set replicaCount=2`, puis `helm get values` : où est passé le message ? Corrige avec `--reuse-values --set ui.message=Bonjour`.
+</Etape>
+<Etape title="Une mise à jour ratée">
+Lance la mise à jour vers l'image `6.99.0` **sans** `--wait` : statut ? Pods ? Puis recommence **avec** `--wait --timeout 30s`, et lis `helm history front -n web`.
+</Etape>
+<Etape title="Revenir en arrière">
+`helm rollback front -n web`, **sans** numéro, puis `helm history` et `kubectl get pods -n web`. Vers quelle révision Helm est-il revenu ? Les Pods vont-ils mieux ? Reviens ensuite à la dernière révision saine, avec son numéro.
+</Etape>
+<Etape title="L'annulation automatique">
+Relance la mise à jour ratée avec `--rollback-on-failure --timeout 30s`. Que dit l'historique ?
+</Etape>
+</Etapes>
+
+**À observer :** chaque opération ajoute une révision ; `deployed` sans `--wait` ne garantit rien ; un rollback est une révision de plus, et sans numéro il revient à l'avant-dernière, saine ou non.
+
+## Erreurs fréquentes
+
+**`Error: UPGRADE FAILED: … context deadline exceeded`** (ou un message sur des ressources pas prêtes) : avec `--wait`, les objets ne sont pas devenus prêts avant `--timeout`. La révision est `failed` ; regarde les Pods, puis corrige ou fais un `helm rollback`.
+
+**`Error: UPGRADE FAILED: "front" has no deployed releases`** : `helm upgrade` sur une release que Helm ne trouve pas dans ce namespace (oubli de `-n`, faute de frappe dans le nom), ou qui n'a jamais réussi son installation. Vérifie avec `helm list -n <ns>` ; pour une commande qui marche dans les deux cas, utilise `helm upgrade --install`.
+
+**`Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress`** : une opération précédente a été interrompue (Ctrl+C, coupure réseau) et la release est restée en `pending-upgrade` ou `pending-install`. Vérifie avec `helm history`, puis reviens à la dernière révision saine avec `helm rollback`.
+
+**`Error: UPGRADE FAILED: conflict occurred while applying object … Apply failed with 1 conflict: conflict with "kubectl" …`** : quelqu'un a modifié à la main un champ géré par Helm (`kubectl scale`, `kubectl set image`, `kubectl edit`). Décide qui a raison : reporte le changement dans tes values si besoin, puis relance avec `--force-conflicts`.
+
+**`Error: release: not found`** : il manque `-n`.
+
+**Des values « perdues » après une mise à jour** : un `helm upgrade` avec `--set` ou `-f` repart des défauts du chart. Passe toujours le même fichier complet, ou `--reuse-values`.
+
+**`STATUS: deployed` alors que les Pods ne démarrent pas** : la mise à jour a été faite sans `--wait`. Ajoute `--wait` (ou `--rollback-on-failure`) à tes commandes de déploiement.
+
+## À retenir
+
+- `helm upgrade` rend la nouvelle version du chart avec les values données, applique les différences (et **supprime** les objets retirés du chart), puis crée une nouvelle **révision**. Les Deployments font un rollout ordinaire.
+- Les **values** à la mise à jour : sans value, celles d'avant ; avec `-f` ou `--set`, les défauts du chart plus les nouvelles ; `--reuse-values` garde les précédentes. Le plus sûr : toujours le même fichier de values complet.
+- `helm history` montre les révisions : une seule `deployed`, les anciennes `superseded`, les ratées `failed`. 10 révisions gardées par défaut.
+- Sans `--wait`, `deployed` veut dire « envoyé ». Avec `--wait --timeout`, un échec donne `failed`. **Helm ne défait rien tout seul**, sauf avec `--rollback-on-failure` (l'ancien `--atomic`).
+- `helm rollback <release> [révision]` crée une nouvelle révision, copie de l'ancienne, pour **toute** la release. Sans numéro, il revient à l'avant-dernière révision : lis `helm history` et donne le numéro de la dernière révision saine. Sur un objet géré par Helm, préfère-le à `kubectl rollout undo`.
+- Le fichier de values fait foi. Avec Helm 4 (server-side apply), une modification à la main d'un champ géré par Helm fait échouer le prochain `upgrade` ou `rollback` par un **conflit** : reporte-la dans les values, puis reprends la main avec `--force-conflicts`.

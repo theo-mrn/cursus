@@ -1,0 +1,72 @@
+---
+title: "Lab : cloisonner le réseau d'une appli avec des NetworkPolicy"
+description: Constater que tout le monde parle à tout le monde, fermer l'entrée d'un namespace, rouvrir juste les flux utiles (même namespace, autre namespace en ET), limiter la sortie sans casser le DNS, puis réparer une politique au namespaceSelector faux.
+duration: 20
+---
+
+Le namespace **`shop`** fait tourner une petite appli en trois morceaux :
+
+| Pod | Label | Rôle | Service |
+| --- | --- | --- | --- |
+| `db` | `app=db` | Redis, la base | `db:6379` |
+| `api` | `app=api` | le client de la base | aucun |
+| `front` | `app=front` | un serveur web | `front:80` |
+
+Autour, deux autres namespaces :
+
+- **`monitoring`** : `metrics` (`app=metrics`), qui doit pouvoir lire la base, et `autre` (`app=autre`), qui ne doit pas ;
+- **`outils`** : `debug`, qui porte lui aussi le label `app=metrics` (un piège), et qui doit joindre `front`.
+
+Une politique `front-allow-outils` existe déjà dans `shop`. Elle a été écrite pour ouvrir `front` au namespace `outils`… et elle ne marche pas.
+
+Le réseau du cluster est **kindnet**, qui applique les NetworkPolicy. Une nouvelle règle prend effet en une seconde environ : si un test te surprend juste après un `apply`, relance-le.
+
+## Tester un flux
+
+Tous les Pods ont `nc` et `wget` (busybox). Un test dure au plus 2 secondes :
+
+| Pour… | Commande | Ouvert | Bloqué |
+| --- | --- | --- | --- |
+| Un port TCP | `kubectl -n <ns> exec <pod> -- nc -zv -w 2 <service> <port>` | `open` | `Connection timed out` |
+| Une page web | `kubectl -n <ns> exec <pod> -- wget -qO- -T 2 http://<service>` | la page | `download timed out` |
+| Le DNS | `kubectl -n <ns> exec <pod> -- nslookup <nom>` | une adresse | `connection timed out; no servers could be reached` |
+
+Depuis un autre namespace, ajoute le namespace au nom du Service : `db.shop`, `front.shop`. Si `nc` répond **`bad address`**, ce n'est pas la connexion qui est bloquée mais la **résolution du nom** (le DNS).
+
+## Le modèle
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: <nom>
+  namespace: shop
+spec:
+  podSelector:            # les Pods protégés ({} = tous ceux du namespace)
+    matchLabels:
+      app: <label>
+  policyTypes:
+    - Ingress             # et/ou Egress
+  ingress:
+    - from:
+        - podSelector:    # des Pods du même namespace
+            matchLabels:
+              app: <label>
+      ports:
+        - protocol: TCP
+          port: <port>
+```
+
+Rappels :
+
+- Dès qu'une politique sélectionne un Pod pour un sens (Ingress ou Egress), **tout ce qui n'est pas autorisé** dans ce sens est refusé. Les politiques **s'additionnent** : chacune ne peut qu'ouvrir.
+- Dans `from` ou `to`, **deux tirets** = deux sources, l'une **OU** l'autre. Un `namespaceSelector` et un `podSelector` sous **le même tiret** = les deux conditions **ET**.
+- Chaque namespace porte le label **`kubernetes.io/metadata.name: <son nom>`**, posé par Kubernetes. Vérifie avec `kubectl get ns --show-labels`.
+- Un `egress` restreint coupe aussi le DNS : pour résoudre les noms, autorise les Pods `k8s-app=kube-dns` du namespace `kube-system`, port 53 en **UDP et TCP**.
+
+| Pour… | Commande |
+| --- | --- |
+| Lister les politiques | `kubectl -n shop get netpol` |
+| Lire une politique comme une phrase | `kubectl -n shop describe netpol <nom>` |
+| La modifier | `kubectl -n shop edit netpol <nom>` |
+| Voir les labels des Pods | `kubectl get pods -A --show-labels -l 'app in (db,api,front,metrics,autre)'` |

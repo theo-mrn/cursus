@@ -1,0 +1,310 @@
+---
+title: "ClusterRole et ClusterRoleBinding, rôles par défaut, moindre privilège"
+description: Les droits valables dans tout le cluster ou sur les ressources sans namespace, les rôles prêts à l'emploi (view, edit, admin, cluster-admin), l'agrégation, et la méthode du moindre privilège.
+duration: 15
+---
+
+Avec un Role et un RoleBinding, tu sais donner des droits **dans un namespace**. Deux besoins restent sans réponse :
+
+- **les ressources sans namespace.** Un nœud, un PersistentVolume, un namespace, une StorageClass, une IngressClass n'appartiennent à aucun namespace (chapitre 4). Un Role, rangé dans un namespace, ne peut pas en parler. Comment donner à l'outil de supervision le droit de lister les **nœuds** ?
+- **les droits identiques partout.** L'équipe d'astreinte doit pouvoir **lire** les Pods de tous les namespaces. Créer un Role et un RoleBinding dans chacun des 40 namespaces, et dans chaque nouveau ? Pénible, et source d'oublis.
+
+La réponse : les mêmes objets, version cluster. **ClusterRole** et **ClusterRoleBinding**.
+
+## ClusterRole : un rôle sans namespace
+
+Un ClusterRole s'écrit exactement comme un Role, avec des `rules`, mais **sans namespace** :
+
+```bash
+$ kubectl create clusterrole node-reader --verb=get,list,watch --resource=nodes
+clusterrole.rbac.authorization.k8s.io/node-reader created
+```
+
+```yaml title="node-reader.yaml (équivalent)"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-reader          # pas de namespace
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+```
+
+Un ClusterRole peut parler de **tout** : des ressources sans namespace (`nodes`, `persistentvolumes`, `namespaces`…), des ressources namespacées (`pods`, `secrets`…), et même des adresses de l'API sans objet (`nonResourceURLs`, comme `/healthz`).
+
+Mais un ClusterRole, comme un Role, ne donne rien tout seul. Tout dépend de la façon dont on le **lie**.
+
+## Deux façons de lier un ClusterRole
+
+C'est le point le plus important de la leçon, et un classique de la certification CKA. Un ClusterRole peut être lié de deux façons, avec un effet très différent :
+
+| Liaison | Effet | Exemple |
+| --- | --- | --- |
+| **ClusterRoleBinding** → ClusterRole | les droits valent **dans tout le cluster** : tous les namespaces, et les ressources sans namespace | l'astreinte lit les Pods partout ; la supervision liste les nœuds |
+| **RoleBinding** (dans un namespace) → ClusterRole | les droits valent **seulement dans le namespace du RoleBinding** | Alice reçoit le rôle prêt à l'emploi `view`, mais seulement dans `dev` |
+
+La deuxième ligne est la plus surprenante : un RoleBinding peut pointer vers un ClusterRole (`roleRef.kind: ClusterRole`). Le ClusterRole sert alors de **modèle réutilisable** : on l'écrit une fois, et chaque namespace le lie pour lui-même. (L'inverse n'existe pas : un ClusterRoleBinding ne peut pas pointer vers un Role.)
+
+Vérifions avec `node-reader`, d'abord lié par un ClusterRoleBinding :
+
+```bash
+$ kubectl create clusterrolebinding alice-node-reader --clusterrole=node-reader --user=alice
+clusterrolebinding.rbac.authorization.k8s.io/alice-node-reader created
+$ kubectl --context=alice@cursus get nodes
+NAME           STATUS   ROLES           AGE     VERSION
+controlplane   Ready    control-plane   3m31s   v1.36.4
+node01         Ready    <none>          3m18s   v1.36.4
+node02         Ready    <none>          3m17s   v1.36.4
+```
+
+Et maintenant par un simple RoleBinding dans `dev`, après avoir supprimé le ClusterRoleBinding :
+
+```bash
+$ kubectl create rolebinding alice-nodes-ns -n dev --clusterrole=node-reader --user=alice
+rolebinding.rbac.authorization.k8s.io/alice-nodes-ns created
+$ kubectl delete clusterrolebinding alice-node-reader
+clusterrolebinding.rbac.authorization.k8s.io "alice-node-reader" deleted
+$ kubectl --context=alice@cursus get nodes
+Error from server (Forbidden): nodes is forbidden: User "alice" cannot list resource "nodes" in API group "" at the cluster scope
+```
+
+Refusé : les nœuds n'ont pas de namespace, donc un droit limité au namespace `dev` ne peut pas s'y appliquer. Le message dit `at the cluster scope` (« au niveau du cluster ») au lieu de `in the namespace "dev"`. Pour les ressources sans namespace, **seul un ClusterRoleBinding fonctionne**.
+
+## Les rôles par défaut
+
+Un cluster tout neuf contient déjà des dizaines de ClusterRoles :
+
+```bash
+$ kubectl get clusterroles --no-headers | wc -l
+73
+$ kubectl get clusterroles --no-headers | grep -v 'system:'
+admin                                                                  2026-12-05T23:19:49Z
+cluster-admin                                                          2026-12-05T23:19:49Z
+edit                                                                   2026-12-05T23:19:49Z
+kindnet                                                                2026-12-05T23:19:51Z
+kubeadm:get-nodes                                                      2026-12-05T23:19:49Z
+local-path-provisioner-role                                            2026-12-05T23:19:51Z
+view                                                                   2026-12-05T23:19:49Z
+```
+
+Ceux dont le nom commence par `system:` servent aux composants de Kubernetes (`system:kube-scheduler`, `system:node`, `system:controller:deployment-controller`…) : on n'y touche pas. `kindnet` et `local-path-provisioner-role` ont été installés avec le réseau et le stockage des labs. Restent **quatre rôles prêts à l'emploi pour les humains**, à connaître par cœur :
+
+| ClusterRole | Ce qu'il permet | Lié en général par |
+| --- | --- | --- |
+| **`view`** | **lire** presque tout dans un namespace (Pods, Deployments, Services, ConfigMaps, journaux…), **sauf les Secrets** | RoleBinding, pour un observateur |
+| **`edit`** | `view` + **créer, modifier, supprimer** presque tout, Secrets compris, **sauf les Roles et RoleBindings** | RoleBinding, pour un développeur |
+| **`admin`** | `edit` + **gérer les Roles et RoleBindings** du namespace (pas le namespace lui-même, ni les quotas) | RoleBinding, pour le responsable d'un namespace |
+| **`cluster-admin`** | **tout**, partout | ClusterRoleBinding, pour les administrateurs du cluster |
+
+On le vérifie en les donnant à Alice dans `dev` :
+
+```bash
+$ kubectl create rolebinding alice-view -n dev --clusterrole=view --user=alice
+rolebinding.rbac.authorization.k8s.io/alice-view created
+$ kubectl auth can-i list secrets -n dev --as=alice
+no
+$ kubectl auth can-i list configmaps -n dev --as=alice
+yes
+$ kubectl auth can-i list configmaps -n default --as=alice
+no
+$ kubectl create rolebinding alice-edit -n dev --clusterrole=edit --user=alice
+rolebinding.rbac.authorization.k8s.io/alice-edit created
+$ kubectl auth can-i list secrets -n dev --as=alice
+yes
+$ kubectl auth can-i create rolebindings -n dev --as=alice
+no
+```
+
+`view` exclut les Secrets, `edit` les inclut mais pas la gestion des droits, et tout reste limité à `dev`.
+
+`cluster-admin` est le rôle de ton kubeconfig de lab. Il est donné par un ClusterRoleBinding au groupe `kubeadm:cluster-admins`, celui de ton certificat :
+
+```bash
+$ kubectl describe clusterrolebinding kubeadm:cluster-admins
+Name:         kubeadm:cluster-admins
+Labels:       <none>
+Annotations:  <none>
+Role:
+  Kind:  ClusterRole
+  Name:  cluster-admin
+Subjects:
+  Kind   Name                    Namespace
+  ----   ----                    ---------
+  Group  kubeadm:cluster-admins  
+$ kubectl describe clusterrole cluster-admin
+Name:         cluster-admin
+Labels:       kubernetes.io/bootstrapping=rbac-defaults
+Annotations:  rbac.authorization.kubernetes.io/autoupdate: true
+PolicyRule:
+  Resources  Non-Resource URLs  Resource Names  Verbs
+  ---------  -----------------  --------------  -----
+  *.*        []                 []              [*]
+             [*]                []              [*]
+```
+
+`*.*` et `[*]` : tous les verbes, sur toutes les ressources de tous les groupes, et sur toutes les adresses. L'annotation `autoupdate: true` signifie que l'API server **remet ces rôles par défaut dans leur état d'origine** à chaque démarrage : inutile de les modifier, tes changements seraient écrasés. On en crée d'autres à côté.
+
+<Encadre type="danger" title="cluster-admin, à manier avec précaution">
+Un ClusterRoleBinding vers `cluster-admin` donne tout, partout : lire tous les Secrets, supprimer des nœuds, modifier les droits de tout le monde. On ne le donne qu'aux administrateurs du cluster, jamais à une appli. Le réflexe « ça ne marche pas, je lui donne cluster-admin » est la cause d'innombrables incidents de sécurité.
+</Encadre>
+
+## L'agrégation : des rôles qui grossissent tout seuls
+
+Regarde le début du ClusterRole `view` :
+
+```bash
+$ kubectl get clusterrole view -o yaml | head -20
+aggregationRule:
+  clusterRoleSelectors:
+  - matchLabels:
+      rbac.authorization.k8s.io/aggregate-to-view: "true"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  annotations:
+    rbac.authorization.kubernetes.io/autoupdate: "true"
+  creationTimestamp: "2026-12-05T23:19:49Z"
+  labels:
+    kubernetes.io/bootstrapping: rbac-defaults
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+  name: view
+…
+```
+
+Le champ **`aggregationRule`** fait de `view` un **rôle agrégé** : ses règles sont la réunion des règles de tous les ClusterRoles qui portent le label `rbac.authorization.k8s.io/aggregate-to-view: "true"`. Un contrôleur du controller-manager tient la liste à jour. Et `view` porte lui-même le label `aggregate-to-edit` : tout ce que `view` permet, `edit` le permet aussi ; de même, `edit` porte `aggregate-to-admin`.
+
+À quoi ça sert ? Quand tu installes un outil qui ajoute de nouveaux types d'objets (une CRD, chapitre 7, comme les `SealedSecret`), les rôles `view`, `edit` et `admin` ne les connaissent pas. L'outil fournit alors un petit ClusterRole avec le bon label, et les rôles par défaut grossissent tout seuls :
+
+```yaml title="lire-crontabs.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: lire-crontabs
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+rules:
+  - apiGroups: ["stable.example.com"]
+    resources: ["crontabs"]
+    verbs: ["get", "list", "watch"]
+```
+
+```bash
+$ kubectl apply -f lire-crontabs.yaml
+clusterrole.rbac.authorization.k8s.io/lire-crontabs created
+$ kubectl get clusterrole view -o yaml | grep -B2 -A4 crontabs
+  - stable.example.com
+  resources:
+  - crontabs
+  verbs:
+  - get
+  - list
+  - watch
+```
+
+La règle est apparue dans `view`, sans qu'on y touche. Et par la chaîne d'agrégation, dans `edit` et `admin` aussi.
+
+## Qui a accès à quoi ?
+
+Une question revient souvent : « qui peut lire les Secrets du namespace `prod` ? ». kubectl n'a pas de commande toute faite (des outils comme `kubectl-who-can` ou `rbac-tool` le font), mais on s'en sort avec les bindings. Par exemple, tout ce qui concerne Alice :
+
+```bash
+$ kubectl get rolebindings,clusterrolebindings -A -o wide | grep -w alice
+dev    rolebinding.rbac.authorization.k8s.io/alice-edit         ClusterRole/edit          3s    alice
+dev    rolebinding.rbac.authorization.k8s.io/alice-nodes-ns     ClusterRole/node-reader   3s    alice
+dev    rolebinding.rbac.authorization.k8s.io/alice-pod-reader   Role/pod-reader           13s   alice
+dev    rolebinding.rbac.authorization.k8s.io/alice-view         ClusterRole/view          3s    alice
+```
+
+(Les colonnes vides ont été retirées.) N'oublie pas les **groupes** : Alice reçoit aussi tout ce qui est donné au groupe `dev` et au groupe `system:authenticated`. Et `kubectl auth can-i --list --as=alice -n <ns>` reste le moyen le plus sûr de voir le résultat final.
+
+## Le moindre privilège, en pratique
+
+Le **principe du moindre privilège** : chaque identité reçoit **exactement** les droits dont elle a besoin pour son travail, et rien de plus. Une méthode simple pour l'appliquer :
+
+<Etapes>
+<Etape title="Partir de zéro">
+Une nouvelle identité n'a aucun droit. Ne lui donne pas un rôle large « pour voir ».
+</Etape>
+<Etape title="Lister les actions réelles">
+Que doit faire l'appli ou la personne ? « Lister les Pods de `monitoring` », « mettre à jour l'image du Deployment `api` dans `prod` ». Chaque phrase donne un verbe, une ressource et un namespace.
+</Etape>
+<Etape title="Choisir la portée la plus petite">
+Role + RoleBinding si un namespace suffit. ClusterRole + RoleBinding pour réutiliser un modèle dans quelques namespaces. ClusterRoleBinding seulement pour les ressources sans namespace ou un vrai besoin global.
+</Etape>
+<Etape title="Préférer les rôles par défaut quand ils collent">
+`view` pour lire, `edit` pour déployer, `admin` pour gérer un namespace. Ils sont maintenus par Kubernetes et connus de tous.
+</Etape>
+<Etape title="Tester avec can-i, dans les deux sens">
+Ce qui doit marcher (`yes`), et surtout ce qui ne doit pas marcher (`no`) : les Secrets, les autres namespaces, la suppression.
+</Etape>
+</Etapes>
+
+Et quelques droits à surveiller, parce qu'ils en donnent d'autres en cachette :
+
+| Droit | Pourquoi il est dangereux |
+| --- | --- |
+| `list` / `get` sur `secrets` | lire tous les mots de passe du namespace |
+| `create` sur `pods` (ou Deployments, Jobs…) | monter n'importe quel Secret du namespace dans un Pod, et l'utiliser avec n'importe quel ServiceAccount du namespace (chapitre 7) |
+| `create` sur `pods/exec` | entrer dans les conteneurs, avec leurs fichiers et leurs jetons |
+| `create`/`update` sur `roles`, `rolebindings` | se redonner des droits (limité par la règle « on ne donne pas ce qu'on n'a pas », mais qui permet d'utiliser tous ceux qu'on a déjà) |
+| les verbes `escalate`, `bind`, `impersonate` | contourner les garde-fous de RBAC, ou agir **en tant que** quelqu'un d'autre (`--as`) |
+| tout ce qui est en `*` | il couvre aussi les ressources et verbes qui seront ajoutés plus tard |
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Les rôles par défaut">
+
+```bash
+$ kubectl get clusterroles | grep -v system:
+$ kubectl describe clusterrole view | head -30
+$ kubectl describe clusterrole edit | grep -i secrets
+```
+
+`view` ne parle jamais de Secrets ; `edit`, si.
+</Etape>
+<Etape title="view dans un seul namespace">
+
+```bash
+$ kubectl create namespace equipe
+$ kubectl create rolebinding carol-view -n equipe --clusterrole=view --user=carol
+$ kubectl auth can-i list deployments -n equipe --as=carol
+$ kubectl auth can-i list deployments -n default --as=carol
+$ kubectl auth can-i get secrets -n equipe --as=carol
+```
+
+`yes`, `no`, `no`.
+</Etape>
+<Etape title="Les nœuds, au niveau du cluster">
+
+```bash
+$ kubectl create clusterrole node-reader --verb=get,list,watch --resource=nodes
+$ kubectl create rolebinding carol-nodes -n equipe --clusterrole=node-reader --user=carol
+$ kubectl get nodes --as=carol
+$ kubectl create clusterrolebinding carol-nodes --clusterrole=node-reader --user=carol
+$ kubectl get nodes --as=carol
+```
+
+Le RoleBinding ne suffit pas (`at the cluster scope`) ; le ClusterRoleBinding, si.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Lier un ClusterRole par un RoleBinding et s'attendre à des droits partout.** Le RoleBinding limite au namespace où il est créé. Pour tout le cluster, c'est un ClusterRoleBinding.
+- **Donner des droits sur les nœuds ou les PersistentVolumes par un RoleBinding.** Ces ressources n'ont pas de namespace : seul un ClusterRoleBinding marche (`cannot list resource "nodes" … at the cluster scope`).
+- **Modifier `view`, `edit` ou `cluster-admin`.** Les changements sont annulés au redémarrage de l'API server (`autoupdate: true`). Crée ton propre ClusterRole, ou utilise l'agrégation.
+- **Croire que `view` permet de lire les Secrets.** Il les exclut volontairement. `edit` les inclut.
+- **Donner `cluster-admin` pour débloquer une appli.** Cherche plutôt le droit exact dans le message `cannot <verbe> resource "<ressource>"`, et donne celui-là.
+- **Oublier un namespace dans `--serviceaccount`** : `kubectl create clusterrolebinding x --clusterrole=view --serviceaccount=monitoring:prometheus`.
+
+## À retenir
+
+- **ClusterRole** : un rôle sans namespace, qui peut viser les ressources sans namespace (`nodes`, `persistentvolumes`, `namespaces`…) comme les autres.
+- **ClusterRoleBinding → ClusterRole** : droits dans **tout le cluster**. **RoleBinding → ClusterRole** : droits **dans le seul namespace du RoleBinding** (le ClusterRole sert de modèle). Pour les ressources sans namespace, seul le ClusterRoleBinding fonctionne.
+- Les rôles prêts à l'emploi : **`view`** (lecture, sans Secrets), **`edit`** (modification, sans droits RBAC), **`admin`** (gestion du namespace et de ses droits), **`cluster-admin`** (tout). Ne les modifie pas.
+- L'**agrégation** (`aggregationRule` et labels `aggregate-to-view/edit/admin`) ajoute automatiquement des règles aux rôles par défaut.
+- **Moindre privilège** : partir de zéro, la plus petite portée possible, tester avec `can-i` ce qui doit marcher et ce qui ne doit pas. Méfiance envers `secrets`, `pods/exec`, la création de Pods, les rôles et les `*`.

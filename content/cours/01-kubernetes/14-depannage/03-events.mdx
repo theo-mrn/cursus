@@ -1,0 +1,353 @@
+---
+title: "Les events : ce que le cluster raconte"
+description: Ce qu'est un event (un objet de l'API), qui les écrit, comment les lire et les filtrer avec kubectl get events et kubectl events, et leurs limites (une heure de vie, aucune garantie).
+duration: 12
+---
+
+Dans la leçon précédente, les logs t'ont montré ce que **ton programme** écrit. Mais beaucoup de pannes arrivent avant que le programme ait la moindre chance d'écrire quoi que ce soit : un Pod qui ne trouve pas de nœud, une image introuvable, une ConfigMap absente, un quota dépassé. Pour ces cas-là, ce sont les **composants de Kubernetes** qui parlent : le scheduler, le kubelet, les contrôleurs. Ils le font avec des **events**.
+
+Tu les lis depuis le chapitre 2, en bas de `kubectl describe`, et la leçon [Observer un Pod](/parcours/kubernetes/pods/observer-un-pod) t'a montré `kubectl get events` et `kubectl events`. Cette leçon va plus loin : ce qu'est un event, qui les écrit, comment trouver le bon parmi des centaines, et surtout leurs **limites**, qui piègent souvent pendant un dépannage.
+
+## Un event est un objet de l'API
+
+Un event n'est pas une ligne dans un fichier : c'est un **objet Kubernetes**, comme un Pod ou un Service, rangé dans etcd. On peut donc le lire en YAML. Voici celui qu'a écrit le kubelet pour un conteneur qui plante en boucle :
+
+```bash
+$ kubectl get event plante.18ee7f70a2df92ee -o yaml
+apiVersion: v1
+count: 3
+eventTime: null
+firstTimestamp: "2026-12-05T23:30:23Z"
+involvedObject:
+  apiVersion: v1
+  fieldPath: spec.containers{app}
+  kind: Pod
+  name: plante
+  namespace: default
+  resourceVersion: "819"
+  uid: c0814b69-bc73-4562-84b4-f4f96140f402
+kind: Event
+lastTimestamp: "2026-12-05T23:30:34Z"
+message: Back-off restarting failed container app in pod plante_default(c0814b69-bc73-4562-84b4-f4f96140f402)
+metadata:
+  creationTimestamp: "2026-12-05T23:30:23Z"
+  name: plante.18ee7f70a2df92ee
+  namespace: default
+  resourceVersion: "897"
+  uid: 11587ba8-405a-4961-8d1b-8c9f1adeabfe
+reason: BackOff
+reportingComponent: kubelet
+reportingInstance: node01
+source:
+  component: kubelet
+  host: node01
+type: Warning
+```
+
+Les champs à connaître :
+
+| Champ | Ce qu'il dit |
+| --- | --- |
+| `involvedObject` | **sur quoi** porte l'event : le Pod `plante`, et plus précisément son conteneur `app` (`fieldPath`) |
+| `reason` | un mot-clé court, toujours le même pour une même situation : `BackOff`, `FailedScheduling`, `Pulled`… |
+| `message` | la phrase lisible, avec les détails |
+| `type` | `Normal` (tout va bien, information) ou `Warning` (quelque chose a échoué) |
+| `reportingComponent`, `reportingInstance` | **qui** l'a écrit : le kubelet de `node01` |
+| `count`, `firstTimestamp`, `lastTimestamp` | combien de fois c'est arrivé, la première et la dernière fois |
+
+Le nom de l'event (`plante.18ee7f70a2df92ee`) est le nom de l'objet concerné suivi d'un suffixe unique. C'est un détail qui a une conséquence pratique, on y revient plus bas.
+
+### Deux API pour le même objet
+
+Il existe une version plus récente de l'API des events, `events.k8s.io/v1`. C'est **le même objet**, présenté avec des noms de champs différents :
+
+```bash
+$ kubectl get events.events.k8s.io plante.18ee7f70a2df92ee -o yaml
+apiVersion: events.k8s.io/v1
+deprecatedCount: 3
+deprecatedFirstTimestamp: "2026-12-05T23:30:23Z"
+deprecatedLastTimestamp: "2026-12-05T23:30:34Z"
+...
+note: Back-off restarting failed container app in pod plante_default(c0814b69-bc73-4562-84b4-f4f96140f402)
+reason: BackOff
+regarding:
+  apiVersion: v1
+  fieldPath: spec.containers{app}
+  kind: Pod
+  name: plante
+...
+reportingController: kubelet
+reportingInstance: node01
+type: Warning
+```
+
+`involvedObject` devient `regarding`, `message` devient `note`. Tu n'as pas à choisir : `kubectl get events` utilise l'ancienne présentation, `kubectl events` la nouvelle, et les deux montrent les mêmes données.
+
+## Qui écrit des events ?
+
+Chaque composant écrit des events sur les objets dont il s'occupe. Avec le tableau ci-dessous, un coup d'œil à la colonne `REASON` ou `From` te dit **quel composant** parle, donc à quelle étape de la vie de l'objet le problème est arrivé.
+
+| Composant (`From`) | Reasons fréquentes | Sur quel objet |
+| --- | --- | --- |
+| `default-scheduler` | `Scheduled`, `FailedScheduling` | Pod |
+| `kubelet` | `Pulling`, `Pulled`, `Created`, `Started`, `Killing`, `BackOff`, `Failed`, `Unhealthy`, `FailedMount` | Pod |
+| `kubelet` | `Starting`, `NodeReady`, `NodeHasSufficientMemory`, `NodeNotReady` | Node |
+| `replicaset-controller` | `SuccessfulCreate`, `SuccessfulDelete`, `FailedCreate` | ReplicaSet |
+| `deployment-controller` | `ScalingReplicaSet` | Deployment |
+| `job-controller` | `SuccessfulCreate`, `Completed`, `BackoffLimitExceeded` | Job |
+| `persistentvolume-controller` | `ProvisioningFailed`, `ExternalProvisioning` | PersistentVolumeClaim |
+| `node-controller` | `RegisteredNode`, `NodeNotReady` | Node |
+
+Le parcours normal d'un Pod laisse donc toujours la même trace : `Scheduled` (le scheduler l'a placé), `Pulling` puis `Pulled` (le kubelet a l'image), `Created`, `Started`. Quand un Pod va mal, regarde **où la séquence s'arrête** : pas de `Scheduled`, le problème est au placement ; un `Failed` après `Pulling`, c'est l'image ; un `BackOff` après `Started`, c'est le programme.
+
+## L'agrégation : (x3 over 23s)
+
+Un conteneur qui plante en boucle provoquerait un event par tentative : des centaines par heure. Pour ne pas saturer etcd, Kubernetes **regroupe** les events identiques. Au lieu d'en créer un nouveau, il incrémente `count` et met à jour `lastTimestamp`. C'est ce que `describe` affiche entre parenthèses :
+
+```bash
+$ kubectl describe pod plante | sed -n '/Events:/,$p'
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  Normal   Scheduled  26s                default-scheduler  Successfully assigned default/plante to node01
+  Normal   Pulled     13s (x3 over 25s)  kubelet            spec.containers{app}: Container image "busybox:1.37" already present on machine and can be accessed by the pod
+  Normal   Created    13s (x3 over 25s)  kubelet            spec.containers{app}: Container created
+  Normal   Started    13s (x3 over 25s)  kubelet            spec.containers{app}: Container started
+  Warning  BackOff    12s (x3 over 23s)  kubelet            spec.containers{app}: Back-off restarting failed container app in pod plante_default(c0814b69-bc73-4562-84b4-f4f96140f402)
+```
+
+`13s (x3 over 25s)` se lit : « la dernière fois il y a 13 secondes, trois fois en 25 secondes ». Le conteneur a démarré trois fois : il plante en boucle. La colonne `Age` montre la **dernière** occurrence : un event `Warning` vieux de 40 minutes avec `(x1)` est sans doute un incident passé, un `(x58 over 2h)` vieux de 10 secondes est un problème en cours.
+
+Quand beaucoup d'events presque identiques arrivent très vite, Kubernetes va plus loin et les fusionne, en le signalant dans le message :
+
+```text
+10s (x5 over 10s)   Warning   FailedCreate   ReplicaSet/api-654f75d7cb   (combined from similar events): Error creating: pods "api-654f75d7cb-hrbkb" is forbidden: exceeded quota: pods-max, requested: pods=1, used: pods=2, limited: pods=2
+```
+
+## Lire et filtrer
+
+### kubectl get events : attention à l'ordre
+
+```bash
+$ kubectl get events
+LAST SEEN   TYPE      REASON                    OBJECT                           MESSAGE
+26s         Normal    Scheduled                 pod/avec-init                    Successfully assigned default/avec-init to node01
+15s         Normal    Pulled                    pod/avec-init                    Container image "busybox:1.37" already present on machine and can be accessed by the pod
+...
+14s         Warning   BackOff                   pod/avec-init                    Back-off restarting failed container attente-db in pod avec-init_default(21fb1e4e-7211-4f9d-a73b-71e310f801e3)
+32s         Normal    Scheduled                 pod/bavard-b86b4d9b9-6c5gw       Successfully assigned default/bavard-b86b4d9b9-6c5gw to node01
+...
+```
+
+Regarde la colonne `LAST SEEN` : 26s, 15s, 14s, puis 32s. L'ordre n'est **pas chronologique**. `kubectl get events` trie par **nom d'event**, et comme le nom commence par celui de l'objet, les events sont regroupés par objet, dans l'ordre alphabétique. Pratique pour lire l'histoire d'un objet, trompeur pour reconstituer la chronologie d'un incident. Pour l'ordre chronologique :
+
+```bash
+$ kubectl get events --sort-by=.lastTimestamp
+```
+
+Les filtres utiles, avec `--field-selector` :
+
+```bash
+$ kubectl get events -A --field-selector type=Warning
+NAMESPACE            LAST SEEN   TYPE      REASON             OBJECT                                        MESSAGE
+default              14s         Warning   BackOff            pod/avec-init                                 Back-off restarting failed container attente-db in pod avec-init_default(21fb1e4e-7211-4f9d-a73b-71e310f801e3)
+default              61s         Warning   Failed             pod/boutique-558bbb6f66-2hbqw                 Error: configmap "boutique-config" not found
+default              12s         Warning   BackOff            pod/plante                                    Back-off restarting failed container app in pod plante_default(c0814b69-bc73-4562-84b4-f4f96140f402)
+kube-system          86s         Warning   FailedScheduling   pod/coredns-589f44dc88-7jrnw                  0/1 nodes are available: 1 node(s) had untolerated taint(s). no new claims to deallocate, preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.
+kube-system          80s         Warning   Unhealthy          pod/coredns-589f44dc88-7jrnw                  Readiness probe failed: Get "http://10.244.0.3:8181/ready": dial tcp 10.244.0.3:8181: connect: connection refused
+kube-system          92s         Warning   Unhealthy          pod/kube-scheduler-controlplane               Readiness probe failed: HTTP probe failed with statuscode: 500
+...
+```
+
+Note les events de `kube-system` : ils datent du démarrage du cluster (CoreDNS attendait un nœud, le scheduler démarrait). Ce sont des `Warning` **passés et sans conséquence** : les Pods concernés tournent maintenant. Un `Warning` n'est pas forcément un problème actuel, regarde toujours son âge et l'état présent de l'objet.
+
+D'autres filtres, qu'on peut combiner avec une virgule :
+
+| Filtre | Ce qu'il garde |
+| --- | --- |
+| `--field-selector involvedObject.name=plante` | les events d'un objet |
+| `--field-selector involvedObject.kind=Node` | les events des nœuds |
+| `--field-selector reason=BackOff` | une raison précise |
+| `--field-selector type=Warning,reason=FailedScheduling` | les deux à la fois |
+
+Et pour un tableau sur mesure, `-o custom-columns` (chapitre 1, [kubectl au quotidien](/parcours/kubernetes/fondamentaux/kubectl-au-quotidien)) :
+
+```bash
+$ kubectl get events -A --field-selector reason=BackOff -o custom-columns=NS:.metadata.namespace,OBJET:.involvedObject.name,NB:.count,DERNIER:.lastTimestamp
+NS        OBJET       NB    DERNIER
+default   avec-init   2     2026-12-05T23:30:32Z
+default   plante      3     2026-12-05T23:30:34Z
+```
+
+### kubectl events : la commande dédiée
+
+`kubectl events` trie par date, regroupe les répétitions à la manière de `describe`, et a des options plus simples :
+
+```bash
+$ kubectl events --types=Warning
+LAST SEEN           TYPE      REASON    OBJECT                          MESSAGE
+61s (x2 over 61s)   Warning   Failed    Pod/boutique-558bbb6f66-2hbqw   Error: configmap "boutique-config" not found
+60s (x2 over 60s)   Warning   Failed    Pod/boutique-558bbb6f66-72snm   Error: configmap "boutique-config" not found
+60s (x2 over 60s)   Warning   Failed    Pod/boutique-558bbb6f66-sxw7j   Error: configmap "boutique-config" not found
+14s (x2 over 24s)   Warning   BackOff   Pod/avec-init                   Back-off restarting failed container attente-db in pod avec-init_default(21fb1e4e-7211-4f9d-a73b-71e310f801e3)
+12s (x3 over 23s)   Warning   BackOff   Pod/plante                      Back-off restarting failed container app in pod plante_default(c0814b69-bc73-4562-84b4-f4f96140f402)
+```
+
+| Option | Effet |
+| --- | --- |
+| `--for <type>/<nom>` | les events d'un seul objet : `--for deployment/bavard`, `--for node/node01` |
+| `--types=Warning` | seulement les `Warning` (ou `Normal`) |
+| `-A` | tous les namespaces |
+| `-w` | suivre en direct, comme un `tail -f` |
+| `-o yaml` | les objets complets |
+
+`kubectl events -w` dans un second terminal pendant que tu appliques une modification, c'est la meilleure façon de **voir le cluster réagir** : le scheduler qui place, le kubelet qui télécharge, le contrôleur qui crée.
+
+## Les events des autres objets
+
+On pense surtout aux events des Pods, mais chaque objet a les siens, et certains problèmes ne se voient **que là**.
+
+### Un ReplicaSet qui ne peut pas créer ses Pods
+
+Un namespace limité à deux Pods par un quota (chapitre 9, [Quotas et LimitRanges](/parcours/kubernetes/scheduling/quotas-et-limitranges)), et un Deployment qui en demande trois :
+
+```bash
+$ kubectl get deploy,rs,pods -n quota-demo
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/api   2/3     2            2           11s
+
+NAME                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/api-654f75d7cb   3         2         2       11s
+
+NAME                       READY   STATUS    RESTARTS   AGE
+pod/api-654f75d7cb-4rz7s   1/1     Running   0          11s
+pod/api-654f75d7cb-qgnhx   1/1     Running   0          11s
+```
+
+Deux Pods parfaitement sains, et un troisième qui… n'existe pas. Il n'y a aucun Pod en erreur à décrire. L'explication est sur le **ReplicaSet** (`DESIRED 3`, `CURRENT 2`) :
+
+```bash
+$ kubectl events -n quota-demo
+LAST SEEN           TYPE      REASON              OBJECT                      MESSAGE
+11s                 Normal    SuccessfulCreate    ReplicaSet/api-654f75d7cb   Created pod: api-654f75d7cb-qgnhx
+11s                 Normal    ScalingReplicaSet   Deployment/api              Scaled up replica set api-654f75d7cb from 0 to 3
+11s                 Normal    SuccessfulCreate    ReplicaSet/api-654f75d7cb   Created pod: api-654f75d7cb-4rz7s
+11s                 Warning   FailedCreate        ReplicaSet/api-654f75d7cb   Error creating: pods "api-654f75d7cb-6kq4r" is forbidden: exceeded quota: pods-max, requested: pods=1, used: pods=2, limited: pods=2
+10s                 Warning   FailedCreate        ReplicaSet/api-654f75d7cb   Error creating: pods "api-654f75d7cb-2xpcb" is forbidden: exceeded quota: pods-max, requested: pods=1, used: pods=2, limited: pods=2
+...
+```
+
+Le Deployment, lui, le signale par une **condition** :
+
+```bash
+$ kubectl describe deployment api -n quota-demo | sed -n '/Conditions:/,$p'
+Conditions:
+  Type             Status  Reason
+  ----             ------  ------
+  Available        False   MinimumReplicasUnavailable
+  ReplicaFailure   True    FailedCreate
+  Progressing      True    ReplicaSetUpdated
+OldReplicaSets:    <none>
+NewReplicaSet:     api-654f75d7cb (2/3 replicas created)
+```
+
+`ReplicaFailure True` et `2/3 replicas created` : le réflexe, quand des Pods **manquent** (au lieu d'être en erreur), c'est de regarder les events du ReplicaSet.
+
+### Les events d'un nœud
+
+```bash
+$ kubectl events --for node/node01
+LAST SEEN           TYPE     REASON                    OBJECT        MESSAGE
+82s                 Normal   Starting                  Node/node01   Starting kubelet.
+82s                 Normal   NodeAllocatableEnforced   Node/node01   Updated Node Allocatable limit across pods
+81s (x3 over 82s)   Normal   NodeHasSufficientMemory   Node/node01   Node node01 status is now: NodeHasSufficientMemory
+81s (x3 over 82s)   Normal   NodeHasNoDiskPressure     Node/node01   Node node01 status is now: NodeHasNoDiskPressure
+81s (x3 over 82s)   Normal   NodeHasSufficientPID      Node/node01   Node node01 status is now: NodeHasSufficientPID
+81s                 Normal   NodeReady                 Node/node01   Node node01 status is now: NodeReady
+77s                 Normal   RegisteredNode            Node/node01   Node node01 event: Registered Node node01 in Controller
+```
+
+Le démarrage normal d'un nœud. Un `Starting kubelet.` récent sur un nœud qui tourne depuis des jours veut dire que le kubelet a redémarré ; un `NodeNotReady` signale qu'il a cessé de donner des nouvelles. La leçon [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud) en montre d'autres.
+
+### Les événements d'un Deployment
+
+```bash
+$ kubectl events --for deployment/bavard
+LAST SEEN   TYPE     REASON              OBJECT              MESSAGE
+45s         Normal   ScalingReplicaSet   Deployment/bavard   Scaled up replica set bavard-b86b4d9b9 from 0 to 3
+32s         Normal   ScalingReplicaSet   Deployment/bavard   Scaled up replica set bavard-b86b4d9b9 from 3 to 6
+26s         Normal   ScalingReplicaSet   Deployment/bavard   Scaled down replica set bavard-b86b4d9b9 from 6 to 1
+```
+
+L'historique des mises à l'échelle : utile pour savoir **quand** un Deployment a changé de taille, et le comparer avec l'heure d'un incident. Tu en verras beaucoup avec l'autoscaling, dans la leçon [HorizontalPodAutoscaler](/parcours/kubernetes/depannage/hpa).
+
+## Les limites des events
+
+### Une heure, pas plus
+
+L'API server efface chaque event **une heure** après sa dernière mise à jour. C'est l'option `--event-ttl` de kube-apiserver, qui vaut `1h` par défaut ; les clusters kubeadm ne la changent pas. Conséquence directe : un Pod qui a eu un problème cette nuit affiche `Events: <none>` ce matin.
+
+Pour un incident passé, les events ne servent donc plus à rien. Il reste les logs (s'ils ont été collectés), l'état des objets (`Last State`, `Restart Count`, les conditions), et l'historique des rollouts.
+
+### Aucune garantie
+
+Les events sont écrits « au mieux » (*best effort*) : un composant surchargé peut en perdre, l'agrégation en fusionne, et ils ne sont **jamais** une source fiable pour compter quelque chose. Ne bâtis pas d'alerte sur « il y a eu 3 events `BackOff` » : utilise les champs de l'objet (`restartCount`) ou des métriques.
+
+### L'absence d'event est un indice
+
+Puisque chaque composant écrit des events sur ce qu'il fait, **l'absence** d'event dit quel composant ne fait rien. Le cas classique est un Pod `Pending` avec `Events: <none>` : aucun scheduler ne s'en est occupé, parce que le scheduler est en panne ou parce que le Pod en demande un autre (`schedulerName`, chapitre 9, [Comment le scheduler décide](/parcours/kubernetes/scheduling/scheduler)). Tu le reverras dans [Dépanner le control plane](/parcours/kubernetes/depannage/depanner-le-control-plane).
+
+### Garder les events plus longtemps
+
+En production, on installe un outil qui **recopie** les events au fil de l'eau vers un système de stockage de logs, où ils restent consultables des semaines : par exemple *kubernetes-event-exporter*, ou le collecteur d'une plateforme d'observabilité. Ce n'est pas installé dans tes labs, mais retiens l'idée : sans cela, l'historique du cluster ne dépasse pas une heure.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Suis les events en direct">
+Dans un premier terminal : `kubectl events -w`. Dans l'onglet **Poste de travail** (ou en ajoutant `&` à la commande précédente), lance :
+
+```bash
+$ kubectl create deployment demo --image=nginx:1.27 --replicas=2
+$ kubectl scale deployment demo --replicas=4
+$ kubectl set image deployment/demo nginx=nginx:1.277
+```
+
+**À observer :** `ScalingReplicaSet`, `SuccessfulCreate`, `Scheduled`, `Pulling`, puis les `Failed` et `BackOff` de l'image introuvable.
+</Etape>
+<Etape title="Retrouve la chronologie">
+Compare `kubectl get events` et `kubectl get events --sort-by=.lastTimestamp`. Repère l'ordre alphabétique du premier.
+</Etape>
+<Etape title="Filtre">
+```bash
+$ kubectl get events --field-selector type=Warning
+$ kubectl get events --field-selector reason=BackOff
+$ kubectl events --for deployment/demo
+```
+</Etape>
+<Etape title="Lis un event en YAML">
+Prends le nom d'un event `Failed` dans `kubectl get events -o name`, puis `kubectl get event <nom> -o yaml`. Retrouve `involvedObject`, `count` et `reportingComponent`. Fais le ménage : `kubectl delete deployment demo`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Situation | Explication |
+| --- | --- |
+| `Events: <none>` sur un Pod qui a eu un problème hier | les events ne vivent qu'une heure ; regarde `Last State` et `Restart Count` |
+| `Events: <none>` sur un Pod `Pending` créé il y a une minute | aucun scheduler ne s'en occupe : scheduler en panne, ou `schedulerName` inconnu |
+| `kubectl get events` ne semble pas dans l'ordre | il trie par nom d'objet ; ajoute `--sort-by=.lastTimestamp`, ou utilise `kubectl events` |
+| Des `Warning` partout dans `kube-system` | souvent des traces du démarrage du cluster : vérifie leur âge et l'état actuel des Pods |
+| Des Pods manquent, aucun n'est en erreur | les events du ReplicaSet (`FailedCreate`) : quota, LimitRange, admission refusée |
+| Aucun event dans le namespace alors qu'il y en a ailleurs | les events sont rangés dans le namespace de l'objet : `-A`, ou `-n` |
+
+## À retenir
+
+- Un event est un **objet de l'API** : `involvedObject` (sur quoi), `reason` et `message` (quoi), `type` (`Normal`/`Warning`), `reportingComponent` (qui), `count` et les dates.
+- La **séquence** normale d'un Pod est `Scheduled`, `Pulling`, `Pulled`, `Created`, `Started` : là où elle s'arrête, tu sais quel composant a échoué.
+- `(x3 over 25s)` : trois occurrences regroupées. La colonne `Age` montre la dernière : vérifie qu'un `Warning` est **récent** avant de t'y fier.
+- `kubectl get events` n'est pas chronologique : `--sort-by=.lastTimestamp`, ou `kubectl events` (`--for`, `--types=Warning`, `-w`).
+- Chaque objet a ses events : des Pods qui **manquent** s'expliquent sur le ReplicaSet, un nœud qui redémarre sur le Node.
+- Les events vivent **une heure** et sans garantie. Leur **absence** est un indice : aucun composant ne s'occupe de l'objet.

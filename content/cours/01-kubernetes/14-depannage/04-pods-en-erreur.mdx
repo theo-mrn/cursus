@@ -1,0 +1,373 @@
+---
+title: "Diagnostiquer un Pod : Pending, ImagePullBackOff, CrashLoopBackOff, OOMKilled, CreateContainerConfigError"
+description: Quatorze Pods en panne sur un vrai cluster, classés par étape du démarrage. Pour chaque statut, le message exact, où le lire, ce qu'il veut dire et comment corriger.
+duration: 20
+---
+
+Un Pod qui ne marche pas affiche un statut dans la colonne `STATUS` de `kubectl get pods`. Ce statut est le meilleur point de départ du diagnostic : il te dit **à quelle étape du démarrage** le Pod s'est arrêté, donc quel composant interroger et quelle commande lancer. Encore faut-il savoir le lire, car certains statuts se ressemblent beaucoup (`Error`, `CrashLoopBackOff`, `RunContainerError`) et d'autres ne s'affichent que quelques secondes (`OOMKilled`).
+
+Pour cette leçon, on a lancé quatorze Pods cassés de quatorze façons différentes sur un cluster de lab (un control plane, un worker `node01`), dans le namespace `pannes`. Voici ce qu'affichait `kubectl get pods` 45 secondes plus tard :
+
+```bash
+$ kubectl get pods
+NAME          READY   STATUS                       RESTARTS      AGE
+avec-pvc      0/1     Pending                      0             45s
+faute-tag     0/1     ImagePullBackOff             0             45s
+gourmand      0/1     OOMKilled                    3 (29s ago)   45s
+init-attend   0/1     Init:0/1                     0             45s
+init-bloque   0/1     Init:Error                   3 (32s ago)   45s
+plante        0/1     Error                        3 (31s ago)   45s
+prive         0/1     ImagePullBackOff             0             45s
+sans-bash     0/1     RunContainerError            3 (10s ago)   45s
+sans-cle      0/1     CreateContainerConfigError   0             45s
+sans-config   0/1     CreateContainerConfigError   0             45s
+sans-volume   0/1     ContainerCreating            0             45s
+ssd           0/1     Pending                      0             45s
+termine       0/1     Completed                    3 (31s ago)   45s
+trop-gros     0/1     Pending                      0             45s
+```
+
+Tu as déjà rencontré la plupart de ces statuts, un par un, dans les chapitres précédents. Ici, on les range dans l'**ordre du démarrage d'un Pod**, pour en faire un arbre de décision.
+
+## L'ordre du démarrage
+
+Un Pod passe par des étapes, chacune confiée à un composant. Si l'une échoue, le Pod reste bloqué là, avec un statut qui la désigne :
+
+<Etapes>
+<Etape title="1. Trouver un nœud (scheduler)">
+Échec : `Pending`, sans nœud (`NODE <none>` dans `-o wide`).
+</Etape>
+<Etape title="2. Préparer le Pod sur le nœud (kubelet)">
+Réseau et volumes. Échec : `ContainerCreating` qui dure.
+</Etape>
+<Etape title="3. Télécharger l'image (kubelet, container runtime)">
+Échec : `ErrImagePull`, puis `ImagePullBackOff`.
+</Etape>
+<Etape title="4. Préparer la configuration du conteneur (kubelet)">
+Variables, ConfigMaps, Secrets. Échec : `CreateContainerConfigError`.
+</Etape>
+<Etape title="5. Lancer les init containers, puis le conteneur (runtime)">
+Échec au lancement : `RunContainerError`. Init container en échec : `Init:Error`, `Init:CrashLoopBackOff`.
+</Etape>
+<Etape title="6. Faire tourner le programme">
+Il s'arrête : `Error`, `Completed`, `OOMKilled`, puis `CrashLoopBackOff`. Il tourne mais n'est pas prêt : `Running` et `0/1`.
+</Etape>
+</Etapes>
+
+Retiens la règle de la leçon [La méthode](/parcours/kubernetes/depannage/methode-de-depannage) : **jusqu'à l'étape 5, le programme n'a jamais tourné**, il n'a donc rien pu écrire. L'explication est dans les events (`kubectl describe pod`). À partir de l'étape 6, regarde aussi les logs.
+
+<Schema src="/schemas/kubernetes/pods-en-erreur.png" alt="Deux familles de statuts. Le conteneur n'a jamais démarré, on lit les events : Pending (FailedScheduling, ou aucun event si le scheduler est absent), ContainerCreating qui dure (FailedMount), ErrImagePull ou ImagePullBackOff (not found, pull access denied), CreateContainerConfigError (ConfigMap, Secret ou clé introuvable), RunContainerError (commande introuvable). Le conteneur a déjà démarré, on lit Last State et Exit Code puis les logs : Exit Code 1 (l'appli a signalé une erreur), 0 et Completed (elle a fini normalement), 137 et OOMKilled (limite de mémoire, logs vides), Running mais READY 0/1 (readiness probe en échec)." />
+
+## 1. Pending : aucun nœud ne convient
+
+`Pending` sans nœud, c'est le **scheduler** qui n'a pas trouvé de place. Il l'explique dans un event `FailedScheduling`, toujours construit de la même façon : le nombre de nœuds disponibles, puis, pour chaque raison, combien de nœuds elle élimine (chapitre 9, [Comment le scheduler décide](/parcours/kubernetes/scheduling/scheduler)).
+
+```bash
+$ kubectl describe pod trop-gros | sed -n '/Events:/,$p'
+Events:
+  Type     Reason            Age                From               Message
+  ----     ------            ----               ----               -------
+  Warning  FailedScheduling  40s (x3 over 45s)  default-scheduler  0/2 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint(s). no new claims to deallocate, preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.
+```
+
+`0/2 nodes are available` : aucun des deux nœuds. `1 Insufficient cpu` : `node01` n'a pas assez de CPU **libre au sens des requests** (le Pod demande `cpu: "50"`, cinquante cœurs). `1 node(s) had untolerated taint(s)` : le control plane refuse les Pods ordinaires (chapitre 9, [Taints et tolérations](/parcours/kubernetes/scheduling/taints-tolerations)). La suite (`preemption: … not helpful`) dit que même en expulsant des Pods moins prioritaires, ça ne passerait pas.
+
+Les autres raisons fréquentes :
+
+```bash
+$ kubectl describe pod ssd | sed -n '/Events:/,$p'
+...
+  Warning  FailedScheduling  45s   default-scheduler  0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint(s). no new claims to deallocate, preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.
+```
+
+`didn't match Pod's node affinity/selector` : le Pod exige un label (`nodeSelector: disque: ssd`) qu'aucun nœud ne porte. Vérifie avec `kubectl get nodes --show-labels`.
+
+```bash
+$ kubectl describe pod avec-pvc | sed -n '/Events:/,$p'
+...
+  Warning  FailedScheduling  45s   default-scheduler  0/2 nodes are available: pod has unbound immediate PersistentVolumeClaims. not found
+```
+
+`unbound immediate PersistentVolumeClaims` : le Pod utilise un PersistentVolumeClaim qui n'est lié à aucun volume. Le scheduler attend. La vraie cause est sur le **PVC** :
+
+```bash
+$ kubectl describe pvc donnees
+Name:          donnees
+Namespace:     pannes
+StorageClass:  rapide
+Status:        Pending
+...
+Events:
+  Type     Reason              Age               From                         Message
+  ----     ------              ----              ----                         -------
+  Warning  ProvisioningFailed  8s (x4 over 45s)  persistentvolume-controller  storageclass.storage.k8s.io "rapide" not found
+```
+
+La StorageClass `rapide` n'existe pas (chapitre 8, [StorageClass](/parcours/kubernetes/stockage/storageclass)). Encore un exemple de la chaîne : le symptôme est sur le Pod, l'explication sur un autre objet.
+
+| Morceau du message | Cause | Correction |
+| --- | --- | --- |
+| `Insufficient cpu` / `Insufficient memory` | requests trop grosses pour la place libre | baisser les requests, ou ajouter des nœuds |
+| `didn't match Pod's node affinity/selector` | aucun nœud n'a le label demandé | corriger le `nodeSelector`/l'affinité, ou labelliser un nœud |
+| `had untolerated taint(s)` | nœud marqué d'un taint que le Pod ne tolère pas | une toleration, si ce nœud est voulu |
+| `unbound immediate PersistentVolumeClaims` | PVC non lié | `kubectl describe pvc` |
+| `node(s) didn't match pod topology spread constraints` | contrainte de répartition impossible à respecter | revoir `topologySpreadConstraints` |
+
+Et si `Events` est **vide** ? Aucun scheduler ne s'occupe du Pod : le scheduler est en panne (leçon [Dépanner le control plane](/parcours/kubernetes/depannage/depanner-le-control-plane)), ou le Pod demande un `schedulerName` qui n'existe pas.
+
+## 2. ContainerCreating qui dure : les volumes
+
+`ContainerCreating` est normal pendant quelques secondes. S'il dure, le kubelet n'arrive pas à **préparer** le Pod, le plus souvent un volume :
+
+```bash
+$ kubectl describe pod sans-volume | sed -n '/Events:/,$p'
+Events:
+  Type     Reason       Age                From               Message
+  ----     ------       ----               ----               -------
+  Normal   Scheduled    46s                default-scheduler  Successfully assigned pannes/sans-volume to node01
+  Warning  FailedMount  14s (x7 over 46s)  kubelet            MountVolume.SetUp failed for volume "config" : configmap "absente" not found
+```
+
+Le Pod monte une ConfigMap `absente` en volume (chapitre 7, [Fichiers de configuration montés](/parcours/kubernetes/configuration/fichiers-de-configuration)). Le kubelet réessaie régulièrement (`x7`) : dès que la ConfigMap existe, le Pod démarre, sans rien supprimer.
+
+Autres causes de `ContainerCreating` bloqué : un PVC qui ne s'attache pas (event `FailedAttachVolume` ou `FailedMount`), un Secret absent, un `hostPath` qui ne correspond pas à son `type` (chapitre 8), ou le réseau du Pod impossible à créer (event `FailedCreatePodSandBox`, voir [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud)).
+
+## 3. ErrImagePull et ImagePullBackOff : l'image
+
+Le kubelet n'arrive pas à télécharger l'image. Le premier échec donne `ErrImagePull` ; ensuite, le kubelet attend de plus en plus longtemps entre deux tentatives, et le statut devient `ImagePullBackOff` (*back-off* : attente croissante). Les deux statuts ont la **même** cause : seul le message `Failed to pull image` la donne.
+
+```bash
+$ kubectl describe pod faute-tag | sed -n '/Events:/,$p'
+...
+  Warning  Failed     2s (x3 over 43s)   kubelet            spec.containers{app}: Failed to pull image "nginx:1.277": rpc error: code = NotFound desc = failed to pull and unpack image "docker.io/library/nginx:1.277": failed to resolve reference "docker.io/library/nginx:1.277": docker.io/library/nginx:1.277: not found
+```
+
+`not found` : le registre répond, le dépôt `nginx` existe, mais pas le tag `1.277`. Une faute de frappe dans le tag.
+
+```bash
+$ kubectl describe pod prive | sed -n '/Events:/,$p'
+...
+  Warning  Failed     1s (x3 over 44s)   kubelet            spec.containers{app}: Failed to pull image "cursusdemo/api-privee:1.0": failed to pull and unpack image "docker.io/cursusdemo/api-privee:1.0": failed to resolve reference "docker.io/cursusdemo/api-privee:1.0": pull access denied, repository does not exist or may require authorization: server message: insufficient_scope: authorization failed
+```
+
+`pull access denied, repository does not exist or may require authorization` : le registre refuse. Soit le dépôt n'existe pas (faute dans le nom), soit il est **privé** et il manque un `imagePullSecrets` (chapitre 2, [Images et registres](/parcours/kubernetes/pods/images-et-registres)). Le registre ne dit pas lequel des deux, par sécurité : vérifie le nom d'abord.
+
+| Fin du message | Cause |
+| --- | --- |
+| `…: not found` | le tag (ou le dépôt) n'existe pas |
+| `pull access denied … may require authorization` | dépôt privé sans identifiants, ou nom de dépôt faux |
+| `dial tcp: lookup registre.exemple.com … no such host` | nom de registre faux, ou le nœud n'a pas de DNS vers l'extérieur |
+| `i/o timeout` / `context deadline exceeded` | le nœud n'arrive pas à joindre le registre (réseau, proxy) |
+| `no match for platform in manifest` | l'image n'existe pas pour l'architecture du nœud (arm64, amd64) |
+
+On corrige l'image **dans le Deployment** (`kubectl set image`), jamais en attendant : un tag faux ne deviendra pas juste.
+
+## 4. CreateContainerConfigError : la configuration
+
+L'image est là, mais le kubelet ne peut pas construire la configuration du conteneur : une ConfigMap ou un Secret référencé dans `env` ou `envFrom` manque.
+
+```bash
+$ kubectl describe pod sans-config | sed -n '/Events:/,$p'
+...
+  Warning  Failed     7s (x5 over 46s)  kubelet            spec.containers{app}: Error: configmap "boutique-config" not found
+$ kubectl describe pod sans-cle | sed -n '/Events:/,$p'
+...
+  Warning  Failed     4s (x5 over 46s)  kubelet            spec.containers{app}: Error: couldn't find key mot-de-passe in Secret pannes/db
+```
+
+Le premier : la ConfigMap n'existe pas. Le second, plus subtil : le Secret `db` **existe**, mais il n'a pas de clé `mot-de-passe` (il n'a que `utilisateur`). Vérifie les clés avec `kubectl get secret db -o jsonpath='{.data}'` ou `kubectl describe secret db`.
+
+Comme pour les volumes, le kubelet réessaie : il suffit de créer l'objet ou la clé manquante. Si la référence elle-même est fausse (faute dans le nom), corrige le Deployment. Et si la valeur est facultative, `optional: true` sur la référence évite l'erreur (chapitre 7, [Variables d'environnement](/parcours/kubernetes/configuration/variables-d-environnement)).
+
+## 5. RunContainerError : le lancement
+
+Le conteneur est créé, mais le runtime ne parvient pas à lancer le programme :
+
+```bash
+$ kubectl describe pod sans-bash | sed -n '/State:/,/Restart Count/p'
+    State:          Waiting
+      Reason:       RunContainerError
+    Last State:     Terminated
+      Reason:       StartError
+      Message:      failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "bash": executable file not found in $PATH
+      Exit Code:    128
+      Started:      Thu, 01 Jan 1970 00:00:00 +0000
+      Finished:     Sat, 05 Dec 2026 23:31:32 +0000
+    Ready:          False
+    Restart Count:  3
+```
+
+`exec: "bash": executable file not found in $PATH` : la commande demandée n'existe pas dans l'image (busybox n'a que `sh`). `StartError`, `Exit Code: 128` et `Started` en 1970 (jamais démarré) le confirment. Les autres messages de cette famille : `permission denied` (fichier non exécutable), `no such file or directory` (chemin faux, ou script écrit avec des fins de ligne Windows). Corrige `command` (chapitre 2, [Commande et arguments](/parcours/kubernetes/pods/commande-et-arguments)).
+
+## 6. Le programme s'arrête : lire le code de sortie
+
+Ici, le programme a **tourné**, puis s'est arrêté. Le kubelet le relance (avec la `restartPolicy: Always` par défaut), il s'arrête encore, et entre deux relances le Pod affiche `CrashLoopBackOff` (chapitre 2, [Redémarrages](/parcours/kubernetes/pods/redemarrages-et-crashloop)). Selon le moment où tu regardes, la colonne `STATUS` montre `CrashLoopBackOff` ou la **raison du dernier arrêt** : `Error`, `Completed`, `OOMKilled`. C'est pourquoi le tableau du début affichait trois statuts différents pour trois Pods qui plantent tous en boucle.
+
+La vraie information est le **code de sortie**, dans `describe` :
+
+| `Exit Code` | `Reason` | Ce qui s'est passé | Où regarder |
+| --- | --- | --- | --- |
+| `1` (ou autre non nul) | `Error` | le programme a signalé une erreur | `kubectl logs` |
+| `0` | `Completed` | le programme a fini normalement… mais il devait tourner en continu | la commande, ou le type d'objet (Job ?) |
+| `137` | `OOMKilled` | tué par le noyau : limite de mémoire dépassée | `describe`, les limits |
+| `137` | `Error` | tué par `SIGKILL` pour une autre raison (liveness probe, arrêt forcé) | les events (`Unhealthy`, `Killing`) |
+| `143` | `Error` | arrêté par `SIGTERM` | les events : qui a demandé l'arrêt ? |
+
+### Exit Code 1 : lire les logs
+
+```bash
+$ kubectl describe pod plante | sed -n '/State:/,/Restart Count/p'
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Sat, 05 Dec 2026 23:31:34 +0000
+      Finished:     Sat, 05 Dec 2026 23:31:34 +0000
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+...
+    Restart Count:  3
+$ kubectl logs plante
+connexion à la base...
+erreur : variable DB_HOST manquante
+```
+
+Le programme le dit lui-même : il lui manque la variable `DB_HOST`. Remarque que `kubectl logs` (sans `--previous`) suffit ici : pendant l'attente avant la relance, le conteneur « actuel » est celui qui vient de planter. Et `--previous` peut répondre une erreur, car le kubelet a déjà nettoyé l'exécution d'avant :
+
+```bash
+$ kubectl logs plante --previous
+unable to retrieve container logs for containerd://c7d0eb0b575c51733ba48f676811223ad4c3e63351a99f2625f529f61c4b1c5d
+```
+
+### Exit Code 0 : Completed en boucle
+
+```bash
+$ kubectl describe pod termine | sed -n '/State:/,/Restart Count/p'
+    State:          Terminated
+      Reason:       Completed
+      Exit Code:    0
+...
+    Restart Count:  3
+```
+
+Aucune erreur : le programme (`echo 'migration terminée'`) a fait son travail et s'est arrêté. Mais un Pod avec `restartPolicy: Always` doit tourner **en continu** : le kubelet le relance, et on finit en `CrashLoopBackOff`. Un traitement qui se termine doit être un **Job** (chapitre 11, [Les Jobs](/parcours/kubernetes/workloads/jobs)). Pour un serveur, c'est souvent la commande qui le lance en arrière-plan au lieu de le garder au premier plan.
+
+### Exit Code 137 et OOMKilled : la mémoire
+
+```bash
+$ kubectl describe pod gourmand | sed -n '/State:/,/Restart Count/p;/Limits:/,/memory:/p'
+    State:          Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+      Started:      Sat, 05 Dec 2026 23:31:40 +0000
+      Finished:     Sat, 05 Dec 2026 23:31:40 +0000
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+...
+    Restart Count:  3
+    Limits:
+      memory:  32Mi
+$ kubectl logs gourmand
+chargement du cache (60 Mo)...
+```
+
+Le programme charge 60 Mo, sa limite est de 32 Mio : le noyau le tue au milieu du chargement (chapitre 9, [Dépasser ses limites](/parcours/kubernetes/scheduling/depasser-ses-limites)). Les logs s'arrêtent net, sans message d'erreur : un programme tué n'a pas le temps d'écrire. **Un OOMKilled ne se lit que dans `describe`** (ou dans `.status.containerStatuses[0].lastState`).
+
+Avec une limite de 128 Mio, le même Pod démarre :
+
+```bash
+$ kubectl get pod gourmand
+NAME       READY   STATUS    RESTARTS   AGE
+gourmand   1/1     Running   0          15s
+$ kubectl logs gourmand
+chargement du cache (60 Mo)...
+cache prêt
+```
+
+Augmenter la limite est la bonne correction quand l'appli a un besoin **stable** que la limite sous-estime. Si la mémoire grimpe sans fin, c'est une fuite : la limite ne fait que retarder le prochain OOMKilled.
+
+## Les init containers
+
+Un Pod avec des init containers (chapitre 10, [Init containers](/parcours/kubernetes/sante/init-containers)) affiche leur progression dans `STATUS` : `Init:0/1` veut dire « zéro init container terminé sur un ». Deux situations :
+
+- **`Init:Error`, `Init:CrashLoopBackOff`** : l'init container échoue. Ses logs s'obtiennent avec `-c` :
+
+```bash
+$ kubectl logs init-bloque -c attente
+base injoignable
+```
+
+- **`Init:0/1` qui dure, sans erreur** : l'init container tourne et **attend** quelque chose. Ses logs disent quoi :
+
+```bash
+$ kubectl logs init-attend -c attente --tail=3
+** server can't find db.svc.cluster.local: NXDOMAIN
+
+db pas encore là
+```
+
+Il attend un Service `db` qui n'existe pas. Le conteneur principal ne démarrera jamais tant que l'init container n'a pas fini : `kubectl logs init-attend` (sans `-c`) répondrait `is waiting to start: PodInitializing`.
+
+## Running, mais pas prêt ou pas joignable
+
+Deux derniers cas, où `STATUS` affiche `Running` :
+
+- **`READY 0/1`** : le conteneur tourne, mais sa **readiness probe** échoue. Les events `Unhealthy` donnent le message de la probe (chapitre 10, [Les pièges des probes](/parcours/kubernetes/sante/pieges-des-probes)). Le Pod ne reçoit pas de trafic.
+- **`READY 1/1`, et pourtant l'appli ne répond pas** : le Pod est sain, le problème est ailleurs. C'est la couche réseau, objet de la leçon suivante.
+
+Et un Pod `Evicted` (phase `Failed`) a été expulsé par le kubelet d'un nœud qui manquait de mémoire ou de disque : le message de `describe` dit quelle ressource (chapitre 9, [Dépasser ses limites](/parcours/kubernetes/scheduling/depasser-ses-limites)).
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), crée un namespace et lance quatre pannes d'un coup :
+
+```bash
+$ kubectl create namespace pannes
+$ kubectl -n pannes run faute-tag --image=nginx:1.277
+$ kubectl -n pannes run sans-bash --image=busybox:1.37 --command -- bash -c 'echo bonjour'
+$ kubectl -n pannes run termine --image=busybox:1.37 -- sh -c 'echo fini'
+$ kubectl -n pannes run gourmand --image=busybox:1.37 --overrides='{"spec":{"containers":[{"name":"gourmand","image":"busybox:1.37","command":["sh","-c","head -c 60m /dev/zero | tail > /dev/null; sleep 3600"],"resources":{"limits":{"memory":"32Mi"}}}]}}'
+```
+
+<Etapes>
+<Etape title="Observe sans regarder la leçon">
+`kubectl -n pannes get pods -w` pendant une minute. Note les statuts qui changent d'un instant à l'autre.
+</Etape>
+<Etape title="Classe chaque Pod">
+Pour chacun : à quelle étape du démarrage s'est-il arrêté ? Les logs servent-ils à quelque chose ? Vérifie avec `kubectl -n pannes describe pod <nom>`.
+
+**À observer :** `ErrImagePull` puis `ImagePullBackOff` ; `RunContainerError` avec `Exit Code: 128` ; `Completed` avec `Exit Code: 0` ; `OOMKilled` avec `Exit Code: 137`.
+</Etape>
+<Etape title="Un seul filtre ne suffit pas">
+Compare `kubectl -n pannes get pods --field-selector=status.phase!=Running` et `kubectl -n pannes get pods`. Les Pods qui plantent en boucle ont la phase `Running` : le premier filtre les rate.
+</Etape>
+<Etape title="Fais le ménage">
+`kubectl delete namespace pannes`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Statut | Où lire | Message typique | Correction |
+| --- | --- | --- | --- |
+| `Pending` | events | `0/2 nodes are available: 1 Insufficient cpu…` | requests, labels, taints, PVC |
+| `Pending` sans event | rien | `Events: <none>` | le scheduler (control plane) |
+| `ContainerCreating` long | events | `MountVolume.SetUp failed for volume "config" : configmap "absente" not found` | créer l'objet monté |
+| `ErrImagePull`, `ImagePullBackOff` | events | `…: not found` ou `pull access denied` | tag, nom, `imagePullSecrets` |
+| `CreateContainerConfigError` | events | `configmap "x" not found`, `couldn't find key k in Secret ns/s` | créer l'objet ou la clé |
+| `RunContainerError` | describe (`Last State`) | `exec: "bash": executable file not found in $PATH` | `command` |
+| `Error`, `CrashLoopBackOff` | describe, puis logs | `Exit Code: 1` | lire les logs, corriger l'appli ou sa config |
+| `Completed` en boucle | describe | `Exit Code: 0` | un Job, ou un programme au premier plan |
+| `OOMKilled` | describe | `Exit Code: 137`, `Reason: OOMKilled` | limite mémoire, ou fuite |
+| `Init:…` | `logs -c <init>` | le message de l'init container | ce qu'il attend |
+| `Running` `0/1` | events | `Readiness probe failed: …` | la probe ou l'appli |
+
+## À retenir
+
+- La colonne `STATUS` dit **où** le démarrage s'est arrêté : placement (`Pending`), préparation (`ContainerCreating`), image (`ImagePullBackOff`), configuration (`CreateContainerConfigError`), lancement (`RunContainerError`), exécution (`Error`, `Completed`, `OOMKilled`, `CrashLoopBackOff`).
+- Avant l'exécution, tout est dans les **events** de `describe` ; après, il faut aussi les **logs**.
+- Pour un Pod qui s'arrête, le **code de sortie** compte plus que le statut : `1` lire les logs, `0` le programme ne doit pas s'arrêter, `137` + `OOMKilled` la mémoire.
+- Un OOMKilled ne laisse **aucun** message dans les logs.
+- Beaucoup de causes sont **sur un autre objet** : le PVC et sa StorageClass, la ConfigMap, le Secret et ses clés.
+- Le kubelet réessaie tout seul pour les volumes, les ConfigMaps et les Secrets manquants : il suffit de créer ce qui manque. Une image fausse ou une commande fausse, elles, se corrigent dans le Deployment.

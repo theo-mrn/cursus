@@ -1,0 +1,340 @@
+---
+title: "Installer un cluster avec kubeadm (init, join, CNI) ; k3s et offres managées en comparaison"
+description: Ce qu'il faut préparer sur une machine avant d'y installer Kubernetes, ce que fait kubeadm init phase par phase, pourquoi le nœud reste NotReady tant qu'il n'a pas de plugin réseau, et comment cette méthode se compare à k3s et aux clusters managés (EKS, GKE, AKS).
+duration: 18
+---
+
+Un cluster ne tombe pas du ciel. Quelqu'un a préparé des machines, installé un container runtime, lancé une commande qui a fabriqué les certificats et démarré le control plane, puis ajouté des nœuds et un réseau pour les Pods. Dans les labs, tout ça se passe en vingt-cinq secondes, pendant que la barre de progression avance. En entreprise, c'est ton travail, ou celui de ton fournisseur de cloud.
+
+Pourquoi l'apprendre, si un service managé peut le faire pour toi ? Pour trois raisons :
+
+- c'est la seule façon de **comprendre** les fichiers de la leçon précédente : chacun a été créé par une phase précise de l'installation ;
+- beaucoup de clusters tournent sur des machines à soi (dans un datacenter, en périphérie, dans un labo), où personne ne le fera à ta place ;
+- la certification **CKA** demande de savoir installer, étendre et mettre à jour un cluster kubeadm.
+
+Cette leçon suit l'installation de bout en bout, avec les vraies sorties de `kubeadm init` relevées sur une image de nœud des labs. Puis elle compare kubeadm aux autres façons d'obtenir un cluster.
+
+## Avant kubeadm : préparer chaque machine
+
+kubeadm ne fait pas tout. Il suppose que la machine est **prête**, et il le vérifie au début de son travail (la phase *preflight*, « avant le décollage »). Voici ce qu'il attend, sur **chaque** nœud, control plane comme workers.
+
+### Une machine Linux correcte
+
+- au moins **2 processeurs** et **2 Go de mémoire** pour un control plane (kubeadm refuse en dessous) ;
+- un **nom d'hôte unique**, et une adresse MAC et un identifiant de machine (`/sys/class/dmi/id/product_uuid`) uniques : deux machines virtuelles clonées sans précaution partagent parfois ces identifiants, et Kubernetes les confond ;
+- les machines se joignent entre elles sur le réseau, en particulier sur le port **6443** du control plane.
+
+### Le swap
+
+Le **swap** est l'espace disque qu'utilise le système quand la mémoire vive est pleine. Il rend la consommation de mémoire des conteneurs imprévisible, et le kubelet refuse de démarrer s'il en trouve, sauf si on le configure explicitement pour (`failSwapOn: false` dans sa configuration). La pratique la plus simple reste de le couper : `swapoff -a`, puis retirer la ligne de swap de `/etc/fstab`.
+
+### Le réseau du noyau
+
+Les Pods et les Services reposent sur des fonctions du noyau Linux qu'il faut activer : le module `br_netfilter` (pour que le pare-feu voie le trafic des ponts réseau) et le routage entre interfaces (`net.ipv4.ip_forward = 1`). Sans ce dernier, kubeadm s'arrête dès la vérification :
+
+```text
+[ERROR FileContent--proc-sys-net-ipv4-ip_forward]: /proc/sys/net/ipv4/ip_forward contents are not set to 1
+```
+
+### Un container runtime
+
+Le kubelet ne lance pas les conteneurs lui-même : il passe par un **container runtime** compatible CRI (chapitre 1, [Les nœuds en détail](/parcours/kubernetes/fondamentaux/noeuds-en-detail)). En pratique, **containerd** ou **CRI-O**. Docker Engine seul ne suffit plus depuis Kubernetes 1.24.
+
+Un réglage du runtime doit correspondre à celui du kubelet : le **cgroup driver**. Les *cgroups* sont le mécanisme du noyau qui limite la mémoire et le CPU d'un groupe de processus (les `limits` du chapitre 9 reposent dessus). Il y a deux façons de les gérer, `cgroupfs` et `systemd`. Sur un système qui démarre avec systemd, les deux doivent dire **`systemd`** : `SystemdCgroup = true` dans la configuration de containerd, et `cgroupDriver: systemd` dans celle du kubelet. Deux réglages différents donnent des Pods qui redémarrent sans raison apparente.
+
+### Les trois paquets
+
+Enfin, trois programmes, **à la même version** :
+
+| Paquet | Rôle |
+| --- | --- |
+| **kubeadm** | la commande qui installe, étend et met à jour le cluster |
+| **kubelet** | l'agent du nœud, lancé par systemd |
+| **kubectl** | le client, pour parler à l'API |
+
+Sur Debian ou Ubuntu, ils viennent du dépôt officiel `pkgs.k8s.io`. Il y a un dépôt **par version mineure** (`v1.36`, `v1.37`…) : changer de mineure, c'est changer de dépôt, on le reverra à la leçon 8.
+
+```bash
+$ curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.36/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+$ echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.36/deb/ /' > /etc/apt/sources.list.d/kubernetes.list
+$ apt-get update && apt-get install -y kubelet kubeadm kubectl
+$ apt-mark hold kubelet kubeadm kubectl
+```
+
+La dernière ligne **gèle** les trois paquets : un `apt-get upgrade` de routine ne doit jamais changer la version de Kubernetes dans ton dos. Une mise à jour de Kubernetes se fait volontairement, dans un ordre précis (leçon 8).
+
+Juste après l'installation, le kubelet démarre… et redémarre toutes les secondes, en échec. C'est normal : il attend sa configuration, que `kubeadm init` ou `kubeadm join` va écrire.
+
+## kubeadm init : naissance du control plane
+
+On lance `kubeadm init` sur la machine qui sera le control plane. Il accepte des options en ligne de commande (`--pod-network-cidr=10.244.0.0/16`, `--kubernetes-version`…) ou, plus lisible et plus complet, un **fichier de configuration** :
+
+```yaml title="kubeadm.yaml"
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.36.4
+networking:
+  podSubnet: 10.244.0.0/16
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+```
+
+La première partie est la `ClusterConfiguration` que tu as lue dans la ConfigMap `kubeadm-config` (leçon précédente). La seconde est la configuration commune des kubelets. `podSubnet` est la plage d'adresses des Pods : elle doit correspondre à celle qu'attend le plugin réseau qu'on installera ensuite.
+
+Voici la sortie complète, relevée sur une image de nœud des labs (Kubernetes 1.36.4). Elle raconte l'installation, phase par phase. Chaque ligne commence par le nom de sa phase entre crochets.
+
+```bash
+$ kubeadm init --config kubeadm.yaml
+[init] Using Kubernetes version: v1.36.4
+[preflight] Running pre-flight checks
+	[WARNING Swap]: swap is supported for cgroup v2 only. The kubelet must be properly configured to use swap. Please refer to https://kubernetes.io/docs/concepts/architecture/nodes/#swap-memory, or disable swap on the node
+[preflight] Pulling images required for setting up a Kubernetes cluster
+[preflight] This might take a minute or two, depending on the speed of your internet connection
+[preflight] You can also perform this action beforehand using 'kubeadm config images pull'
+```
+
+**preflight** : les vérifications de la section précédente. Un problème bloquant donne une ligne `[ERROR …]` et arrête tout ; un problème toléré, une ligne `[WARNING …]`. Puis kubeadm télécharge les images du control plane (déjà présentes sur les nœuds des labs).
+
+```text
+[certs] Using certificateDir folder "/etc/kubernetes/pki"
+[certs] Generating "ca" certificate and key
+[certs] Generating "apiserver" certificate and key
+[certs] apiserver serving cert is signed for DNS names [cp-demo kubernetes kubernetes.default kubernetes.default.svc kubernetes.default.svc.cluster.local] and IPs [10.96.0.1 172.17.0.3]
+[certs] Generating "apiserver-kubelet-client" certificate and key
+[certs] Generating "front-proxy-ca" certificate and key
+[certs] Generating "front-proxy-client" certificate and key
+[certs] Generating "etcd/ca" certificate and key
+[certs] Generating "etcd/server" certificate and key
+[certs] etcd/server serving cert is signed for DNS names [cp-demo localhost] and IPs [172.17.0.3 127.0.0.1 ::1]
+[certs] Generating "etcd/peer" certificate and key
+[certs] etcd/peer serving cert is signed for DNS names [cp-demo localhost] and IPs [172.17.0.3 127.0.0.1 ::1]
+[certs] Generating "etcd/healthcheck-client" certificate and key
+[certs] Generating "apiserver-etcd-client" certificate and key
+[certs] Generating "sa" key and public key
+```
+
+**certs** : toute la PKI de `/etc/kubernetes/pki`. D'abord les autorités (`ca`, `front-proxy-ca`, `etcd/ca`), puis les certificats qu'elles signent. Remarque les noms dans le certificat de l'API server : `kubernetes.default.svc`, l'adresse `10.96.0.1` (le Service `kubernetes` du namespace `default`), le nom de la machine (`cp-demo`) et son adresse. Un client qui joint l'API sous un autre nom serait refusé ; la leçon 9 y revient.
+
+```text
+[kubeconfig] Using kubeconfig folder "/etc/kubernetes"
+[kubeconfig] Writing "admin.conf" kubeconfig file
+[kubeconfig] Writing "super-admin.conf" kubeconfig file
+[kubeconfig] Writing "kubelet.conf" kubeconfig file
+[kubeconfig] Writing "controller-manager.conf" kubeconfig file
+[kubeconfig] Writing "scheduler.conf" kubeconfig file
+[etcd] Creating static Pod manifest for local etcd in "/etc/kubernetes/manifests"
+[control-plane] Using manifest folder "/etc/kubernetes/manifests"
+[control-plane] Creating static Pod manifest for "kube-apiserver"
+[control-plane] Creating static Pod manifest for "kube-controller-manager"
+[control-plane] Creating static Pod manifest for "kube-scheduler"
+```
+
+**kubeconfig**, puis **etcd** et **control-plane** : les kubeconfigs de chaque composant, puis les quatre manifestes statiques. À ce moment, rien ne tourne encore : ce ne sont que des fichiers.
+
+```text
+[kubelet-start] Writing kubelet environment file with flags to file "/var/lib/kubelet/kubeadm-flags.env"
+[kubelet-start] Writing kubelet configuration to file "/var/lib/kubelet/instance-config.yaml"
+[patches] Applied patch of type "application/strategic-merge-patch+json" to target "kubeletconfiguration"
+[kubelet-start] Writing kubelet configuration to file "/var/lib/kubelet/config.yaml"
+[kubelet-start] Starting the kubelet
+[wait-control-plane] Waiting for the kubelet to boot up the control plane as static Pods from directory "/etc/kubernetes/manifests"
+[kubelet-check] Waiting for a healthy kubelet at http://127.0.0.1:10248/healthz. This can take up to 4m0s
+[kubelet-check] The kubelet is healthy after 538.125µs
+[control-plane-check] Waiting for healthy control plane components. This can take up to 4m0s
+[control-plane-check] Checking kube-apiserver at https://172.17.0.3:6443/livez
+[control-plane-check] Checking kube-controller-manager at https://127.0.0.1:10257/healthz
+[control-plane-check] Checking kube-scheduler at https://127.0.0.1:10259/livez
+[control-plane-check] kube-scheduler is healthy after 2.188958ms
+[control-plane-check] kube-controller-manager is healthy after 3.231917ms
+[control-plane-check] kube-apiserver is healthy after 1.501935168s
+```
+
+**kubelet-start** et **wait-control-plane** : le moment clé. kubeadm écrit la configuration du kubelet et le (re)démarre. Le kubelet trouve les quatre manifestes et lance les Pods statiques. kubeadm attend qu'ils répondent, sur les ports vus à la leçon précédente. C'est ici que l'œuf et la poule du chapitre 11 se résolvent : personne n'a eu besoin de l'API pour lancer l'API.
+
+```text
+[upload-config] Storing the configuration used in ConfigMap "kubeadm-config" in the "kube-system" Namespace
+[kubelet] Creating a ConfigMap "kubelet-config" in namespace kube-system with the configuration for the kubelets in the cluster
+[upload-certs] Skipping phase. Please see --upload-certs
+[mark-control-plane] Marking the node cp-demo as control-plane by adding the labels: [node-role.kubernetes.io/control-plane node.kubernetes.io/exclude-from-external-load-balancers]
+[mark-control-plane] Marking the node cp-demo as control-plane by adding the taints [node-role.kubernetes.io/control-plane:NoSchedule]
+```
+
+**upload-config** : la mémoire de kubeadm, rangée dans les ConfigMaps `kubeadm-config` et `kubelet-config`. **mark-control-plane** : le label qui affiche `control-plane` dans la colonne `ROLES`, et la **taint** qui éloigne tes Pods du control plane (chapitre 9, [Taints et tolerations](/parcours/kubernetes/scheduling/taints-tolerations)).
+
+```text
+[bootstrap-token] Using token: m0g3gl.bmq5otgx2rzu5jwf
+[bootstrap-token] Configuring bootstrap tokens, cluster-info ConfigMap, RBAC Roles
+...
+[bootstrap-token] Creating the "cluster-info" ConfigMap in the "kube-public" namespace
+[kubelet-finalize] Updating "/etc/kubernetes/kubelet.conf" to point to a rotatable kubelet client certificate and key
+[addons] Applied essential addon: CoreDNS
+[addons] Applied essential addon: kube-proxy
+```
+
+**bootstrap-token** : un jeton temporaire qui permettra aux workers de rejoindre le cluster (leçon suivante). **addons** : CoreDNS (un Deployment) et kube-proxy (un DaemonSet), créés comme des objets ordinaires maintenant que l'API répond.
+
+```text
+Your Kubernetes control-plane has initialized successfully!
+
+To start using your cluster, you need to run the following as a regular user:
+
+  mkdir -p $HOME/.kube
+  sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
+  sudo chown $(id -u):$(id -g) $HOME/.kube/config
+
+Alternatively, if you are the root user, you can run:
+
+  export KUBECONFIG=/etc/kubernetes/admin.conf
+
+You should now deploy a pod network to the cluster.
+Run "kubectl apply -f [podnetwork].yaml" with one of the options listed at:
+  https://kubernetes.io/docs/concepts/cluster-administration/addons/
+
+Then you can join any number of worker nodes by running the following on each as root:
+
+kubeadm join 172.17.0.3:6443 --token m0g3gl.bmq5otgx2rzu5jwf \
+	--discovery-token-ca-cert-hash sha256:88e3b958bf66c536e51ffdaf1045ce90bdc12467664e9e8a72f6d2f002e76f79
+```
+
+Sept secondes en tout, images déjà présentes. kubeadm termine par **trois consignes**, dans l'ordre : récupérer le kubeconfig d'administrateur, installer un réseau de Pods, ajouter des workers avec la commande `kubeadm join` fournie. Note-la : elle contient le jeton et l'empreinte de la CA (on verra comment en refaire une à la leçon suivante).
+
+## Le nœud est NotReady : il manque le réseau
+
+Juste après `init`, le cluster répond, mais il n'est pas prêt :
+
+```bash
+$ kubectl get nodes
+NAME      STATUS     ROLES           AGE   VERSION
+cp-demo   NotReady   control-plane   23s   v1.36.4
+$ kubectl get pods -n kube-system -l k8s-app=kube-dns
+NAME                       READY   STATUS    RESTARTS   AGE
+coredns-589f44dc88-rm7vt   0/1     Pending   0          14s
+coredns-589f44dc88-zllg6   0/1     Pending   0          14s
+```
+
+Le nœud dit pourquoi, dans ses conditions :
+
+```bash
+$ kubectl describe node cp-demo | grep Ready
+  Ready            False   Sun, 06 Dec 2026 00:57:32 +0000   Sun, 06 Dec 2026 00:57:28 +0000   KubeletNotReady              container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+```
+
+`cni plugin not initialized` : il n'y a aucun **plugin CNI**, le programme qui donne une adresse IP à chaque Pod et relie les Pods entre eux (chapitre 6, [CNI et communication](/parcours/kubernetes/services/cni-et-communication)). kubeadm n'en installe aucun, volontairement : c'est un choix qui t'appartient. Tant qu'il manque, le nœud porte la taint `node.kubernetes.io/not-ready` (chapitre 9) : le scheduler n'y place pas les Pods ordinaires, et CoreDNS reste `Pending`. Seuls tournent les Pods qui n'ont pas besoin du réseau des Pods (`hostNetwork`), comme ceux du control plane et kube-proxy.
+
+On installe donc un plugin, comme n'importe quelle appli, avec `kubectl apply` :
+
+| Plugin | En deux mots |
+| --- | --- |
+| **Calico** | très répandu, NetworkPolicy complètes, routage BGP possible |
+| **Cilium** | basé sur eBPF, très performant, NetworkPolicy étendues, observabilité |
+| **Flannel** | le plus simple, sans NetworkPolicy |
+| **kindnet** | celui des clusters kind et des labs de ce cours, simple, avec NetworkPolicy |
+
+Le plugin déploie un DaemonSet (un agent par nœud). Chaque agent écrit sa configuration dans `/etc/cni/net.d/` sur son nœud. Dès qu'elle est là, le kubelet passe le nœud `Ready`, et CoreDNS démarre. La plage d'adresses que le plugin distribue doit être celle de `podSubnet` : si les deux ne correspondent pas, les Pods obtiennent des adresses que le reste du cluster ne sait pas router.
+
+## Puis les workers
+
+Sur chaque worker préparé (runtime, paquets, réglages du noyau), on colle la commande donnée par `init` :
+
+```bash
+$ kubeadm join 172.17.0.3:6443 --token m0g3gl.bmq5otgx2rzu5jwf --discovery-token-ca-cert-hash sha256:88e3b958bf66c536e51ffdaf1045ce90bdc12467664e9e8a72f6d2f002e76f79
+```
+
+Le worker télécharge la configuration commune, obtient son certificat, démarre son kubelet, et apparaît dans `kubectl get nodes`. La leçon suivante détaille ce qui se passe, et comment retirer un nœud proprement.
+
+## Comment naissent les clusters des labs
+
+Les clusters des labs suivent exactement ce chemin, en automatique. Chaque nœud est un conteneur lancé depuis une **image de nœud du projet kind** : une Debian avec systemd, containerd, le kubelet, kubeadm et les images du control plane déjà téléchargées. Le service des labs :
+
+<Etapes>
+<Etape title="init">
+écrit un fichier de configuration (`clusterName: cursus`, `controlPlaneEndpoint: controlplane:6443`, `podSubnet: 10.244.0.0/16`) et lance `kubeadm init --config …` sur `controlplane` ;
+</Etape>
+<Etape title="réseau et stockage">
+applique le manifeste de **kindnet** et un provisionneur de stockage local (la StorageClass du chapitre 8) ;
+</Etape>
+<Etape title="join">
+lance `kubeadm join --config …` sur `node01` et `node02`, avec un jeton fixé à l'avance.
+</Etape>
+</Etapes>
+
+Les vérifications *preflight* y sont sautées (`--skip-phases=preflight`) : dans un conteneur, certaines n'ont pas de sens (pas de vrai matériel, pas de vrai swap). Sur de vraies machines, on les garde.
+
+## Plusieurs control planes : la haute disponibilité
+
+Avec un seul control plane, sa panne arrête toute gestion du cluster : plus d'API, plus de scheduler. Les Pods déjà lancés continuent de tourner, mais plus rien ne change. En production, on en installe donc **trois** (ou cinq), derrière un **répartiteur de charge** qui donne une adresse unique à l'API.
+
+- `controlPlaneEndpoint` pointe vers le répartiteur, pas vers une machine. C'est pour ça que les labs le fixent à `controlplane:6443` dès l'installation : on ne peut plus le changer facilement après.
+- Chaque control plane fait tourner son etcd ; ensemble, ils forment un seul etcd à trois membres qui votent (chapitre 1, [Le control plane en détail](/parcours/kubernetes/fondamentaux/control-plane-en-detail)). Un nombre **impair** évite les égalités : à trois, le cluster survit à la perte d'un membre.
+- On ajoute un control plane avec `kubeadm join … --control-plane --certificate-key …`. La clé sert à récupérer les certificats des CA, publiés temporairement et chiffrés par `kubeadm init --upload-certs` (la phase `upload-certs`, sautée dans la sortie plus haut).
+
+Une variante place etcd sur ses propres machines (« etcd externe ») : plus de machines à gérer, mais un control plane qui tombe n'emporte pas un membre d'etcd avec lui.
+
+## Les autres façons d'obtenir un cluster
+
+kubeadm n'est pas la seule voie. Les autres font des choix différents sur la question centrale : **qui s'occupe du control plane ?**
+
+| | kubeadm | k3s | kind, minikube | Offre managée (EKS, GKE, AKS…) |
+| --- | --- | --- | --- | --- |
+| Pour quoi | des clusters sur tes machines, la CKA | petites machines, périphérie, labo | le poste du développeur, les tests | la production dans le cloud |
+| Le control plane | Pods statiques, visibles | un seul binaire (`k3s server`) | Pods statiques dans un conteneur | **invisible**, géré par le fournisseur |
+| etcd | etcd | SQLite par défaut, etcd intégré en option | etcd | géré, inaccessible |
+| Réseau, Ingress | à choisir | Flannel et Traefik inclus | inclus | intégrés au cloud |
+| Mises à jour | toi, avec `kubeadm upgrade` | remplacer le binaire | recréer le cluster | un clic ou une commande ; tu gères au plus les nœuds |
+| Sauvegarde d'etcd | toi | toi | sans objet | le fournisseur |
+
+**k3s** (et son cousin **k0s**) emballe tout le control plane dans un seul programme léger, avec des choix par défaut raisonnables. Il s'installe en une commande et tient sur un Raspberry Pi. C'est du vrai Kubernetes, certifié conforme : tes manifestes y marchent tels quels. Mais l'intérieur est différent : pas de `/etc/kubernetes/manifests`, pas de Pods `kube-apiserver` dans `kube-system`.
+
+Les **offres managées** vont plus loin : tu ne vois jamais le control plane. Pas de nœud `controlplane` dans `kubectl get nodes`, pas d'accès à etcd, pas de certificats à renouveler. Tu paies pour que quelqu'un d'autre fasse les leçons 6 à 9 de ce chapitre. Il te reste les nœuds (et pas toujours : certaines offres les gèrent aussi), leurs mises à jour, et tout ce qui touche à tes applis.
+
+Ce qui ne change nulle part : l'API, les objets, `kubectl`. Tout ce que tu as appris dans les chapitres 2 à 14 sert sur n'importe lequel de ces clusters. Ce chapitre-ci, en revanche, est propre aux clusters que tu installes toi-même.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), ouvre l'onglet ssh de `controlplane`. Tu ne vas pas réinstaller le cluster, mais retrouver les traces de son installation.
+
+<Etapes>
+<Etape title="La configuration par défaut">
+`kubeadm config print init-defaults`.
+
+**À observer :** les deux documents `InitConfiguration` et `ClusterConfiguration`, avec les valeurs que kubeadm prend quand tu ne précises rien (`serviceSubnet: 10.96.0.0/12`, `dataDir: /var/lib/etcd`…). Compare avec la ConfigMap `kubeadm-config` du cluster.
+</Etape>
+<Etape title="Les phases">
+`kubeadm init --help | head -40`, puis `kubeadm init phase --help`.
+
+**À observer :** la liste des phases que tu as lues dans la sortie de `init` (`preflight`, `certs`, `kubeconfig`, `etcd`, `control-plane`…). Chacune peut se rejouer seule, par exemple pour régénérer un certificat.
+</Etape>
+<Etape title="Les images du control plane">
+`kubeadm config images list`, puis `crictl images | grep registry.k8s.io`.
+
+**À observer :** les mêmes images, déjà présentes sur le nœud. C'est ce que la phase `preflight` télécharge sur une machine neuve.
+</Etape>
+<Etape title="Le réseau des Pods">
+`ls /etc/cni/net.d/` et `cat /etc/cni/net.d/10-kindnet.conflist`, puis, depuis le poste, `kubectl get nodes -o custom-columns=NOM:.metadata.name,PODCIDR:.spec.podCIDR`.
+
+**À observer :** chaque nœud reçoit une tranche de `10.244.0.0/16`, et la configuration CNI du nœud utilise sa tranche.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `[ERROR NumCPU]: the number of available CPUs 1 is less than the required 2` | la machine est trop petite pour un control plane |
+| `[ERROR FileContent--proc-sys-net-ipv4-ip_forward]: /proc/sys/net/ipv4/ip_forward contents are not set to 1` | le routage du noyau n'est pas activé : `sysctl -w net.ipv4.ip_forward=1` (et le rendre permanent) |
+| `[ERROR Port-6443]: Port 6443 is in use` | un control plane tourne déjà (ou un ancien n'a pas été nettoyé : `kubeadm reset`) |
+| `[ERROR DirAvailable--var-lib-etcd]: /var/lib/etcd is not empty` | les données d'un ancien cluster sont encore là |
+| `[kubelet-check]` puis échec après 4 minutes | le kubelet ne démarre pas : `systemctl status kubelet` et `journalctl -u kubelet` (souvent le swap ou le cgroup driver) |
+| Nœud `NotReady`, `cni plugin not initialized`, CoreDNS `Pending` | aucun plugin réseau n'est installé : c'est l'étape suivante, pas une panne |
+| Des Pods qui redémarrent sans raison | cgroup driver différent entre containerd et le kubelet |
+
+## À retenir
+
+- Avant kubeadm, chaque machine doit être **prête** : swap désactivé (ou toléré par configuration), `ip_forward` et `br_netfilter`, un runtime CRI (containerd) avec le **même cgroup driver** que le kubelet (`systemd`), et les paquets **kubeadm, kubelet, kubectl** à la même version, gelés (`apt-mark hold`).
+- **`kubeadm init`** enchaîne des phases : `preflight`, `certs`, `kubeconfig`, `etcd`, `control-plane`, `kubelet-start`, `wait-control-plane`, `upload-config`, `mark-control-plane`, `bootstrap-token`, `addons`.
+- Après `init`, le nœud reste **NotReady** tant qu'aucun **plugin CNI** n'est installé ; sa plage doit correspondre à `podSubnet`.
+- Les workers rejoignent le cluster avec **`kubeadm join`** (leçon suivante).
+- En production : **trois control planes** derrière un répartiteur (`controlPlaneEndpoint`), etcd à un nombre impair de membres.
+- **k3s** emballe tout dans un binaire léger ; les **offres managées** cachent le control plane. Les objets et `kubectl` restent les mêmes partout.

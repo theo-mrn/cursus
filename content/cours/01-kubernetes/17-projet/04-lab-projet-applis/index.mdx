@@ -1,0 +1,70 @@
+---
+title: "Lab 2 : l'API et le site"
+description: "Deuxième étape du projet : la configuration et le code de l'API, son Deployment avec ses probes et son Service, le site NGINX, puis l'Ingress qui expose le tout sous un seul nom, et un changement de configuration bien appliqué."
+duration: 40
+---
+
+La base tourne : le cluster est dans l'état où le lab 1 s'est arrêté. Le namespace `livredor` est le namespace par défaut de ton contexte, le Secret `db-auth` et le StatefulSet `db` existent, et la liste Redis `messages` contient déjà « Premier message ».
+
+Il reste à mettre devant la base les deux morceaux visibles du projet :
+
+1. **l'API**, un petit programme Python fourni, avec sa configuration, ses probes et son Service ;
+2. **le site**, une page HTML servie par NGINX, avec son Service ;
+3. l'**Ingress** qui les publie sous un seul nom, `livredor.local`.
+
+Les réglages imposés sont dans la leçon [Le projet : une appli web, son API et sa base](/parcours/kubernetes/projet/cahier-des-charges).
+
+## Tes fichiers
+
+| Fichier | Contenu |
+| --- | --- |
+| `~/projet/namespace.yaml`, `~/projet/db.yaml` | les manifestes du lab 1, déjà appliqués |
+| `~/projet/src/api.py` | le code de l'API (bibliothèque standard de Python seulement) |
+| `~/projet/src/index.html` | la page du site |
+
+Ouvre-les dans l'onglet **éditeur**. Continue dans le même esprit : un fichier par composant (`api.yaml`, `site.yaml`, `ingress.yaml`), appliqués avec `kubectl apply -f`.
+
+## Ce que fait l'API
+
+Elle écoute sur le port **8080** et lit sa configuration dans des variables d'environnement :
+
+| Variable | Rôle |
+| --- | --- |
+| `DB_HOST`, `DB_PORT` | où joindre Redis (`db`, `6379`) |
+| `DB_PASSWORD` | le mot de passe de Redis |
+| `TITRE` | le titre affiché par le site |
+| `VERSION`, `LISTEN_PORT` | facultatives : la version affichée (`1`) et le port d'écoute (`8080`) |
+
+| Route | Réponse |
+| --- | --- |
+| `GET /api/sante` | `{"etat": "ok"}` tant que le processus tourne, sans toucher à la base |
+| `GET /api/pret` | `{"etat": "pret"}` si Redis répond, sinon une erreur **503** |
+| `GET /api/infos` | le titre, la version et le nom du Pod qui répond |
+| `GET /api/visites` | le compteur de visites, augmenté de 1 à chaque appel |
+| `GET /api/messages` | les derniers messages du livre d'or |
+| `POST /api/messages` | ajoute un message (le corps de la requête) |
+
+Le site est une page statique : c'est le **navigateur** qui appelle `/api/…`, sur le même nom d'hôte. D'où l'Ingress, qui envoie `/api` vers l'API et tout le reste vers le site.
+
+## Commandes utiles
+
+| Pour… | Commande |
+| --- | --- |
+| Un ConfigMap depuis un fichier | `kubectl create configmap <nom> --from-file=<chemin>` |
+| Un squelette de Deployment | `kubectl create deployment <nom> --image=<image> --replicas=2 --port=8080 --dry-run=client -o yaml` |
+| Un Service devant un Deployment | `kubectl expose deployment <nom> --port=80 --target-port=8080` |
+| Les adresses derrière un Service | `kubectl get endpointslices -l kubernetes.io/service-name=<service>` |
+| Les logs de l'API | `kubectl logs deploy/api` (un Pod) ou `kubectl logs -l app=api` (tous) |
+| Tester depuis un Pod | `kubectl exec deploy/api -- wget -qO- http://<service>/<chemin>` |
+| Tester par l'Ingress | `curl -s -H 'Host: livredor.local' http://node01:30080/<chemin>` |
+| Écrire un message | `curl -s -X POST -d 'Bonjour !' -H 'Host: livredor.local' http://node01:30080/api/messages` |
+
+Le contrôleur **NGINX Ingress Controller** est installé dans le namespace `nginx-ingress`, comme au chapitre 12 : IngressClass `nginx`, NodePort **30080** pour le HTTP.
+
+## Rappels
+
+- Une variable `envFrom` ou `env` est lue **au démarrage du conteneur**. Changer le ConfigMap ne change pas les Pods déjà lancés (chapitre 7, [Mettre à jour la configuration](/parcours/kubernetes/configuration/injecter-la-config)).
+- La **readiness probe** retire un Pod du Service sans le tuer ; la **liveness probe** le redémarre. Une liveness qui dépend de la base ferait redémarrer l'API à chaque panne de Redis (chapitre 10, [Les pièges des probes](/parcours/kubernetes/sante/pieges-des-probes)).
+- L'image `nginxinc/nginx-unprivileged` écoute sur **8080**, pas 80. Le Service peut garder le port 80 : c'est `targetPort` qui pointe vers le conteneur (chapitre 6, [Les ports d'un Service](/parcours/kubernetes/services/ports-d-un-service)).
+- Dans `kubectl create ingress`, un chemin qui finit par `*` donne un `pathType: Prefix`. Le contrôleur choisit le chemin **le plus long** qui correspond : `/api/visites` va à l'API même si `/` existe aussi.
+- Une réponse **502 Bad Gateway** du contrôleur : il a trouvé la règle, mais aucun Pod prêt derrière le Service (`kubectl describe ingress` montre alors des parenthèses vides). Un **404** servi par nginx : aucune règle ne correspond à l'hôte et au chemin.

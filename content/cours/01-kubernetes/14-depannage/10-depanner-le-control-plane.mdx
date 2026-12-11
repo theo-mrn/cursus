@@ -1,0 +1,340 @@
+---
+title: "Dépanner le control plane : API server, scheduler, controller manager, etcd"
+description: Reconnaître quel composant du control plane est en panne d'après ses symptômes, puis le réparer sur le nœud, même quand kubectl ne répond plus, grâce à crictl, aux logs des Pods statiques et à leurs manifestes.
+duration: 15
+---
+
+Tout ce que tu as dépanné jusqu'ici reposait sur un control plane en bonne santé : un API server qui répond, un scheduler qui place les Pods, un controller manager qui crée les ReplicaSets. Quand l'un d'eux tombe, les symptômes sont étranges. Un Deployment créé sans aucun Pod. Des Pods `Pending` sans le moindre message. Ou pire :
+
+```bash
+$ kubectl get nodes
+The connection to the server controlplane:6443 was refused - did you specify the right host or port?
+```
+
+Plus de kubectl, donc plus de `describe`, plus d'events, plus de logs. Par où commencer ?
+
+Cette leçon montre comment chaque composant tombe en panne, avec des pannes provoquées sur un cluster de lab, et comment le réparer **depuis le nœud du control plane**. Elle s'appuie sur deux leçons à relire si besoin : [Le control plane en détail](/parcours/kubernetes/fondamentaux/control-plane-en-detail) (chapitre 1) et [Les Pods statiques](/parcours/kubernetes/workloads/pods-statiques) (chapitre 11).
+
+## Le control plane d'un cluster kubeadm
+
+Sur un cluster installé avec kubeadm (c'est le cas des labs), les quatre composants du control plane sont des **Pods statiques** : le kubelet du nœud `controlplane` les lance à partir de fichiers YAML, sans passer par l'API.
+
+```bash
+$ ls /etc/kubernetes/manifests
+etcd.yaml
+kube-apiserver.yaml
+kube-controller-manager.yaml
+kube-scheduler.yaml
+```
+
+Conséquence directe pour le dépannage :
+
+- on **lit** leur configuration dans ces fichiers (les options de chaque programme sont dans `command:`) ;
+- on la **corrige** dans ces fichiers, sur le nœud ; le kubelet voit la modification et recrée le Pod tout seul ;
+- `kubectl edit` ou `kubectl delete` sur leurs Pods ne sert à rien : ce sont des mirror pods, des reflets.
+
+### À quoi ressemble un control plane sain
+
+Quand tout va bien, ces commandes donnent une photo de référence :
+
+```bash
+$ kubectl get pods -n kube-system -l tier=control-plane -o wide
+NAME                                   READY   STATUS    RESTARTS   AGE    IP           NODE           NOMINATED NODE   READINESS GATES
+etcd-controlplane                      1/1     Running   0          6m2s   172.22.0.2   controlplane   <none>           <none>
+kube-apiserver-controlplane            1/1     Running   0          6m2s   172.22.0.2   controlplane   <none>           <none>
+kube-controller-manager-controlplane   1/1     Running   0          6m2s   172.22.0.2   controlplane   <none>           <none>
+kube-scheduler-controlplane            1/1     Running   0          6m2s   172.22.0.2   controlplane   <none>           <none>
+```
+
+L'API server publie aussi son propre bilan de santé, point par point :
+
+```bash
+$ kubectl get --raw='/readyz?verbose'
+[+]ping ok
+[+]log ok
+[+]etcd ok
+[+]etcd-readiness ok
+[+]informer-sync ok
+...
+[+]shutdown ok
+readyz check passed
+```
+
+La ligne `etcd ok` est la plus utile : l'API server arrive à parler à sa base. Une ancienne commande, `kubectl get componentstatuses`, donne un résumé encore plus court, mais elle est dépréciée (et le dit : `Warning: v1 ComponentStatus is deprecated in v1.19+`).
+
+Enfin, le scheduler et le controller manager tiennent chacun un **Lease** : un seul exemplaire travaille à la fois (l'« élection de leader », utile quand il y a plusieurs control planes), et le Lease dit lequel :
+
+```bash
+$ kubectl get lease -n kube-system
+NAME                                   HOLDER                                                                      AGE
+apiserver-ivtlveyukuyrha5ia44unn7io4   apiserver-ivtlveyukuyrha5ia44unn7io4_5bb4d8c3-1c60-4244-a6fd-ab9ed8d95446   6m4s
+kube-controller-manager                controlplane_1a6e40b2-9bf0-41cd-83c1-20ff883e4e70                           6m1s
+kube-scheduler                         controlplane_1a749240-17ee-49b4-80f5-b7ad41f98f35                           6m
+```
+
+## Chaque composant a sa signature
+
+| Symptôme | Composant suspect |
+| --- | --- |
+| `kubectl` : `connection … refused` | **kube-apiserver** (ou etcd, qui l'empêche de démarrer) |
+| des Pods `Pending`, avec `Events: <none>` | **kube-scheduler** : personne n'examine les Pods |
+| un Deployment sans ReplicaSet, `READY 0/2`, aucune condition | **kube-controller-manager** : personne ne réconcilie |
+| `kubectl` : `Error from server (Timeout)` | **etcd** : l'API server répond, mais n'obtient rien de sa base |
+
+Voyons chaque cas.
+
+## Le scheduler en panne
+
+Quelqu'un a modifié le manifeste du scheduler et s'est trompé de version d'image : `v1.36.40` au lieu de `v1.36.4`. Une minute plus tard, on crée un Pod :
+
+```bash
+$ kubectl run attente --image=nginx:1.27
+pod/attente created
+$ kubectl get pod attente -o wide
+NAME      READY   STATUS    RESTARTS   AGE   IP       NODE     NOMINATED NODE   READINESS GATES
+attente   0/1     Pending   0          10s   <none>   <none>   <none>           <none>
+$ kubectl describe pod attente | sed -n '/Events:/,$p'
+Events:                      <none>
+```
+
+`Pending`, et **aucun event**. C'est le détail qui compte : un Pod qu'aucun nœud ne peut accueillir a un event `FailedScheduling` (leçon [Pods en erreur](/parcours/kubernetes/depannage/pods-en-erreur)). Ici, il n'y a rien, parce que le seul composant qui écrit ces events, le scheduler, ne tourne pas. Le reste du cluster marche : les Pods déjà placés continuent de tourner, seuls les nouveaux attendent.
+
+Le Pod du scheduler, lui, est en erreur, et ses events disent pourquoi :
+
+```bash
+$ kubectl get pods -n kube-system
+NAME                                   READY   STATUS             RESTARTS   AGE
+...
+kube-scheduler-controlplane            0/1     ImagePullBackOff   0          16s
+$ kubectl describe pod -n kube-system kube-scheduler-controlplane | sed -n '/Events:/,$p'
+Events:
+  Type     Reason   Age               From     Message
+  ----     ------   ----              ----     -------
+  Normal   BackOff  14s               kubelet  spec.containers{kube-scheduler}: Back-off pulling image "registry.k8s.io/kube-scheduler:v1.36.40"
+  Warning  Failed   14s               kubelet  spec.containers{kube-scheduler}: Error: ImagePullBackOff
+  Normal   Pulling  3s (x2 over 16s)  kubelet  spec.containers{kube-scheduler}: Pulling image "registry.k8s.io/kube-scheduler:v1.36.40"
+  Warning  Failed   2s (x2 over 15s)  kubelet  spec.containers{kube-scheduler}: Failed to pull image "registry.k8s.io/kube-scheduler:v1.36.40": rpc error: code = NotFound desc = failed to pull and unpack image "registry.k8s.io/kube-scheduler:v1.36.40": failed to resolve reference "registry.k8s.io/kube-scheduler:v1.36.40": registry.k8s.io/kube-scheduler:v1.36.40: not found
+```
+
+C'est la même erreur qu'un `ErrImagePull` ordinaire, sur un Pod statique. La correction se fait dans le fichier, sur le nœud `controlplane` :
+
+```bash
+$ sed -i 's#kube-scheduler:v1.36.40#kube-scheduler:v1.36.4#' /etc/kubernetes/manifests/kube-scheduler.yaml
+```
+
+Le kubelet recrée le Pod. Moins d'une demi-minute plus tard, le Pod `attente` était placé et `Running`, sans que personne n'y touche : le scheduler a traité la file d'attente.
+
+Autre panne, autre symptôme : une faute de frappe dans une **option** du scheduler (ici, le chemin de son kubeconfig, `scheduler.config` au lieu de `scheduler.conf`). Le conteneur démarre, puis s'arrête aussitôt :
+
+```bash
+$ kubectl get pods -n kube-system -l component=kube-scheduler
+NAME                          READY   STATUS             RESTARTS      AGE
+kube-scheduler-controlplane   0/1     CrashLoopBackOff   2 (16s ago)   29s
+$ kubectl logs -n kube-system kube-scheduler-controlplane --tail=5
+I1205 23:57:42.012638       1 serving.go:411] Generated self-signed cert in-memory
+E1205 23:57:42.012726       1 run.go:72] "command failed" err="stat /etc/kubernetes/scheduler.config: no such file or directory"
+```
+
+Comme pour le kubelet (leçon précédente), la ligne `command failed` donne la cause. Tous les composants de Kubernetes écrivent leurs erreurs fatales de cette façon.
+
+## Le controller manager en panne
+
+Cette fois, le manifeste du controller manager a disparu du dossier (déplacé par erreur). Le Pod `kube-controller-manager-controlplane` n'existe plus. On crée un Deployment :
+
+```bash
+$ kubectl create deployment orphelin --image=nginx:1.27 --replicas=2
+deployment.apps/orphelin created
+$ kubectl get deploy,rs,pods -l app=orphelin
+NAME                       READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/orphelin   0/2     0            0           10s
+```
+
+Le Deployment existe dans l'API, mais **pas de ReplicaSet, pas de Pods**, et `kubectl describe deployment orphelin` n'affiche même pas de section `Conditions`. Rappelle-toi le chapitre 1 : c'est le contrôleur de Deployment (dans le controller manager) qui crée le ReplicaSet, et le contrôleur de ReplicaSet qui crée les Pods. Sans controller manager, l'objet est enregistré, et personne ne le lit.
+
+Les autres symptômes d'un controller manager absent : les Services n'ont plus d'endpoints mis à jour, les nœuds morts ne passent plus `NotReady`, les Jobs ne créent plus de Pods. Tout ce qui est **automatique** s'arrête ; ce qui tournait continue de tourner.
+
+On remet le fichier en place (`mv /root/kube-controller-manager.yaml /etc/kubernetes/manifests/`). Quarante secondes plus tard :
+
+```bash
+$ kubectl get deploy,rs,pods -l app=orphelin
+NAME                       READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/orphelin   2/2     2            2           51s
+
+NAME                                DESIRED   CURRENT   READY   AGE
+replicaset.apps/orphelin-b9fc77c9   2         2         2       22s
+
+NAME                          READY   STATUS    RESTARTS   AGE
+pod/orphelin-b9fc77c9-gmsck   1/1     Running   0          22s
+pod/orphelin-b9fc77c9-mvsrm   1/1     Running   0          22s
+```
+
+Le controller manager a rattrapé son retard : il compare l'état voulu et l'état réel, comme toujours.
+
+## L'API server en panne
+
+C'est la panne la plus impressionnante, parce qu'elle aveugle kubectl. Ici, l'option `--client-ca-file` de l'API server pointe vers un fichier qui n'existe pas (`ca-cert.crt` au lieu de `ca.crt`).
+
+```bash
+$ kubectl get nodes
+The connection to the server controlplane:6443 was refused - did you specify the right host or port?
+```
+
+`connection refused` sur le port **6443** : rien n'écoute à l'adresse de l'API server. Il faut aller sur le nœud `controlplane`, et utiliser les outils qui ne dépendent pas de l'API : `crictl` et les fichiers.
+
+### Étape 1 : le conteneur existe-t-il ?
+
+```bash
+$ crictl ps -a --name kube-apiserver
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                           NAMESPACE
+e076a3e69a4f4       ccb82cfa6608a       11 seconds ago      Exited              kube-apiserver      2                   5dba0837a9b6a       kube-apiserver-controlplane   kube-system
+```
+
+`-a` est indispensable : sans lui, `crictl ps` ne montre que les conteneurs qui tournent, et un API server qui plante n'apparaîtrait pas. Ici : `Exited`, troisième tentative (`ATTEMPT 2`). Le kubelet le relance en boucle, avec un délai qui grandit, comme pour n'importe quel conteneur en `CrashLoopBackOff`.
+
+### Étape 2 : ses logs
+
+```bash
+$ crictl logs e076a3e69a4f4
+...
+I1206 00:00:23.436495       1 server.go:150] Version: v1.36.4
+E1206 00:00:23.532099       1 run.go:72] "command failed" err="open /etc/kubernetes/pki/ca-cert.crt: no such file or directory"
+```
+
+Encore une ligne `command failed`, et la cause : un fichier introuvable. Pour ne pas copier l'identifiant à la main, on peut écrire `crictl logs $(crictl ps -a --name kube-apiserver -q | head -1)` : `-q` n'affiche que les identifiants, le plus récent en premier.
+
+Si `crictl` n'est pas disponible, les mêmes logs sont dans les fichiers du kubelet (leçon [Les logs](/parcours/kubernetes/depannage/logs)) :
+
+```bash
+$ ls -l /var/log/pods/kube-system_kube-apiserver-controlplane_*/kube-apiserver/
+total 4
+-rw-r----- 1 root root 887 Dec  6 00:00 2.log
+$ tail -n 2 /var/log/pods/kube-system_kube-apiserver-controlplane_*/kube-apiserver/2.log
+2026-12-06T00:00:23.436574805Z stderr F I1206 00:00:23.436513       1 server.go:152] "Golang settings" GOGC="" GOMAXPROCS="" GOTRACEBACK=""
+2026-12-06T00:00:23.533179138Z stderr F E1206 00:00:23.532099       1 run.go:72] "command failed" err="open /etc/kubernetes/pki/ca-cert.crt: no such file or directory"
+```
+
+### Étape 3 : corriger le manifeste
+
+```bash
+$ grep client-ca-file /etc/kubernetes/manifests/kube-apiserver.yaml
+    - --client-ca-file=/etc/kubernetes/pki/ca-cert.crt
+$ sed -i 's#ca-cert.crt#ca.crt#' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Sur le cluster de lab, `kubectl` répondait de nouveau **13 secondes** après la correction. Le délai peut être plus long si le kubelet était en pleine attente entre deux relances : compte jusqu'à une minute.
+
+<Encadre type="attention" title="Le journal du kubelet du control plane devient bruyant">
+Pendant la panne, `journalctl -u kubelet` sur le control plane se remplit d'erreurs `dial tcp 172.22.0.2:6443: connect: connection refused` : le kubelet n'arrive plus à joindre l'API pour publier l'état de ses Pods. Ce sont des **conséquences**, pas la cause. La cause est dans les logs du conteneur kube-apiserver.
+</Encadre>
+
+### Un manifeste illisible
+
+Si le fichier n'est même plus du YAML valide (une indentation cassée, deux-points oublié), le kubelet ne peut pas le lire. L'API server ne répond plus, et c'est le **journal du kubelet** qui le dit, toutes les 20 secondes :
+
+```bash
+$ journalctl -u kubelet --no-pager | grep 'Could not process manifest'
+Dec 06 00:00:49 controlplane kubelet[750]: E1206 00:00:49.857911     750 file.go:186] "Could not process manifest file" err="/etc/kubernetes/manifests/kube-apiserver.yaml: couldn't parse as pod(yaml: line 14: mapping values are not allowed in this context), please check config file" path="/etc/kubernetes/manifests/kube-apiserver.yaml"
+```
+
+Fichier, ligne, cause : tout y est. Ici, il manquait les deux-points après `containers`.
+
+## etcd en panne
+
+etcd est la mémoire du cluster : l'API server y lit et y écrit tous les objets. Ici, l'option `--cert-file` d'etcd pointe vers un certificat mal orthographié (`servr.crt`). Le symptôme côté kubectl n'est plus un refus, mais une attente, puis un délai dépassé :
+
+```bash
+$ kubectl get nodes
+Error from server (Timeout): the server was unable to return a response in the time allotted, but may still be processing the request (get nodes)
+```
+
+`Error from server` : l'API server, lui, répond. Mais il n'obtient rien de sa base, et finit par abandonner. Sur le control plane, `crictl ps -a` montre les deux composants côte à côte :
+
+```bash
+$ crictl ps -a --label io.kubernetes.pod.namespace=kube-system
+CONTAINER           IMAGE               CREATED             STATE               NAME                      ATTEMPT             POD ID              POD                                    NAMESPACE
+72fc4096de99e       6da6ea097b384       3 seconds ago       Exited              etcd                      1                   39930c7434809       etcd-controlplane                      kube-system
+cb6e6881cb1ab       ccb82cfa6608a       2 minutes ago       Running             kube-apiserver            0                   da90728731a1f       kube-apiserver-controlplane            kube-system
+...
+```
+
+L'API server tourne, etcd plante. L'option `--label` filtre les conteneurs par namespace. Les logs d'etcd sont en JSON, une ligne par message ; la dernière, de niveau `fatal`, donne la cause :
+
+```text
+{"level":"fatal","ts":"2026-12-06T00:03:21.242769Z","caller":"etcdmain/etcd.go:198","msg":"listener failed","error":"open /etc/kubernetes/pki/etcd/servr.crt: no such file or directory", ...}
+```
+
+Et ceux de l'API server montrent la conséquence : `dial tcp 127.0.0.1:2379: connect: connection refused` (2379 est le port d'etcd), puis `context deadline exceeded`.
+
+On corrige `/etc/kubernetes/manifests/etcd.yaml`. Le retour est plus lent que pour l'API server : **57 secondes** sur le cluster de lab, le temps qu'etcd redémarre et que l'API server se reconnecte. Juste après, le controller manager et le scheduler peuvent redémarrer une ou deux fois (`CrashLoopBackOff` passager) : ils ont perdu leur Lease pendant la panne. Ils se rétablissent seuls en une minute environ.
+
+Quand etcd va bien, on peut lui poser la question directement, depuis son Pod :
+
+```bash
+$ kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key endpoint health
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 6.305209ms
+```
+
+`etcdctl` a besoin des certificats d'etcd pour se connecter. Le chapitre suivant s'en sert pour sauvegarder et restaurer etcd.
+
+## La démarche, résumée
+
+<Etapes>
+<Etape title="kubectl répond-il ?">
+Non : l'API server (ou etcd). Va sur le control plane : `crictl ps -a --name kube-apiserver`, puis `crictl logs`. Oui : continue.
+</Etape>
+<Etape title="Les Pods du control plane">
+`kubectl get pods -n kube-system -l tier=control-plane` : un composant absent, en `CrashLoopBackOff` ou en `ImagePullBackOff` ? `kubectl describe` et `kubectl logs` marchent sur ses Pods comme sur les autres.
+</Etape>
+<Etape title="Les symptômes">
+Pods `Pending` sans events : scheduler. Deployment sans ReplicaSet : controller manager.
+</Etape>
+<Etape title="Corriger le manifeste">
+Sur le control plane, dans `/etc/kubernetes/manifests`. Copie le fichier avant (`cp … /root/`), corrige une seule chose, attends que le kubelet recrée le Pod.
+</Etape>
+<Etape title="Vérifier">
+`kubectl get pods -n kube-system -l tier=control-plane`, `kubectl get --raw='/readyz?verbose'`, puis le symptôme de départ.
+</Etape>
+</Etapes>
+
+<Encadre type="attention" title="Ne range jamais une copie dans le dossier des manifestes">
+Le kubelet lance **tous** les fichiers du dossier `/etc/kubernetes/manifests`. Une copie `kube-apiserver.yaml.bak` posée à côté de l'original serait lancée elle aussi, et deux API servers se disputeraient le port 6443. Range tes copies ailleurs (`/root/`).
+</Encadre>
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), avec l'onglet ssh de `controlplane`. Avant de commencer, copie les manifestes : `cp /etc/kubernetes/manifests/*.yaml /root/`.
+
+<Etapes>
+<Etape title="Le scheduler">
+Remplace la version de l'image dans `kube-scheduler.yaml` (`sed -i 's#kube-scheduler:v1.36.4#kube-scheduler:v1.36.40#' …`). Puis, sur le poste, `kubectl run attente --image=nginx:1.27` et `kubectl describe pod attente`. Répare avec ta copie.
+</Etape>
+<Etape title="Le controller manager">
+`mv /etc/kubernetes/manifests/kube-controller-manager.yaml /root/cm.yaml`, puis crée un Deployment et regarde `kubectl get deploy,rs,pods`. Remets le fichier en place et observe le rattrapage.
+</Etape>
+<Etape title="L'API server">
+Change `--client-ca-file=/etc/kubernetes/pki/ca.crt` en `ca-cert.crt` dans `kube-apiserver.yaml`. Sur le poste, `kubectl get nodes`. Puis, sur controlplane : `crictl ps -a --name kube-apiserver` et `crictl logs`. Répare, et chronomètre le retour de kubectl.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `The connection to the server controlplane:6443 was refused` | l'API server ne tourne pas : `crictl ps -a` et `crictl logs` sur le control plane |
+| `crictl ps` ne montre pas kube-apiserver | il est arrêté : ajouter `-a` |
+| `"command failed" err="open …: no such file or directory"` | une option du manifeste pointe vers un fichier qui n'existe pas |
+| `Could not process manifest file … couldn't parse as pod` | le manifeste n'est plus du YAML valide (journal du kubelet) |
+| Pods `Pending` avec `Events: <none>` | le scheduler ne tourne pas |
+| Deployment `0/2` sans ReplicaSet ni conditions | le controller manager ne tourne pas |
+| `kubectl delete pod kube-scheduler-controlplane` ne change rien | c'est un mirror pod : corriger le fichier sur le nœud |
+| `dial tcp …:6443: connect: connection refused` partout dans le journal du kubelet | conséquence d'un API server arrêté, pas la cause |
+| `Error from server (Timeout): the server was unable to return a response in the time allotted` | l'API server ne joint pas etcd : `crictl ps -a`, logs d'etcd |
+
+## À retenir
+
+- Sur un cluster kubeadm, etcd, kube-apiserver, kube-controller-manager et kube-scheduler sont des **Pods statiques** : leurs manifestes sont dans `/etc/kubernetes/manifests` sur le control plane. On les corrige là, et le kubelet recrée le Pod.
+- Chaque composant a sa signature : kubectl `refused` (API server), `Timeout` (etcd), `Pending` sans events (scheduler), Deployment sans ReplicaSet (controller manager).
+- Quand l'API ne répond plus : `crictl ps -a --name kube-apiserver`, `crictl logs <id>`, ou les fichiers de `/var/log/pods`. Cherche la ligne `command failed`.
+- Un manifeste illisible ne produit aucun conteneur : seul le journal du kubelet le signale (`Could not process manifest file`).
+- Santé de référence : `kubectl get pods -n kube-system -l tier=control-plane`, `kubectl get --raw='/readyz?verbose'`.
+- Copie toujours un manifeste avant de le modifier, et range la copie **hors** du dossier des manifestes.

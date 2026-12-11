@@ -1,0 +1,229 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Lab 1 du projet : rien n'est préparé. L'apprenant crée le namespace livredor, le Secret db-auth
+# et la base (Service headless db + StatefulSet db, Redis avec mot de passe et AOF, un PVC de 1Gi).
+# Les checks vérifient le résultat : le mot de passe est exigé, c'est celui du Secret, le PVC est lié,
+# et un message écrit dans Redis survit à la suppression du Pod.
+
+cluster:
+  workers: 1
+
+tasks:
+  - title: "Crée le namespace « livredor », puis fais-en le namespace par défaut de ton contexte kubectl : un simple kubectl get pods doit lister les Pods de livredor."
+    hint: "kubectl create namespace (chapitre 4, leçon « Namespaces »). Pour le contexte : kubectl config set-context --current --namespace=… ; vérifie avec kubectl config view --minify | grep namespace."
+    solution: |
+      kubectl create namespace livredor
+      kubectl config set-context --current --namespace=livredor
+      kubectl config view --minify | grep namespace     # namespace: livredor
+    check: |
+      kubectl get namespace livredor >/dev/null
+      test "$(kubectl config view --minify -o jsonpath='{..namespace}')" = "livredor"
+
+  - title: "Crée le Secret « db-auth » dans livredor : une seule clé, « password », qui vaut livredor-2026."
+    hint: "kubectl create secret generic avec --from-literal (chapitre 7, leçon « Secrets »). Attention au piège du retour à la ligne : echo livredor-2026 | base64 encode aussi le \\n final, utilise plutôt --from-literal ou stringData."
+    solution: |
+      kubectl -n livredor create secret generic db-auth --from-literal=password=livredor-2026
+      kubectl -n livredor get secret db-auth -o jsonpath='{.data.password}' | base64 -d; echo
+    check: |
+      test "$(kubectl -n livredor get secret db-auth -o jsonpath='{.data.password}')" = "$(printf %s livredor-2026 | base64)"
+      test "$(kubectl -n livredor get secret db-auth -o jsonpath='{.type}')" = "Opaque"
+
+  - type: choice
+    title: "Le PVC de la base ne précisera pas de StorageClass. Laquelle sera utilisée, et que deviendront les données si on supprime ce PVC ?"
+    hint: "kubectl get storageclass : la classe par défaut porte la mention (default). Regarde ses colonnes PROVISIONER et RECLAIMPOLICY (chapitre 8, leçons « StorageClass » et « Cycle de vie des PV et PVC »)."
+    options:
+      - "standard (rancher.io/local-path), reclaimPolicy Delete : le volume et ses données disparaissent avec le PVC"
+      - "standard (rancher.io/local-path), reclaimPolicy Retain : le volume reste après la suppression du PVC"
+      - "Aucune : sans storageClassName, il faut créer un PersistentVolume à la main"
+      - "local-path, qui garde toujours les données sur le nœud, quoi qu'il arrive"
+    answer: "standard (rancher.io/local-path), reclaimPolicy Delete : le volume et ses données disparaissent avec le PVC"
+    solve: "true"
+    solution: |
+      kubectl get storageclass
+      # NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE
+      # standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer
+      # Un PVC sans storageClassName prend la classe par défaut. Avec Delete, supprimer le PVC
+      # supprime aussi le PV et le dossier du nœud : ne supprime jamais data-db-0 par mégarde.
+
+  - title: "Crée le Service headless « db » devant les futurs Pods de la base : sélecteur app=db, port 6379."
+    hint: "Un Service headless a clusterIP: None (chapitre 11, leçon « StatefulSets »). kubectl create service clusterip db --clusterip=None --tcp=6379:6379 pose le sélecteur app=db. Range le manifeste dans ~/projet/db.yaml (--dry-run=client -o yaml)."
+    solution: |
+      mkdir -p ~/projet
+      kubectl -n livredor create service clusterip db --clusterip=None --tcp=6379:6379 --dry-run=client -o yaml > ~/projet/db.yaml
+      kubectl apply -f ~/projet/db.yaml
+      kubectl -n livredor get svc db        # CLUSTER-IP None
+    solve: |
+      kubectl -n livredor create service clusterip db --clusterip=None --tcp=6379:6379
+    check: |
+      test "$(kubectl -n livredor get svc db -o jsonpath='{.spec.clusterIP}')" = "None"
+      test "$(kubectl -n livredor get svc db -o jsonpath='{.spec.selector.app}')" = "db"
+      grep -qw 6379 <<<"$(kubectl -n livredor get svc db -o jsonpath='{.spec.ports[*].port}')"
+
+  - title: "Crée le StatefulSet « db » (1 réplica, label app=db, serviceName db) : redis:7.4-alpine, lancé avec --appendonly yes et --requirepass suivi du mot de passe lu dans le Secret db-auth, requests 50m de CPU et 64Mi de mémoire, limit 128Mi, et un PVC « data » de 1Gi (ReadWriteOnce) monté sur /data."
+    hint: "Le cahier des charges donne tous les réglages. Le mot de passe passe par une variable d'environnement (env, valueFrom.secretKeyRef, chapitre 7), reprise dans les arguments avec la syntaxe $(REDIS_PASSWORD) (chapitre 2, leçon « Commande et arguments »). Le stockage : volumeClaimTemplates (chapitre 11, « StatefulSets et stockage »). Teste : kubectl exec db-0 -- redis-cli ping doit répondre NOAUTH."
+    solution: |
+      cat >> ~/projet/db.yaml <<'EOF'
+      ---
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: db
+        namespace: livredor
+      spec:
+        serviceName: db
+        replicas: 1
+        selector:
+          matchLabels:
+            app: db
+        template:
+          metadata:
+            labels:
+              app: db
+          spec:
+            containers:
+              - name: redis
+                image: redis:7.4-alpine
+                args: ["--appendonly", "yes", "--requirepass", "$(REDIS_PASSWORD)"]
+                env:
+                  - name: REDIS_PASSWORD
+                    valueFrom:
+                      secretKeyRef:
+                        name: db-auth
+                        key: password
+                ports:
+                  - name: redis
+                    containerPort: 6379
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 64Mi
+                  limits:
+                    memory: 128Mi
+                volumeMounts:
+                  - name: data
+                    mountPath: /data
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 1Gi
+      EOF
+      kubectl apply -f ~/projet/db.yaml
+      kubectl -n livredor rollout status statefulset db
+      kubectl -n livredor get pvc                                         # data-db-0   Bound
+      kubectl -n livredor exec db-0 -- redis-cli ping                     # NOAUTH Authentication required.
+      kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning ping   # PONG
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: db
+        namespace: livredor
+      spec:
+        serviceName: db
+        replicas: 1
+        selector:
+          matchLabels:
+            app: db
+        template:
+          metadata:
+            labels:
+              app: db
+          spec:
+            containers:
+              - name: redis
+                image: redis:7.4-alpine
+                args: ["--appendonly", "yes", "--requirepass", "$(REDIS_PASSWORD)"]
+                env:
+                  - name: REDIS_PASSWORD
+                    valueFrom:
+                      secretKeyRef:
+                        name: db-auth
+                        key: password
+                ports:
+                  - name: redis
+                    containerPort: 6379
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 64Mi
+                  limits:
+                    memory: 128Mi
+                volumeMounts:
+                  - name: data
+                    mountPath: /data
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 1Gi
+      EOF
+      kubectl -n livredor rollout status statefulset db --timeout=80s
+    check: |
+      test "$(kubectl -n livredor get sts db -o jsonpath='{.spec.serviceName}')" = "db"
+      test "$(kubectl -n livredor get sts db -o jsonpath='{.spec.template.metadata.labels.app}')" = "db"
+      test "$(kubectl -n livredor get sts db -o jsonpath='{.spec.template.spec.containers[0].image}')" = "redis:7.4-alpine"
+      test "$(kubectl -n livredor get sts db -o jsonpath='{.spec.template.spec.containers[0].resources.requests.memory}')" = "64Mi"
+      # Le mot de passe vient du Secret : il n'est écrit nulle part en clair dans le StatefulSet.
+      sts=$(kubectl -n livredor get sts db -o yaml)
+      grep -q 'name: db-auth' <<<"$sts"
+      ! grep -q 'livredor-2026' <<<"$sts"
+      test "$(kubectl -n livredor get sts db -o jsonpath='{.status.readyReplicas}')" = "1"
+      test "$(kubectl -n livredor get pvc data-db-0 -o jsonpath='{.status.phase}')" = "Bound"
+      test "$(kubectl -n livredor get pvc data-db-0 -o jsonpath='{.spec.resources.requests.storage}')" = "1Gi"
+      # Sans mot de passe, Redis refuse ; avec celui du Secret, il répond.
+      out=$(kubectl -n livredor exec db-0 -- redis-cli ping 2>&1 || true)
+      grep -q NOAUTH <<<"$out"
+      test "$(kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning ping)" = "PONG"
+      out=$(kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning config get appendonly)
+      grep -qx yes <<<"$out"
+
+  - title: "Écris le premier message du livre d'or directement dans Redis (LPUSH messages \"Premier message\"), puis supprime le Pod db-0. Valide quand le nouveau db-0 est prêt et que le message est toujours là."
+    hint: "kubectl exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning LPUSH messages \"Premier message\", puis kubectl delete pod db-0. Le StatefulSet recrée db-0 avec le même PVC (chapitre 11). Relis avec LRANGE messages 0 -1."
+    solution: |
+      kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning LPUSH messages "Premier message"
+      kubectl -n livredor delete pod db-0
+      kubectl -n livredor get pods -w                    # db-0 revient : Pending, ContainerCreating, Running (Ctrl+C)
+      kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning LRANGE messages 0 -1
+      # 1) "Premier message"… toujours là : le nouveau Pod a remonté le même PVC data-db-0
+    solve: |
+      kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning LPUSH messages "Premier message"
+      sleep 2
+      kubectl -n livredor delete pod db-0
+      sleep 3
+      kubectl -n livredor rollout status statefulset db --timeout=80s
+    check: |
+      test "$(kubectl -n livredor get pod db-0 -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      # Le Pod a bien été recréé après le StatefulSet (il a été supprimé au moins une fois)…
+      pod=$(date -d "$(kubectl -n livredor get pod db-0 -o jsonpath='{.metadata.creationTimestamp}')" +%s)
+      sts=$(date -d "$(kubectl -n livredor get sts db -o jsonpath='{.metadata.creationTimestamp}')" +%s)
+      test $((pod - sts)) -gt 5
+      # … et le message a survécu.
+      out=$(kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning lrange messages 0 -1)
+      grep -qx 'Premier message' <<<"$out"
+
+  - type: choice
+    title: "Dernière question avant le lab suivant : si tu supprimais le StatefulSet (kubectl delete sts db), que deviendraient le PVC data-db-0 et ses données ?"
+    hint: "Les PVC créés par volumeClaimTemplates n'appartiennent pas au StatefulSet (chapitre 11, « StatefulSets et stockage »). Tu peux essayer : supprime le StatefulSet, regarde kubectl get pvc, puis réapplique ~/projet/db.yaml et relis les messages."
+    options:
+      - "Le PVC reste là avec ses données : un StatefulSet recréé avec le même nom le retrouve"
+      - "Le PVC est supprimé avec le StatefulSet, et les données avec lui"
+      - "Le PVC reste, mais un StatefulSet recréé en fabrique un nouveau, vide"
+      - "Le PVC passe en Released et ne peut plus être monté"
+    answer: "Le PVC reste là avec ses données : un StatefulSet recréé avec le même nom le retrouve"
+    solve: "true"
+    solution: |
+      kubectl -n livredor delete statefulset db
+      kubectl -n livredor get pvc                   # data-db-0 toujours Bound
+      kubectl apply -f ~/projet/db.yaml
+      kubectl -n livredor rollout status statefulset db
+      kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning LRANGE messages 0 -1
+      # "Premier message" : le nouveau db-0 réclame le PVC data-db-0, qui n'a jamais bougé.
+      # (persistentVolumeClaimRetentionPolicy vaut Retain par défaut.)

@@ -1,0 +1,235 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Namespace boutique : legacy (UID fixé au niveau Pod et conteneur), web (runAsNonRoot avec une image
+# root : CreateContainerConfigError), cache (readOnlyRootFilesystem sans volume : CrashLoopBackOff).
+# Namespace prod : enforce=restricted, et un Deployment front non conforme (aucun Pod créé).
+# Namespace staging : vide, sans label.
+setup: |
+  kubectl create namespace boutique >/dev/null
+  kubectl create namespace staging >/dev/null
+  kubectl create namespace prod >/dev/null
+  kubectl label namespace prod pod-security.kubernetes.io/enforce=restricted >/dev/null
+  kubectl apply -f /root/legacy.yaml -f /root/web.yaml -f /root/cache.yaml >/dev/null
+  kubectl apply -f /root/front.yaml >/dev/null 2>&1
+  kubectl -n boutique wait --for=condition=Ready pod/legacy --timeout=120s >/dev/null
+  # Attend que cache ait planté une fois (image nginx-unprivileged déjà présente sur node01).
+  kubectl -n boutique wait --for=jsonpath='{.status.containerStatuses[0].restartCount}'=1 pod/cache --timeout=120s >/dev/null || true
+
+tasks:
+  - type: input
+    title: "Le Pod legacy fixe un utilisateur à deux endroits (voir ~/legacy.yaml). Avec quel UID tourne réellement le processus de son conteneur ?"
+    hint: "Réfléchis d'abord (qui l'emporte, le Pod ou le conteneur ?), puis vérifie : kubectl -n boutique exec legacy -- id."
+    answer: "1001"
+    solution: |
+      kubectl -n boutique exec legacy -- id
+      # uid=1001 gid=2000 groups=2000 : runAsUser du conteneur (1001) l'emporte sur celui du Pod (2000) ;
+      # runAsGroup n'est fixé qu'au niveau du Pod, il s'applique donc.
+
+  - title: "Crée dans le namespace boutique un Pod « api » (image busybox:1.37, commande sleep 1d) qui tourne avec l'UID 1000 et le GID 3000, et dont le volume emptyDir monté sur /data appartient au groupe 2000."
+    hint: "Trois champs dans spec.securityContext (niveau Pod) : runAsUser, runAsGroup, fsGroup. Un volume emptyDir et son volumeMounts sur /data. Vérifie avec kubectl -n boutique exec api -- id (uid=1000 gid=3000 groups=2000,3000) et ls -ld /data (groupe 2000)."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: api
+        namespace: boutique
+      spec:
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 3000
+          fsGroup: 2000
+        volumes:
+          - name: data
+            emptyDir: {}
+        containers:
+          - name: api
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            volumeMounts:
+              - name: data
+                mountPath: /data
+      EOF
+      kubectl -n boutique wait --for=condition=Ready pod/api --timeout=90s
+      kubectl -n boutique exec api -- id
+      kubectl -n boutique exec api -- ls -ld /data
+    check: |
+      grep -qx 1000 <<<"$(kubectl -n boutique exec api -- id -u)"
+      grep -qx 3000 <<<"$(kubectl -n boutique exec api -- id -g)"
+      grep -qx 2000 <<<"$(kubectl -n boutique exec api -- id -G | tr ' ' '\n')"
+      test "$(kubectl -n boutique exec api -- stat -c %g /data)" = "2000"
+      kubectl -n boutique exec api -- touch /data/essai
+
+  - title: "Le Pod web est bloqué en CreateContainerConfigError. Fais-le tourner sans retirer runAsNonRoot : utilise l'image nginxinc/nginx-unprivileged:1.27, prévue pour tourner sans root."
+    hint: "kubectl -n boutique describe pod web : « container has runAsNonRoot and image will run as root ». L'image est l'un des rares champs modifiables sur un Pod existant : kubectl -n boutique set image pod/web nginx=… (nginx est le nom du conteneur)."
+    solution: |
+      kubectl -n boutique describe pod web | tail -3
+      # Error: container has runAsNonRoot and image will run as root
+      kubectl -n boutique set image pod/web nginx=nginxinc/nginx-unprivileged:1.27
+      kubectl -n boutique wait --for=condition=Ready pod/web --timeout=90s
+      kubectl -n boutique get pod web            # Running
+      kubectl -n boutique exec web -- id         # uid=101(nginx)
+    check: |
+      test "$(kubectl -n boutique get pod web -o jsonpath='{.spec.securityContext.runAsNonRoot}')" = "true"
+      test "$(kubectl -n boutique get pod web -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      test "$(kubectl -n boutique exec web -- id -u)" != "0"
+
+  - title: "Le Pod cache plante en boucle depuis qu'on a activé readOnlyRootFilesystem. Répare-le en gardant le système de fichiers de l'image en lecture seule (manifeste : ~/cache.yaml)."
+    hint: "kubectl -n boutique logs cache : « mkdir() \"/tmp/proxy_temp\" failed (30: Read-only file system) ». Cette image écrit tous ses fichiers temporaires dans /tmp : monte un volume emptyDir sur /tmp. Les volumes d'un Pod ne se modifient pas : corrige le fichier, puis kubectl replace --force -f ~/cache.yaml."
+    solution: |
+      kubectl -n boutique logs cache | tail -1
+      # nginx: [emerg] mkdir() "/tmp/proxy_temp" failed (30: Read-only file system)
+      # Dans ~/cache.yaml, ajouter au conteneur :
+      #       volumeMounts:
+      #         - name: tmp
+      #           mountPath: /tmp
+      # et au niveau de spec :
+      #   volumes:
+      #     - name: tmp
+      #       emptyDir: {}
+      kubectl replace --force -f ~/cache.yaml
+      kubectl -n boutique get pod cache          # Running, RESTARTS 0
+    solve: |
+      cat > /root/cache.yaml <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: cache
+        namespace: boutique
+        labels:
+          app: cache
+      spec:
+        containers:
+          - name: nginx
+            image: nginxinc/nginx-unprivileged:1.27
+            ports:
+              - containerPort: 8080
+            securityContext:
+              readOnlyRootFilesystem: true
+            volumeMounts:
+              - name: tmp
+                mountPath: /tmp
+        volumes:
+          - name: tmp
+            emptyDir: {}
+      EOF
+      kubectl replace --force -f /root/cache.yaml
+    check: |
+      test "$(kubectl -n boutique get pod cache -o jsonpath='{.spec.containers[0].securityContext.readOnlyRootFilesystem}')" = "true"
+      test "$(kubectl -n boutique get pod cache -o jsonpath='{.status.containerStatuses[0].ready}')" = "true"
+      grep -qx /tmp <<<"$(kubectl -n boutique get pod cache -o jsonpath='{.spec.containers[0].volumeMounts[*].mountPath}' | tr ' ' '\n')"
+
+  - title: "Crée dans boutique un Pod « outil » (busybox:1.37, sleep 1d) durci au maximum : UID 1000, interdiction de tourner en root, profil seccomp RuntimeDefault, aucune escalade de privilèges, aucune capacité Linux, et système de fichiers de l'image en lecture seule."
+    hint: "Au niveau du Pod : runAsNonRoot, runAsUser, seccompProfile.type. Au niveau du conteneur : allowPrivilegeEscalation, capabilities.drop, readOnlyRootFilesystem. Vérifie avec kubectl -n boutique exec outil -- grep -E '^(CapEff|CapBnd|NoNewPrivs|Seccomp):' /proc/1/status : des zéros, puis 1 et 2."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: outil
+        namespace: boutique
+      spec:
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          seccompProfile:
+            type: RuntimeDefault
+        containers:
+          - name: outil
+            image: busybox:1.37
+            command: ["sleep", "1d"]
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+      EOF
+      kubectl -n boutique wait --for=condition=Ready pod/outil --timeout=90s
+      kubectl -n boutique exec outil -- grep -E '^(CapEff|CapBnd|NoNewPrivs|Seccomp):' /proc/1/status
+    check: |
+      S=$(kubectl -n boutique exec outil -- cat /proc/1/status)
+      grep -Eq '^CapEff:\s+0+$' <<<"$S"
+      grep -Eq '^CapBnd:\s+0+$' <<<"$S"
+      grep -Eq '^NoNewPrivs:\s+1$' <<<"$S"
+      grep -Eq '^Seccomp:\s+2$' <<<"$S"
+      test "$(kubectl -n boutique exec outil -- id -u)" = "1000"
+      ! kubectl -n boutique exec outil -- touch /essai 2>/dev/null
+      grep -q true <<<"$(kubectl -n boutique get pod outil -o jsonpath='{.spec.securityContext.runAsNonRoot} {.spec.containers[0].securityContext.runAsNonRoot}')"
+
+  - title: "Configure Pod Security sur le namespace staging : refuser les Pods qui ne respectent pas le profil baseline, et avertir et auditer pour ceux qui ne respectent pas restricted."
+    hint: "Trois labels sur le namespace, de la forme pod-security.kubernetes.io/<mode>=<profil>, avec les modes enforce, warn et audit. Teste : kubectl -n staging run essai --image=nginx:1.27 doit passer avec un Warning, et un Pod --privileged doit être refusé."
+    solution: |
+      kubectl label namespace staging pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+      kubectl get namespace staging --show-labels
+      kubectl -n staging run essai --image=nginx:1.27                       # créé, avec un Warning restricted
+      kubectl -n staging run priv --image=busybox:1.37 --privileged -- sleep 1d   # refusé : violates PodSecurity "baseline:latest"
+    solve: |
+      kubectl label namespace staging pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+    check: |
+      L() { kubectl get namespace staging -o jsonpath="{.metadata.labels.pod-security\.kubernetes\.io/$1}"; }
+      test "$(L enforce)" = "baseline"
+      test "$(L warn)" = "restricted"
+      test "$(L audit)" = "restricted"
+
+  - title: "Dans le namespace prod (enforce=restricted), le Deployment front n'a aucun Pod. Trouve pourquoi, puis fais-le tourner avec ses 2 réplicas, sans toucher aux labels du namespace (manifeste : ~/front.yaml)."
+    hint: "kubectl -n prod get deploy,rs,pods puis kubectl -n prod describe rs : les événements FailedCreate citent chaque réglage manquant. Dans le modèle de Pod : runAsNonRoot et seccompProfile RuntimeDefault, allowPrivilegeEscalation: false et capabilities.drop [ALL] sur le conteneur. Et nginx:1.27 tourne en root : passe à nginxinc/nginx-unprivileged:1.27 (port 8080). Puis kubectl apply -f ~/front.yaml."
+    solution: |
+      kubectl -n prod get deploy,rs,pods
+      kubectl -n prod describe rs -l app=front | tail -2
+      # Error creating: pods "front-…" is forbidden: violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false …
+      # ~/front.yaml corrigé (modèle de Pod) :
+      #     spec:
+      #       securityContext:
+      #         runAsNonRoot: true
+      #         seccompProfile:
+      #           type: RuntimeDefault
+      #       containers:
+      #         - name: front
+      #           image: nginxinc/nginx-unprivileged:1.27
+      #           ports:
+      #             - containerPort: 8080
+      #           securityContext:
+      #             allowPrivilegeEscalation: false
+      #             capabilities:
+      #               drop: ["ALL"]
+      kubectl apply -f ~/front.yaml
+      kubectl -n prod rollout status deployment/front
+    solve: |
+      cat > /root/front.yaml <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: front
+        namespace: prod
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: front
+        template:
+          metadata:
+            labels:
+              app: front
+          spec:
+            securityContext:
+              runAsNonRoot: true
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: front
+                image: nginxinc/nginx-unprivileged:1.27
+                ports:
+                  - containerPort: 8080
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: ["ALL"]
+      EOF
+      kubectl apply -f /root/front.yaml
+    check: |
+      test "$(kubectl get namespace prod -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = "restricted"
+      test "$(kubectl -n prod get deploy front -o jsonpath='{.spec.replicas}')" = "2"
+      test "$(kubectl -n prod get deploy front -o jsonpath='{.status.availableReplicas}')" = "2"

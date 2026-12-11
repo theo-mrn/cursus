@@ -1,0 +1,395 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# Lab 2 du projet. Le setup recrée l'état de fin du lab 1 à partir de ~/projet (manifestes de référence) :
+# namespace livredor (namespace par défaut du contexte), Secret db-auth, Service headless db,
+# StatefulSet db (Redis + PVC), et le message « Premier message » dans la liste Redis « messages ».
+# Puis NGINX Ingress Controller 5.8.1, installé exactement comme dans 12-ingress/lab-ingress
+# (manifestes officiels, version figée, Service NodePort 30080 / 30443).
+# ~/projet/src contient le code de l'API (api.py) et la page du site (index.html).
+
+cluster:
+  workers: 1
+
+setup: |
+  NIC=https://raw.githubusercontent.com/nginx/kubernetes-ingress/v5.8.1
+  kubectl apply --server-side -f $NIC/deploy/crds.yaml >/dev/null
+  kubectl apply -f $NIC/deployments/common/ns-and-sa.yaml -f $NIC/deployments/rbac/rbac.yaml -f $NIC/deployments/common/nginx-config.yaml -f $NIC/deployments/common/ingress-class.yaml -f $NIC/deployments/deployment/nginx-ingress.yaml >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: nginx-ingress
+    namespace: nginx-ingress
+  spec:
+    type: NodePort
+    selector:
+      app: nginx-ingress
+    ports:
+      - name: http
+        port: 80
+        nodePort: 30080
+      - name: https
+        port: 443
+        nodePort: 30443
+  YAML
+  kubectl apply -f /root/projet/namespace.yaml >/dev/null
+  kubectl -n livredor create secret generic db-auth --from-literal=password=livredor-2026 >/dev/null
+  kubectl apply -f /root/projet/db.yaml >/dev/null
+  kubectl config set-context --current --namespace=livredor >/dev/null
+  kubectl -n livredor rollout status statefulset db --timeout=120s >/dev/null
+  kubectl -n livredor exec db-0 -- redis-cli -a livredor-2026 --no-auth-warning LPUSH messages "Premier message" >/dev/null
+  kubectl -n nginx-ingress rollout status deployment/nginx-ingress --timeout=150s >/dev/null
+
+tasks:
+  - title: "Crée les deux ConfigMaps de l'API : « api-code », qui contient le fichier ~/projet/src/api.py (clé api.py), et « api-config », avec DB_HOST=db, DB_PORT=6379 et TITRE=Livre d'or du cluster."
+    hint: "kubectl create configmap avec --from-file pour le code et --from-literal pour les réglages (chapitre 7, leçon « ConfigMap : créer et lire »). Avec --from-file, la clé prend le nom du fichier. Mets la valeur de TITRE entre guillemets doubles à cause de l'apostrophe."
+    solution: |
+      kubectl -n livredor create configmap api-code --from-file=$HOME/projet/src/api.py
+      kubectl -n livredor create configmap api-config --from-literal=DB_HOST=db --from-literal=DB_PORT=6379 --from-literal=TITRE="Livre d'or du cluster" --dry-run=client -o yaml > ~/projet/api.yaml
+      kubectl apply -f ~/projet/api.yaml
+      kubectl -n livredor describe configmap api-config
+    check: |
+      code=$(kubectl -n livredor get configmap api-code -o jsonpath='{.data.api\.py}')
+      grep -q 'ThreadingHTTPServer' <<<"$code"
+      test "$(kubectl -n livredor get configmap api-config -o jsonpath='{.data.DB_HOST}')" = "db"
+      test "$(kubectl -n livredor get configmap api-config -o jsonpath='{.data.DB_PORT}')" = "6379"
+      test "$(kubectl -n livredor get configmap api-config -o jsonpath='{.data.TITRE}')" = "Livre d'or du cluster"
+
+  - title: "Crée le Deployment « api » : 2 réplicas (label app=api), image python:3.13-alpine, commande python /app/api.py, port 8080, toutes les clés de api-config en variables d'environnement, DB_PASSWORD lue dans le Secret db-auth, le ConfigMap api-code monté sur /app, requests 50m de CPU et 32Mi de mémoire, limit 64Mi."
+    hint: "Un squelette : kubectl create deployment api --image=python:3.13-alpine --replicas=2 --port=8080 --dry-run=client -o yaml (chapitre 5). Puis à la main : command (chapitre 2), envFrom.configMapRef et env.valueFrom.secretKeyRef (chapitre 7, « Variables d'environnement »), volumes + volumeMounts (chapitre 7, « Fichiers de configuration montés »), resources (chapitre 9). Teste : kubectl exec deploy/api -- wget -qO- 127.0.0.1:8080/api/visites (127.0.0.1 et pas localhost : dans le conteneur, localhost peut désigner d'abord l'adresse IPv6 ::1, et l'API n'écoute qu'en IPv4)."
+    solution: |
+      cat >> ~/projet/api.yaml <<'EOF'
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: api
+        namespace: livredor
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: api
+        template:
+          metadata:
+            labels:
+              app: api
+          spec:
+            containers:
+              - name: api
+                image: python:3.13-alpine
+                command: ["python", "/app/api.py"]
+                ports:
+                  - name: http
+                    containerPort: 8080
+                envFrom:
+                  - configMapRef:
+                      name: api-config
+                env:
+                  - name: DB_PASSWORD
+                    valueFrom:
+                      secretKeyRef:
+                        name: db-auth
+                        key: password
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 32Mi
+                  limits:
+                    memory: 64Mi
+                volumeMounts:
+                  - name: code
+                    mountPath: /app
+                    readOnly: true
+            volumes:
+              - name: code
+                configMap:
+                  name: api-code
+      EOF
+      kubectl apply -f ~/projet/api.yaml
+      kubectl -n livredor rollout status deployment api
+      kubectl -n livredor logs deploy/api            # API du livre d'or v1 sur le port 8080, base db:6379
+      kubectl -n livredor exec deploy/api -- wget -qO- 127.0.0.1:8080/api/visites
+      # {"visites": 1, "pod": "api-…"} : l'API a parlé à Redis
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: api
+        namespace: livredor
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: api
+        template:
+          metadata:
+            labels:
+              app: api
+          spec:
+            containers:
+              - name: api
+                image: python:3.13-alpine
+                command: ["python", "/app/api.py"]
+                ports:
+                  - name: http
+                    containerPort: 8080
+                envFrom:
+                  - configMapRef:
+                      name: api-config
+                env:
+                  - name: DB_PASSWORD
+                    valueFrom:
+                      secretKeyRef:
+                        name: db-auth
+                        key: password
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 32Mi
+                  limits:
+                    memory: 64Mi
+                volumeMounts:
+                  - name: code
+                    mountPath: /app
+                    readOnly: true
+            volumes:
+              - name: code
+                configMap:
+                  name: api-code
+      EOF
+      kubectl -n livredor rollout status deployment api --timeout=80s
+    check: |
+      d="kubectl -n livredor get deploy api -o jsonpath"
+      test "$($d='{.spec.replicas}')" = "2"
+      test "$($d='{.spec.template.metadata.labels.app}')" = "api"
+      test "$($d='{.spec.template.spec.containers[0].image}')" = "python:3.13-alpine"
+      test "$($d='{.spec.template.spec.containers[0].resources.requests.cpu}')" = "50m"
+      test "$($d='{.spec.template.spec.containers[0].resources.limits.memory}')" = "64Mi"
+      dep=$(kubectl -n livredor get deploy api -o yaml)
+      ! grep -q 'livredor-2026' <<<"$dep"
+      test "$($d='{.status.availableReplicas}')" = "2"
+      # L'API parle vraiment à la base : elle lit le titre dans sa config et incrémente le compteur dans Redis.
+      out=$(kubectl -n livredor exec deploy/api -- wget -qO- -T 3 http://127.0.0.1:8080/api/infos)
+      grep -q '"titre"' <<<"$out"
+      out=$(kubectl -n livredor exec deploy/api -- wget -qO- -T 3 http://127.0.0.1:8080/api/visites)
+      grep -q '"visites"' <<<"$out"
+
+  - title: "Ajoute deux probes HTTP au conteneur de l'API, sur le port 8080 : une readiness probe sur /api/pret (la base répond-elle ?) et une liveness probe sur /api/sante (le processus vit-il ?)."
+    hint: "readinessProbe.httpGet et livenessProbe.httpGet, avec path et port (chapitre 10, « Configurer une probe »). Pourquoi deux routes différentes ? Une liveness qui dépendrait de la base ferait redémarrer l'API à chaque panne de Redis (chapitre 10, « Les pièges des probes »)."
+    solution: |
+      # Dans ~/projet/api.yaml, sous le conteneur api (au même niveau que ports) :
+      #       readinessProbe:
+      #         httpGet:
+      #           path: /api/pret
+      #           port: http
+      #         periodSeconds: 5
+      #       livenessProbe:
+      #         httpGet:
+      #           path: /api/sante
+      #           port: http
+      #         periodSeconds: 10
+      kubectl apply -f ~/projet/api.yaml
+      kubectl -n livredor rollout status deployment api
+      kubectl -n livredor describe pod -l app=api | grep -E 'Liveness|Readiness'
+    solve: |
+      kubectl -n livredor patch deployment api --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/readinessProbe","value":{"httpGet":{"path":"/api/pret","port":"http"},"periodSeconds":5}},{"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"httpGet":{"path":"/api/sante","port":"http"},"periodSeconds":10}}]'
+      kubectl -n livredor rollout status deployment api --timeout=80s
+    check: |
+      d="kubectl -n livredor get deploy api -o jsonpath"
+      test "$($d='{.spec.template.spec.containers[0].readinessProbe.httpGet.path}')" = "/api/pret"
+      test "$($d='{.spec.template.spec.containers[0].livenessProbe.httpGet.path}')" = "/api/sante"
+      test "$($d='{.status.updatedReplicas}')" = "2"
+      test "$($d='{.status.readyReplicas}')" = "2"
+      test "$($d='{.status.replicas}')" = "2"
+
+  - title: "Crée le Service « api » : ClusterIP, port 80, qui envoie vers le port 8080 des Pods app=api. Les deux Pods doivent apparaître derrière."
+    hint: "kubectl expose deployment api --port=80 --target-port=8080 --dry-run=client -o yaml (chapitre 6, « Les ports d'un Service »). Vérifie les endpoints : kubectl get endpointslices -l kubernetes.io/service-name=api. Teste depuis un Pod : kubectl exec deploy/api -- wget -qO- http://api/api/infos."
+    solution: |
+      echo "---" >> ~/projet/api.yaml
+      kubectl -n livredor expose deployment api --port=80 --target-port=8080 --dry-run=client -o yaml >> ~/projet/api.yaml
+      kubectl apply -f ~/projet/api.yaml
+      kubectl -n livredor get endpointslices -l kubernetes.io/service-name=api     # deux adresses, port 8080
+      kubectl -n livredor exec deploy/api -- wget -qO- http://api/api/infos
+    solve: |
+      kubectl -n livredor expose deployment api --port=80 --target-port=8080
+    check: |
+      test "$(kubectl -n livredor get svc api -o jsonpath='{.spec.type}')" = "ClusterIP"
+      test "$(kubectl -n livredor get svc api -o jsonpath='{.spec.ports[0].port}')" = "80"
+      n=$(kubectl -n livredor get endpointslices -l kubernetes.io/service-name=api -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.addresses[0]}{"\n"}{end}' | grep -c .)
+      test "$n" -eq 2
+      out=$(kubectl -n livredor exec deploy/api -- wget -qO- -T 3 http://api/api/infos)
+      grep -q '"titre"' <<<"$out"
+
+  - title: "Déploie le site : un ConfigMap « site-html » qui contient ~/projet/src/index.html, un Deployment « site » (2 réplicas, label app=site, image nginxinc/nginx-unprivileged:1.28-alpine, port 8080, site-html monté sur /usr/share/nginx/html, requests 20m et 32Mi, limit 64Mi) et un Service « site » (port 80 vers 8080)."
+    hint: "Même démarche que pour l'API : configmap --from-file, squelette avec kubectl create deployment --dry-run=client -o yaml, volume configMap, puis kubectl expose. Cette image NGINX tourne sans root et écoute sur 8080, pas 80 (chapitre 13, « securityContext »). Teste : kubectl exec deploy/api -- wget -qO- http://site/ | head -5."
+    solution: |
+      kubectl -n livredor create configmap site-html --from-file=$HOME/projet/src/index.html
+      cat > ~/projet/site.yaml <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: site
+        namespace: livredor
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: site
+        template:
+          metadata:
+            labels:
+              app: site
+          spec:
+            containers:
+              - name: site
+                image: nginxinc/nginx-unprivileged:1.28-alpine
+                ports:
+                  - name: http
+                    containerPort: 8080
+                readinessProbe:
+                  httpGet:
+                    path: /
+                    port: http
+                  periodSeconds: 5
+                resources:
+                  requests:
+                    cpu: 20m
+                    memory: 32Mi
+                  limits:
+                    memory: 64Mi
+                volumeMounts:
+                  - name: html
+                    mountPath: /usr/share/nginx/html
+                    readOnly: true
+            volumes:
+              - name: html
+                configMap:
+                  name: site-html
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: site
+        namespace: livredor
+      spec:
+        selector:
+          app: site
+        ports:
+          - name: http
+            port: 80
+            targetPort: http
+      EOF
+      kubectl apply -f ~/projet/site.yaml
+      kubectl -n livredor rollout status deployment site
+      kubectl -n livredor exec deploy/api -- wget -qO- http://site/ | head -5
+    solve: |
+      kubectl -n livredor create configmap site-html --from-file=/root/projet/src/index.html
+      kubectl apply -f - <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: site
+        namespace: livredor
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: site
+        template:
+          metadata:
+            labels:
+              app: site
+          spec:
+            containers:
+              - name: site
+                image: nginxinc/nginx-unprivileged:1.28-alpine
+                ports:
+                  - name: http
+                    containerPort: 8080
+                readinessProbe:
+                  httpGet:
+                    path: /
+                    port: http
+                  periodSeconds: 5
+                resources:
+                  requests:
+                    cpu: 20m
+                    memory: 32Mi
+                  limits:
+                    memory: 64Mi
+                volumeMounts:
+                  - name: html
+                    mountPath: /usr/share/nginx/html
+                    readOnly: true
+            volumes:
+              - name: html
+                configMap:
+                  name: site-html
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: site
+        namespace: livredor
+      spec:
+        selector:
+          app: site
+        ports:
+          - name: http
+            port: 80
+            targetPort: http
+      EOF
+      kubectl -n livredor rollout status deployment site --timeout=80s
+    check: |
+      html=$(kubectl -n livredor get configmap site-html -o jsonpath='{.data.index\.html}')
+      grep -q 'id="titre"' <<<"$html"
+      d="kubectl -n livredor get deploy site -o jsonpath"
+      test "$($d='{.spec.template.metadata.labels.app}')" = "site"
+      test "$($d='{.spec.template.spec.containers[0].image}')" = "nginxinc/nginx-unprivileged:1.28-alpine"
+      test "$($d='{.status.availableReplicas}')" = "2"
+      test "$(kubectl -n livredor get svc site -o jsonpath='{.spec.ports[0].port}')" = "80"
+      out=$(kubectl -n livredor exec deploy/api -- wget -qO- -T 3 http://site/)
+      grep -q 'id="titre"' <<<"$out"
+
+  - title: "Expose l'appli avec un Ingress « livredor » de classe nginx, pour l'hôte livredor.local : les chemins qui commencent par /api vont au Service api, tout le reste au Service site. Le site et l'API doivent répondre par le contrôleur (NodePort 30080)."
+    hint: "kubectl create ingress livredor --class=nginx --rule='livredor.local/api*=api:80' --rule='livredor.local/*=site:80' (chapitre 12, « Ingress : router par hôte et par chemin »). Teste avec curl -s -H 'Host: livredor.local' http://node01:30080/api/messages. Pour l'onglet navigateur, ajoute livredor.local dans /etc/hosts (IP de node01), comme au chapitre 12."
+    solution: |
+      kubectl -n livredor create ingress livredor --class=nginx --rule='livredor.local/api*=api:80' --rule='livredor.local/*=site:80' --dry-run=client -o yaml > ~/projet/ingress.yaml
+      kubectl apply -f ~/projet/ingress.yaml
+      curl -s -H 'Host: livredor.local' http://node01:30080/ | grep '<title>'
+      curl -s -H 'Host: livredor.local' http://node01:30080/api/messages     # {"messages": ["Premier message"]}
+      # Pour le navigateur :
+      echo "$(getent hosts node01 | awk '{print $1}') livredor.local" >> /etc/hosts
+      # puis ouvre http://livredor.local:30080 et signe le livre d'or
+    solve: |
+      kubectl -n livredor create ingress livredor --class=nginx --rule='livredor.local/api*=api:80' --rule='livredor.local/*=site:80'
+    check: |
+      test "$(kubectl -n livredor get ingress livredor -o jsonpath='{.spec.ingressClassName}')" = "nginx"
+      out=$(curl -s -m 5 -H 'Host: livredor.local' http://node01:30080/)
+      grep -q 'id="titre"' <<<"$out"
+      out=$(curl -s -m 5 -H 'Host: livredor.local' http://node01:30080/api/visites)
+      grep -q '"visites"' <<<"$out"
+      out=$(curl -s -m 5 -H 'Host: livredor.local' http://node01:30080/api/messages)
+      grep -q 'Premier message' <<<"$out"
+
+  - title: "Change le titre de l'appli en « Livre d'or de la promo » dans api-config. Valide quand l'API répond ce nouveau titre par l'Ingress, quel que soit le Pod qui répond."
+    hint: "Modifier un ConfigMap ne change pas les variables d'environnement des Pods déjà lancés : elles sont lues au démarrage du conteneur (chapitre 7, « Mettre à jour la configuration »). Après la modification, relance les Pods proprement avec kubectl rollout restart (chapitre 5, « Piloter un rollout »). Teste : curl -s -H 'Host: livredor.local' http://node01:30080/api/infos."
+    solution: |
+      # Dans ~/projet/api.yaml : TITRE: "Livre d'or de la promo"
+      kubectl apply -f ~/projet/api.yaml
+      curl -s -H 'Host: livredor.local' http://node01:30080/api/infos     # encore l'ancien titre !
+      kubectl -n livredor rollout restart deployment api
+      kubectl -n livredor rollout status deployment api
+      curl -s -H 'Host: livredor.local' http://node01:30080/api/infos     # "titre": "Livre d'or de la promo"
+    solve: |
+      kubectl -n livredor patch configmap api-config -p '{"data":{"TITRE":"Livre d'"'"'or de la promo"}}'
+      kubectl -n livredor rollout restart deployment api
+      kubectl -n livredor rollout status deployment api --timeout=80s
+    check: |
+      test "$(kubectl -n livredor get configmap api-config -o jsonpath='{.data.TITRE}')" = "Livre d'or de la promo"
+      for i in 1 2 3 4 5 6; do
+        out=$(curl -s -m 5 -H 'Host: livredor.local' http://node01:30080/api/infos)
+        grep -q "Livre d'or de la promo" <<<"$out"
+      done

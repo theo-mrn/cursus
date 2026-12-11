@@ -1,0 +1,382 @@
+---
+title: "Anatomie d'un cluster kubeadm : composants, manifestes statiques, fichiers des nœuds"
+description: Ce qui tourne sur chaque nœud d'un cluster installé avec kubeadm, sous quelle forme (service systemd, Pod statique, DaemonSet), et les fichiers qui comptent pour l'administrer, le sauvegarder et le mettre à jour.
+duration: 15
+---
+
+Jusqu'ici, tu as surtout **utilisé** un cluster : tu as créé des Deployments, des Services, des PVC, tu as écrit des règles RBAC. Ce chapitre change de point de vue. Tu deviens la personne qui **s'occupe du cluster lui-même** : celle qui ajoute un nœud, le vide avant une intervention, sauvegarde la base de données du cluster, le passe à la version suivante de Kubernetes et renouvelle ses certificats avant qu'ils n'expirent.
+
+Pour tout ça, une question vient avant les autres : **où sont les pièces ?** Quand l'API server refuse de démarrer, quand il faut sauvegarder etcd, quand une mise à jour échoue à mi-chemin, il faut savoir quel programme tourne où, sous quelle forme, et quel fichier le configure. Sinon on tâtonne.
+
+Cette leçon fait le tour d'un cluster **kubeadm**, celui des labs, nœud par nœud et fichier par fichier. Tu connais déjà les composants : le chapitre 1 les a présentés ([L'architecture d'un cluster](/parcours/kubernetes/fondamentaux/architecture-cluster), [Le control plane en détail](/parcours/kubernetes/fondamentaux/control-plane-en-detail), [Les nœuds en détail](/parcours/kubernetes/fondamentaux/noeuds-en-detail)). Ici, on regarde **comment ils sont installés**, parce que c'est ce qui compte pour les administrer.
+
+## kubeadm, en deux mots
+
+**kubeadm** est l'outil officiel du projet Kubernetes pour installer un cluster sur des machines que tu fournis : des serveurs physiques, des machines virtuelles, ou, dans les labs, des conteneurs qui jouent le rôle de machines. Il fait le travail fastidieux à ta place :
+
+- il crée les **certificats** dont les composants ont besoin pour se parler en toute confiance ;
+- il écrit les **kubeconfigs** (les fichiers de connexion à l'API) de chaque composant et de l'administrateur ;
+- il écrit les **manifestes statiques** du control plane, que le kubelet lance ;
+- il configure le **kubelet** de chaque nœud ;
+- il installe deux modules indispensables, **CoreDNS** et **kube-proxy**.
+
+Un point important : kubeadm **ne tourne pas en permanence**. Ce n'est ni un service, ni un Pod. C'est une commande qu'on lance pour une opération (installer, ajouter un nœud, mettre à jour, renouveler des certificats), qui fait son travail et s'arrête. Entre deux opérations, le cluster tourne tout seul, avec les fichiers que kubeadm a laissés. Ce sont ces fichiers que tu vas apprendre à reconnaître.
+
+## Trois façons de faire tourner un composant
+
+Sur un cluster kubeadm, chaque composant tourne sous l'une de trois formes. C'est la clé de toute l'administration : on ne redémarre pas, on ne configure pas et on ne met pas à jour de la même façon un service systemd et un Pod.
+
+| Forme | Qui le lance | Composants | Où se trouve sa configuration |
+| --- | --- | --- | --- |
+| **service systemd** | systemd, au démarrage de la machine | containerd, kubelet | fichiers de la machine (`/etc/systemd/…`, `/var/lib/kubelet/…`) |
+| **Pod statique** | le kubelet, à partir d'un fichier | etcd, kube-apiserver, kube-controller-manager, kube-scheduler | `/etc/kubernetes/manifests/` sur le control plane |
+| **objet de l'API** (DaemonSet, Deployment) | les contrôleurs, comme n'importe quelle appli | kube-proxy, le plugin réseau (CNI), CoreDNS | dans l'API : `kubectl -n kube-system get ds,deploy` |
+
+Pourquoi ce mélange ? Parce qu'il faut bien commencer quelque part. Le kubelet ne peut pas être un Pod : c'est lui qui lance les Pods. L'API server ne peut pas être un Pod ordinaire, créé par l'API : il n'existe pas encore quand le cluster démarre. D'où les **Pods statiques** (chapitre 11, [Les Pods statiques](/parcours/kubernetes/workloads/pods-statiques)) : le kubelet les lance directement depuis des fichiers, sans rien demander à personne. Une fois l'API debout, tout le reste peut être géré comme une appli normale : kube-proxy et le réseau en DaemonSet (un Pod par nœud), CoreDNS en Deployment.
+
+## Le nœud du control plane
+
+Ouvre un shell sur `controlplane` (dans un lab, l'onglet « ssh controlplane »). Commence par regarder ce qui tourne, avec `crictl`, l'outil qui interroge directement le container runtime (leçon [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud)) :
+
+```bash
+$ crictl ps
+CONTAINER           IMAGE               CREATED             STATE               NAME                      ATTEMPT             POD ID              POD                                    NAMESPACE
+00250036faad2       4c91aff16f0b9       4 minutes ago       Running             kube-scheduler            0                   9cfac0df6d49c       kube-scheduler-controlplane            kube-system
+a7187b7278a3b       fe81a497e85f1       5 minutes ago       Running             coredns                   0                   0ed84759806e4       coredns-589f44dc88-6v67k               kube-system
+609d2bdd66b5c       64e5b7d91c4fe       6 minutes ago       Running             kube-proxy                0                   50c94c600a6cc       kube-proxy-mslb4                       kube-system
+59ffe1bfde68c       bd43438358cd5       6 minutes ago       Running             kube-controller-manager   0                   9534fe6154392       kube-controller-manager-controlplane   kube-system
+590a381a9480f       d807ed7978700       6 minutes ago       Running             kube-apiserver            0                   d4fbed6aa1941       kube-apiserver-controlplane            kube-system
+e06250421a704       6da6ea097b384       7 minutes ago       Running             etcd                      1                   9585ae6e60966       etcd-controlplane                      kube-system
+7b0d9d83bf44e       8e13ccc0aaa68       10 minutes ago      Running             kindnet-cni               0                   8de1f877b873f       kindnet-49xq4                          kube-system
+```
+
+Les quatre composants du control plane, kube-proxy, le plugin réseau des labs (**kindnet**) et un Pod CoreDNS. Ni le kubelet ni containerd n'apparaissent : ce ne sont pas des conteneurs, ce sont des services de la machine.
+
+```bash
+$ systemctl list-units --type=service --state=running | grep -E 'kubelet|containerd'
+  containerd.service       loaded active running containerd container runtime
+  kubelet.service          loaded active running kubelet: The Kubernetes Node Agent
+```
+
+Chaque composant écoute sur un port précis. `ss -ltnp` liste les ports ouverts et le programme derrière chacun (sortie filtrée et simplifiée : l'adresse d'écoute, puis le programme) :
+
+```bash
+$ ss -ltnp
+...
+*:6443                kube-apiserver
+127.0.0.1:2379        etcd
+172.22.0.3:2379       etcd
+172.22.0.3:2380       etcd
+127.0.0.1:2381        etcd
+127.0.0.1:10257       kube-controller
+127.0.0.1:10259       kube-scheduler
+*:10250               kubelet
+127.0.0.1:10248       kubelet
+*:10256               kube-proxy
+```
+
+| Port | Programme | Rôle |
+| --- | --- | --- |
+| **6443** | kube-apiserver | l'API, la seule porte d'entrée (kubectl, kubelets, contrôleurs) |
+| **2379** | etcd | les clients d'etcd (en pratique, l'API server) |
+| **2380** | etcd | les échanges entre membres d'etcd, quand il y en a plusieurs |
+| 2381 | etcd | santé et métriques, en HTTP simple, seulement en local |
+| 10257, 10259 | controller manager, scheduler | santé et métriques, seulement en local |
+| **10250** | kubelet | l'API du kubelet : `kubectl logs`, `exec`, `port-forward` passent par là |
+| 10248 | kubelet | sa santé (`curl localhost:10248/healthz`) |
+
+Remarque que le controller manager et le scheduler n'écoutent qu'en local : personne ne vient les chercher. Ce sont **eux** qui vont vers l'API server, comme tout le monde.
+
+### /etc/kubernetes : le cœur du control plane
+
+```bash
+$ ls -l /etc/kubernetes
+-rw------- 1 root root 5620 Dec  6 00:26 admin.conf
+-rw------- 1 root root 5646 Dec  6 00:26 controller-manager.conf
+-rw------- 1 root root 1958 Dec  6 00:26 kubelet.conf
+drwxr-xr-x 1 root root 4096 Dec  6 00:26 manifests
+drwxr-xr-x 3 root root 4096 Dec  6 00:26 pki
+-rw------- 1 root root 5590 Dec  6 00:26 scheduler.conf
+-rw------- 1 root root 5648 Dec  6 00:26 super-admin.conf
+```
+
+Trois familles de fichiers.
+
+**Les manifestes statiques**, dans `manifests/` :
+
+```bash
+$ ls /etc/kubernetes/manifests
+etcd.yaml  kube-apiserver.yaml  kube-controller-manager.yaml  kube-scheduler.yaml
+```
+
+Tu les as déjà manipulés au chapitre 14 ([Dépanner le control plane](/parcours/kubernetes/depannage/depanner-le-control-plane)) : chaque fichier décrit un Pod, avec l'image (donc la **version**) du composant et toutes ses options dans `command:`. Modifier un de ces fichiers, c'est reconfigurer le composant : le kubelet voit le changement et recrée le Pod. Ce chapitre s'en servira pour restaurer etcd (leçon 7) et pour comprendre ce que fait une mise à jour (leçon 8).
+
+**Les kubeconfigs**, les fichiers `.conf`. Chacun contient l'adresse de l'API, le certificat de la CA du cluster, et une identité (un certificat client et sa clé) :
+
+| Fichier | Utilisé par | Identité |
+| --- | --- | --- |
+| `admin.conf` | toi, l'administrateur | `kubernetes-admin`, groupe `kubeadm:cluster-admins` |
+| `super-admin.conf` | secours uniquement | groupe `system:masters`, qui passe outre RBAC |
+| `controller-manager.conf` | kube-controller-manager | `system:kube-controller-manager` |
+| `scheduler.conf` | kube-scheduler | `system:kube-scheduler` |
+| `kubelet.conf` | le kubelet de ce nœud | `system:node:controlplane` |
+
+Tu reconnais le principe vu au chapitre 13 ([Les utilisateurs et les certificats](/parcours/kubernetes/securite/utilisateurs-et-certificats)) : chaque composant s'authentifie auprès de l'API server avec **son** certificat, et RBAC lui donne les droits de **son** nom. `super-admin.conf` est à part : son groupe `system:masters` donne tous les droits sans passer par RBAC. On ne s'en sert qu'en cas de catastrophe (un RBAC cassé qui bloque même l'administrateur), et on le range à l'abri.
+
+Sur le nœud, `kubectl` ne sait pas tout seul quel fichier utiliser. Pour t'en servir dans l'onglet ssh du control plane :
+
+```bash
+$ export KUBECONFIG=/etc/kubernetes/admin.conf
+$ kubectl get nodes
+```
+
+**La PKI**, dans `pki/` : les autorités de certification (CA) et les certificats des composants. C'est le sujet de la leçon 9. Retiens pour l'instant que `ca.crt` et surtout `ca.key` sont les fichiers les plus précieux du cluster.
+
+```bash
+$ ls /etc/kubernetes/pki /etc/kubernetes/pki/etcd
+/etc/kubernetes/pki:
+apiserver-etcd-client.crt     apiserver.key           front-proxy-client.crt
+apiserver-etcd-client.key     ca.crt                  front-proxy-client.key
+apiserver-kubelet-client.crt  ca.key                  sa.key
+apiserver-kubelet-client.key  etcd                    sa.pub
+apiserver.crt                 front-proxy-ca.crt
+apiserver.key                 front-proxy-ca.key
+
+/etc/kubernetes/pki/etcd:
+ca.crt  healthcheck-client.crt  healthcheck-client.key  peer.crt  peer.key  server.crt  server.key
+```
+
+### /var/lib/etcd : la mémoire du cluster
+
+Le manifeste `etcd.yaml` monte un dossier de la machine dans le conteneur d'etcd :
+
+```yaml title="/etc/kubernetes/manifests/etcd.yaml (extrait)"
+    - --data-dir=/var/lib/etcd
+...
+  volumes:
+  - hostPath:
+      path: /var/lib/etcd
+      type: DirectoryOrCreate
+    name: etcd-data
+```
+
+C'est là qu'etcd écrit **tous les objets du cluster** : chaque Pod, chaque Secret, chaque ConfigMap, chaque règle RBAC.
+
+```bash
+$ ls /var/lib/etcd/member
+snap  wal
+$ du -sh /var/lib/etcd
+124M	/var/lib/etcd
+```
+
+Perdre ce dossier, c'est perdre le cluster : les conteneurs continueraient de tourner un moment sur les nœuds, mais plus aucun objet n'existerait dans l'API. C'est pour ça que les leçons 6 et 7 sont consacrées à sa sauvegarde et à sa restauration.
+
+## Le kubelet, sur chaque nœud
+
+Le kubelet est un service systemd. Sa définition dit avec quels fichiers il démarre :
+
+```bash
+$ cat /etc/systemd/system/kubelet.service.d/10-kubeadm.conf
+[Service]
+Environment="KUBELET_KUBECONFIG_ARGS=--bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf"
+Environment="KUBELET_CONFIG_ARGS=--config=/var/lib/kubelet/config.yaml"
+EnvironmentFile=-/var/lib/kubelet/kubeadm-flags.env
+EnvironmentFile=-/etc/default/kubelet
+ExecStart=
+ExecStart=/usr/bin/kubelet $KUBELET_KUBECONFIG_ARGS $KUBELET_CONFIG_ARGS $KUBELET_KUBEADM_ARGS $KUBELET_EXTRA_ARGS
+```
+
+(Sortie raccourcie, sans les commentaires.) On y lit trois choses :
+
+- le binaire est **`/usr/bin/kubelet`** : c'est lui qu'on remplace lors d'une mise à jour (leçon 8) ;
+- il se connecte à l'API avec **`/etc/kubernetes/kubelet.conf`** ;
+- sa configuration est dans **`/var/lib/kubelet/config.yaml`**.
+
+Ce fichier de configuration, tu l'as déjà ouvert pour trouver `staticPodPath` au chapitre 11. Quelques autres champs comptent pour l'administration :
+
+```yaml title="/var/lib/kubelet/config.yaml (extrait)"
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+authentication:
+  x509:
+    clientCAFile: /etc/kubernetes/pki/ca.crt
+cgroupDriver: systemd
+clusterDNS:
+- 10.96.0.10
+clusterDomain: cluster.local
+containerRuntimeEndpoint: unix:///run/containerd/containerd.sock
+rotateCertificates: true
+staticPodPath: /etc/kubernetes/manifests
+```
+
+- `clientCAFile` : la CA qui authentifie ceux qui appellent le kubelet (l'API server, pour `kubectl logs`) ;
+- `cgroupDriver: systemd` : la façon de limiter les ressources des conteneurs, qui doit être **la même** que celle de containerd (leçon 2) ;
+- `clusterDNS` : l'adresse du Service de CoreDNS, écrite dans le `/etc/resolv.conf` de chaque Pod ;
+- `rotateCertificates: true` : le kubelet renouvelle son certificat client tout seul (leçon 9).
+
+Le kubelet garde ses propres certificats dans `/var/lib/kubelet/pki` :
+
+```bash
+$ ls -l /var/lib/kubelet/pki
+-rw------- 1 root root 2830 Dec  6 00:26 kubelet-client-2026-12-06-00-26-35.pem
+lrwxrwxrwx 1 root root   59 Dec  6 00:26 kubelet-client-current.pem -> /var/lib/kubelet/pki/kubelet-client-2026-12-06-00-26-35.pem
+-rw-r--r-- 1 root root 2295 Dec  6 00:26 kubelet.crt
+-rw------- 1 root root 1675 Dec  6 00:26 kubelet.key
+```
+
+`kubelet-client-current.pem` est un lien vers le certificat client en cours. À chaque renouvellement, un nouveau fichier daté apparaît et le lien change de cible.
+
+## Un nœud worker
+
+Sur `node01`, le décor est bien plus simple :
+
+```bash
+$ ls -l /etc/kubernetes /etc/kubernetes/pki /etc/kubernetes/manifests
+/etc/kubernetes:
+-rw------- 1 root root 1945 Dec  6 00:48 kubelet.conf
+drwxr-xr-x 2 root root 4096 Aug 20 11:30 manifests
+drwxr-xr-x 2 root root 4096 Dec  6 00:48 pki
+
+/etc/kubernetes/manifests:
+
+/etc/kubernetes/pki:
+-rw-r--r-- 1 root root 1107 Dec  6 00:48 ca.crt
+```
+
+Un seul kubeconfig, celui du kubelet. Un dossier de manifestes **vide**. Et seulement le **certificat** de la CA, sans sa clé : un worker peut vérifier que l'API server est bien celui du cluster, mais il ne peut rien signer. Pas d'etcd, pas d'API server, pas de `/var/lib/etcd`.
+
+Ses processus :
+
+```bash
+$ ps -eo pid,comm,args --sort=pid
+    PID COMMAND         COMMAND
+    135 containerd      /usr/local/bin/containerd
+    895 kindnetd        /bin/kindnetd
+   1373 kube-proxy      /usr/local/bin/kube-proxy --config=/var/lib/kube-proxy/config.conf --hostname-override=node01
+   1832 kubelet         /usr/bin/kubelet --bootstrap-kubeconfig=/etc/kubernetes/bootstrap-kubelet.conf --kubeconfig=/etc/kubernetes/kubelet.conf --config=/var/lib/kubelet/config.yaml
+...
+```
+
+containerd et le kubelet (services systemd), kube-proxy et kindnet (Pods de DaemonSets), et les conteneurs de tes applis.
+
+## La mémoire de kubeadm, dans le cluster
+
+kubeadm ne tourne pas en permanence, mais il **se souvient** de la façon dont il a installé le cluster. Il range ce souvenir dans des ConfigMaps du namespace `kube-system` :
+
+```bash
+$ kubectl -n kube-system get configmaps
+NAME                                                   DATA   AGE
+coredns                                                1      7m19s
+extension-apiserver-authentication                     6      7m21s
+kube-apiserver-legacy-service-account-token-tracking   1      7m21s
+kube-proxy                                             2      7m18s
+kube-root-ca.crt                                       1      7m13s
+kubeadm-config                                         1      7m19s
+kubelet-config                                         1      7m19s
+```
+
+La plus importante est **`kubeadm-config`** :
+
+```bash
+$ kubectl -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}'
+apiServer:
+  certSANs:
+  - controlplane
+  - localhost
+  - 127.0.0.1
+apiVersion: kubeadm.k8s.io/v1beta4
+caCertificateValidityPeriod: 87600h0m0s
+certificateValidityPeriod: 8760h0m0s
+certificatesDir: /etc/kubernetes/pki
+clusterName: cursus
+controlPlaneEndpoint: controlplane:6443
+controllerManager: {}
+dns: {}
+encryptionAlgorithm: RSA-2048
+etcd:
+  local:
+    dataDir: /var/lib/etcd
+imageRepository: registry.k8s.io
+kind: ClusterConfiguration
+kubernetesVersion: v1.36.7
+networking:
+  dnsDomain: cluster.local
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/16
+proxy: {}
+scheduler: {}
+```
+
+Tout ce qui définit le cluster est là : sa version, son adresse (`controlPlaneEndpoint`), ses plages d'adresses, la durée de ses certificats (1 an, `8760h`, et 10 ans pour les CA), le dossier d'etcd. Les commandes `kubeadm join`, `kubeadm upgrade` et `kubeadm certs` relisent cette ConfigMap.
+
+`kubelet-config` contient la configuration commune des kubelets : un nouveau nœud la télécharge en rejoignant le cluster (leçon 3), et `kubeadm upgrade` la réécrit sur chaque nœud.
+
+<Encadre type="attention" title="kubeadm régénère les manifestes à partir de kubeadm-config">
+Lors d'une mise à jour, `kubeadm upgrade` **réécrit** les manifestes statiques à partir de `kubeadm-config`. Une option ajoutée à la main dans `kube-apiserver.yaml` disparaît alors sans prévenir. Pour qu'un réglage survive, il doit aussi figurer dans `kubeadm-config` (champs `extraArgs` de `apiServer`, `controllerManager`, `scheduler`, ou `etcd.local`). La leçon 7 montre un cas réel et piégeux, avec le dossier d'etcd.
+</Encadre>
+
+## La carte des fichiers
+
+| Fichier ou dossier | Nœud | Ce qu'il contient | Dans ce chapitre |
+| --- | --- | --- | --- |
+| `/etc/kubernetes/manifests/` | control plane | les Pods statiques du control plane | restauration d'etcd, mises à jour |
+| `/etc/kubernetes/pki/` | control plane (worker : `ca.crt` seul) | CA et certificats | certificats |
+| `/etc/kubernetes/*.conf` | tous | kubeconfigs des composants et de l'admin | certificats |
+| `/var/lib/etcd/` | control plane | tous les objets du cluster | sauvegarde et restauration |
+| `/var/lib/kubelet/config.yaml` | tous | configuration du kubelet | mises à jour |
+| `/var/lib/kubelet/pki/` | tous | certificats du kubelet | certificats |
+| `/usr/bin/kubelet`, `/usr/bin/kubeadm` | tous | les binaires | mises à jour |
+| ConfigMap `kubeadm-config` | (dans l'API) | la configuration du cluster | installation, mises à jour |
+
+<Schema src="/schemas/kubernetes/anatomie-d-un-cluster.png" alt="Les fichiers d'un cluster kubeadm. Sur controlplane : le service kubelet lit /var/lib/kubelet/config.yaml et lance les quatre Pods statiques décrits dans /etc/kubernetes/manifests ; etcd garde ses données dans /var/lib/etcd ; /etc/kubernetes/pki contient les CA et les certificats, et les fichiers .conf les kubeconfigs. Sur node01 : le kubelet, avec seulement kubelet.conf et ca.crt. Dans l'API, la ConfigMap kubeadm-config garde la configuration du cluster." />
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), ouvre les onglets ssh de `controlplane` et de `node01`.
+
+<Etapes>
+<Etape title="Ce qui tourne sur le control plane">
+Sur `controlplane` : `crictl ps`, puis `systemctl status kubelet --no-pager` et `systemctl status containerd --no-pager`.
+
+**À observer :** les quatre composants du control plane sont des conteneurs ; le kubelet et containerd n'en sont pas.
+</Etape>
+<Etape title="Les ports">
+`ss -ltnp | grep -E '6443|2379|2380|10250|10257|10259'`.
+
+**À observer :** l'API server écoute sur toutes les adresses (`*:6443`), le scheduler et le controller manager seulement sur `127.0.0.1`.
+</Etape>
+<Etape title="Les fichiers">
+`ls -l /etc/kubernetes /etc/kubernetes/manifests /etc/kubernetes/pki`, puis la même chose sur `node01`.
+
+**À observer :** quatre manifestes et une vingtaine de fichiers de PKI sur le control plane ; un dossier vide et un seul `ca.crt` sur le worker.
+</Etape>
+<Etape title="kubectl sur le nœud">
+Sur `controlplane`, lance `kubectl get nodes`. Puis `export KUBECONFIG=/etc/kubernetes/admin.conf` et recommence.
+
+**À observer :** le premier essai échoue (kubectl ne sait pas où est l'API) ; le second marche.
+</Etape>
+<Etape title="La mémoire de kubeadm">
+Depuis le terminal du poste : `kubectl -n kube-system get configmap kubeadm-config -o yaml`.
+
+**À observer :** la version du cluster, `podSubnet`, `serviceSubnet` et `etcd.local.dataDir`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `The connection to the server localhost:8080 was refused - did you specify the right host or port?` (sur un nœud) | kubectl n'a pas de kubeconfig : `export KUBECONFIG=/etc/kubernetes/admin.conf` (ou copie-le dans `~/.kube/config`) |
+| `crictl ps` ne montre ni le kubelet ni containerd | normal : ce sont des services systemd (`systemctl status kubelet`) |
+| `ls /etc/kubernetes/manifests` est vide | tu es sur un worker : le control plane n'y tourne pas |
+| Une option ajoutée à la main dans un manifeste a disparu | `kubeadm upgrade` a régénéré le manifeste depuis `kubeadm-config` |
+| `kubectl -n kube-system delete pod kube-apiserver-controlplane` ne change rien | c'est un mirror pod : le composant se gère par son fichier, sur le nœud |
+
+## À retenir
+
+- **kubeadm** installe et entretient le cluster, mais ne tourne pas en permanence : il laisse des fichiers, et le cluster vit avec.
+- Trois formes : **services systemd** (containerd, kubelet), **Pods statiques** (etcd, kube-apiserver, kube-controller-manager, kube-scheduler), **objets de l'API** (kube-proxy, CNI, CoreDNS).
+- Sur le control plane : `/etc/kubernetes/manifests` (les Pods statiques), `/etc/kubernetes/pki` (les certificats), les kubeconfigs `*.conf`, et `/var/lib/etcd` (tous les objets du cluster).
+- Le kubelet : binaire `/usr/bin/kubelet`, configuration `/var/lib/kubelet/config.yaml`, kubeconfig `/etc/kubernetes/kubelet.conf`, certificats dans `/var/lib/kubelet/pki`.
+- Un worker n'a que `kubelet.conf` et `ca.crt` (sans la clé).
+- La ConfigMap **`kubeadm-config`** garde la configuration du cluster ; `kubeadm upgrade` régénère les manifestes à partir d'elle.

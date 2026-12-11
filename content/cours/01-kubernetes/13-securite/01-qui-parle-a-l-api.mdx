@@ -1,0 +1,327 @@
+---
+title: "Le problème : qui parle à l'API, et qu'a-t-il le droit de faire ?"
+description: Les trois portes que franchit chaque requête vers l'API server (authentification, autorisation, admission), les deux sortes d'identités, et les trois codes d'erreur qui disent quelle porte a refusé.
+duration: 12
+---
+
+Depuis le début du cours, tu tapes `kubectl` avec un fichier kubeconfig d'**administrateur**. Tu peux tout faire : créer des Pods dans n'importe quel namespace, lire tous les Secrets, supprimer des nœuds. C'est pratique pour apprendre, et c'est exactement ce qu'il ne faut pas faire en entreprise.
+
+Dans un vrai cluster, il y a du monde : une équipe de développeurs qui déploie sa boutique, une autre son blog, un outil d'intégration continue (CI) qui pousse les nouvelles versions, un outil de supervision qui lit l'état des Pods, des contrôleurs qui tournent dans le cluster lui-même. Chacun a besoin de **parler à l'API**, et aucun n'a besoin de **tout** faire. Si le jeton de l'outil de CI fuite, l'attaquant ne doit pas pouvoir lire les mots de passe de la base de données. Si un développeur se trompe de namespace, il ne doit pas pouvoir supprimer la production.
+
+Ce chapitre répond à deux grandes questions :
+
+- **Qui a le droit de faire quoi dans l'API ?** C'est l'objet des cinq premières leçons : identités humaines, identités des Pods, et droits (RBAC).
+- **Que peut faire un Pod une fois lancé ?** Avec quel utilisateur Linux tourne-t-il, quels privilèges a-t-il sur le nœud, à qui peut-il parler sur le réseau ? Ce sont les cinq leçons suivantes : `securityContext`, Pod Security, NetworkPolicy.
+
+Cette première leçon pose le décor : le chemin d'une requête dans l'API server, et les trois portes qu'elle doit franchir.
+
+## Rappel : tout passe par l'API server
+
+Tu l'as vu au chapitre 1 (leçon *Le control plane en détail*) : l'**API server** est le seul composant avec lequel tout le monde parle. kubectl, le scheduler, les contrôleurs, les kubelets, et même les Pods qui interrogent l'API : tous envoient des requêtes HTTPS au port 6443 du control plane. Personne ne parle directement à etcd, la base qui stocke l'état du cluster.
+
+C'est une excellente nouvelle pour la sécurité : **il n'y a qu'une seule porte d'entrée à surveiller**. Si l'API server contrôle correctement chaque requête, tout le cluster est protégé.
+
+Et une requête, c'est quoi ? kubectl traduit chaque commande en une requête HTTP vers une URL de l'API. `kubectl get pods -n dev`, par exemple, devient :
+
+```
+GET https://controlplane:6443/api/v1/namespaces/dev/pods
+```
+
+Une requête porte donc toujours les mêmes informations : **qui** la fait (une identité), **quelle action** (le verbe : `get`, `list`, `create`, `delete`…), **sur quelle ressource** (`pods`, `secrets`, `deployments`…), **dans quel namespace**, et pour une création ou une modification, **l'objet** lui-même.
+
+## Les trois portes
+
+Chaque requête traverse trois contrôles, toujours dans le même ordre. L'analogie d'un immeuble de bureaux aide à les retenir :
+
+| Porte | La question | Dans l'immeuble | Refus |
+| --- | --- | --- | --- |
+| 1. **Authentification** (*authentication*, « authn ») | Qui es-tu ? | l'accueil vérifie ton badge | `401 Unauthorized` |
+| 2. **Autorisation** (*authorization*, « authz ») | As-tu le droit de faire ça ? | ton badge ouvre-t-il cet étage ? | `403 Forbidden` |
+| 3. **Admission** | Ta demande respecte-t-elle les règles de la maison ? | le règlement intérieur : pas de cartons dans le couloir | `403 Forbidden` ou `400 Invalid`, avec le nom de la règle |
+
+Seule une requête qui passe les trois est exécutée, et l'objet écrit dans etcd. Prenons-les une par une, avec de vraies requêtes envoyées à un cluster de lab.
+
+### Porte 1 : l'authentification, « qui es-tu ? »
+
+L'API server doit d'abord savoir qui lui parle. Il ne gère **aucune base d'utilisateurs** : il sait seulement vérifier des **preuves d'identité**, de plusieurs sortes :
+
+- un **certificat client** X.509, signé par l'autorité de certification (CA) du cluster. C'est ce qu'utilise ton kubeconfig d'administrateur, et c'est le sujet de la leçon suivante ;
+- un **jeton** (*token*), une longue chaîne de caractères envoyée dans l'en-tête HTTP `Authorization: Bearer …`. C'est ce qu'utilisent les Pods, avec les jetons de leur **ServiceAccount** (leçon 3) ;
+- un **jeton OIDC**, délivré par un fournisseur d'identité de l'entreprise (Google, Microsoft Entra ID, Keycloak, Okta…). C'est la solution habituelle pour les humains dans les grandes entreprises et sur les clusters managés.
+
+Rappelle-toi la commande `kubectl auth whoami`, vue au chapitre 1 : elle demande à l'API server qui il pense que tu es.
+
+```bash
+$ kubectl auth whoami
+ATTRIBUTE                                           VALUE
+Username                                            kubernetes-admin
+Groups                                              [kubeadm:cluster-admins system:authenticated]
+Extra: authentication.kubernetes.io/credential-id   [X509SHA256=80cc51571f5ac7e08dae1cf5da2efdfc6d779406d9008b5082bd83ff178e143a]
+```
+
+Le résultat d'une authentification réussie, c'est toujours un **nom d'utilisateur** et une liste de **groupes**. Rien d'autre. Ici, `kubernetes-admin`, membre du groupe `kubeadm:cluster-admins`. Le groupe `system:authenticated` est ajouté automatiquement à toute identité authentifiée.
+
+Que se passe-t-il avec une fausse preuve ? Envoyons une requête avec `curl` (un client HTTP en ligne de commande) et un jeton inventé. L'option `-k` dit à curl de ne pas vérifier le certificat du serveur, pour simplifier :
+
+```bash
+$ curl -sk -H 'Authorization: Bearer nimportequoi' https://controlplane:6443/api/v1/namespaces/default/pods
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "Unauthorized",
+  "reason": "Unauthorized",
+  "code": 401
+}
+```
+
+**401 Unauthorized** : la porte 1 a refusé. Le message ne dit rien de plus, et c'est voulu : on ne donne pas d'indice à quelqu'un qui essaie des jetons au hasard.
+
+Et sans aucune preuve d'identité ?
+
+```bash
+$ curl -sk https://controlplane:6443/api/v1/namespaces/default/pods
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "pods is forbidden: User \"system:anonymous\" cannot list resource \"pods\" in API group \"\" in the namespace \"default\"",
+  "reason": "Forbidden",
+  "details": {
+    "kind": "pods"
+  },
+  "code": 403
+}
+```
+
+Surprise : pas de 401, mais un **403**. Une requête sans aucune preuve n'est pas rejetée à la porte 1 : elle reçoit l'identité spéciale **`system:anonymous`**, et c'est la porte 2 qui refuse, parce que cet utilisateur anonyme n'a presque aucun droit. Il a juste le droit de lire quelques adresses publiques, comme `/version` ou `/healthz` (« est-ce que l'API server va bien ? ») :
+
+```bash
+$ curl -sk https://controlplane:6443/healthz
+ok
+```
+
+<Encadre type="info" title="Il n'y a pas d'objet User">
+Cherche un objet « utilisateur » dans l'API : tu n'en trouveras pas. `kubectl get users` répond `error: the server doesn't have a resource type "users"`. Pour Kubernetes, un utilisateur humain n'est qu'un **nom écrit dans une preuve** (le certificat, le jeton OIDC). Les **ServiceAccounts**, eux, sont de vrais objets de l'API, rangés dans un namespace. On y revient dans les leçons 2 et 3.
+</Encadre>
+
+### Porte 2 : l'autorisation, « as-tu le droit ? »
+
+Une fois l'identité connue, l'API server se demande si **cette identité** a le droit de faire **cette action** sur **cette ressource** dans **ce namespace**. Les options de l'API server, dans son manifeste de Pod statique, disent quels mécanismes répondent à cette question :
+
+```bash
+$ kubectl -n kube-system get pod kube-apiserver-controlplane -o yaml | grep -E -- '--(authorization-mode|client-ca-file|enable-admission-plugins)'
+    - --authorization-mode=Node,RBAC
+    - --client-ca-file=/etc/kubernetes/pki/ca.crt
+    - --enable-admission-plugins=NodeRestriction
+```
+
+`--authorization-mode=Node,RBAC` liste deux **autorisateurs**, consultés dans l'ordre :
+
+- **Node** : un autorisateur spécialisé pour les kubelets. Le kubelet de `node01` peut lire les Secrets des Pods qui tournent sur `node01`, et seulement ceux-là ;
+- **RBAC** (*Role-Based Access Control*, contrôle d'accès par rôles) : le mécanisme général, pour tout le monde. Des objets **Role** listent des droits, et des objets **RoleBinding** les donnent à des utilisateurs, des groupes ou des ServiceAccounts. C'est le cœur des leçons 4 et 5.
+
+Le principe essentiel : **par défaut, tout est interdit.** Une identité qui n'a reçu aucun droit ne peut rien faire, sauf quelques actions de base (savoir qui elle est, savoir ce qu'elle a le droit de faire). Les droits s'**ajoutent** les uns aux autres ; il n'existe pas de règle « interdire ».
+
+Voici une utilisatrice `alice`, qui s'authentifie correctement (porte 1 franchie) mais à qui personne n'a encore donné de droits :
+
+```bash
+$ kubectl --context=alice@cursus get pods
+Error from server (Forbidden): pods is forbidden: User "alice" cannot list resource "pods" in API group "" in the namespace "dev"
+```
+
+Ce message est l'un des plus fréquents de Kubernetes, apprends à le lire. Il contient exactement les éléments que l'autorisation a examinés :
+
+| Morceau du message | Sens |
+| --- | --- |
+| `User "alice"` | l'identité, telle que l'authentification l'a établie |
+| `cannot list` | le verbe refusé (`kubectl get pods` sans nom, c'est `list`) |
+| `resource "pods"` | la ressource |
+| `in API group ""` | le groupe d'API : `""` est le groupe de base (Pods, Services, Secrets…), `apps` celui des Deployments |
+| `in the namespace "dev"` | le namespace ; pour une ressource sans namespace, le message dit `at the cluster scope` |
+
+Pour poser la question sans tenter l'action, il y a `kubectl auth can-i` (« puis-je ? »), qui répond `yes` ou `no`. Un administrateur peut la poser **à la place de quelqu'un d'autre** avec `--as` :
+
+```bash
+$ kubectl auth can-i list pods -n dev --as=alice
+no
+$ kubectl auth can-i '*' '*'
+yes
+```
+
+`'*' '*'` veut dire « tous les verbes sur toutes les ressources » : seul un administrateur répond `yes`.
+
+### Porte 3 : l'admission, « ta demande respecte-t-elle les règles ? »
+
+Une requête authentifiée et autorisée peut encore être refusée. Les **contrôleurs d'admission** (*admission controllers*) sont des modules de l'API server qui examinent le **contenu** des demandes de création, de modification ou de suppression. Les simples lectures (`get`, `list`, `watch`) ne passent pas par cette porte.
+
+Il en existe deux sortes, qui interviennent dans cet ordre :
+
+- les contrôleurs **mutants** (*mutating*) **modifient** la demande. Par exemple, le contrôleur `ServiceAccount` ajoute à chaque Pod le ServiceAccount `default` et le volume qui contient son jeton, si tu n'as rien précisé. C'est pour ça que ton Pod, relu avec `kubectl get pod -o yaml`, contient des champs que tu n'as jamais écrits ;
+- les contrôleurs **validants** (*validating*) **acceptent ou refusent**, sans rien changer. Par exemple, `ResourceQuota` refuse un Pod qui ferait dépasser le quota du namespace, et `PodSecurity` refuse un Pod trop privilégié.
+
+Tu en as déjà rencontré un au chapitre 9, sans le savoir. Un namespace limité à deux Pods par un ResourceQuota :
+
+```bash
+$ kubectl -n dev create quota q --hard=pods=2
+resourcequota/q created
+$ kubectl -n dev run p3 --image=nginx:1.27
+Error from server (Forbidden): pods "p3" is forbidden: exceeded quota: q, requested: pods=1, used: pods=2, limited: pods=2
+```
+
+C'est encore un `403 Forbidden`, mais le message est différent : il ne parle pas de droits (`cannot create`), il nomme la **règle** qui bloque (`exceeded quota: q`). Tu avais pourtant le droit de créer des Pods.
+
+Beaucoup de contrôleurs d'admission sont activés par défaut. L'aide de l'API server les liste (extrait) :
+
+```bash
+$ kubectl -n kube-system exec kube-apiserver-controlplane -- kube-apiserver -h | grep -- '--enable-admission-plugins'
+      --enable-admission-plugins strings             admission plugins that should be enabled in addition to default enabled ones (NamespaceLifecycle, LimitRanger, ServiceAccount, TaintNodesByCondition, PodSecurity, Priority, DefaultTolerationSeconds, DefaultStorageClass, StorageObjectInUseProtection, …, MutatingAdmissionWebhook, ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota). …
+```
+
+On y trouve `LimitRanger` et `ResourceQuota` (chapitre 9), `ServiceAccount` (leçon 3), `PodSecurity` (leçon 8), `DefaultStorageClass` (chapitre 8). L'option `--enable-admission-plugins=NodeRestriction` du manifeste en ajoute un de plus : il empêche un kubelet de modifier les autres nœuds que le sien.
+
+Et si ces règles ne te suffisent pas ? Tu peux écrire les tiennes, sans toucher à l'API server :
+
+- une **ValidatingAdmissionPolicy** : une règle écrite dans un objet de l'API, avec une expression dans le langage CEL (*Common Expression Language*) ;
+- un **webhook d'admission** : l'API server appelle un service HTTP de ton choix pour chaque demande. C'est ainsi que fonctionnent des outils comme Kyverno ou OPA Gatekeeper.
+
+Voici une petite ValidatingAdmissionPolicy qui interdit, dans le namespace `dev`, les images sans tag précis :
+
+```yaml title="pas-de-latest.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pas-de-latest
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "object.spec.containers.all(c, c.image.contains(':') && !c.image.endsWith(':latest'))"
+      message: "Chaque image doit avoir un tag précis (pas de latest)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pas-de-latest
+spec:
+  policyName: pas-de-latest
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: dev
+```
+
+```bash
+$ kubectl -n dev run sanstag --image=nginx
+The pods "sanstag" is invalid: : ValidatingAdmissionPolicy 'pas-de-latest' with binding 'pas-de-latest' denied request: Chaque image doit avoir un tag précis (pas de latest).
+$ kubectl -n dev run avectag --image=nginx:1.27
+pod/avectag created
+```
+
+Tu n'as pas besoin de savoir écrire ces règles pour la suite du cours. Retiens seulement que l'admission est **la porte des règles de la maison**, et qu'on peut en ajouter.
+
+## Lire un refus : quelle porte a dit non ?
+
+En pratique, tu rencontreras ces refus sans prévenir. Le code et le message suffisent à savoir où chercher :
+
+| Ce que tu vois | Porte | Où chercher |
+| --- | --- | --- |
+| `error: You must be logged in to the server (Unauthorized)` | 1, authentification | la preuve d'identité : certificat expiré ou pas signé par la CA du cluster, jeton expiré, mauvais kubeconfig |
+| `User "x" cannot <verbe> resource "y"…` | 2, autorisation | les droits RBAC de cette identité : `kubectl auth can-i … --as=x` |
+| `exceeded quota`, `violates PodSecurity`, `ValidatingAdmissionPolicy … denied request`, `admission webhook … denied the request` | 3, admission | la règle nommée dans le message |
+
+<Encadre type="attention" title="Unable to connect to the server n'est pas un refus">
+`Unable to connect to the server: tls: failed to verify certificate: x509: certificate signed by unknown authority` arrive **avant** les trois portes : c'est kubectl qui refuse de parler à un serveur qu'il ne reconnaît pas (le certificat de la CA manque ou ne correspond pas dans le kubeconfig). Et `connection refused` veut dire que l'API server ne répond pas du tout.
+</Encadre>
+
+## Deux sortes d'identités
+
+Une dernière idée, qui structure les deux leçons suivantes. Kubernetes distingue deux familles d'identités :
+
+| | Utilisateurs « normaux » | ServiceAccounts |
+| --- | --- | --- |
+| Pour qui | des humains, des outils hors du cluster | des Pods, des programmes dans le cluster |
+| Objet dans l'API | **aucun** | oui, `ServiceAccount`, dans un namespace |
+| Qui les crée | quelqu'un hors de Kubernetes (la CA, le fournisseur d'identité) | `kubectl create serviceaccount` |
+| Preuve habituelle | certificat client, jeton OIDC | jeton signé par l'API server |
+| Nom vu par RBAC | `alice` | `system:serviceaccount:dev:robot` |
+
+Le préfixe `system:` est réservé à Kubernetes : `system:anonymous`, `system:authenticated`, `system:serviceaccount:…`, `system:node:node01` (le kubelet d'un nœud), `system:kube-scheduler`… Tu les verras souvent dans les messages d'erreur et dans les rôles par défaut.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), provoque un refus à chaque porte.
+
+<Etapes>
+<Etape title="Qui es-tu ?">
+
+```bash
+$ kubectl auth whoami
+```
+
+Repère ton nom d'utilisateur et tes groupes.
+</Etape>
+<Etape title="Porte 1 : un jeton inventé">
+
+```bash
+$ curl -sk -H 'Authorization: Bearer faux' https://controlplane:6443/api/v1/namespaces/default/pods
+```
+
+Tu dois obtenir `"code": 401`. Recommence sans l'en-tête `-H …` : le code devient 403, pour `system:anonymous`.
+</Etape>
+<Etape title="Porte 2 : agir à la place de quelqu'un">
+
+```bash
+$ kubectl auth can-i create pods --as=bob
+$ kubectl get pods --as=bob
+```
+
+`no`, puis un message `User "bob" cannot list resource "pods"…`. L'option `--as` (« en tant que ») fait jouer à l'administrateur le rôle de `bob`, qui n'existe nulle part et n'a aucun droit.
+</Etape>
+<Etape title="Porte 3 : un quota">
+
+```bash
+$ kubectl create namespace essai
+$ kubectl -n essai create quota q --hard=pods=1
+$ kubectl -n essai run a --image=nginx:1.27
+$ kubectl -n essai run b --image=nginx:1.27
+```
+
+Le deuxième Pod est refusé avec `exceeded quota`, alors que tu es administrateur.
+</Etape>
+<Etape title="Un contrôleur mutant">
+
+```bash
+$ kubectl -n essai get pod a -o yaml | grep -E 'serviceAccountName|kube-api-access'
+```
+
+Tu n'as jamais écrit ces lignes : le contrôleur d'admission `ServiceAccount` les a ajoutées.
+</Etape>
+</Etapes>
+
+Nettoie avec `kubectl delete namespace essai`.
+
+## Les erreurs fréquentes
+
+- **Confondre 401 et 403.** 401 : on ne sait pas qui tu es (porte 1). 403 : on sait qui tu es, et c'est non (porte 2 ou 3). Inutile de modifier les droits RBAC d'un utilisateur qui reçoit un 401 : son certificat ou son jeton est en cause.
+- **Croire qu'un administrateur passe partout.** L'admission s'applique à tout le monde, administrateur compris : un quota ou une règle Pod Security le bloquent comme les autres.
+- **Chercher où « créer un utilisateur ».** Il n'y a pas de `kubectl create user`. Un utilisateur humain existe dès qu'il présente une preuve valide : c'est la leçon suivante.
+- **Oublier que lire n'est pas écrire.** `kubectl get` n'est jamais soumis à l'admission. Un utilisateur qui peut lire les Pods mais pas en créer verra `cannot create resource "pods"` seulement au moment du `kubectl run`.
+
+## À retenir
+
+- Toute requête passe par l'**API server**, qui la soumet à trois portes, dans l'ordre : **authentification** (qui es-tu ?), **autorisation** (as-tu le droit ?), **admission** (ta demande respecte-t-elle les règles ?).
+- L'authentification vérifie une **preuve** (certificat client, jeton) et en tire un **nom** et des **groupes**. Sans preuve, on devient `system:anonymous`. Un échec donne **401 Unauthorized**.
+- L'autorisation, surtout **RBAC**, part de **tout interdit** et ajoute des droits. Un refus donne **403** avec `User "x" cannot <verbe> resource "y"`. `kubectl auth can-i … --as=x` pose la question sans agir.
+- L'admission **modifie** (contrôleurs mutants) puis **valide** (contrôleurs validants) les créations et modifications : quotas, Pod Security, règles maison (ValidatingAdmissionPolicy, webhooks).
+- Deux familles d'identités : les **utilisateurs**, qui ne sont pas des objets de l'API, et les **ServiceAccounts**, qui en sont.
+
+<Schema src="/schemas/kubernetes/qui-parle-a-l-api.png" alt="Une requête kubectl create pod part vers l'API server et franchit trois portes dans l'ordre : authentification (qui es-tu ? refus 401), autorisation RBAC (as-tu le droit ? refus 403), admission (mutante puis validante, respect des règles ? refus 403 avec le nom de la règle). Seule une requête qui passe les trois est écrite dans etcd." />

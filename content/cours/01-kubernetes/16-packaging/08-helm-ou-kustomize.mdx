@@ -1,0 +1,212 @@
+---
+title: "Helm ou Kustomize ? Les combiner, et un mot de GitOps"
+description: Comparer les deux outils point par point, savoir lequel choisir selon la situation, les utiliser ensemble (helmCharts, rendu figé, post-renderer), et découvrir GitOps avec Argo CD et Flux.
+duration: 12
+---
+
+Tu connais maintenant les deux outils. Kustomize superpose des différences sur une base de YAML ordinaire. Helm remplit des templates avec des values, empaquette le tout en chart et suit chaque installation. La question arrive dans toutes les équipes, et dans beaucoup d'entretiens : **lequel faut-il utiliser ?**
+
+La réponse courte : ce ne sont pas des concurrents, ils ne résolvent pas tout à fait le même problème, et la plupart des équipes utilisent **les deux**. Cette leçon t'aide à choisir au cas par cas, montre comment les combiner, puis ouvre une porte vers la façon dont on déploie aujourd'hui en entreprise : GitOps.
+
+## Les deux outils, point par point
+
+| | Kustomize | Helm |
+| --- | --- | --- |
+| Idée | Superposer des overlays sur une base | Remplir des templates avec des values |
+| Fichiers | YAML Kubernetes ordinaire, partout | Templates Go : du YAML avec des `{{ }}` |
+| Installation | Intégré à kubectl (`apply -k`) | Un programme à part, `helm` |
+| Logique | Aucune : pas de condition, pas de boucle | `if`, `range`, fonctions, helpers |
+| Variantes | Un overlay par environnement | Un fichier de values par environnement |
+| Partage | Un dossier (souvent dans Git) | Un chart versionné, publié dans un dépôt |
+| Suivi dans le cluster | Aucun : `kubectl apply`, puis rien | Une release, avec ses révisions |
+| Retour en arrière | Revenir au commit précédent, réappliquer | `helm rollback` |
+| Objets retirés des fichiers | Restent dans le cluster (`apply` ne supprime rien) | Supprimés au `helm upgrade` suivant |
+| Désinstaller | `kubectl delete -k` | `helm uninstall` |
+| Courbe d'apprentissage | Douce : c'est du YAML | Plus raide : la syntaxe des templates |
+
+Deux lignes méritent qu'on s'y arrête.
+
+**Les objets retirés.** Si tu supprimes un fichier d'une base Kustomize, `kubectl apply -k` ne supprime pas l'objet correspondant dans le cluster : c'est le comportement d'`apply` que tu connais depuis le chapitre 3. Helm, lui, sait ce qu'il avait installé (le manifeste de la release précédente). Au `helm upgrade` suivant, il supprime les objets qui ont disparu du chart.
+
+**Le retour en arrière.** Avec Kustomize, l'historique, c'est Git : on revient au commit d'avant, puis `kubectl apply -k`. Avec Helm, l'historique est aussi **dans le cluster** : `helm history`, puis `helm rollback`, même sans accès au dépôt.
+
+## Lequel choisir ?
+
+### Pour installer le logiciel des autres : Helm
+
+Un contrôleur Ingress, cert-manager (qui gère les certificats TLS du chapitre 12), une pile de supervision, une base de données : presque tous les projets publient un **chart officiel**, maintenu par leurs auteurs. Ils y mettent leur expérience : les bons RBAC, les CRD, les probes, des dizaines d'options documentées. Tu n'as qu'à choisir une version et quelques values :
+
+```bash
+$ helm install ingress oci://ghcr.io/nginx/charts/nginx-ingress --version 2.9.1 -n nginx-ingress --create-namespace
+```
+
+Et les mises à jour, les retours en arrière et la désinstallation propre viennent avec. Réécrire tout cela avec Kustomize n'aurait aucun sens.
+
+Le chart `2.9.1` installe NGINX Ingress Controller 5.8.1, la version du chapitre 12. Un chart a sa propre version, distincte de celle du logiciel qu'il installe : la leçon suivante y revient.
+
+### Pour tes propres applis, dans plusieurs environnements : souvent Kustomize
+
+Pour l'appli que ton équipe écrit et déploie elle-même, Kustomize est souvent le choix le plus simple :
+
+- les manifestes restent lisibles par toute l'équipe, sans apprendre une syntaxe de templates ;
+- les différences entre environnements sont **visibles d'un coup d'œil** dans chaque overlay ;
+- il n'y a rien à installer : kubectl suffit, sur ton poste comme dans un pipeline de CI.
+
+### Pour distribuer ton appli à d'autres : Helm
+
+Si ton appli doit être installée par **d'autres** (une autre équipe, des clients, la communauté), écris un chart. Ses utilisateurs n'auront pas à comprendre tes manifestes : ils liront `helm show values` et changeront ce dont ils ont besoin.
+
+### Ce que Helm fait aussi très bien
+
+Helm gère lui aussi plusieurs environnements, avec un fichier de values par environnement :
+
+```bash
+$ helm upgrade --install boutique ./boutique -n prod -f values-prod.yaml
+```
+
+Beaucoup d'équipes s'en contentent, surtout quand l'appli a déjà un chart. Le choix entre les deux est donc souvent une affaire de goût et d'habitudes. Choisis-en un pour une appli donnée, et tiens-t'y.
+
+<Encadre type="attention" title="Un seul outil par objet">
+Ne gère jamais le même objet avec deux outils. Si un Deployment a été installé par Helm, ne le modifie pas avec `kubectl apply -k` (ni à la main) : le prochain `helm upgrade` échouera sur un conflit de server-side apply (leçon « Mettre à jour et revenir en arrière »), ou, pire, les deux outils s'écraseront tour à tour. Et un objet créé hors de Helm bloque un `helm install` qui veut créer le même : `invalid ownership metadata`, comme tu le verras à la fin de cette leçon.
+</Encadre>
+
+## Les combiner
+
+Il arrive qu'un chart officiel fasse presque tout ce que tu veux, mais pas tout : il lui manque une option pour ajouter une annotation, une toleration (chapitre 9), un label imposé par ton entreprise. Plutôt que de copier le chart pour le modifier (et de perdre ses mises à jour), on peut le **post-traiter** avec Kustomize. Trois façons de faire.
+
+### helmCharts : Kustomize appelle Helm
+
+Kustomize sait télécharger un chart et le rendre lui-même, avec le champ `helmCharts`, puis appliquer ses patches sur le résultat :
+
+```yaml title="podinfo/kustomization.yaml"
+helmCharts:
+- name: podinfo
+  repo: oci://ghcr.io/stefanprodan/charts
+  version: 6.17.0
+  releaseName: front
+  namespace: web
+  skipTests: true
+  valuesInline:
+    replicaCount: 2
+patches:
+- target:
+    kind: Deployment
+    name: front-podinfo
+  patch: |-
+    - op: add
+      path: /metadata/annotations
+      value:
+        equipe: front
+```
+
+Par sécurité, cette fonction est désactivée par défaut (elle lance le programme `helm` sur ton poste). Il faut l'autoriser explicitement :
+
+```bash
+$ kubectl kustomize podinfo/
+Error: trouble configuring builtin HelmChartInflationGenerator with config: `
+…
+`: must specify --enable-helm
+$ kubectl kustomize --enable-helm podinfo/ | grep -E "^kind|replicas|equipe"
+kind: Service
+kind: Deployment
+    equipe: front
+  replicas: 2
+```
+
+Trois choses à savoir :
+
+- `helm` doit être installé sur le poste : Kustomize s'en sert pour faire un `helm template`.
+- `skipTests: true` évite d'embarquer les **Pods de test** du chart. Sans cette option, les trois Pods de test de podinfo, que Helm ne lance qu'avec `helm test`, apparaissent dans le résultat comme des Pods ordinaires, et seraient créés par l'apply.
+- Il n'y a **pas de release Helm** : Kustomize se contente de rendre les manifestes. `helm list` ne montrera rien, et `helm rollback` ne sera pas possible. L'historique, c'est Git.
+
+`kubectl apply -k` n'accepte pas `--enable-helm`. Pour appliquer, on passe par un tube : `kubectl kustomize --enable-helm podinfo/ | kubectl apply -f -`.
+
+### Un rendu figé, puis des overlays
+
+Autre approche, très répandue : on rend le chart **une fois**, on range le résultat dans Git, et on s'en sert comme base Kustomize.
+
+```bash
+$ helm template front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web > base/podinfo.yaml
+```
+
+La base liste `podinfo.yaml` dans ses `resources`, et les overlays font le reste. Avantage : tout ce qui part dans le cluster est lisible dans Git, ligne à ligne. Inconvénient : à chaque nouvelle version du chart, il faut refaire le rendu et relire le diff.
+
+### Le post-renderer de Helm
+
+Dans l'autre sens, Helm peut passer ses manifestes à un programme **avant** de les envoyer au cluster, avec l'option `--post-renderer`. On s'en sert souvent pour appeler Kustomize, tout en gardant une vraie release Helm.
+
+<Encadre type="info" title="Helm 4 : un post-renderer est un plugin">
+Avec Helm 3, `--post-renderer` acceptait le chemin de n'importe quel exécutable (souvent un petit script qui appelait `kustomize`). Avec Helm 4, il attend le **nom d'un plugin** Helm de type post-renderer. Les vieux tutoriels qui passent un script ne marchent donc plus tels quels.
+</Encadre>
+
+## Un mot de GitOps
+
+Jusqu'ici, c'est toujours toi qui lances la commande : `kubectl apply -k`, `helm upgrade`. Dans une équipe, cela pose vite des questions. Qui a appliqué quoi, et quand ? Le cluster correspond-il vraiment à ce qui est dans Git ? Que se passe-t-il si quelqu'un fait un `kubectl edit` en urgence et oublie de le reporter ?
+
+**GitOps** répond par un principe simple : **Git est la seule source de vérité**, et c'est un programme **dans le cluster** qui applique ce que contient Git, en continu.
+
+<Etapes>
+<Etape title="Tu modifies Git">
+Tu changes un overlay ou un fichier de values, et tu proposes le changement (une *pull request*). Un collègue relit le diff, puis l'accepte.
+</Etape>
+<Etape title="L'agent voit le changement">
+Un contrôleur installé dans le cluster surveille le dépôt. Il repère le nouveau commit.
+</Etape>
+<Etape title="L'agent rapproche le cluster de Git">
+Il rend les manifestes (Kustomize ou Helm) et les applique. Si quelqu'un modifie le cluster à la main, il le voit aussi, et peut remettre l'état décrit dans Git.
+</Etape>
+</Etapes>
+
+Tu reconnais la **boucle de réconciliation** du chapitre 1, appliquée cette fois à un dépôt Git entier : état voulu (Git), état réel (le cluster), un contrôleur qui rapproche les deux. Revenir en arrière devient un `git revert`. Et plus personne n'a besoin d'un accès en écriture au cluster pour déployer.
+
+Deux outils dominent, tous deux projets diplômés de la CNCF (la fondation qui héberge Kubernetes) :
+
+| | Argo CD | Flux |
+| --- | --- | --- |
+| Interface | Une interface web très visuelle, en plus de la ligne de commande | Surtout des objets Kubernetes et une ligne de commande |
+| Kustomize | Reconnaît un dossier qui contient un `kustomization.yaml` | Objet `Kustomization` (de Flux) qui pointe vers un dossier |
+| Helm | Rend le chart avec l'équivalent de `helm template`, puis applique : pas de release Helm | Objet `HelmRelease` : une vraie release, visible avec `helm list` |
+
+Les deux comprennent nativement Kustomize et Helm : tout ce chapitre te sert directement. GitOps dépasse le cadre de ce cours, mais tu sais maintenant ce qu'il y a sous le capot.
+
+## Essaie
+
+Dans le playground [Kubernetes · 1 nœud](/playgrounds/kubernetes-solo), qui a `helm` :
+
+<Etapes>
+<Etape title="helmCharts sans l'option">
+Crée le dossier `podinfo/` avec le `kustomization.yaml` de cette leçon. Lance `kubectl kustomize podinfo/` et lis la fin de l'erreur.
+</Etape>
+<Etape title="Avec --enable-helm">
+`kubectl kustomize --enable-helm podinfo/ | grep -E "^kind|replicas|equipe"`. Retire `skipTests: true` et recommence : combien de Pods apparaissent ?
+</Etape>
+<Etape title="Appliquer sans release">
+Remets `skipTests: true`, crée le namespace `web`, puis `kubectl kustomize --enable-helm podinfo/ | kubectl apply -f -`. Lance `helm list -n web` : il n'y a aucune release, alors que podinfo tourne.
+</Etape>
+<Etape title="Le conflit de propriétaire">
+Lance maintenant `helm install front oci://ghcr.io/stefanprodan/charts/podinfo --version 6.17.0 -n web` : lis l'erreur `invalid ownership metadata`. Les objets existent déjà, créés hors de Helm.
+</Etape>
+</Etapes>
+
+**À observer :** Kustomize se sert de Helm comme d'un simple moteur de rendu, sans release, et Helm refuse de s'approprier des objets qu'il n'a pas créés.
+
+## Erreurs fréquentes
+
+**`must specify --enable-helm`** : la kustomization utilise `helmCharts`, une fonction désactivée par défaut. Ajoute `--enable-helm` à `kubectl kustomize`.
+
+**Des Pods `…-test-…` créés en même temps que l'appli** : les Pods de test du chart, rendus par `helmCharts` comme des objets normaux. Ajoute `skipTests: true`.
+
+**`helm list` vide alors que l'appli tourne** : elle a été déployée par Kustomize (ou par Argo CD), qui rend le chart sans créer de release. C'est normal.
+
+**`… exists and cannot be imported into the current release: invalid ownership metadata`** : un `helm install` veut créer un objet qui existe déjà et n'appartient à aucune release. Supprime l'objet, ou change le nom de la release. Helm 4 propose aussi `--take-ownership`, pour que la release adopte l'objet : mais si un autre outil a écrit ses champs, l'installation bute alors sur un conflit (`Apply failed with 1 conflict: conflict with "kubectl-create" …`). Supprimer l'objet reste le plus simple.
+
+**Un réglage qui revient tout seul** après une modification à la main : un outil GitOps a remis l'état décrit dans Git. Modifie Git, pas le cluster.
+
+## À retenir
+
+- Kustomize et Helm ne sont pas concurrents : Kustomize **superpose** des différences sur du YAML ordinaire, Helm **remplit des templates** et **suit des releases**.
+- **Helm** pour installer le logiciel des autres (charts officiels) et pour distribuer ton appli ; **Kustomize** souvent pour tes propres applis dans plusieurs environnements. Helm gère aussi les environnements avec un fichier de values par environnement.
+- `helm upgrade` supprime les objets retirés du chart ; `kubectl apply -k` ne supprime rien. `helm rollback` utilise l'historique du cluster ; avec Kustomize, l'historique, c'est Git.
+- Un objet = **un seul outil** pour le gérer.
+- Combiner : `helmCharts` dans une kustomization (avec `--enable-helm`, pas de release), un rendu figé par `helm template` utilisé comme base, ou un `--post-renderer` (un **plugin** avec Helm 4).
+- **GitOps** : Git est la source de vérité, un contrôleur dans le cluster (Argo CD, Flux) applique et réconcilie en continu. Les deux comprennent Kustomize et Helm.

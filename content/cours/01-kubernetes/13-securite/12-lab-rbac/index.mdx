@@ -1,0 +1,64 @@
+---
+title: "Lab : un utilisateur et un ServiceAccount avec juste les droits nécessaires"
+description: Créer l'identité de l'utilisatrice julie avec un certificat signé par le cluster, la ranger dans un kubeconfig, lui donner un rôle précis dans son namespace, puis réparer une appli qui n'a pas le droit de lister les nœuds.
+duration: 20
+---
+
+Julie rejoint l'équipe qui développe la boutique, dans le namespace `dev` (un Deployment `boutique`, une ConfigMap, et un Secret `db` auquel elle ne doit **pas** avoir accès). Tu vas lui créer une identité, puis lui donner exactement les droits de son travail. Dans le namespace `outils`, une appli `inventaire` attend aussi qu'on s'occupe d'elle.
+
+Le dossier `~/julie` est prêt à recevoir ses fichiers. Garde ton contexte d'administrateur comme contexte courant : teste l'identité de julie avec `--context=julie`, et ses droits avec `kubectl auth can-i … --as=julie`.
+
+## Le parcours d'un certificat
+
+| Étape | Commande |
+| --- | --- |
+| Clé privée | `openssl genrsa -out <nom>.key 2048` |
+| Demande (CSR) | `openssl req -new -key <nom>.key -subj "/CN=<utilisateur>/O=<groupe>" -out <nom>.csr` |
+| Relire une demande | `openssl req -in <nom>.csr -noout -subject` |
+| CSR en base64 sur une ligne | `base64 -w0 < <nom>.csr` |
+| Voir les demandes | `kubectl get csr`, `kubectl describe csr <nom>` |
+| Approuver | `kubectl certificate approve <nom>` |
+| Récupérer le certificat | `kubectl get csr <nom> -o jsonpath='{.status.certificate}' \| base64 -d > <nom>.crt` |
+| Relire un certificat | `openssl x509 -in <nom>.crt -noout -subject -issuer -dates` |
+
+Le modèle d'objet `CertificateSigningRequest` :
+
+```yaml
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata:
+  name: <nom>
+spec:
+  request: <le CSR en base64, sur une ligne>
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400
+  usages:
+    - client auth
+```
+
+## Le kubeconfig
+
+| Pour… | Commande |
+| --- | --- |
+| Ajouter un utilisateur | `kubectl config set-credentials <nom> --client-certificate=<crt> --client-key=<key> --embed-certs=true` |
+| Ajouter un contexte | `kubectl config set-context <nom> --cluster=cursus --user=<utilisateur> --namespace=<ns>` |
+| Lister les contextes | `kubectl config get-contexts` |
+| Qui suis-je avec ce contexte ? | `kubectl --context=<nom> auth whoami` |
+
+## RBAC
+
+| Pour… | Commande |
+| --- | --- |
+| Créer un Role simple | `kubectl create role <nom> -n <ns> --verb=get,list --resource=pods` |
+| Le donner | `kubectl create rolebinding <nom> -n <ns> --role=<role> --user=<utilisateur>` |
+| Un ClusterRole et sa liaison | `kubectl create clusterrole …`, `kubectl create clusterrolebinding <nom> --clusterrole=<role> --serviceaccount=<ns>:<sa>` |
+| Tester un droit | `kubectl auth can-i <verbe> <ressource> -n <ns> --as=<utilisateur>` |
+| Tester une sous-ressource | `kubectl auth can-i get pods --subresource=log -n <ns> --as=<utilisateur>` |
+| Un ServiceAccount | `--as=system:serviceaccount:<ns>:<nom>` |
+
+Rappels :
+
+- `kubectl create role` met les **mêmes verbes** sur toutes ses ressources. Pour des verbes différents selon la ressource, écris un manifeste avec plusieurs `rules`.
+- Groupes d'API : `""` pour les Pods, `apps` pour les Deployments.
+- Les journaux d'un Pod sont la sous-ressource `pods/log`.
+- Les nœuds n'ont pas de namespace : seul un **ClusterRoleBinding** peut donner des droits dessus.

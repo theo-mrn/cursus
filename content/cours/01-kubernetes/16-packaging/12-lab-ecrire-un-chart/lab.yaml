@@ -1,0 +1,198 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+
+cluster:
+  workers: 1
+
+# Rien à préparer dans le cluster : l'apprenant part des manifestes de ~/manifestes/
+# (ConfigMap agenda-config, Deployment agenda, Service agenda) et de ~/valeurs-prod.yaml.
+# Les vérifications rendent le chart avec helm template, puis le lisent avec kubectl et jq.
+
+tasks:
+  - title: "Crée le chart ~/agenda : un Chart.yaml (apiVersion v2, name agenda, version 0.1.0, appVersion \"1.27\"), un values.yaml vide, et un dossier templates/ qui contient une copie des trois manifestes de ~/manifestes/, sans les modifier pour l'instant. helm lint ~/agenda doit réussir."
+    hint: "mkdir -p ~/agenda/templates, puis écris Chart.yaml (5 lignes suffisent), crée un values.yaml vide (touch) et copie les manifestes avec cp ~/manifestes/*.yaml ~/agenda/templates/. Le nom du chart doit être celui du dossier."
+    solution: |
+      mkdir -p ~/agenda/templates
+      cat > ~/agenda/Chart.yaml <<'EOF'
+      apiVersion: v2
+      name: agenda
+      description: L'agenda, empaqueté avec Helm
+      version: 0.1.0
+      appVersion: "1.27"
+      EOF
+      touch ~/agenda/values.yaml
+      cp ~/manifestes/*.yaml ~/agenda/templates/
+      helm lint ~/agenda
+      helm template ~/agenda
+    solve: |
+      mkdir -p /root/agenda/templates
+      cat > /root/agenda/Chart.yaml <<'EOF'
+      apiVersion: v2
+      name: agenda
+      description: L'agenda, empaqueté avec Helm
+      version: 0.1.0
+      appVersion: "1.27"
+      EOF
+      touch /root/agenda/values.yaml
+      cp /root/manifestes/*.yaml /root/agenda/templates/
+    check: |
+      helm lint /root/agenda >/dev/null
+      test "$(helm show chart /root/agenda | sed -n 's/^name: //p')" = "agenda"
+      test "$(helm show chart /root/agenda | sed -n 's/^version: //p')" = "0.1.0"
+      test "$(helm show chart /root/agenda | sed -n 's/^apiVersion: //p')" = "v2"
+      test "$(helm template /root/agenda | grep -c '^kind:')" = "3"
+
+  - title: "Pour pouvoir installer l'agenda plusieurs fois, les noms doivent dépendre de la release : le Deployment et le Service s'appellent <release>-agenda, la ConfigMap <release>-agenda-config, et le Deployment doit lire cette ConfigMap. Vérifie avec helm template demo ~/agenda."
+    hint: "{{ .Release.Name }} est remplacé par le nom de la release. Écris name: {{ .Release.Name }}-agenda dans le Deployment et le Service, name: {{ .Release.Name }}-agenda-config dans la ConfigMap et dans le configMapRef. Le nom du conteneur (web) ne change pas."
+    solution: |
+      # templates/deployment.yaml et templates/service.yaml :
+      metadata:
+        name: {{ .Release.Name }}-agenda
+      # templates/configmap.yaml :
+      metadata:
+        name: {{ .Release.Name }}-agenda-config
+      # templates/deployment.yaml, dans envFrom :
+      - configMapRef:
+          name: {{ .Release.Name }}-agenda-config
+
+      helm template demo ~/agenda | grep 'name:'
+    solve: |
+      cd /root/agenda/templates
+      sed -i -e 's/name: agenda-config$/name: {{ .Release.Name }}-agenda-config/' -e 's/name: agenda$/name: {{ .Release.Name }}-agenda/' configmap.yaml deployment.yaml service.yaml
+    check: |
+      r=$(helm template demo /root/agenda | kubectl create --dry-run=client -f - -o json)
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="Deployment") | .metadata.name')" = "demo-agenda"
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="Service") | .metadata.name')" = "demo-agenda"
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="ConfigMap") | .metadata.name')" = "demo-agenda-config"
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="Deployment") | .spec.template.spec.containers[0].envFrom[0].configMapRef.name')" = "demo-agenda-config"
+
+  - title: "Rends le chart configurable avec quatre values, déclarées dans values.yaml avec ces valeurs par défaut : replicaCount (2), image.repository (nginx), image.tag (\"1.27\") et message (Bonjour, la valeur de MESSAGE dans la ConfigMap). Sans --set, le rendu doit rester identique aux manifestes de départ."
+    hint: "Dans values.yaml : replicaCount: 2, puis image: avec repository et tag (entre guillemets), puis message: Bonjour. Dans les templates : {{ .Values.replicaCount }}, \"{{ .Values.image.repository }}:{{ .Values.image.tag }}\" et {{ .Values.message | quote }}. Teste avec helm template demo ~/agenda --set replicaCount=4 --set message=Salut."
+    solution: |
+      # ~/agenda/values.yaml
+      # Nombre de Pods
+      replicaCount: 2
+      image:
+        repository: nginx
+        tag: "1.27"
+      # Message affiché par l'agenda (variable MESSAGE)
+      message: Bonjour
+
+      # templates/deployment.yaml
+        replicas: {{ .Values.replicaCount }}
+        …
+            image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+      # templates/configmap.yaml
+        MESSAGE: {{ .Values.message | quote }}
+
+      helm lint ~/agenda
+      helm template demo ~/agenda --set replicaCount=4 --set image.tag=1.28 --set message=Salut
+    solve: |
+      cat > /root/agenda/values.yaml <<'EOF'
+      # Nombre de Pods
+      replicaCount: 2
+      image:
+        repository: nginx
+        tag: "1.27"
+      # Message affiché par l'agenda (variable MESSAGE)
+      message: Bonjour
+      EOF
+      cd /root/agenda/templates
+      sed -i 's/replicas: 2$/replicas: {{ .Values.replicaCount }}/' deployment.yaml
+      sed -i 's/image: nginx:1.27$/image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"/' deployment.yaml
+      sed -i 's/MESSAGE: "Bonjour"$/MESSAGE: {{ .Values.message | quote }}/' configmap.yaml
+    check: |
+      r=$(helm template demo /root/agenda --set replicaCount=4 --set image.tag=1.28 --set message=Salut | kubectl create --dry-run=client -f - -o json)
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="Deployment") | .spec.replicas')" = "4"
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="Deployment") | .spec.template.spec.containers[0].image')" = "nginx:1.28"
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="ConfigMap") | .data.MESSAGE')" = "Salut"
+      d=$(helm template demo /root/agenda | kubectl create --dry-run=client -f - -o json)
+      test "$(echo "$d" | jq -r '(.items[]? // .) | select(.kind=="Deployment") | .spec.replicas')" = "2"
+      test "$(echo "$d" | jq -r '(.items[]? // .) | select(.kind=="Deployment") | .spec.template.spec.containers[0].image')" = "nginx:1.27"
+      test "$(echo "$d" | jq -r '(.items[]? // .) | select(.kind=="ConfigMap") | .data.MESSAGE')" = "Bonjour"
+      grep -q '^replicaCount:' <<<"$(helm show values /root/agenda)"
+
+  - title: "Deux releases dans le même namespace se partageraient leurs Pods : le sélecteur app=agenda est le même pour toutes. Ajoute le label app.kubernetes.io/instance (le nom de la release) au sélecteur du Deployment, aux labels de ses Pods et au sélecteur du Service."
+    hint: "Sous chaque app: agenda (il y en a trois : matchLabels, labels du template, selector du Service), ajoute une ligne alignée : app.kubernetes.io/instance: {{ .Release.Name }}."
+    solution: |
+      # templates/deployment.yaml
+        selector:
+          matchLabels:
+            app: agenda
+            app.kubernetes.io/instance: {{ .Release.Name }}
+        template:
+          metadata:
+            labels:
+              app: agenda
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      # templates/service.yaml
+        selector:
+          app: agenda
+          app.kubernetes.io/instance: {{ .Release.Name }}
+
+      helm template demo ~/agenda | grep -B1 'instance'
+    solve: |
+      cd /root/agenda/templates
+      sed -i 's/^\( *\)app: agenda$/&\n\1app.kubernetes.io\/instance: {{ .Release.Name }}/' deployment.yaml service.yaml
+    check: |
+      r=$(helm template demo /root/agenda | kubectl create --dry-run=client -f - -o json)
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="Deployment") | .spec.selector.matchLabels["app.kubernetes.io/instance"]')" = "demo"
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="Deployment") | .spec.template.metadata.labels["app.kubernetes.io/instance"]')" = "demo"
+      test "$(echo "$r" | jq -r '(.items[]? // .) | select(.kind=="Service") | .spec.selector["app.kubernetes.io/instance"]')" = "demo"
+      helm lint /root/agenda >/dev/null
+
+  - type: choice
+    title: "Tu lances helm template demo ~/agenda --set replicas=5. Combien de réplicas a le Deployment produit ?"
+    hint: "Essaie-le. Le template lit .Values.replicaCount : que fait Helm d'une value que personne ne lit ?"
+    options:
+      - "2 : la value replicas n'est lue par aucun template, elle est ignorée sans message"
+      - "5 : Helm reconnaît le champ replicas du Deployment"
+      - "Aucun : helm template s'arrête sur une erreur « unknown value »"
+      - "1 : la valeur par défaut de Kubernetes"
+    answer: "2 : la value replicas n'est lue par aucun template, elle est ignorée sans message"
+    solve: "true"
+    solution: |
+      helm template demo ~/agenda --set replicas=5 | grep replicas
+      # replicas: 2 : une faute de frappe dans une value passe sans erreur.
+      # Relis helm show values ~/agenda pour connaître les vrais noms.
+
+  - title: "Installe le chart : release agenda, dans le namespace agenda (à créer par Helm), avec les values de production de ~/valeurs-prod.yaml. Les 3 Pods doivent être prêts."
+    hint: "helm install <release> <dossier du chart> -n <namespace> --create-namespace -f <fichier de values>. Puis helm list -n agenda et kubectl get pods -n agenda."
+    solution: |
+      helm install agenda ~/agenda -n agenda --create-namespace -f ~/valeurs-prod.yaml
+      helm list -n agenda
+      kubectl get deploy,pods,cm -n agenda
+    solve: |
+      helm install agenda /root/agenda -n agenda --create-namespace -f /root/valeurs-prod.yaml
+    check: |
+      test "$(helm status agenda -n agenda -o json | jq -r '.info.status')" = "deployed"
+      test "$(kubectl get deploy agenda-agenda -n agenda -o jsonpath='{.spec.template.spec.containers[0].image}')" = "nginx:1.28"
+      test "$(kubectl get deploy agenda-agenda -n agenda -o jsonpath='{.status.readyReplicas}')" = "3"
+      test "$(kubectl get configmap agenda-agenda-config -n agenda -o jsonpath='{.data.MESSAGE}')" = "Bienvenue"
+
+  - title: "Passe le message à « Ouvert le dimanche » avec un helm upgrade, en gardant les autres values de production. Les Pods doivent redémarrer tout seuls avec le nouveau message, sans kubectl rollout restart : ajoute pour cela l'annotation checksum/config au template des Pods."
+    hint: "Sous template.metadata du Deployment : annotations, puis checksum/config: {{ include (print $.Template.BasePath \"/configmap.yaml\") . | sha256sum }}. Ensuite helm upgrade agenda ~/agenda -n agenda --reuse-values --set message=\"Ouvert le dimanche\" (ou -f ~/valeurs-prod.yaml --set …)."
+    solution: |
+      # templates/deployment.yaml
+        template:
+          metadata:
+            labels:
+              …
+            annotations:
+              checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+
+      helm upgrade agenda ~/agenda -n agenda --reuse-values --set message="Ouvert le dimanche"
+      kubectl rollout status deployment/agenda-agenda -n agenda
+      kubectl exec deploy/agenda-agenda -n agenda -- printenv MESSAGE
+    solve: |
+      cd /root/agenda/templates
+      awk '/^    spec:$/{print "      annotations:"; print "        checksum/config: {{ include (print $.Template.BasePath \"/configmap.yaml\") . | sha256sum }}"}1' deployment.yaml > /tmp/d.yaml
+      mv /tmp/d.yaml deployment.yaml
+      helm upgrade agenda /root/agenda -n agenda --reuse-values --set message="Ouvert le dimanche"
+      kubectl rollout status deployment/agenda-agenda -n agenda --timeout=80s
+    check: |
+      test "$(kubectl get configmap agenda-agenda-config -n agenda -o jsonpath='{.data.MESSAGE}')" = "Ouvert le dimanche"
+      test -n "$(kubectl get deploy agenda-agenda -n agenda -o json | jq -r '.spec.template.metadata.annotations["checksum/config"] // empty')"
+      test "$(kubectl get deploy agenda-agenda -n agenda -o jsonpath='{.spec.replicas}')" = "3"
+      test "$(kubectl get deploy agenda-agenda -n agenda -o jsonpath='{.spec.template.spec.containers[0].image}')" = "nginx:1.28"
+      kubectl rollout status deployment/agenda-agenda -n agenda --timeout=5s >/dev/null
+      test "$(kubectl exec deploy/agenda-agenda -n agenda -- printenv MESSAGE)" = "Ouvert le dimanche"

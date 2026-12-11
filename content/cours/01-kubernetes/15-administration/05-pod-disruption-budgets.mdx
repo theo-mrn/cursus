@@ -1,0 +1,248 @@
+---
+title: "PodDisruptionBudget : garder l'appli debout pendant la maintenance"
+description: Fixer le nombre minimal de Pods d'une appli qui doivent rester disponibles pendant les interruptions volontaires (drain, mise à jour des nœuds). minAvailable et maxUnavailable, le vrai blocage d'un drain par un budget, et les pièges qui bloquent une maintenance pour toujours.
+duration: 12
+video: /videos/kubernetes/drain-et-pdb.mp4
+---
+
+La leçon précédente a vidé `node01` sans incident : les Pods ont été évincés, recréés ailleurs, et l'appli n'a rien senti. Mais ce n'était pas garanti. Imagine trois situations :
+
+- l'appli `paiement` a **deux** réplicas, et le hasard du scheduler les a placés **tous les deux** sur `node01`. `drain` les évince en même temps : pendant que les remplaçants démarrent, il n'y a plus aucun Pod de paiement ;
+- deux personnes de l'équipe vident chacune un nœud au même moment, et les Pods d'une base de données à trois membres se retrouvent à deux absents sur trois : la base perd sa majorité et s'arrête ;
+- une mise à jour automatique des nœuds (le cas dans les offres managées) vide les nœuds plus vite que les Pods ne redémarrent.
+
+`drain` fait son travail, mais il ne sait pas ce que **ton appli** peut supporter. C'est à toi de le lui dire, avec un **PodDisruptionBudget** (PDB) : un budget de perturbations.
+
+## Deux sortes d'interruptions
+
+Kubernetes distingue deux familles d'interruptions de Pods :
+
+| Interruptions **involontaires** | Interruptions **volontaires** |
+| --- | --- |
+| un nœud tombe en panne, le noyau tue un conteneur qui dépasse sa mémoire, une machine virtuelle disparaît | un administrateur vide un nœud (`drain`), une mise à jour des nœuds, l'autoscaler qui retire un nœud |
+| personne ne les a décidées | quelqu'un (ou un outil) les a décidées, et peut **attendre** |
+
+Un PodDisruptionBudget ne protège **que** contre les interruptions volontaires qui passent par l'**API d'éviction** (leçon précédente). Il ne peut rien contre une panne de nœud. Il ne s'applique pas non plus aux suppressions directes (`kubectl delete pod`), ni aux mises à jour de ton Deployment : celles-là suivent leurs propres règles, `maxUnavailable` et `maxSurge` (chapitre 5, [maxSurge et maxUnavailable](/parcours/kubernetes/deployments/maxsurge-maxunavailable)).
+
+## Un PDB, c'est trois lignes
+
+```yaml title="paiement-pdb.yaml"
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: paiement-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: paiement
+```
+
+- `selector` : **quels Pods** le budget protège, par leurs labels (chapitre 4). Les Pods de `paiement` portent `app: paiement`, posé par `kubectl create deployment`.
+- `minAvailable: 1` : **au moins 1** de ces Pods doit rester disponible. Une éviction qui ferait passer en dessous est refusée.
+
+On peut aussi l'écrire à l'envers, avec `maxUnavailable` : **au plus N** Pods absents. Un PDB porte l'un **ou** l'autre, pas les deux.
+
+Ou en une commande :
+
+```bash
+$ kubectl create pdb paiement-pdb --selector=app=paiement --min-available=1
+poddisruptionbudget.policy/paiement-pdb created
+$ kubectl create pdb api-pdb --selector=app=api --min-available=5
+poddisruptionbudget.policy/api-pdb created
+```
+
+Un PDB vit dans un namespace, comme les Pods qu'il protège. Le raccourci est `pdb`.
+
+## Lire un PDB
+
+```bash
+$ kubectl get pdb
+NAME           MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+api-pdb        5               N/A               1                     2s
+paiement-pdb   1               N/A               0                     2s
+```
+
+La colonne qui compte est **`ALLOWED DISRUPTIONS`** : combien de Pods on peut évincer **maintenant**. Le contrôleur des PDB la recalcule sans cesse :
+
+- `api` a 6 Pods prêts et en exige 5 : **1** éviction possible ;
+- `paiement` a 1 Pod prêt et en exige 1 : **0** éviction possible.
+
+`describe` détaille le calcul :
+
+```bash
+$ kubectl describe pdb paiement-pdb
+Name:           paiement-pdb
+Namespace:      default
+Min available:  1
+Selector:       app=paiement
+Status:
+    Allowed disruptions:  0
+    Current:              1
+    Desired:              1
+    Total:                1
+Events:                   <none>
+```
+
+`Total` : les Pods sélectionnés. `Current` : ceux qui sont **sains** (`Ready`). `Desired` : le minimum exigé. `Allowed disruptions` = `Current` − `Desired`, jamais négatif.
+
+Un Pod compte comme disponible s'il est **Ready**. Un Pod qui démarre, ou dont la readiness probe échoue (chapitre 10), ne compte pas : le budget protège des Pods qui **servent** vraiment.
+
+## Un drain face à deux budgets
+
+Voici ce qui se passe sur le cluster de lab. Six Pods `api` (deux sur `node01`) protégés par `api-pdb` (minimum 5), chacun prêt environ 5 secondes après son démarrage (sa readiness probe attend 5 secondes, chapitre 10), et un seul Pod `paiement`, sur `node01`, protégé par `paiement-pdb` (minimum 1). On vide `node01`, avec un délai maximal de 40 secondes :
+
+```bash
+$ kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=40s
+node/node01 cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-rq9lv, kube-system/kube-proxy-8bqts
+evicting pod default/paiement-794c869bcc-2m24k
+evicting pod default/api-5c67bc9c97-hntf8
+evicting pod default/cache-56769f8688-drm84
+evicting pod default/api-5c67bc9c97-8zssq
+error when evicting pods/"paiement-794c869bcc-2m24k" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+error when evicting pods/"api-5c67bc9c97-8zssq" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+pod/cache-56769f8688-drm84 evicted
+pod/api-5c67bc9c97-hntf8 evicted
+evicting pod default/paiement-794c869bcc-2m24k
+error when evicting pods/"paiement-794c869bcc-2m24k" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+evicting pod default/api-5c67bc9c97-8zssq
+pod/api-5c67bc9c97-8zssq evicted
+evicting pod default/paiement-794c869bcc-2m24k
+error when evicting pods/"paiement-794c869bcc-2m24k" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+...
+evicting pod default/paiement-794c869bcc-2m24k
+There are pending pods in node "node01" when an error occurred: error when evicting pods/"paiement-794c869bcc-2m24k" -n "default": global timeout reached: 40s
+pod/paiement-794c869bcc-2m24k
+error: unable to drain node "node01" due to error: error when evicting pods/"paiement-794c869bcc-2m24k" -n "default": global timeout reached: 40s, continuing command...
+There are pending nodes to be drained:
+ node01
+error when evicting pods/"paiement-794c869bcc-2m24k" -n "default": global timeout reached: 40s
+```
+
+Deux histoires se lisent dans cette sortie.
+
+**`api` : le budget ralentit, mais ne bloque pas.** Les deux Pods `api` de `node01` sont évincés en même temps. Le premier (`hntf8`) passe : il restait 6 Pods prêts, on peut descendre à 5. Le second (`8zssq`) est **refusé** : 5 prêts, en enlever un ferait 4. `drain` attend 5 secondes et réessaie. Entre-temps, le remplaçant du premier a démarré sur `node02` et il est prêt : on est remonté à 6, une éviction est de nouveau permise, et `8zssq` part à son tour. Le budget a **séquencé** les évictions : jamais moins de 5 Pods en service. (Avec des Pods prêts en une fraction de seconde, le remplaçant est parfois prêt avant la seconde demande, et les deux évictions passent sans aucun refus : le budget est respecté à chaque instant, simplement plus vite.)
+
+**`paiement` : le budget bloque.** Un seul Pod, un minimum de 1 : aucune éviction n'est jamais possible. `drain` réessaie toutes les 5 secondes, en boucle, jusqu'au délai de 40 secondes (sans `--timeout`, il aurait attendu indéfiniment). Le nœud reste cordonné, avec ce Pod dessus.
+
+C'est **voulu** : le budget dit « ne coupe jamais paiement », et `drain` obéit. Il protège ton appli d'une coupure… et bloque ta maintenance.
+
+## Débloquer un drain sans tricher
+
+Face à ce blocage, la tentation est de supprimer le PDB, ou de forcer avec `--disable-eviction`. Ça marche, mais l'appli est coupée pendant le redémarrage du Pod : exactement ce que le budget devait empêcher. La bonne réponse est de donner au budget **de quoi respirer** : un deuxième réplica, ailleurs.
+
+```bash
+$ kubectl scale deploy paiement --replicas=2
+deployment.apps/paiement scaled
+$ kubectl get pods -l app=paiement -o wide
+NAME                        READY   STATUS    RESTARTS   AGE   IP            NODE     NOMINATED NODE   READINESS GATES
+paiement-794c869bcc-2m24k   1/1     Running   0          62s   10.244.1.17   node01   <none>           <none>
+paiement-794c869bcc-48d6r   1/1     Running   0          4s    10.244.2.28   node02   <none>           <none>
+$ kubectl get pdb paiement-pdb
+NAME           MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+paiement-pdb   1               N/A               1                     52s
+```
+
+(Le nœud étant cordonné, le nouveau Pod est forcément placé ailleurs.) Le budget autorise maintenant 1 éviction. On relance `drain` :
+
+```bash
+$ kubectl drain node01 --ignore-daemonsets --delete-emptydir-data --timeout=60s
+node/node01 already cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-rq9lv, kube-system/kube-proxy-8bqts
+evicting pod default/paiement-794c869bcc-2m24k
+pod/paiement-794c869bcc-2m24k evicted
+node/node01 drained
+```
+
+Un vrai service critique tourne de toute façon avec au moins deux réplicas, sur deux nœuds différents : un PDB `minAvailable: 1` sur une appli à un seul réplica est un **piège** qui bloque toute maintenance. (Après la maintenance, tu peux revenir à un seul réplica si tu le souhaites, mais tu retrouveras le même blocage au prochain drain.)
+
+## minAvailable ou maxUnavailable ?
+
+Les deux champs acceptent un **nombre** ou un **pourcentage** des Pods sélectionnés.
+
+| Réglage | 4 réplicas | 10 réplicas | Quand l'utiliser |
+| --- | --- | --- | --- |
+| `minAvailable: 2` | 2 évictions possibles | 8 | un plancher absolu (un quorum de base de données : 2 sur 3) |
+| `minAvailable: 50%` | 2 | 5 | un plancher qui suit la taille |
+| `maxUnavailable: 1` | 1 | 1 | « un seul à la fois », quel que soit le nombre de réplicas |
+| `maxUnavailable: 25%` | 1 | 3 (2,5 arrondi au-dessus) | une maintenance plus rapide sur les grosses applis |
+
+Les pourcentages sont **arrondis au-dessus** : `minAvailable: 50%` de 3 Pods exige 2 Pods (1,5 arrondi à 2), `maxUnavailable: 25%` de 10 Pods en autorise 3.
+
+`maxUnavailable` a un avantage : il s'adapte quand tu changes le nombre de réplicas. Avec `minAvailable: 5`, descendre le Deployment à 5 réplicas bloque toute éviction ; avec `maxUnavailable: 1`, une éviction reste possible quelle que soit la taille. C'est le réglage le plus sûr par défaut.
+
+## Les Pods malades : unhealthyPodEvictionPolicy
+
+Un piège moins connu : une appli dont un Pod est en `CrashLoopBackOff`. Il n'est pas prêt, donc il ne compte pas dans `Current`. Si le budget est déjà au minimum, son éviction est refusée, alors qu'il ne sert à rien. Le nœud reste bloqué à cause d'un Pod cassé.
+
+Le champ `unhealthyPodEvictionPolicy` règle ce cas :
+
+```yaml
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: api
+```
+
+- `IfHealthyBudget` (la valeur par défaut) : un Pod qui tourne mais n'est pas prêt ne peut être évincé que si l'appli est au-dessus de son minimum ;
+- `AlwaysAllow` : les Pods qui tournent mais ne sont pas prêts peuvent **toujours** être évincés. Ils ne servaient pas, les évincer ne coupe rien.
+
+`AlwaysAllow` est le bon choix pour la plupart des applis.
+
+## Ce que montre la vidéo
+
+La vidéo de cette leçon rejoue la vidange de deux nœuds, l'un après l'autre, pour un Deployment `web` de 3 réplicas protégé par `minAvailable: 2`. Repère trois moments :
+
+- l'éviction acceptée, quand il reste assez de Pods prêts ;
+- l'éviction refusée, avec le message `Cannot evict pod as it would violate the pod's disruption budget`, pendant que le remplaçant démarre ;
+- la reprise automatique, dès que le remplaçant est prêt.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes).
+
+<Etapes>
+<Etape title="Une appli et son budget">
+`kubectl create deployment paiement --image=nginx:1.27`, puis `kubectl create pdb paiement-pdb --selector=app=paiement --min-available=1`, puis `kubectl get pdb` et `kubectl get pods -l app=paiement -o wide`. Note le nœud du Pod, N.
+
+**À observer :** `ALLOWED DISRUPTIONS 0`.
+</Etape>
+<Etape title="Le blocage">
+`kubectl drain N --ignore-daemonsets --delete-emptydir-data --timeout=30s`.
+
+**À observer :** `Cannot evict pod as it would violate the pod's disruption budget`, répété toutes les 5 secondes, puis `global timeout reached: 30s`. `kubectl get nodes` : N est resté `SchedulingDisabled`.
+</Etape>
+<Etape title="Le déblocage">
+`kubectl scale deploy paiement --replicas=2`, `kubectl get pdb`, puis relance le même `drain`.
+
+**À observer :** `ALLOWED DISRUPTIONS 1`, puis `node/N drained`.
+</Etape>
+<Etape title="La suppression passe outre">
+`kubectl uncordon N`. Puis `kubectl scale deploy paiement --replicas=1`, et `kubectl delete pod -l app=paiement`.
+
+**À observer :** la suppression n'est pas freinée par le budget ; le Pod est remplacé, mais pendant quelques secondes, il n'y en avait aucun.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `Cannot evict pod as it would violate the pod's disruption budget.` (en boucle) | le budget est au minimum : attends qu'un remplaçant soit prêt, ou ajoute des réplicas |
+| `ALLOWED DISRUPTIONS 0` sur une appli à un seul réplica | PDB `minAvailable: 1` (ou `maxUnavailable: 0`) : aucune maintenance possible sans coupure |
+| `global timeout reached` | le `--timeout` du drain est écoulé ; le nœud reste cordonné |
+| Le PDB affiche `Total: 0` | son sélecteur ne correspond à aucun Pod (faute de frappe dans un label, mauvais namespace) |
+| Un Pod en `CrashLoopBackOff` bloque le drain | ajoute `unhealthyPodEvictionPolicy: AlwaysAllow` |
+| `kubectl delete pod` a coupé l'appli malgré le PDB | normal : seules les évictions respectent les budgets |
+
+## À retenir
+
+- Un **PodDisruptionBudget** fixe combien de Pods d'une appli doivent rester disponibles (`minAvailable`) ou peuvent manquer (`maxUnavailable`) pendant les interruptions **volontaires**.
+- Il ne s'applique qu'aux **évictions** (`kubectl drain`, mises à jour des nœuds) : ni aux pannes, ni à `kubectl delete pod`, ni aux rollouts d'un Deployment.
+- **`ALLOWED DISRUPTIONS`** dit combien de Pods on peut évincer maintenant ; seuls les Pods **Ready** comptent.
+- Face à un budget, `drain` **réessaie toutes les 5 secondes** : il séquence les évictions, ou bloque si le budget est à 0.
+- Un PDB `minAvailable: 1` sur un seul réplica **bloque** toute maintenance : donne au moins deux réplicas aux applis protégées.
+- Par défaut : `maxUnavailable: 1` et `unhealthyPodEvictionPolicy: AlwaysAllow`.

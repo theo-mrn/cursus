@@ -1,0 +1,277 @@
+---
+title: "etcd : ce qu'il contient, sauvegarder avec etcdctl snapshot save"
+description: Ce qu'etcd garde (et ne garde pas) de ton cluster, comment s'y connecter avec etcdctl et les certificats de /etc/kubernetes/pki/etcd, faire un instantané avec etcdctl snapshot save, le vérifier avec etcdutl, et organiser des sauvegardes régulières.
+duration: 15
+---
+
+Vendredi, 17 h 45. Un script de nettoyage mal relu lance `kubectl delete namespace` sur la mauvaise liste. Le namespace `boutique` disparaît, avec ses Deployments, ses Services, ses ConfigMaps, ses Secrets, ses règles RBAC. Les fichiers YAML sont peut-être dans un dépôt Git… ou peut-être pas tous, et pas dans leur dernière version.
+
+Ou pire : le disque du control plane lâche. Avec lui, `/var/lib/etcd`. Plus aucun objet n'existe : ni les Deployments, ni les nœuds, ni les comptes de service.
+
+Dans les deux cas, une seule chose te sauve : une **sauvegarde d'etcd**, faite avant l'incident. Cette leçon montre ce qu'etcd contient, comment s'y connecter, et comment en faire un instantané fiable. La leçon suivante montre comment le restaurer.
+
+## Ce qu'etcd contient
+
+etcd est la base de données du cluster (chapitre 1, [Le control plane en détail](/parcours/kubernetes/fondamentaux/control-plane-en-detail)) : une base **clé-valeur**, où chaque objet Kubernetes est rangé sous une clé qui ressemble à un chemin. Seul l'API server lui parle. Regardons dedans (on verra plus bas comment se connecter) :
+
+```bash
+$ etcdctl get /registry/namespaces --prefix --keys-only
+/registry/namespaces/boutique
+/registry/namespaces/default
+/registry/namespaces/kube-node-lease
+/registry/namespaces/kube-public
+/registry/namespaces/kube-system
+/registry/namespaces/local-path-storage
+```
+
+(Sortie sans les lignes vides.) Le schéma est toujours le même : `/registry/<type>/<namespace>/<nom>`. Les objets sans namespace, comme les Namespaces eux-mêmes ou les nœuds, sautent le niveau du namespace. Un décompte par type, sur un cluster de lab presque vide :
+
+```bash
+$ etcdctl get /registry --prefix --keys-only | cut -d/ -f3 | sort | uniq -c | sort -rn | head
+     92 events
+     73 clusterroles
+     60 clusterrolebindings
+     47 serviceaccounts
+     21 apiregistration.k8s.io
+     15 pods
+     15 configmaps
+     12 roles
+     12 rolebindings
+     11 flowschemas
+```
+
+Tout y est : les Pods, les events, les rôles RBAC, les comptes de service… et les **Secrets**. La valeur d'une clé est l'objet lui-même, dans un format binaire compact (*protobuf*) :
+
+```bash
+$ etcdctl get /registry/configmaps/boutique/reglages
+/registry/configmaps/boutique/reglages
+k8s
+v1ConfigMap
+...reglagesboutique"*$ff75e64d-5e66-4443-bee4-dc9b1f058...couleurbleu
+```
+
+(Sortie abrégée : le binaire s'affiche mal.) On y devine le nom, le namespace, l'UID, et la donnée `couleur: bleu`. Pour un Secret, ce serait pareil : sur un cluster kubeadm par défaut, **les Secrets sont stockés en clair dans etcd** (le base64 n'est qu'un encodage, chapitre 7). Une sauvegarde d'etcd contient donc tous les mots de passe du cluster. On la protège en conséquence.
+
+### Ce qu'etcd ne contient pas
+
+Une sauvegarde d'etcd est une sauvegarde de l'**état déclaré** du cluster. Elle ne contient pas :
+
+| Pas dans etcd | Où c'est | Comment le sauvegarder |
+| --- | --- | --- |
+| le **contenu des volumes** (les fichiers de ta base de données) | sur les disques des nœuds ou du stockage réseau | sauvegardes de l'appli, snapshots de volumes, Velero (chapitre 8, [Agrandir et sauvegarder](/parcours/kubernetes/stockage/agrandir-et-sauvegarder)) |
+| les **certificats et clés** du control plane | `/etc/kubernetes/pki` | copier le dossier (sans eux, l'instantané ne sert à rien sur une machine neuve) |
+| les images des conteneurs | registres d'images | elles se retéléchargent |
+| les fichiers de configuration des nœuds | `/var/lib/kubelet`, `/etc/kubernetes/*.conf` | se recréent avec kubeadm |
+
+Le premier point surprend souvent : restaurer etcd ramène le **PersistentVolumeClaim** de ta base de données, pas les données qui étaient dedans.
+
+## etcd dans un cluster kubeadm
+
+etcd est un Pod statique sur le control plane. Son manifeste dit tout ce qu'il faut pour s'y connecter :
+
+```bash
+$ grep -E 'listen-client|cert-file|key-file|trusted-ca|client-cert-auth|data-dir' /etc/kubernetes/manifests/etcd.yaml
+    - --cert-file=/etc/kubernetes/pki/etcd/server.crt
+    - --client-cert-auth=true
+    - --data-dir=/var/lib/etcd
+    - --key-file=/etc/kubernetes/pki/etcd/server.key
+    - --listen-client-urls=https://127.0.0.1:2379,https://172.22.0.2:2379
+    - --peer-cert-file=/etc/kubernetes/pki/etcd/peer.crt
+    - --peer-client-cert-auth=true
+    - --peer-key-file=/etc/kubernetes/pki/etcd/peer.key
+    - --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+    - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt
+```
+
+Trois enseignements :
+
+- etcd écoute en **HTTPS** sur le port **2379**, en local (`127.0.0.1`) et sur l'adresse du nœud ;
+- `--client-cert-auth=true` : il exige que chaque client présente un **certificat** signé par sa CA (`--trusted-ca-file`). Pas de certificat, pas de connexion ;
+- sa CA est **à part** : `/etc/kubernetes/pki/etcd/ca.crt`, distincte de celle du cluster.
+
+C'est pour ça qu'on ne peut pas « juste se connecter » à etcd : il faut les bons fichiers.
+
+## etcdctl et etcdutl
+
+Deux outils du projet etcd, à la même version que le serveur :
+
+| Outil | Pour | Exemples |
+| --- | --- | --- |
+| **etcdctl** | parler à un etcd **qui tourne**, par le réseau | `snapshot save`, `get`, `endpoint health`, `member list` |
+| **etcdutl** | travailler sur des **fichiers**, sans serveur | `snapshot status`, `snapshot restore` |
+
+Depuis etcd 3.6 (celui de Kubernetes 1.36), `etcdctl snapshot` ne fait plus que `save` : la vérification et la restauration sont passées dans `etcdutl`. Tu trouveras encore sur Internet des commandes `etcdctl snapshot restore` et des `ETCDCTL_API=3` en tête de ligne : ce sont des habitudes d'anciennes versions. L'API v3 est la seule depuis longtemps.
+
+### Où les trouver
+
+Ces deux outils sont livrés **dans l'image d'etcd**, à côté du serveur. Sur un nœud kubeadm, ils ne sont pas installés par défaut. Trois façons de s'en servir :
+
+- **Ils sont déjà installés sur le control plane.** C'est le cas dans les labs de ce chapitre, et à l'examen CKA. Vérifie avec `etcdctl version`.
+- **On les installe** depuis les versions publiées du projet etcd, à la même version que le serveur (la version est dans l'image : `registry.k8s.io/etcd:3.6.8-0`).
+- **On les utilise dans le Pod d'etcd**, avec `kubectl exec` : le conteneur les contient, et il voit les certificats et le dossier de données, montés depuis le nœud.
+
+```bash
+$ etcdctl version
+etcdctl version: 3.6.8
+API version: 3.6
+```
+
+## Se connecter
+
+Quatre options pour chaque commande :
+
+```bash
+$ etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key endpoint health
+https://127.0.0.1:2379 is healthy: successfully committed proposal: took = 6.409334ms
+```
+
+| Option | Rôle |
+| --- | --- |
+| `--endpoints` | l'adresse d'etcd, en `https://` |
+| `--cacert` | la CA d'etcd, pour **vérifier** le serveur |
+| `--cert`, `--key` | un certificat client et sa clé, pour **prouver qui on est** |
+
+Pour `--cert` et `--key`, n'importe quel certificat signé par la CA d'etcd et utilisable comme client convient. `server.crt` marche (kubeadm lui donne les deux usages, serveur et client), comme `healthcheck-client.crt` ou celui de l'API server, `/etc/kubernetes/pki/apiserver-etcd-client.crt`. Le plus simple est de recopier les chemins **depuis le manifeste** : c'est la méthode la plus sûre le jour de l'examen.
+
+Pour ne pas tout retaper, etcdctl lit aussi des variables d'environnement :
+
+```bash
+$ export ETCDCTL_ENDPOINTS=https://127.0.0.1:2379 ETCDCTL_CACERT=/etc/kubernetes/pki/etcd/ca.crt ETCDCTL_CERT=/etc/kubernetes/pki/etcd/server.crt ETCDCTL_KEY=/etc/kubernetes/pki/etcd/server.key
+$ etcdctl member list -w table
++------------------+---------+--------------+-------------------------+-------------------------+------------+
+|        ID        | STATUS  |     NAME     |       PEER ADDRS        |      CLIENT ADDRS       | IS LEARNER |
++------------------+---------+--------------+-------------------------+-------------------------+------------+
+| 77eb8262bc33c2de | started | controlplane | https://172.22.0.2:2380 | https://172.22.0.2:2379 |      false |
++------------------+---------+--------------+-------------------------+-------------------------+------------+
+```
+
+Un seul membre, `controlplane`. `-w table` (`--write-out`) donne une sortie en tableau ; `-w json` existe aussi. Les commandes `get` de la section précédente ont été lancées de cette façon.
+
+### Sans les certificats
+
+Que se passe-t-il si on oublie le certificat client ?
+
+```bash
+$ etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt endpoint health
+{"level":"warn","ts":"2026-12-06T00:32:29.260377Z","logger":"client","caller":"v3@v3.6.8/retry_interceptor.go:65","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x40003b8960/127.0.0.1:2379","method":"/etcdserverpb.KV/Range","attempt":0,"error":"rpc error: code = DeadlineExceeded desc = latest balancer error: connection error: desc = \"error reading server preface: remote error: tls: certificate required\""}
+https://127.0.0.1:2379 is unhealthy: failed to commit proposal: context deadline exceeded
+Error: unhealthy cluster
+```
+
+`tls: certificate required` : etcd a refusé la connexion faute de certificat client. etcd n'est pas malade : c'est la commande qui est incomplète. Plus traître, `snapshot save` sans certificat ne renvoie **aucune erreur** : il reste bloqué, sans rien afficher. Sur le cluster de lab, il attendait encore au bout de deux minutes. Si une sauvegarde ne rend pas la main en quelques secondes, vérifie tes quatre options.
+
+## Faire l'instantané
+
+```bash
+$ mkdir -p /opt/sauvegardes
+$ etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /opt/sauvegardes/etcd.db
+{"level":"info","ts":"2026-12-06T00:32:16.438127Z","caller":"snapshot/v3_snapshot.go:83","msg":"created temporary db file","path":"/opt/sauvegardes/etcd.db.part"}
+{"level":"info","ts":"2026-12-06T00:32:16.444592Z","logger":"client","caller":"v3@v3.6.8/maintenance.go:236","msg":"opened snapshot stream; downloading"}
+{"level":"info","ts":"2026-12-06T00:32:16.453043Z","caller":"snapshot/v3_snapshot.go:96","msg":"fetching snapshot","endpoint":"https://127.0.0.1:2379"}
+{"level":"info","ts":"2026-12-06T00:32:16.467101Z","logger":"client","caller":"v3@v3.6.8/maintenance.go:302","msg":"completed snapshot read; closing"}
+{"level":"info","ts":"2026-12-06T00:32:16.471588Z","caller":"snapshot/v3_snapshot.go:111","msg":"fetched snapshot","endpoint":"https://127.0.0.1:2379","size":"1.9 MB","took":"33.360167ms","etcd-version":"3.6.0"}
+{"level":"info","ts":"2026-12-06T00:32:16.471658Z","caller":"snapshot/v3_snapshot.go:121","msg":"saved","path":"/opt/sauvegardes/etcd.db"}
+Snapshot saved at /opt/sauvegardes/etcd.db
+Server version 3.6.0
+```
+
+La ligne qui compte est l'avant-dernière : **`Snapshot saved at /opt/sauvegardes/etcd.db`**. L'instantané a pris 33 millisecondes : etcd copie sa base pendant qu'il continue de servir, sans arrêter le cluster. (`Server version 3.6.0` est la version du format de stockage, pas celle du serveur.)
+
+Le fichier n'est lisible que par `root`, et c'est tant mieux :
+
+```bash
+$ ls -lh /opt/sauvegardes
+-rw------- 1 root root 1.9M Dec  6 00:32 etcd.db
+```
+
+### Vérifier l'instantané
+
+Un fichier qui existe n'est pas forcément une sauvegarde valide. `etcdutl` l'ouvre et le résume :
+
+```bash
+$ etcdutl snapshot status /opt/sauvegardes/etcd.db -w table
++----------+----------+------------+------------+---------+
+|   HASH   | REVISION | TOTAL KEYS | TOTAL SIZE | VERSION |
++----------+----------+------------+------------+---------+
+| 97ba2996 |     1120 |        414 |     1.9 MB |   3.6.0 |
++----------+----------+------------+------------+---------+
+```
+
+- **REVISION** : le numéro de la dernière modification incluse. etcd numérote chaque écriture ; ce nombre ne fait que croître. On le retrouvera à la leçon suivante, car il joue un rôle clé à la restauration ;
+- **TOTAL KEYS** : le nombre de clés, donc à peu près d'objets ;
+- **HASH** : une empreinte du contenu, vérifiée à la restauration.
+
+### Par kubectl exec, sans rien installer
+
+Sans etcdctl sur le nœud, la même sauvegarde se fait depuis le Pod d'etcd. Le chemin du fichier est celui **du conteneur** : on choisit un dossier monté depuis le nœud, comme `/var/lib/etcd`, pour retrouver le fichier sur la machine.
+
+```bash
+$ kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /var/lib/etcd/instantane.db
+...
+Snapshot saved at /var/lib/etcd/instantane.db
+Server version 3.6.0
+```
+
+Sur le nœud, le fichier apparaît dans `/var/lib/etcd/instantane.db`. Déplace-le ensuite ailleurs : un instantané rangé à côté des données qu'il protège disparaît avec elles.
+
+## Une sauvegarde utile
+
+Un instantané fait une fois, à la main, sur le disque du control plane, ne protège presque de rien. Une vraie stratégie de sauvegarde répond à quatre questions :
+
+| Question | Réponse raisonnable |
+| --- | --- |
+| **Quand ?** | régulièrement (toutes les heures, chaque nuit), **et** avant toute opération risquée (mise à jour, grosse migration) |
+| **Où ?** | **hors du control plane** : un autre serveur, un stockage objet (S3), avec plusieurs générations |
+| **Quoi d'autre ?** | `/etc/kubernetes/pki` (au moins les CA et `sa.key`), la configuration kubeadm |
+| **Protégée comment ?** | chiffrée, accès restreint : elle contient tous les Secrets |
+
+L'automatisation peut être un minuteur systemd ou une tâche cron sur le control plane, ou un CronJob Kubernetes (chapitre 11) qui monte les certificats d'etcd et tourne sur le control plane. Dans tous les cas, **teste la restauration** de temps en temps : une sauvegarde qu'on n'a jamais restaurée est une hypothèse, pas une sauvegarde.
+
+Sur une offre managée (EKS, GKE, AKS), etcd est inaccessible : c'est le fournisseur qui le sauvegarde. Pour te protéger d'une erreur humaine, tu utilises alors un outil qui sauvegarde les **objets** par l'API, comme Velero.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), onglet ssh de `controlplane`. etcdctl n'y est pas installé : on le copie depuis le conteneur d'etcd qui tourne (son système de fichiers est visible sur le nœud).
+
+<Etapes>
+<Etape title="Installer etcdctl et etcdutl">
+`install -m 0755 /run/containerd/io.containerd.runtime.v2.task/k8s.io/*/rootfs/usr/local/bin/etcdctl /run/containerd/io.containerd.runtime.v2.task/k8s.io/*/rootfs/usr/local/bin/etcdutl /usr/local/bin/`, puis `etcdctl version`.
+
+**À observer :** la même version que dans l'image d'etcd (`crictl ps --name etcd`, puis `crictl inspect` ou `kubectl -n kube-system get pod etcd-controlplane -o jsonpath='{.spec.containers[0].image}'`).
+</Etape>
+<Etape title="Se connecter">
+Lis les chemins des certificats dans `/etc/kubernetes/manifests/etcd.yaml`, exporte les quatre variables `ETCDCTL_…`, puis `etcdctl endpoint health` et `etcdctl member list -w table`.
+
+**À observer :** `is healthy`, un seul membre. Puis retire `ETCDCTL_CERT` (`unset ETCDCTL_CERT`) et relance `endpoint health` : `tls: certificate required`. Remets-le.
+</Etape>
+<Etape title="Fouiller">
+`kubectl create configmap temoin --from-literal=heure="$(date)"` (avec `export KUBECONFIG=/etc/kubernetes/admin.conf`), puis `etcdctl get /registry/configmaps/default/temoin`.
+
+**À observer :** l'objet, en binaire, avec ta date en clair dedans.
+</Etape>
+<Etape title="Sauvegarder et vérifier">
+`etcdctl snapshot save /opt/etcd.db`, puis `etcdutl snapshot status /opt/etcd.db -w table`, puis `ls -l /opt/etcd.db`.
+
+**À observer :** `Snapshot saved at`, une révision et un nombre de clés, un fichier en `-rw-------`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `etcdctl: command not found` | etcdctl n'est pas installé sur ce nœud : installe-le, ou passe par `kubectl -n kube-system exec etcd-controlplane -- etcdctl …` |
+| `tls: certificate required`, puis `context deadline exceeded` | il manque `--cert` et `--key` |
+| `snapshot save` ne rend jamais la main | options de connexion incomplètes (souvent le certificat client) : interromps et vérifie les quatre options |
+| `etcdctl snapshot status <fichier>` affiche seulement l'aide de `snapshot` (une seule sous-commande, `save`), sans erreur | depuis etcd 3.6, c'est `etcdutl snapshot status` |
+| `Error: could not open /opt/sauvegardes/etcd.db.part (open /opt/sauvegardes/etcd.db.part: no such file or directory)` | le dossier de destination n'existe pas : `mkdir -p` d'abord |
+| Le fichier est introuvable après un `kubectl exec … snapshot save /tmp/x.db` | il est dans le conteneur d'etcd, pas sur le nœud : utilise un dossier monté (`/var/lib/etcd`) |
+
+## À retenir
+
+- etcd contient **tous les objets** du cluster, sous des clés `/registry/<type>/<namespace>/<nom>`, Secrets compris (en clair par défaut). Il ne contient **pas** les données des volumes ni les certificats de `/etc/kubernetes/pki`.
+- etcd exige un **certificat client** : `--endpoints=https://127.0.0.1:2379 --cacert=…/etcd/ca.crt --cert=… --key=…`, chemins à recopier depuis `etcd.yaml`.
+- **`etcdctl snapshot save <fichier>`** fait l'instantané à chaud ; **`etcdutl snapshot status <fichier>`** le vérifie (révision, nombre de clés).
+- etcd 3.6 : `etcdctl` pour le serveur qui tourne, `etcdutl` pour les fichiers ; plus besoin de `ETCDCTL_API=3`.
+- Sans etcdctl sur le nœud : `kubectl -n kube-system exec etcd-controlplane -- etcdctl …`, en écrivant dans un dossier monté.
+- Une sauvegarde utile est **régulière**, rangée **hors du control plane**, accompagnée de la PKI, protégée, et **testée**.

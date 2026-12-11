@@ -1,0 +1,380 @@
+---
+title: "NetworkPolicy : tout fermer, puis ouvrir"
+description: Pourquoi le réseau des Pods est ouvert par défaut, comment une NetworkPolicy isole des Pods, puis comment rouvrir précisément avec podSelector, namespaceSelector et ports, sans tomber dans le piège du ET et du OU.
+duration: 18
+video: /videos/kubernetes/network-policies.mp4
+---
+
+Les leçons précédentes ont protégé l'API et durci les Pods. Reste une dernière porte grande ouverte : **le réseau**. Rappelle-toi le modèle réseau du chapitre 6 : chaque Pod a sa propre adresse IP, et **tout Pod peut joindre tout autre Pod**, sur n'importe quel port, quel que soit son namespace, sans NAT. C'est ce qui rend Kubernetes si simple à utiliser… et c'est un cauchemar pour la sécurité.
+
+Imagine une boutique en ligne : un front web exposé sur Internet, une API, une base de données. Seule l'API a besoin de parler à la base. Pourtant, par défaut, le front peut la joindre aussi. Et le Pod de test qu'un développeur a lancé dans un autre namespace. Et le Pod d'un outil tiers installé la semaine dernière. Si un attaquant prend le contrôle du front (la partie la plus exposée), il a un accès réseau direct à la base de données. Il ne lui manque plus que le mot de passe.
+
+La parade : une **NetworkPolicy**, un pare-feu décrit dans un objet Kubernetes. La vidéo en haut de la page montre le principe ; la leçon le reprend sur un vrai cluster.
+
+## Le constat : tout est ouvert
+
+Sur un cluster de lab, prépare un namespace `np` avec un serveur web et deux clients :
+
+```bash
+$ kubectl create namespace np
+namespace/np created
+$ kubectl -n np run web --image=nginx:1.27 --labels=app=web --port=80
+pod/web created
+$ kubectl -n np expose pod web --port=80
+service/web exposed
+$ kubectl -n np run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+pod/client created
+$ kubectl -n np run autre --image=busybox:1.37 --labels=role=autre -- sleep 1d
+pod/autre created
+```
+
+Le Pod `client` joint le serveur web par son Service, sans difficulté :
+
+```bash
+$ kubectl -n np exec client -- wget -qO- -T 2 http://web | head -4
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+```
+
+`wget -qO- -T 2` télécharge la page et l'affiche (`-O-`), sans bavardage (`-q`), en abandonnant après 2 secondes (`-T 2`). Ce délai court est important pour la suite : une connexion bloquée ne reçoit pas de refus, elle reste sans réponse.
+
+## Ce qu'est une NetworkPolicy
+
+Une **NetworkPolicy** (groupe `networking.k8s.io`) est un objet **namespacé** qui dit, pour un groupe de Pods de son namespace, quel trafic est **autorisé** :
+
+- en **entrée** (*ingress*) : qui peut se connecter **à** ces Pods ;
+- en **sortie** (*egress*) : à qui ces Pods peuvent se connecter.
+
+(Attention, ce mot *ingress* n'a rien à voir avec l'objet Ingress du chapitre 12 : ici, il veut juste dire « trafic entrant ».)
+
+Les règles fonctionnent comme RBAC : on ne fait que **lister ce qui est permis**. Il n'y a pas de règle « interdire ». Tout repose sur une idée, qu'il faut bien comprendre :
+
+<Encadre type="info" title="La règle d'or des NetworkPolicy">
+Un Pod qui n'est **sélectionné par aucune** NetworkPolicy est **entièrement ouvert**. Dès qu'**au moins une** NetworkPolicy le sélectionne (pour l'entrée, ou pour la sortie), il devient **isolé** dans ce sens : seul le trafic **explicitement autorisé** par une des politiques qui le sélectionnent passe. Le reste est bloqué.
+</Encadre>
+
+Autrement dit, sélectionner un Pod, c'est passer d'une liste noire vide (« tout est permis ») à une liste blanche (« seul ce qui est listé est permis »).
+
+### Qui applique les NetworkPolicy ?
+
+Une NetworkPolicy, comme un Ingress, n'est qu'une **description**. Ce n'est ni l'API server ni kube-proxy qui l'applique : c'est le **plugin réseau** (CNI, chapitre 6). Et **tous les plugins ne le font pas**. Avec un plugin qui ne les gère pas, tu peux créer des NetworkPolicy : l'API les accepte sans broncher, et elles ne bloquent **rien**, sans aucun message d'erreur.
+
+| Plugin réseau | Applique les NetworkPolicy ? |
+| --- | --- |
+| Calico, Cilium, Antrea, Weave | oui |
+| kindnet (les clusters des labs) | oui, grâce à son moteur de NetworkPolicy intégré |
+| Flannel seul | **non** |
+
+Dans les clusters des labs, c'est **kindnet** qui assure le réseau des Pods, et il applique les NetworkPolicy. Son moteur démarre avec lui, au lancement du cluster :
+
+```bash
+$ kubectl -n kube-system logs ds/kindnet | grep -i 'policy engine'
+I1205 23:19:59.120755       1 controller.go:178] "Waiting for the policy engine to become ready..."
+I1205 23:20:01.122038       1 controller.go:185] "Policy engine is ready."
+```
+
+Sur un vrai projet, vérifie toujours que ton plugin applique les NetworkPolicy, en testant une politique comme on va le faire maintenant.
+
+## Étape 1 : tout fermer (deny par défaut)
+
+La première NetworkPolicy à écrire dans un namespace est presque toujours celle-ci : **refuser tout le trafic entrant**, pour tous les Pods.
+
+```yaml title="deny-all-ingress.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all-ingress
+  namespace: np
+spec:
+  podSelector: {}         # sélectionne TOUS les Pods du namespace
+  policyTypes:
+    - Ingress             # ils deviennent isolés en entrée
+  # aucune règle « ingress » : rien n'est autorisé
+```
+
+Trois lignes suffisent :
+
+- **`podSelector: {}`** : un sélecteur vide sélectionne **tous** les Pods du namespace (chapitre 4 : un sélecteur sans condition correspond à tout) ;
+- **`policyTypes: [Ingress]`** : la politique concerne l'entrée, donc ces Pods deviennent isolés en entrée ;
+- pas de section `ingress` : **aucune** entrée n'est autorisée.
+
+```bash
+$ kubectl apply -f deny-all-ingress.yaml
+networkpolicy.networking.k8s.io/deny-all-ingress created
+$ kubectl -n np exec client -- wget -qO- -T 2 http://web
+wget: download timed out
+command terminated with exit code 1
+```
+
+**Bloqué.** Remarque la forme du blocage : pas de « connexion refusée », mais un **délai dépassé** (`download timed out`). Les paquets sont simplement jetés, le client attend une réponse qui ne vient jamais. Avec `nc` (netcat, un outil qui ouvre une connexion TCP), même chose :
+
+```bash
+$ kubectl -n np exec client -- nc -zv -w 3 web 80
+nc: web (10.96.91.62:80): Connection timed out
+command terminated with exit code 1
+```
+
+C'est pour ça qu'il faut toujours tester avec un **délai court** (`-T 2`, `-w 3`) : sans lui, la commande attendrait de longues minutes.
+
+`kubectl describe` traduit la politique en français… presque :
+
+```bash
+$ kubectl describe networkpolicy -n np deny-all-ingress
+Name:         deny-all-ingress
+Namespace:    np
+Created on:   2026-12-05 23:21:10 +0000 UTC
+Labels:       <none>
+Annotations:  <none>
+Spec:
+  PodSelector:     <none> (Allowing the specific traffic to all pods in this namespace)
+  Allowing ingress traffic:
+    <none> (Selected pods are isolated for ingress connectivity)
+  Not affecting egress traffic
+  Policy Types: Ingress
+```
+
+`Selected pods are isolated for ingress connectivity` : les Pods sélectionnés sont isolés en entrée. `Not affecting egress traffic` : la sortie n'est pas touchée.
+
+## Étape 2 : rouvrir précisément
+
+Le serveur web doit accepter les connexions des Pods `role=client`, sur le port 80, et de personne d'autre. On ajoute une **deuxième** politique, qui sélectionne `web` et autorise cette entrée :
+
+```yaml title="web-allow-client.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-allow-client
+  namespace: np
+spec:
+  podSelector:
+    matchLabels:
+      app: web            # la politique protège les Pods app=web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:               # autorisé : venant de…
+        - podSelector:
+            matchLabels:
+              role: client   # … les Pods role=client du même namespace
+      ports:              # … et seulement vers ce port
+        - protocol: TCP
+          port: 80
+```
+
+```bash
+$ kubectl apply -f web-allow-client.yaml
+networkpolicy.networking.k8s.io/web-allow-client created
+$ kubectl -n np exec client -- wget -qO- -T 2 http://web | head -4
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+$ kubectl -n np exec autre -- wget -qO- -T 2 http://web
+wget: download timed out
+command terminated with exit code 1
+```
+
+`client` passe, `autre` reste bloqué. Et la politique `deny-all-ingress` est toujours là : les deux s'**additionnent**. Pour le Pod `web`, deux politiques le sélectionnent ; le trafic autorisé est l'union de ce qu'elles autorisent (rien + « les clients sur le port 80 »).
+
+```bash
+$ kubectl get networkpolicy -n np
+NAME               POD-SELECTOR   AGE
+deny-all-ingress   <none>         25s
+web-allow-client   app=web        6s
+```
+
+Deux remarques importantes :
+
+- **Le Service ne change rien.** La politique s'applique aux **Pods**, que le trafic passe par le Service ou directement par l'IP du Pod. Les règles visent des Pods par leurs labels, jamais des Services.
+- **Les règles s'appliquent dès leur création**, aux Pods existants comme aux futurs : un nouveau Pod `role=client` est autorisé dès sa naissance, un Pod qui perd ce label perd l'accès.
+
+### La structure d'une règle
+
+Une règle `ingress` a deux parties, toutes deux facultatives :
+
+| Partie | Rôle | Si elle est absente |
+| --- | --- | --- |
+| `from` | une liste de **sources** autorisées | toutes les sources |
+| `ports` | une liste de **ports** autorisés (sur le Pod protégé) | tous les ports |
+
+Une source peut être :
+
+| Source | Autorise |
+| --- | --- |
+| `podSelector` | des Pods **du même namespace** que la politique, choisis par labels |
+| `namespaceSelector` | **tous** les Pods des namespaces choisis par labels |
+| `namespaceSelector` + `podSelector` **dans le même élément** | les Pods choisis, **dans** les namespaces choisis |
+| `ipBlock` | des plages d'adresses IP (leçon suivante) |
+
+Un port s'écrit `port` (un numéro ou le **nom** d'un port du conteneur, comme `http`) et `protocol` (`TCP` par défaut, `UDP`, `SCTP`). `endPort` permet une plage : `port: 30000`, `endPort: 32767`.
+
+## Autoriser un autre namespace
+
+Un Pod `ext`, avec le même label `role=client`, tourne dans le namespace `default`. Il est bloqué :
+
+```bash
+$ kubectl run ext --image=busybox:1.37 --labels=role=client -- sleep 1d
+pod/ext created
+$ kubectl exec ext -- wget -qO- -T 2 http://web.np
+wget: download timed out
+command terminated with exit code 1
+```
+
+(`web.np` : le Service `web` du namespace `np`, chapitre 6.) Le `podSelector` de `web-allow-client` ne regarde que le namespace de la politique, `np`. Un Pod `role=client` d'un autre namespace n'est donc pas concerné. Pour l'autoriser, il faut un **`namespaceSelector`**, qui choisit des namespaces… par leurs **labels**. On commence donc par en mettre un sur `default` :
+
+```bash
+$ kubectl label namespace default equipe=front
+namespace/default labeled
+$ kubectl get ns default --show-labels
+NAME      STATUS   AGE    LABELS
+default   Active   110s   equipe=front,kubernetes.io/metadata.name=default
+```
+
+Remarque le label **`kubernetes.io/metadata.name=default`** : Kubernetes le pose automatiquement sur **chaque** namespace, avec son nom. C'est le moyen le plus sûr de viser un namespace précis sans avoir à le labelliser soi-même.
+
+```yaml title="web-allow-front.yaml"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-allow-front
+  namespace: np
+spec:
+  podSelector:
+    matchLabels:
+      app: web
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              equipe: front
+          podSelector:
+            matchLabels:
+              role: client
+```
+
+(Pas de `policyTypes` ici : sans ce champ, Kubernetes déduit `Ingress`, plus `Egress` s'il y a une section `egress`.)
+
+```bash
+$ kubectl exec ext -- wget -qO- -T 2 http://web.np | head -1
+<!DOCTYPE html>
+```
+
+Le Pod `ext` (label `role=client`, namespace `default` étiqueté `equipe=front`) passe.
+
+## Le piège du ET et du OU
+
+Regarde bien l'indentation de la règle ci-dessus. `namespaceSelector` et `podSelector` sont dans **le même élément** de la liste `from` : un seul tiret. Maintenant, compare avec cette version, où il y a **deux tirets** :
+
+<Etapes>
+<Etape title="Un tiret : ET">
+
+```yaml
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              equipe: front
+          podSelector:
+            matchLabels:
+              role: client
+```
+
+**Une** source, avec deux conditions : les Pods `role=client` **ET** dans un namespace `equipe=front`.
+</Etape>
+<Etape title="Deux tirets : OU">
+
+```yaml
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              equipe: front
+        - podSelector:
+            matchLabels:
+              role: client
+```
+
+**Deux** sources : **tous** les Pods des namespaces `equipe=front`, **OU** les Pods `role=client` du namespace `np`.
+</Etape>
+</Etapes>
+
+Un seul tiret de différence, et un résultat très différent. Vérifions sur le cluster, avec un Pod `ext2` (label `role=autre`) dans `default` :
+
+| Pod testé | Un tiret (ET) | Deux tirets (OU) |
+| --- | --- | --- |
+| `default/ext` (`role=client`) | ouvert | ouvert |
+| `default/ext2` (`role=autre`) | **bloqué** | **ouvert** (il est dans un namespace `equipe=front`) |
+| `np/client` (`role=client`) | **bloqué** (`np` n'a pas le label `equipe=front`) | **ouvert** |
+| `np/autre` (`role=autre`) | bloqué | bloqué |
+
+`kubectl describe` aide à voir la différence. Version ET, un seul bloc `From` avec deux lignes :
+
+```
+  Allowing ingress traffic:
+    To Port: <any> (traffic allowed to all ports)
+    From:
+      NamespaceSelector: equipe=front
+      PodSelector: role=client
+```
+
+Version OU, deux blocs `From` :
+
+```
+  Allowing ingress traffic:
+    To Port: <any> (traffic allowed to all ports)
+    From:
+      NamespaceSelector: equipe=front
+    From:
+      PodSelector: role=client
+```
+
+C'est l'erreur de NetworkPolicy la plus fréquente, et une question classique de la certification CKAD. Relis toujours ton indentation avec `kubectl describe`.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), reproduis le scénario.
+
+<Etapes>
+<Etape title="Préparer">
+
+```bash
+$ kubectl create namespace np
+$ kubectl -n np run web --image=nginx:1.27 --labels=app=web --port=80
+$ kubectl -n np expose pod web --port=80
+$ kubectl -n np run client --image=busybox:1.37 --labels=role=client -- sleep 1d
+$ kubectl -n np run autre --image=busybox:1.37 --labels=role=autre -- sleep 1d
+$ kubectl -n np exec autre -- wget -qO- -T 2 http://web | head -1
+```
+
+Tout est ouvert : `<!DOCTYPE html>`.
+</Etape>
+<Etape title="Tout fermer">
+Applique `deny-all-ingress.yaml`, puis relance le `wget` depuis `client` et depuis `autre` : `download timed out` pour les deux. Si le premier essai passe encore, réessaie quelques secondes plus tard : le moteur de kindnet peut avoir besoin d'un instant juste après le démarrage du cluster.
+</Etape>
+<Etape title="Rouvrir pour client">
+Applique `web-allow-client.yaml`. `client` passe, `autre` non. Teste aussi par l'IP du Pod (`kubectl -n np get pod web -o wide`) : même résultat.
+</Etape>
+<Etape title="ET contre OU">
+Lance un Pod dans `default`, labellise `default`, puis applique tour à tour les deux versions de la règle (un tiret, deux tirets) et remplis toi-même le tableau ci-dessus.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **Une politique qui ne bloque rien.** Le plugin réseau ne gère pas les NetworkPolicy (Flannel seul…). Teste toujours avec un deny par défaut.
+- **Croire qu'une politique « allow » suffit à protéger.** Une politique qui autorise `role=client` vers `web` isole aussi `web` (il est sélectionné) : ce n'est pas un problème. Mais les **autres** Pods, non sélectionnés, restent grands ouverts. D'où le deny par défaut sur tout le namespace.
+- **Viser un Service.** Les règles visent des **Pods** par leurs labels. Vérifie que le `podSelector` correspond bien aux labels des Pods (`kubectl get pods --show-labels`), pas au nom du Service.
+- **Un `namespaceSelector` qui ne correspond à rien.** Il lit les **labels** des namespaces, pas leur nom. `name: outils` ne marche que si quelqu'un a posé ce label ; préfère `kubernetes.io/metadata.name: outils`.
+- **Un tiret de trop ou de moins.** ET contre OU : relis avec `kubectl describe networkpolicy`.
+- **Conclure trop vite.** Un test sans délai court peut bloquer de longues minutes ; un test lancé juste après la création du cluster peut précéder le démarrage du moteur. Utilise `-T 2` ou `-w 2`, et réessaie.
+
+## À retenir
+
+- Par défaut, **tout Pod peut joindre tout Pod**. Une **NetworkPolicy** liste le trafic autorisé pour les Pods qu'elle sélectionne (`podSelector`), en entrée (`ingress`) et/ou en sortie (`egress`).
+- Un Pod sélectionné par au moins une politique devient **isolé** dans ce sens : seul ce qui est autorisé passe. Les politiques **s'additionnent** ; il n'y a pas de règle « interdire ».
+- Elles sont appliquées par le **plugin réseau**, pas par Kubernetes : kindnet dans les labs. Un plugin qui ne les gère pas les ignore en silence.
+- Le point de départ : **deny par défaut**, `podSelector: {}` + `policyTypes: [Ingress]` sans règle. Puis on rouvre, politique par politique.
+- Sources : `podSelector` (même namespace), `namespaceSelector` (par labels de namespace ; `kubernetes.io/metadata.name` existe partout), les deux **dans le même élément = ET**, dans deux éléments = **OU**.
+- Un trafic bloqué ne reçoit **aucune réponse** : teste avec un délai court (`wget -T 2`, `nc -w 2`).
