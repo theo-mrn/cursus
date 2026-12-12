@@ -1,0 +1,605 @@
+---
+title: "Valider : schéma, valeurs par défaut, règles CEL (x-kubernetes-validations), règles de transition"
+description: "Tout ce qu'une CRD peut refuser sans webhook : les contraintes OpenAPI, les défauts et nullable, int-or-string, les listes associatives, puis les règles CEL (self, oldSelf, messageExpression, reason, fieldPath), leur budget de coût, et le ratcheting qui permet de resserrer un schéma sans casser l'existant."
+duration: 22
+---
+
+Une API se juge à ce qu'elle refuse. Le type `Backup` de la leçon précédente accepte une rétention de -5 jours, une sauvegarde sans base de données, et une cible S3 sans bucket. Le contrôleur qui réalisera ces objets devra alors tout revérifier, et l'erreur arrivera tard, dans ses logs, loin de la personne qui l'a commise.
+
+L'objectif de cette leçon : que l'**API server** refuse tout objet invalide, au moment du `kubectl apply`, avec un message clair. Sans écrire une ligne de code ni déployer de webhook. Trois outils, du plus simple au plus puissant : les contraintes du schéma OpenAPI, les valeurs par défaut, puis les règles **CEL**.
+
+## L'ordre des opérations
+
+Avant les outils, l'ordre dans lequel l'API server les applique à une écriture. Il explique la moitié des surprises :
+
+<Schema src="/schemas/kubernetes/validation-cel.png" alt="Une écriture d'objet personnalisé passe par huit étapes : décodage dans la version de la requête, élagage des champs inconnus, valeurs par défaut, admission en mutation, validation par le schéma, règles CEL, admission en validation, puis conversion vers la version stockée et écriture dans etcd. L'élagage, les défauts, le schéma et CEL sont décidés par la CRD. Les défauts passent avant la validation." />
+
+Les étapes 2, 3, 5 et 6 sont décidées par la CRD. L'admission (4 et 7) est le sujet du [chapitre 21](/parcours/kubernetes/admission/chaine-d-admission), la conversion celui de la leçon [Faire évoluer une CRD](/parcours/kubernetes/crd/versions-de-crd). Si un webhook de mutation modifie l'objet, l'élagage et les défauts sont rejoués après lui.
+
+## La CRD complète
+
+Voici `Backup`, cette fois avec un vrai contrat. Chaque bloc est expliqué ensuite.
+
+```yaml title="backup-crd-v2.yaml"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: backups.cursus.dev
+spec:
+  group: cursus.dev
+  scope: Namespaced
+  names:
+    plural: backups
+    singular: backup
+    kind: Backup
+    shortNames: [bk]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [database, schedule, target]
+              x-kubernetes-validations:
+                - rule: "self.retentionDays <= 30 || self.target.type == 's3'"
+                  messageExpression: "'une rétention de %d jours demande une cible s3 (cible actuelle : %s)'.format([self.retentionDays, self.target.type])"
+                  fieldPath: .retentionDays
+              properties:
+                database:
+                  type: string
+                  minLength: 1
+                  maxLength: 63
+                  pattern: '^[a-z][a-z0-9-]*$'
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: database est immuable
+                schedule:
+                  type: string
+                  maxLength: 64
+                retentionDays:
+                  type: integer
+                  minimum: 1
+                  maximum: 365
+                  default: 7
+                suspend:
+                  type: boolean
+                  default: false
+                timeout:
+                  x-kubernetes-int-or-string: true
+                  default: 30m
+                comment:
+                  type: string
+                  nullable: true
+                target:
+                  type: object
+                  required: [type]
+                  x-kubernetes-validations:
+                    - rule: "self.type != 's3' || has(self.bucket)"
+                      message: un bucket est obligatoire quand type vaut s3
+                      fieldPath: .bucket
+                      reason: FieldValueRequired
+                    - rule: "self.type != 'pvc' || has(self.claimName)"
+                      message: claimName est obligatoire quand type vaut pvc
+                      fieldPath: .claimName
+                      reason: FieldValueRequired
+                  properties:
+                    type:
+                      type: string
+                      maxLength: 3
+                      enum: [s3, pvc]
+                    bucket:
+                      type: string
+                      maxLength: 63
+                    claimName:
+                      type: string
+                      maxLength: 253
+                notify:
+                  type: array
+                  maxItems: 10
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [channel]
+                  items:
+                    type: object
+                    required: [channel]
+                    properties:
+                      channel:
+                        type: string
+                        maxLength: 32
+                      onFailureOnly:
+                        type: boolean
+                        default: true
+                options:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+```
+
+## Les contraintes du schéma
+
+Le schéma OpenAPI v3 offre les contraintes classiques, sans rien à programmer :
+
+| Type | Contraintes |
+| --- | --- |
+| tous | `enum`, `nullable`, `default` |
+| `string` | `minLength`, `maxLength`, `pattern` (expression régulière RE2), `format` (`date-time`, `uuid`, `byte`…) |
+| `integer`, `number` | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` |
+| `array` | `minItems`, `maxItems`, `items`, `x-kubernetes-list-type` |
+| `object` | `required`, `properties` ou `additionalProperties` (pas les deux), `minProperties`, `maxProperties` |
+
+`required` se déclare dans l'objet **parent** : c'est `spec` qui exige `database`, pas `database` qui s'exige lui-même. Un objet avec plusieurs fautes les reçoit **toutes** dans une seule réponse :
+
+```yaml title="pire.yaml"
+apiVersion: cursus.dev/v1
+kind: Backup
+metadata:
+  name: pire
+spec:
+  database: Compta_2024
+  retentionDays: 0
+  timeout: true
+  target:
+    type: nfs
+```
+
+```bash
+$ kubectl apply -f pire.yaml
+The Backup "pire" is invalid: 
+* spec.retentionDays: Invalid value: 0: spec.retentionDays in body should be greater than or equal to 1
+* spec.timeout: Invalid value: "boolean": spec.timeout in body must be of type integer,string: "boolean"
+* spec.database: Invalid value: "Compta_2024": spec.database in body should match '^[a-z][a-z0-9-]*$'
+* spec.target.type: Unsupported value: "nfs": supported values: "s3", "pvc"
+* spec.schedule: Required value
+* <nil>: Invalid value: null: some validation rules were not checked because the object was invalid; correct the existing errors to complete validation
+```
+
+Cinq erreurs de schéma, chacune avec son chemin complet (`spec.target.type`), plus une sixième ligne qui mérite attention : **les règles CEL n'ont pas été évaluées**. Quand le schéma échoue, l'API server ne lance pas CEL (les règles supposent des types corrects ; évaluer `self.retentionDays <= 30` sur un booléen n'aurait pas de sens). La personne corrige les cinq fautes, renvoie l'objet, et découvre alors les erreurs CEL. Deux allers-retours, c'est normal.
+
+`pattern` utilise la syntaxe **RE2** (celle de Go) : pas de références arrière ni de *lookahead*. Et `enum` est vérifié à la lettre, casse comprise : `S3` n'est pas `s3`.
+
+## Les valeurs par défaut
+
+`default` remplit un champ **absent** au moment de l'écriture. Un objet minimal :
+
+```yaml title="minimal.yaml"
+apiVersion: cursus.dev/v1
+kind: Backup
+metadata:
+  name: minimal
+spec:
+  database: compta
+  schedule: "0 3 * * *"
+  target:
+    type: pvc
+    claimName: sauvegardes
+  notify:
+    - channel: equipe-compta
+```
+
+```bash
+$ kubectl apply -f minimal.yaml
+backup.cursus.dev/minimal created
+
+$ kubectl get bk minimal -o jsonpath='{.spec}' | jq .
+{
+  "database": "compta",
+  "notify": [
+    {
+      "channel": "equipe-compta",
+      "onFailureOnly": true
+    }
+  ],
+  "retentionDays": 7,
+  "schedule": "0 3 * * *",
+  "suspend": false,
+  "target": {
+    "claimName": "sauvegardes",
+    "type": "pvc"
+  },
+  "timeout": "30m"
+}
+```
+
+`retentionDays`, `suspend` et `timeout` ont reçu leur défaut, et l'élément de `notify` aussi (`onFailureOnly: true`) : les défauts s'appliquent à tous les niveaux, éléments de liste compris. Quelques règles à connaître :
+
+- Un défaut ne s'applique que si le **parent existe**. `spec.retentionDays` n'est rempli que si `spec` est présent. Pour qu'un objet sans `spec` en reçoive un, il faut un défaut sur `spec` lui-même (`default: {}`), et les défauts de ses champs suivent. Piège : ce défaut est **validé** à l'écriture de la CRD, règles CEL comprises, et tel quel, sans les défauts de ses champs. Une CRD dont `spec` a `default: {}` et une règle `self.type != 's3' || self.bucket != ''` (avec `type` qui a lui-même un défaut) est refusée :
+
+  ```bash
+  $ kubectl apply -f cibles-crd.yaml
+  The CustomResourceDefinition "cibles.cursus.dev" is invalid: spec.validation.openAPIV3Schema.properties[spec].default: Invalid value: "object": no such key: type evaluating rule: un bucket est obligatoire quand type vaut s3
+  ```
+
+  La règle lit `self.type` dans `{}`. Écris-la avec `has()` (`!has(self.type) || …`), ou donne un défaut complet (`default: {type: pvc}`).
+- Les défauts sont appliqués à l'**écriture** (dans la version de la requête) et aussi à la **lecture** depuis etcd (dans la version stockée), sans réécrire etcd. Ajouter un défaut à une CRD existante le fait donc apparaître sur les anciens objets dès leur prochaine lecture.
+- Le défaut est lui-même validé et élagué quand tu écris la CRD : un défaut invalide est refusé tout de suite.
+
+### null, nullable et défaut
+
+Un `null` explicite est traité selon `nullable` :
+
+```bash
+$ curl -s -X POST -H 'Content-Type: application/json' localhost:8099/apis/cursus.dev/v1/namespaces/default/backups -d '{"apiVersion":"cursus.dev/v1","kind":"Backup","metadata":{"name":"nul2"},"spec":{"database":"compta","schedule":"0 3 * * *","comment":null,"retentionDays":null,"target":{"type":"pvc","claimName":"s"}}}' | jq -c .spec
+{"comment":null,"database":"compta","retentionDays":7,"schedule":"0 3 * * *","suspend":false,"target":{"claimName":"s","type":"pvc"},"timeout":"30m"}
+
+$ kubectl patch bk minimal --type=merge -p '{"spec":{"comment":null,"retentionDays":null}}'
+backup.cursus.dev/minimal patched (no change)
+```
+
+- `retentionDays: null` (champ non `nullable`, avec un défaut) : le `null` est supprimé, **puis** le défaut s'applique. Résultat : 7.
+- `comment: null` (`nullable: true`) : le `null` est **conservé** tel quel, et aucun défaut ne s'applique.
+
+L'essai passe par curl, et pas par `kubectl apply`, pour une raison : `kubectl apply` retire lui-même les `null` d'un manifeste avant d'envoyer une création. Le même objet créé avec `kubectl apply` arrive sans `comment` du tout.
+
+Le `kubectl patch` montre le cas courant : dans un merge patch, `null` veut dire « supprime ce champ ». `comment` est retiré (il n'existait pas), `retentionDays` aussi… puis le défaut le remet aussitôt à 7. Résultat net : rien n'a changé, et kubectl l'affiche (`patched (no change)`). On ne « vide » pas un champ qui a un défaut.
+
+### Entier ou chaîne : x-kubernetes-int-or-string
+
+Certains champs acceptent deux formes, comme `maxUnavailable: 1` ou `25%` dans un Deployment. `timeout` en est un : 600 (secondes) ou `"10m"`. Le schéma ne lui donne pas de `type` (exception prévue par les règles structurelles) :
+
+```yaml
+                timeout:
+                  x-kubernetes-int-or-string: true
+                  default: 30m
+```
+
+Un booléen est refusé (`timeout: true` dans `pire.yaml`), un entier et une chaîne passent. Pour aller plus loin (borner l'entier, imposer un format à la chaîne), il faut CEL, avec `type(self) == int`.
+
+## Les listes : atomic, set, map
+
+Une liste d'objets pose deux questions : deux éléments peuvent-ils être identiques, et comment fusionner deux versions de la liste ? `x-kubernetes-list-type` y répond :
+
+| `x-kubernetes-list-type` | Sens | Doublons | Fusion (server-side apply) |
+| --- | --- | --- | --- |
+| `atomic` (défaut) | la liste est une seule valeur | permis | remplacée en entier, un seul propriétaire |
+| `set` | ensemble de scalaires | refusés | élément par élément |
+| `map` | éléments identifiés par une ou plusieurs clés (`x-kubernetes-list-map-keys`) | clé en double refusée | élément par élément, par clé |
+
+`notify` est une liste associative, identifiée par `channel`. Un doublon de clé est refusé, sans une ligne de CEL :
+
+```bash
+$ kubectl patch bk minimal --type=json -p '[{"op":"add","path":"/spec/notify/-","value":{"channel":"equipe-compta"}}]'
+The Backup "minimal" is invalid: spec.notify[1]: Duplicate value: {"channel":"equipe-compta"}
+```
+
+Le second intérêt est la fusion par server-side apply (détaillée dans [Server-side apply en profondeur](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)). Deux équipes, deux gestionnaires de champs, chacune n'envoie que **son** entrée :
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-compta -f - <<<'{"apiVersion":"cursus.dev/v1","kind":"Backup","metadata":{"name":"compta"},"spec":{"database":"compta","schedule":"0 3 * * *","target":{"type":"pvc","claimName":"sauvegardes"},"notify":[{"channel":"equipe-compta"}]}}'
+backup.cursus.dev/compta serverside-applied
+
+$ kubectl apply --server-side --field-manager=astreinte -f - <<<'{"apiVersion":"cursus.dev/v1","kind":"Backup","metadata":{"name":"compta"},"spec":{"notify":[{"channel":"astreinte","onFailureOnly":false}]}}'
+backup.cursus.dev/compta serverside-applied
+
+$ kubectl get bk compta -o jsonpath='{.spec.notify}' | jq -c .
+[{"channel":"equipe-compta","onFailureOnly":true},{"channel":"astreinte","onFailureOnly":false}]
+
+$ kubectl get bk compta --show-managed-fields -o json | jq -c '.metadata.managedFields[] | {manager, notify: .fieldsV1["f:spec"]["f:notify"]}'
+{"manager":"astreinte","notify":{"k:{\"channel\":\"astreinte\"}":{".":{},"f:channel":{},"f:onFailureOnly":{}}}}
+{"manager":"equipe-compta","notify":{"k:{\"channel\":\"equipe-compta\"}":{".":{},"f:channel":{}}}}
+```
+
+Chacune possède son élément, identifié par sa clé (`k:{"channel":"astreinte"}`). Avec une liste `atomic`, le second apply entre en conflit avec le premier, propriétaire de toute la liste. C'est le cas de `labels` dans la CRD `tags.cursus.dev` (plus bas), une simple liste de chaînes sans `x-kubernetes-list-type` :
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-a -f - <<<'{"apiVersion":"cursus.dev/v1","kind":"Tag","metadata":{"name":"t"},"spec":{"labels":["compta"]}}'
+tag.cursus.dev/t serverside-applied
+
+$ kubectl apply --server-side --field-manager=equipe-b -f - <<<'{"apiVersion":"cursus.dev/v1","kind":"Tag","metadata":{"name":"t"},"spec":{"labels":["astreinte"]}}'
+error: Apply failed with 1 conflict: conflict with "equipe-a": .spec.labels
+Please review the fields above--they currently have other managers. Here
+are the ways you can resolve this warning:
+…
+``` Les clés d'une liste `map` doivent être `required` (ou avoir un défaut), et un élément de liste associative ne peut être que de type `object`.
+
+## Les règles CEL
+
+Le schéma ne sait pas dire « si la cible est S3, un bucket est obligatoire », ni « la base de données ne change plus après la création ». Pour tout ce qui relie plusieurs champs ou compare l'avant et l'après, il y a **CEL** (*Common Expression Language*), un langage d'expressions créé par Google : sans boucle infinie, sans effet de bord, au coût calculable. L'API server l'évalue lui-même. Les règles s'écrivent dans `x-kubernetes-validations`, sur n'importe quel nœud du schéma, et sont **GA depuis 1.29**.
+
+### self : la valeur du nœud
+
+`self` désigne la valeur à l'endroit où la règle est posée. Sur `target`, `self` est l'objet `target` :
+
+```yaml
+                target:
+                  type: object
+                  x-kubernetes-validations:
+                    - rule: "self.type != 's3' || has(self.bucket)"
+                      message: un bucket est obligatoire quand type vaut s3
+                      fieldPath: .bucket
+                      reason: FieldValueRequired
+```
+
+La règle se lit « soit ce n'est pas S3, soit il y a un bucket ». C'est la forme typique d'une implication (« si A alors B » s'écrit `!A || B`). Quelques briques utiles :
+
+| Expression | Sens |
+| --- | --- |
+| `has(self.bucket)` | le champ est présent (indispensable avant de lire un champ facultatif) |
+| `self.x in ['a', 'b']` | appartenance |
+| `self.name.startsWith('prod-')`, `endsWith`, `contains`, `matches('^[a-z]+$')` | chaînes |
+| `self.items.all(i, i.port > 1024)`, `exists`, `exists_one`, `filter`, `map` | listes |
+| `self.items.size()` | taille d'une liste, d'une chaîne, d'un dictionnaire |
+| `string(self.n)`, `int(self.s)` | conversions |
+| `isQuantity(self.memory) && quantity(self.memory).isLessThan(quantity('8Gi'))` | quantités Kubernetes (`512Mi`, `2Gi`) |
+| `self.?bucket.orValue('')` | lecture facultative, avec valeur de secours |
+
+Lire un champ absent fait échouer la règle (`no such key`). D'où `has()`, ou la lecture facultative `self.?champ`. Les champs qui ont un défaut, eux, sont toujours présents au moment de la validation (l'ordre de la première section).
+
+### message, messageExpression, reason, fieldPath
+
+```bash
+$ kubectl apply -f s3.yaml
+The Backup "archive" is invalid: spec.target.bucket: Required value: un bucket est obligatoire quand type vaut s3
+
+$ kubectl apply -f longue.yaml
+The Backup "longue" is invalid: spec.retentionDays: Invalid value: une rétention de 90 jours demande une cible s3 (cible actuelle : pvc)
+
+$ kubectl create -f longue.yaml --dry-run=client -o json > longue.json
+
+$ curl -s -X POST -H 'Content-Type: application/json' --data @longue.json localhost:8099/apis/cursus.dev/v1/namespaces/default/backups | jq '{code, reason, details}'
+{
+  "code": 422,
+  "reason": "Invalid",
+  "details": {
+    "name": "longue",
+    "group": "cursus.dev",
+    "kind": "Backup",
+    "causes": [
+      {
+        "reason": "FieldValueInvalid",
+        "message": "Invalid value: une rétention de 90 jours demande une cible s3 (cible actuelle : pvc)",
+        "field": "spec.retentionDays"
+      }
+    ]
+  }
+}
+```
+
+Pour la cible S3 sans bucket, la réponse JSON porte `"reason": "FieldValueRequired"` et `"field": "spec.target.bucket"`, grâce à `reason` et `fieldPath`. Pour la rétention, la règle est posée sur `spec` (elle relie deux champs, `retentionDays` et `target.type`), mais l'erreur désigne `spec.retentionDays`, grâce à `fieldPath: .retentionDays`. Et le message est calculé : 90 jours, cible `pvc`.
+
+| Champ | Effet |
+| --- | --- |
+| `message` | message fixe |
+| `messageExpression` | message calculé par une expression CEL (une chaîne d'au plus 5 Kio, sans saut de ligne) ; prioritaire sur `message`, qui sert de secours si elle échoue |
+| `fieldPath` | le champ désigné dans l'erreur (`spec.retentionDays` au lieu de `spec`), relatif au nœud de la règle |
+| `reason` | `FieldValueInvalid` (défaut), `FieldValueRequired`, `FieldValueForbidden` ou `FieldValueDuplicate` : le type d'erreur dans la réponse, que lisent les clients et les outils |
+
+`fieldPath` compte plus qu'il n'y paraît : c'est lui qu'un éditeur ou un outil de CI utilise pour souligner la bonne ligne.
+
+Un piège réel, rencontré en écrivant cette CRD : la première version du message concaténait des chaînes avec `+`.
+
+```bash
+$ grep messageExpression backup-crd-v2-cher.yaml
+                  messageExpression: "'une rétention de ' + string(self.retentionDays) + ' jours demande une cible s3 (cible actuelle : ' + self.target.type + ')'"
+
+$ kubectl apply -f backup-crd-v2-cher.yaml
+The CustomResourceDefinition "backups.cursus.dev" is invalid: 
+* spec.validation.openAPIV3Schema.properties[spec].x-kubernetes-validations[0].messageExpression: Forbidden: estimated messageExpression cost exceeds budget by factor of more than 100x (try simplifying the rule, or adding maxItems, maxProperties, and maxLength where arrays, maps, and strings are declared)
+* spec.validation.openAPIV3Schema.properties[spec].x-kubernetes-validations[0].messageExpression: Forbidden: contributed to estimated rule cost total exceeding cost limit for entire OpenAPIv3 schema
+* spec.validation.openAPIV3Schema: Forbidden: x-kubernetes-validations estimated rule cost total for entire OpenAPIv3 schema exceeds budget by factor of more than 100x (try simplifying the rule, or adding maxItems, maxProperties, and maxLength where arrays, maps, and strings are declared)
+```
+
+En réduisant l'expression morceau par morceau, le coupable est `string(self.retentionDays)` suivi d'une concaténation : l'estimateur ne sait pas borner la longueur du texte produit par `string()` sur un entier, et suppose le pire. `'a' + self.target.type` passe, `string(self.retentionDays)` seul passe, leur concaténation non. La solution est `format()`, dont l'estimation est bornée : `'… %d jours … %s)'.format([self.retentionDays, self.target.type])`. Le message lui-même compte dans le budget, au même titre que la règle (la section sur le coût, plus bas, explique ces chiffres).
+
+### oldSelf : les règles de transition
+
+Une règle qui mentionne `oldSelf` devient une **règle de transition** : elle compare la nouvelle valeur à l'ancienne. `database` ne doit plus changer après la création :
+
+```yaml
+                database:
+                  type: string
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: database est immuable
+```
+
+```bash
+$ kubectl patch bk minimal --type=merge -p '{"spec":{"database":"paie"}}'
+The Backup "minimal" is invalid: spec.database: Invalid value: "paie": database est immuable
+```
+
+Les règles de transition ont trois particularités :
+
+- Elles ne s'évaluent **jamais à la création** : il n'y a pas d'ancienne valeur.
+- Elles ne s'évaluent que si l'ancienne **et** la nouvelle valeur existent. Sur un champ facultatif, ajouter ou retirer le champ échappe à la règle. L'essai, avec la même règle `self == oldSelf` posée sur `comment` (facultatif) :
+
+```bash
+$ kubectl patch bk compta --type=merge -p '{"spec":{"comment":"première"}}'
+backup.cursus.dev/compta patched
+
+$ kubectl patch bk compta --type=merge -p '{"spec":{"comment":"seconde"}}'
+The Backup "compta" is invalid: spec.comment: Invalid value: "seconde": comment est immuable
+
+$ kubectl patch bk compta --type=json -p '[{"op":"remove","path":"/spec/comment"}]'
+backup.cursus.dev/compta patched
+```
+
+Le champ « immuable » a été ajouté puis retiré sans résistance ; seule la modification a été refusée. Pour interdire aussi l'ajout et le retrait, pose la règle sur le parent (`has(oldSelf.x) == has(self.x)`), ou utilise `optionalOldSelf: true` : la règle s'évalue alors toujours, et `oldSelf` devient une valeur facultative (`oldSelf.hasValue()`, `oldSelf.value()`, `oldSelf.orValue(…)`).
+- Elles ne peuvent pas se placer sous une liste `atomic` ou `set` : l'API server ne saurait pas quel élément ancien correspond à quel élément nouveau. Sous une liste `map`, si (les éléments se correspondent par leur clé). La CRD est refusée sinon :
+
+```bash
+$ kubectl apply -f tags-transition.yaml
+The CustomResourceDefinition "tags.cursus.dev" is invalid: spec.validation.openAPIV3Schema.properties[spec].properties[labels].items.x-kubernetes-validations[0].rule: Invalid value: "self == oldSelf": oldSelf cannot be used on the uncorrelatable portion of the schema within spec.validation.openAPIV3Schema.properties[spec].properties[labels]
+```
+
+D'autres transitions classiques : `self >= oldSelf` (un compteur qui ne baisse jamais, un volume qui ne rétrécit pas), `oldSelf != 'Terminé' || self == 'Terminé'` (un état final), `self.all(e, e in oldSelf)` (une liste où l'on ne retire rien). La règle `self == oldSelf` est l'équivalent déclaratif des champs immuables des types intégrés (`spec.selector` d'un Deployment).
+
+## Le budget de coût
+
+CEL garantit que chaque règle **termine**, mais pas qu'elle termine vite : `self.items.all(i, i.matches(…))` sur une liste de 100 000 chaînes de 1 000 caractères bloquerait l'API server. Kubernetes impose donc des budgets, à deux moments.
+
+**À l'écriture de la CRD**, l'API server **estime** le coût de chaque règle dans le pire cas, à partir du schéma. Sans `maxItems` ni `maxLength`, le pire cas est la plus grosse requête possible (3 Mio). Une règle innocente :
+
+```yaml title="cel-cout.yaml (extrait)"
+                labels:
+                  type: array
+                  items:
+                    type: string
+                  x-kubernetes-validations:
+                    - rule: "self.all(l, l.matches('^[a-z0-9-]+$'))"
+                      message: étiquettes en minuscules
+```
+
+```bash
+$ kubectl apply -f cel-cout.yaml
+The CustomResourceDefinition "tags.cursus.dev" is invalid: 
+* spec.validation.openAPIV3Schema.properties[spec].properties[labels].x-kubernetes-validations[0].rule: Forbidden: estimated rule cost exceeds budget by factor of more than 100x (try simplifying the rule, or adding maxItems, maxProperties, and maxLength where arrays, maps, and strings are declared)
+* spec.validation.openAPIV3Schema.properties[spec].properties[labels].x-kubernetes-validations[0].rule: Forbidden: contributed to estimated rule cost total exceeding cost limit for entire OpenAPIv3 schema
+* spec.validation.openAPIV3Schema: Forbidden: x-kubernetes-validations estimated rule cost total for entire OpenAPIv3 schema exceeds budget by factor of more than 100x (try simplifying the rule, or adding maxItems, maxProperties, and maxLength where arrays, maps, and strings are declared)
+```
+
+La CRD est refusée **avant** d'exister, et le message dit quoi faire. Sans borne, l'estimateur suppose une liste qui remplit 3 Mio, faite de chaînes qui remplissent aussi 3 Mio, et une expression régulière exécutée sur chacune : plus de cent fois le budget. Avec les bornes, la même règle passe :
+
+```yaml title="cel-cout.yaml (corrigé)"
+                labels:
+                  type: array
+                  maxItems: 50
+                  items:
+                    type: string
+                    maxLength: 63
+```
+
+```bash
+$ kubectl apply -f cel-cout.yaml
+customresourcedefinition.apiextensions.k8s.io/tags.cursus.dev created
+```
+
+Le facteur affiché aide à régler les bornes. Pour une règle quadratique (chaque élément comparé à tous les autres), sur des chaînes de 64 caractères au plus :
+
+```bash
+$ grep -o '"rule": "[^"]*"' lots-crd.json
+"rule": "self.all(a, self.exists(b, b == a))"
+
+$ kubectl apply -f lots-1000.json --dry-run=server
+The CustomResourceDefinition "lots.cursus.dev" is invalid: spec.validation.openAPIV3Schema.properties[spec].properties[labels].x-kubernetes-validations[0].rule: Forbidden: estimated rule cost exceeds budget by factor of 3.2x (try simplifying the rule, or adding maxItems, maxProperties, and maxLength where arrays, maps, and strings are declared)
+
+$ kubectl apply -f lots-5000.json --dry-run=server
+The CustomResourceDefinition "lots.cursus.dev" is invalid: 
+* spec.validation.openAPIV3Schema.properties[spec].properties[labels].x-kubernetes-validations[0].rule: Forbidden: estimated rule cost exceeds budget by factor of 80.0x (try simplifying the rule, or adding maxItems, maxProperties, and maxLength where arrays, maps, and strings are declared)
+…
+
+$ kubectl apply -f lots-500.json
+customresourcedefinition.apiextensions.k8s.io/lots.cursus.dev created
+```
+
+`maxItems: 1000` dépasse de 3,2 fois, `maxItems: 5000` de 80 fois : le coût croît comme le **carré** du nombre d'éléments (cinq fois plus d'éléments, vingt-cinq fois plus de coût). À 500, la règle passe juste sous le plafond.
+
+| Budget | Valeur | Quand |
+| --- | --- | --- |
+| coût estimé d'une règle | 10 000 000 | écriture de la CRD |
+| coût estimé total de la CRD | 100 000 000 | écriture de la CRD |
+| coût réel d'un appel | 1 000 000 | chaque validation |
+| coût réel total pour un objet | 10 000 000 | chaque validation |
+
+Une unité de coût correspond à peu près à une opération élémentaire ; le budget réel total d'un objet représente environ une seconde de calcul. Ces valeurs sont **fixes**, aucune option ne les change. La règle pratique : **toute liste, tout dictionnaire et toute chaîne qu'une règle parcourt reçoit une borne** (`maxItems`, `maxProperties`, `maxLength`). C'est aussi une bonne hygiène d'API.
+
+**À chaque validation**, le coût réel est mesuré. L'estimation est un plafond, le coût réel est souvent bien plus bas. Mais une règle estimée sous 10 millions peut quand même dépasser le million d'unités par appel sur un gros objet :
+
+```bash
+$ kubectl create -f long-200.json
+lot.cursus.dev/long-200 created
+
+$ kubectl create -f long-500.json
+The Lot "long-500" is invalid: spec.labels: Invalid value: "array": 'operation cancelled: actual cost limit exceeded': no further validation rules will be run due to call cost exceeds limit for rule: test
+```
+
+Avec la CRD `lots.cursus.dev` (`maxItems: 500`, chaînes de 64 caractères au plus) et la règle quadratique ci-dessus, estimée sous les 10 millions et donc acceptée. 200 étiquettes de 64 caractères passent. 500 étiquettes de 64 caractères, le maximum que le schéma autorise, dépassent le **million d'unités par appel** : l'objet est refusé, alors qu'il respecte toutes les bornes du schéma. Le texte de l'erreur (`rule: test`) reprend le `message` de la règle.
+
+La leçon : une règle dont l'estimation frôle le plafond peut refuser des objets valides au pire cas. Garde une marge (un facteur 10 sous l'estimation maximale est confortable), ou réécris la règle en linéaire : ici, `self.all(…)` n'était qu'un contrôle de doublons, que `x-kubernetes-list-type: set` fait gratuitement.
+
+## Resserrer un schéma : le ratcheting
+
+Le scénario de production : la CRD est en place depuis un an, des centaines d'objets existent, et tu veux durcir une règle (la rétention passe à 90 jours maximum). Certains objets existants la violent. Avant 1.28, la moindre modification de ces objets (ajouter un label, changer `suspend`) était refusée tant que leur rétention n'était pas corrigée, y compris pour le contrôleur qui met à jour leur status.
+
+Le **ratcheting** (cliquet, en français : on peut avancer, pas reculer) résout ce problème. Il est **GA depuis 1.33** : une mise à jour est acceptée même si l'objet reste invalide, à condition que **les parties invalides n'aient pas changé**.
+
+```bash
+$ kubectl apply -f ancien.yaml
+backup.cursus.dev/ancien created
+
+$ grep -A2 'retentionDays:' backup-crd-90.yaml | head -4
+                retentionDays:
+                  type: integer
+                  minimum: 1
+                  maximum: 90
+
+$ kubectl apply -f backup-crd-90.yaml
+customresourcedefinition.apiextensions.k8s.io/backups.cursus.dev configured
+
+$ kubectl patch bk ancien --type=merge -p '{"spec":{"schedule":"0 1 * * *"}}'
+backup.cursus.dev/ancien patched
+
+$ kubectl patch bk ancien --type=merge -p '{"spec":{"retentionDays":150}}'
+The Backup "ancien" is invalid: spec.retentionDays: Invalid value: 150: spec.retentionDays in body should be less than or equal to 90
+
+$ kubectl patch bk ancien --type=merge -p '{"spec":{"retentionDays":60}}'
+backup.cursus.dev/ancien patched
+
+$ kubectl patch bk ancien --type=merge -p '{"spec":{"retentionDays":200}}'
+The Backup "ancien" is invalid: spec.retentionDays: Invalid value: 200: spec.retentionDays in body should be less than or equal to 90
+```
+
+L'objet `ancien` a été créé avec 200 jours de rétention (vers S3, donc permis), puis la CRD a été durcie à 90 jours maximum. Il est désormais invalide. Pourtant :
+
+1. Changer `schedule` passe : `retentionDays` n'a pas bougé, son erreur est « ancienne », le cliquet la tolère.
+2. Passer à 150 jours est refusé : le champ change, et sa nouvelle valeur est invalide. On ne peut pas aggraver, ni même déplacer, une erreur.
+3. Passer à 60 jours passe : la nouvelle valeur est valide.
+4. Revenir à 200 jours est refusé : le cliquet ne recule pas. Une fois l'objet remis en règle, il le reste.
+
+Le ratcheting ne réécrit rien et ne signale rien : `ancien` restait invalide entre la mise à jour de la CRD et sa correction, et rien ne te le disait. Avant de durcir un schéma, liste les objets qui violeront la nouvelle règle (par exemple avec `kubectl get bk -A -o json | jq` sur le champ concerné) et préviens leurs propriétaires.
+
+Ce que le ratcheting ne couvre pas (les erreurs restent bloquantes) :
+
+- les règles de **transition** (celles qui utilisent `oldSelf`), qui expriment justement une contrainte sur le changement ;
+- les contraintes dans `allOf`, `anyOf`, `oneOf`, `not` ;
+- un champ devenu `required`, un changement de `x-kubernetes-list-type` ou de clés de liste ;
+- la validation intégrée de `metadata` (nom, labels).
+
+Avec `optionalOldSelf: true`, tu peux écrire ta propre logique de cliquet pour les cas qu'il ne couvre pas (par exemple « une ancienne valeur d'enum retirée reste permise sur les objets qui l'avaient déjà »).
+
+## Essaie
+
+Dans le playground ou dans le cluster du [lab CRD](/parcours/kubernetes/crd/lab-crd) :
+
+<Etapes>
+<Etape title="Installer la CRD complète">
+Applique `backup-crd-v2.yaml` (supprime d'abord les Backups de la leçon précédente : `kubectl delete bk --all`).
+</Etape>
+<Etape title="Défauts et nullable">
+Crée `minimal.yaml` et lis son `spec`. Puis `kubectl patch bk minimal --type=merge -p '{"spec":{"retentionDays":null}}'` : que vaut `retentionDays` ensuite ?
+</Etape>
+<Etape title="Les refus">
+Crée `pire.yaml`, puis un Backup S3 sans bucket, puis un Backup `pvc` avec 90 jours de rétention. Compare les trois messages et leur chemin.
+</Etape>
+<Etape title="La transition">
+Change `database` de `minimal` avec un `kubectl patch`. Puis ajoute un deuxième élément `equipe-compta` à `notify`.
+</Etape>
+<Etape title="Le budget">
+Applique la CRD `tags.cursus.dev` de la section sur le coût, lis l'erreur, puis ajoute `maxItems: 20` et `maxLength: 63` et réessaie.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message (extrait) | Cause |
+| --- | --- |
+| `Unsupported value: "nfs": supported values: "s3", "pvc"` | `enum` |
+| `should match '^[a-z][a-z0-9-]*$'` | `pattern` |
+| `Required value` | champ dans `required`, ou `reason: FieldValueRequired` |
+| `Duplicate value: {"channel":"…"}` | clé en double dans une liste `map` |
+| `no such key: type evaluating rule: …` | la règle lit un champ absent (y compris dans un `default` validé à l'écriture de la CRD) : `has()` ou `self.?type` |
+| `estimated rule cost exceeds budget by factor of …` | liste ou chaîne sans borne parcourue par une règle |
+| `oldSelf cannot be used on the uncorrelatable portion of the schema` | règle de transition sous une liste `atomic` ou `set` |
+| `compilation failed: ERROR: <input>:1:…` | erreur de syntaxe CEL, refusée dès l'écriture de la CRD |
+
+## À retenir
+
+- Ordre à l'écriture : **élagage, défauts, (mutation), schéma, CEL, (validation), stockage**. Les règles voient l'objet complété par ses défauts.
+- Les contraintes OpenAPI (`enum`, `pattern`, bornes, `required` dans le parent) couvrent l'essentiel ; toutes les erreurs sont renvoyées ensemble.
+- `default` remplit les champs absents, à l'écriture et à la lecture ; un `null` non `nullable` est supprimé puis remplacé par le défaut ; `nullable: true` garde le `null`. `x-kubernetes-int-or-string` pour les champs à deux formes.
+- `x-kubernetes-list-type: map` + `x-kubernetes-list-map-keys` : doublons refusés, fusion élément par élément en server-side apply.
+- CEL (`x-kubernetes-validations`, GA en 1.29) : `self` est la valeur du nœud ; `messageExpression`, `fieldPath` et `reason` font des erreurs utiles. `oldSelf` fait une règle de transition, jamais évaluée à la création ni quand l'ancienne valeur manque (`optionalOldSelf` pour ça).
+- Le coût est **estimé au pire** à l'écriture de la CRD (10 millions par règle, 100 millions par CRD) puis mesuré à chaque appel (1 million par appel, 10 millions par objet) : borne tout ce que les règles parcourent.
+- Le **ratcheting** (GA en 1.33) permet de durcir un schéma : une partie déjà invalide et inchangée ne bloque pas une mise à jour. Les règles de transition n'en profitent pas.

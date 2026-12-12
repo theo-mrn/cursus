@@ -1,0 +1,314 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation :
+# - CRD sites.web.cursus.dev avec une seule version, v1alpha1 (champ spec.domain), et 5 objets Site
+#   (3 dans equipe-a, 2 dans equipe-b), donc stockés en v1alpha1 dans etcd.
+# - Un vrai webhook de conversion (namespace conversion) : un script Python de la bibliothèque standard
+#   (/root/webhook/convert.py, monté par ConfigMap) dans l'image python:3.15.3-alpine, en HTTPS sur 8443,
+#   derrière le Service site-conversion:443. Certificat serveur pour site-conversion.conversion.svc, signé
+#   par une autorité de lab (/root/webhook/ca.crt), valable jusqu'en 2046. La clé est ici, en clair :
+#   c'est un certificat jetable, propre à ce lab. En production, cert-manager le génère et injecte le caBundle.
+# - L'apprenant ajoute v1 (spec.hostname), branche le webhook, change la version stockée, migre les objets,
+#   nettoie status.storedVersions puis retire v1alpha1.
+#
+# Les checks lisent etcd (kubectl exec dans le Pod statique etcd-controlplane, qui contient etcdctl)
+# pour vérifier la version réellement stockée de chaque objet.
+
+cluster:
+  workers: 0
+
+setup: |
+  kubectl create namespace equipe-a >/dev/null
+  kubectl create namespace equipe-b >/dev/null
+  kubectl apply -f /root/site-crd.yaml >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/sites.web.cursus.dev --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - >/dev/null <<'SITES'
+  {"apiVersion": "v1", "kind": "List", "items": [
+    {"apiVersion": "web.cursus.dev/v1alpha1", "kind": "Site", "metadata": {"name": "blog", "namespace": "equipe-a"}, "spec": {"domain": "blog.example.com"}},
+    {"apiVersion": "web.cursus.dev/v1alpha1", "kind": "Site", "metadata": {"name": "boutique", "namespace": "equipe-a"}, "spec": {"domain": "boutique.example.com", "replicas": 3}},
+    {"apiVersion": "web.cursus.dev/v1alpha1", "kind": "Site", "metadata": {"name": "docs", "namespace": "equipe-a"}, "spec": {"domain": "docs.example.com"}},
+    {"apiVersion": "web.cursus.dev/v1alpha1", "kind": "Site", "metadata": {"name": "api", "namespace": "equipe-b"}, "spec": {"domain": "api.example.com", "replicas": 2}},
+    {"apiVersion": "web.cursus.dev/v1alpha1", "kind": "Site", "metadata": {"name": "statut", "namespace": "equipe-b"}, "spec": {"domain": "status.example.com"}}
+  ]}
+  SITES
+  kubectl create namespace conversion >/dev/null
+  cat > /tmp/tls.crt <<'CRT'
+  -----BEGIN CERTIFICATE-----
+  MIIDdzCCAl+gAwIBAgIJAIy866hvivbSMA0GCSqGSIb3DQEBCwUAMB0xGzAZBgNV
+  BAMMEnNpdGUtY29udmVyc2lvbi1jYTAeFw0yNjEyMTIxMDMwMDNaFw00NjEyMDcx
+  MDMwMDNaMCkxJzAlBgNVBAMMHnNpdGUtY29udmVyc2lvbi5jb252ZXJzaW9uLnN2
+  YzCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANQEsN6hy+ypfLdmnJ1t
+  W+KJgYK+lHD37jjjSw4qbTT/DeHxJk1eVA7Zi/nU+l6bHTuzXCJRxx3s/cw5IdEI
+  y6409lLfUH0vlNxWyym1V9QQFsYu+UFx+u6Sn9e36yS/n16sxjIBXVrFOyx88Yju
+  +drgRVcUazf8jv3YjtFUqh3YDX5Q82x3xSlO0CwLYhuybONWlwd9nUoVc4Ri+bQK
+  DBQDn/BJjitotiMQTQxLEKJhlTkB9D+voSN818RMKj2+MZRln03cxUGXOFaQnfg4
+  jc5rzSpUx8G99oAZOjFlLz9j0txpK9kfpJCLNfb3l75ttX3En0VRVyYnRD5s53BB
+  1TECAwEAAaOBrTCBqjBXBgNVHREEUDBOgh5zaXRlLWNvbnZlcnNpb24uY29udmVy
+  c2lvbi5zdmOCLHNpdGUtY29udmVyc2lvbi5jb252ZXJzaW9uLnN2Yy5jbHVzdGVy
+  LmxvY2FsMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcDATAJBgNV
+  HRMEAjAAMB8GA1UdIwQYMBaAFEdikxwfqpc915aHF8aZfGVZ6vIIMA0GCSqGSIb3
+  DQEBCwUAA4IBAQCjQIOUb+5R+mwMzFopkxiAmDZLc+Bs5nCgfDDpryO7pynaJSz0
+  l73CCyZU47VkOu8J2pgD1qo2WDc4exUEg58MkfPYar3t2wI7gv1iM6faTUZVbohu
+  beS/zJrw4EoDA1jbpnXviM53XWj59tuqAegGY762u+3Wm/kF07XtcvDHSMdXYPh8
+  0UGQGdedvjPKhVarvho6ZNq5UOKtZR+w49W0i0oFBKyLxmMdVjTA8qlzL7AmkGGI
+  88Ss9hohUP+dsjUQiG5o9gyT4RD6XcBA3DnoAI2yDH1zOQRMw8kisEJhuyGZeai7
+  hWz+2QM+yN8qsYqiLNldeCxCMXhTjj2jH2E7
+  -----END CERTIFICATE-----
+  CRT
+  cat > /tmp/tls.key <<'KEY'
+  -----BEGIN PRIVATE KEY-----
+  MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDUBLDeocvsqXy3
+  ZpydbVviiYGCvpRw9+4440sOKm00/w3h8SZNXlQO2Yv51Ppemx07s1wiUccd7P3M
+  OSHRCMuuNPZS31B9L5TcVssptVfUEBbGLvlBcfrukp/Xt+skv59erMYyAV1axTss
+  fPGI7vna4EVXFGs3/I792I7RVKod2A1+UPNsd8UpTtAsC2IbsmzjVpcHfZ1KFXOE
+  Yvm0CgwUA5/wSY4raLYjEE0MSxCiYZU5AfQ/r6EjfNfETCo9vjGUZZ9N3MVBlzhW
+  kJ34OI3Oa80qVMfBvfaAGToxZS8/Y9LcaSvZH6SQizX295e+bbV9xJ9FUVcmJ0Q+
+  bOdwQdUxAgMBAAECggEBAIDXQOxqAlSVQpbpIm+Aj4AA89USH37vC7NCXNAE9Exq
+  WnNdaltF4WsMxMVTqbpoJMGs42Zvr8L9y9WZOnWfFLeOs8n0ryMEEUA89kUoUHEs
+  Pcq9rPcaXtUwATbEK38ve5e7As5MigCpLqaAXv9Jykg6VajvXaCuN+8G9PM8sgxj
+  rbTh0XCth9EeKANqYimg79hG0eRl8E8p4bnThEBnf141hT6zvEqFzEuE7wZNpwwR
+  +Xhw5qddne7SUPRBkkgBgNFXEF+am6rGcZITcHXLhW5qM4nIloIASV/YdFjcqUd4
+  /q417yYWIfVtom7BdQiktG1h9fhBmwSfycFSnpv+2OECgYEA8FWDe700zE93TnNT
+  E+mIjBrrmwNURBhx42t6WtK0f26a7ZkcR1rJeMfmEfUnd81FuKRCchg8Jsom1L0h
+  e87GGprQln+sAY69Fx1tWSbKR/nbzqfE1iUyV4/TcXEbksQM0AX9bGnTZq1V+Me2
+  QqbmswkjoV8U7NA43Clh/qyj+j0CgYEA4darTqh+P1/W203sWVRAG/1NixT9srCT
+  u0T1O1ZZtA0p1a4W5qNbEoL/YOeRWilfcrxNqYRpGEf6mETLbasFP7kIiKqI4jWv
+  o4O/Pwz6wSHDwJ8nLdMqRFeO5QNJQBkoTfW4mshKiBhBDfMNN0CuTaLu9EtqMzH0
+  iVIKo8Mu2gUCgYAm6JE6zSzpDsxv5PfEN4Clvg36sJVJ2PNHMDVE0uvp3YwzfyA2
+  5RnM9f/nVFspaBArjlw7gHTsirmyo1PyaU1lLT8rvkuojOVMArWbQ05oTKkrUbnq
+  OWdnCZ/fs8IVBqxUWUPn81IIQ3OxrRNywvaCca5VB8GpfSRXcFOvGWAKuQKBgEQO
+  01VDBbjHgxJX61AIScGllkbBrqq49+xJnbWiEipmhSL18cTTmdB8VcW4Q19udGs5
+  QBZD5wAAQQ6+PKfyEATiGCZHbjTthN68B1hS6wZkzH8x9zaiGmy6DkAJu3trmW/V
+  CyrqDTvyQziW9HagMWcIIQbR61E+TrlLVhV/7pCZAoGBAM6oagHcMpB0OMJlhPLf
+  cCuaj/c2Efu8RpLOOHsff+yuvnuM0rdYDNgxDXtSr8ry5ggQSqMlLCE36ifdTRqv
+  ptgyKHTM8dcQv/R6xYDTzxCHLZMainbBiMWbzW8ES4K2oY15uURr+XScDJWGz1+3
+  cfz3UMzEbLscqH/OIEHbg2kN
+  -----END PRIVATE KEY-----
+  KEY
+  kubectl -n conversion create secret tls site-conversion-tls --cert=/tmp/tls.crt --key=/tmp/tls.key >/dev/null
+  rm -f /tmp/tls.crt /tmp/tls.key
+  kubectl -n conversion create configmap site-conversion --from-file=/root/webhook/convert.py >/dev/null
+  kubectl apply -f /root/webhook/deploiement.yaml >/dev/null
+  kubectl -n conversion rollout status deployment/site-conversion --timeout=180s >/dev/null
+
+tasks:
+  - title: "Ajoute à la CRD une version v1, servie mais pas encore stockée, où spec.domain s'appelle spec.hostname. Branche le webhook de conversion : les cinq Sites existants doivent se lire en v1 avec leur hostname, et un Site créé en v1 doit se relire en v1alpha1 avec son domain."
+    hint: "Piste : sans webhook (stratégie None), l'API server ne change que l'apiVersion ; lis un Site en v1 et regarde ce qu'il reste de son nom de domaine. Méthode : dans la CRD, une deuxième entrée dans versions (served: true, storage: false, son propre schéma), puis spec.conversion : strategy Webhook, conversionReviewVersions, et clientConfig (service, path /convert, caBundle). Commande : le caBundle est le certificat de l'autorité en base64 sur une ligne : base64 -w0 /root/webhook/ca.crt. Pour lire en v1 : kubectl get sites.v1.web.cursus.dev -A."
+    solution: |
+      # Dans /root/site-crd.yaml, ajoute la version v1 (même structure, hostname à la place de domain) :
+      #   - name: v1
+      #     served: true
+      #     storage: false
+      #     schema: … required: [hostname], properties: {hostname: …, replicas: …}
+      #     additionalPrinterColumns: … jsonPath: .spec.hostname …
+      # puis, au même niveau que versions :
+      #   conversion:
+      #     strategy: Webhook
+      #     webhook:
+      #       conversionReviewVersions: [v1]
+      #       clientConfig:
+      #         service: {namespace: conversion, name: site-conversion, path: /convert}
+      #         caBundle: <sortie de base64 -w0 /root/webhook/ca.crt>
+      kubectl apply -f /root/site-crd.yaml
+      kubectl get sites.v1.web.cursus.dev -A
+      kubectl -n conversion logs deploy/site-conversion
+    solve: |
+      CA=$(base64 -w0 /root/webhook/ca.crt)
+      cat > /root/site-crd.yaml <<FIN
+      apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: sites.web.cursus.dev
+      spec:
+        group: web.cursus.dev
+        scope: Namespaced
+        names:
+          plural: sites
+          singular: site
+          kind: Site
+        versions:
+          - name: v1alpha1
+            served: true
+            storage: true
+            schema:
+              openAPIV3Schema:
+                type: object
+                properties:
+                  spec:
+                    type: object
+                    required: [domain]
+                    properties:
+                      domain: {type: string, maxLength: 253}
+                      replicas: {type: integer, minimum: 1, default: 1}
+            additionalPrinterColumns:
+              - {name: Domain, type: string, jsonPath: .spec.domain}
+              - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+          - name: v1
+            served: true
+            storage: false
+            schema:
+              openAPIV3Schema:
+                type: object
+                properties:
+                  spec:
+                    type: object
+                    required: [hostname]
+                    properties:
+                      hostname: {type: string, maxLength: 253}
+                      replicas: {type: integer, minimum: 1, default: 1}
+            additionalPrinterColumns:
+              - {name: Hostname, type: string, jsonPath: .spec.hostname}
+              - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+        conversion:
+          strategy: Webhook
+          webhook:
+            conversionReviewVersions: [v1]
+            clientConfig:
+              service: {namespace: conversion, name: site-conversion, path: /convert}
+              caBundle: $CA
+      FIN
+      kubectl apply -f /root/site-crd.yaml
+    check: |
+      for x in equipe-a/blog/blog.example.com equipe-a/boutique/boutique.example.com equipe-a/docs/docs.example.com equipe-b/api/api.example.com equipe-b/statut/status.example.com; do
+        IFS=/ read -r ns n h <<<"$x"
+        test "$(kubectl -n "$ns" get sites.v1.web.cursus.dev "$n" -o jsonpath='{.spec.hostname}')" = "$h"
+      done
+      test "$(kubectl -n equipe-a get sites.v1alpha1.web.cursus.dev blog -o jsonpath='{.spec.domain}')" = "blog.example.com"
+      kubectl delete sites.v1.web.cursus.dev verif-conversion -n default --ignore-not-found >/dev/null
+      trap 'kubectl delete sites.v1.web.cursus.dev verif-conversion -n default --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+      printf '{"apiVersion":"web.cursus.dev/v1","kind":"Site","metadata":{"name":"verif-conversion","namespace":"default"},"spec":{"hostname":"verif.example.com"}}' | kubectl create -f - >/dev/null
+      test "$(kubectl -n default get sites.v1alpha1.web.cursus.dev verif-conversion -o jsonpath='{.spec.domain}')" = "verif.example.com"
+
+  - type: choice
+    title: "Arrête le webhook (kubectl -n conversion scale deployment site-conversion --replicas=0) et attends que son Pod ait disparu. Lis alors le Site blog d'equipe-a en v1, puis en v1alpha1. Que se passe-t-il ? Remets ensuite le webhook en route (1 réplica) avant de continuer."
+    hint: "kubectl -n conversion get pods pour vérifier qu'il n'y a plus de Pod, puis kubectl -n equipe-a get sites.v1.web.cursus.dev blog, et kubectl -n equipe-a get sites.v1alpha1.web.cursus.dev blog. Lis le message d'erreur en entier : qui essaie de joindre qui ? Pense à kubectl -n conversion scale deployment site-conversion --replicas=1 ensuite."
+    options:
+      - "La lecture en v1 échoue (l'API server ne peut pas joindre le webhook) ; la lecture en v1alpha1, la version stockée, fonctionne"
+      - "Les deux lectures échouent : une CRD avec un webhook ne répond plus du tout sans lui"
+      - "Les deux lectures fonctionnent : l'API server garde en cache les objets déjà convertis"
+      - "La lecture en v1 fonctionne, mais sans le champ hostname"
+    answer: "La lecture en v1 échoue (l'API server ne peut pas joindre le webhook) ; la lecture en v1alpha1, la version stockée, fonctionne"
+    solution: |
+      kubectl -n conversion scale deployment site-conversion --replicas=0
+      kubectl -n conversion wait --for=delete pod -l app=site-conversion --timeout=60s
+      kubectl -n equipe-a get sites.v1.web.cursus.dev blog
+      # Error from server: conversion webhook for web.cursus.dev/v1alpha1, Kind=Site failed: Post "https://site-conversion.conversion.svc:443/convert?timeout=30s": … connection refused
+      kubectl -n equipe-a get sites.v1alpha1.web.cursus.dev blog      # fonctionne : aucune conversion à faire
+      # Une liste (kubectl get sites.v1.web.cursus.dev -A) peut encore répondre un moment depuis le cache de l'API server.
+      kubectl -n conversion scale deployment site-conversion --replicas=1
+      kubectl -n conversion rollout status deployment site-conversion
+    solve: |
+      kubectl -n conversion scale deployment site-conversion --replicas=0
+      kubectl -n conversion wait --for=delete pod -l app=site-conversion --timeout=60s || true
+      kubectl -n equipe-a get sites.v1.web.cursus.dev blog || true
+      kubectl -n equipe-a get sites.v1alpha1.web.cursus.dev blog
+      kubectl -n conversion scale deployment site-conversion --replicas=1
+      kubectl -n conversion rollout status deployment site-conversion --timeout=90s
+
+  - title: "Fais de v1 la version stockée. Un Site créé ou modifié à partir de maintenant doit être enregistré en v1 dans etcd, même s'il est envoyé en v1alpha1."
+    hint: "Piste : une seule version a storage: true. Méthode : inverse les deux valeurs dans la CRD, puis regarde status.storedVersions. Pour vérifier, crée un Site en v1alpha1 et lis-le directement dans etcd. Commande : etcdctl est dans le Pod etcd-controlplane : kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/web.cursus.dev/sites/<namespace>/<nom> --print-value-only"
+    solution: |
+      # Dans /root/site-crd.yaml : v1alpha1 → storage: false, v1 → storage: true
+      kubectl apply -f /root/site-crd.yaml
+      kubectl get crd sites.web.cursus.dev -o jsonpath='{.status.storedVersions}'    # ["v1alpha1","v1"]
+    solve: |
+      sed -i 's/storage: true/storage: TEMP/; s/storage: false/storage: true/; s/storage: TEMP/storage: false/' /root/site-crd.yaml
+      kubectl apply -f /root/site-crd.yaml
+    check: |
+      etcd() { kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key "$@"; }
+      test "$(kubectl get crd sites.web.cursus.dev -o jsonpath='{.spec.versions[?(@.storage==true)].name}')" = "v1"
+      kubectl delete sites.v1.web.cursus.dev verif-stockage -n default --ignore-not-found >/dev/null
+      trap 'kubectl delete sites.v1.web.cursus.dev verif-stockage -n default --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+      printf '{"apiVersion":"web.cursus.dev/v1alpha1","kind":"Site","metadata":{"name":"verif-stockage","namespace":"default"},"spec":{"domain":"verif.example.com"}}' | kubectl create -f - >/dev/null
+      stocke=$(etcd get /registry/web.cursus.dev/sites/default/verif-stockage --print-value-only)
+      test "$(jq -r .apiVersion <<<"$stocke")" = "web.cursus.dev/v1"
+      test "$(jq -r .spec.hostname <<<"$stocke")" = "verif.example.com"
+
+  - type: input
+    title: "Lis etcd : parmi tous les objets Site du cluster, combien sont encore enregistrés en v1alpha1 ?"
+    hint: "Toutes les clés commencent par /registry/web.cursus.dev/sites/. etcdctl get <préfixe> --prefix --print-value-only affiche les valeurs (du JSON, un objet par ligne). Compte celles dont l'apiVersion est web.cursus.dev/v1alpha1. Attention : un grep sur la ligne entière compte trop, car les managedFields de chaque objet contiennent aussi un champ apiVersion (celui du gestionnaire qui a écrit). Extrais l'apiVersion de premier niveau avec jq -r .apiVersion, puis grep -c."
+    answer_cmd: |
+      kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/web.cursus.dev/sites/ --prefix --print-value-only | jq -r .apiVersion | grep -c '/v1alpha1$' || true
+    solution: |
+      kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/web.cursus.dev/sites/ --prefix --print-value-only | jq -r .apiVersion | grep -c '/v1alpha1$'
+      # 5 : changer la version stockée ne réécrit aucun objet existant
+
+  - title: "Migre le stockage : tous les Sites doivent être enregistrés en v1 dans etcd, sans en perdre un seul et sans modifier leur contenu."
+    hint: "Piste : un objet n'est réécrit dans la version stockée que lorsqu'il est écrit de nouveau. Méthode : relire chaque objet et le renvoyer tel quel (une mise à jour sans changement) suffit, car l'encodage change. Commande : kubectl get sites -A -o json | kubectl replace -f -, puis recompte les v1alpha1 dans etcd (l'apiVersion de premier niveau, avec jq)."
+    solution: |
+      kubectl get sites -A -o json | kubectl replace -f -
+      kubectl -n conversion logs deploy/site-conversion --tail=5     # les conversions de la migration
+      # puis le comptage de la question précédente : 0
+    solve: |
+      kubectl get sites -A -o json | kubectl replace -f -
+    check: |
+      etcd() { kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key "$@"; }
+      test "$(etcd get /registry/web.cursus.dev/sites/ --prefix --print-value-only | jq -r .apiVersion | grep -c '/v1alpha1$' || true)" = "0"
+      for x in equipe-a/blog/blog.example.com equipe-a/boutique/boutique.example.com equipe-a/docs/docs.example.com equipe-b/api/api.example.com equipe-b/statut/status.example.com; do
+        IFS=/ read -r ns n h <<<"$x"
+        test "$(etcd get "/registry/web.cursus.dev/sites/$ns/$n" --print-value-only | jq -r '.apiVersion + " " + .spec.hostname')" = "web.cursus.dev/v1 $h"
+      done
+      test "$(kubectl -n equipe-a get sites.v1.web.cursus.dev boutique -o jsonpath='{.spec.replicas}')" = "3"
+
+  - title: "Maintenant qu'aucun objet n'est plus stocké en v1alpha1, fais-le savoir à l'API server : status.storedVersions de la CRD ne doit plus contenir que v1."
+    hint: "Piste : storedVersions est dans le status de la CRD, que kubectl apply ne touche pas. Méthode : il se modifie par la sous-ressource status de la CRD, avec un patch. Commande : kubectl patch crd sites.web.cursus.dev --subresource=status --type=merge -p '{\"status\":{\"storedVersions\":[\"v1\"]}}'"
+    solution: |
+      kubectl patch crd sites.web.cursus.dev --subresource=status --type=merge -p '{"status":{"storedVersions":["v1"]}}'
+      kubectl get crd sites.web.cursus.dev -o jsonpath='{.status.storedVersions}'
+    check: |
+      test "$(kubectl get crd sites.web.cursus.dev -o jsonpath='{.status.storedVersions}')" = '["v1"]'
+      etcd() { kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key "$@"; }
+      test "$(etcd get /registry/web.cursus.dev/sites/ --prefix --print-value-only | jq -r .apiVersion | grep -c '/v1alpha1$' || true)" = "0"
+
+  - title: "Termine la migration : retire complètement v1alpha1 de la CRD et repasse la conversion en stratégie None (le webhook ne sert plus). Les cinq Sites doivent toujours se lire, avec leur hostname."
+    hint: "Piste : une version ne peut quitter spec.versions que si elle n'est plus dans status.storedVersions (sinon, l'API server refuse la CRD). Méthode : une CRD avec une seule version n'a rien à convertir : spec.conversion.strategy: None, sans bloc webhook. Commande : réécris /root/site-crd.yaml avec la seule version v1, puis kubectl apply -f /root/site-crd.yaml et kubectl get sites -A."
+    solution: |
+      # /root/site-crd.yaml : supprime l'entrée v1alpha1 de versions, et remplace le bloc conversion par :
+      #   conversion:
+      #     strategy: None
+      kubectl apply -f /root/site-crd.yaml
+      kubectl get sites -A
+      kubectl get sites.v1alpha1.web.cursus.dev -A      # error: the server doesn't have a resource type …
+    solve: |
+      cat > /root/site-crd.yaml <<'FIN'
+      apiVersion: apiextensions.k8s.io/v1
+      kind: CustomResourceDefinition
+      metadata:
+        name: sites.web.cursus.dev
+      spec:
+        group: web.cursus.dev
+        scope: Namespaced
+        names:
+          plural: sites
+          singular: site
+          kind: Site
+        versions:
+          - name: v1
+            served: true
+            storage: true
+            schema:
+              openAPIV3Schema:
+                type: object
+                properties:
+                  spec:
+                    type: object
+                    required: [hostname]
+                    properties:
+                      hostname: {type: string, maxLength: 253}
+                      replicas: {type: integer, minimum: 1, default: 1}
+            additionalPrinterColumns:
+              - {name: Hostname, type: string, jsonPath: .spec.hostname}
+              - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+        conversion:
+          strategy: None
+      FIN
+      kubectl apply -f /root/site-crd.yaml
+    check: |
+      test "$(kubectl get crd sites.web.cursus.dev -o jsonpath='{.spec.versions[*].name}')" = "v1"
+      test "$(kubectl get crd sites.web.cursus.dev -o jsonpath='{.spec.conversion.strategy}')" = "None"
+      for x in equipe-a/blog/blog.example.com equipe-a/boutique/boutique.example.com equipe-a/docs/docs.example.com equipe-b/api/api.example.com equipe-b/statut/status.example.com; do
+        IFS=/ read -r ns n h <<<"$x"
+        test "$(kubectl -n "$ns" get sites.v1.web.cursus.dev "$n" -o jsonpath='{.spec.hostname}')" = "$h"
+      done
+      if kubectl get sites.v1alpha1.web.cursus.dev -A >/dev/null 2>&1; then echo "v1alpha1 est encore servie" >&2; exit 1; fi

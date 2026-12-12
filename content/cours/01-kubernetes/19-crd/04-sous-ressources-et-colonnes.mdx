@@ -1,0 +1,339 @@
+---
+title: "Sous-ressources status et scale, colonnes affichées, catégories, noms courts"
+description: "Séparer spec et status avec la sous-ressource status (et ce que ça change pour generation et le RBAC), rendre un type compatible avec kubectl scale et le HPA, afficher des colonnes calculées par le serveur, filtrer avec selectableFields."
+duration: 15
+---
+
+Un objet Kubernetes a deux auteurs. L'utilisateur écrit `spec`, ce qu'il veut. Le contrôleur écrit `status`, ce qu'il observe (chapitre 3, [Comment marche apply](/parcours/kubernetes/manifestes/comment-marche-apply)). Pour un Deployment, cette séparation est garantie par l'API : un `kubectl apply` ne peut pas écraser `status.readyReplicas`, et le contrôleur ne peut pas toucher à l'image par erreur. Pour une CRD, **rien de tout ça n'existe par défaut** : `status` n'est qu'un champ comme un autre, que n'importe qui peut écrire.
+
+Cette leçon active ce que les types intégrés ont d'office : les sous-ressources `status` et `scale`, des colonnes utiles dans `kubectl get`, et les filtres par champ. Le fil rouge est un type `Cache` (un cache Redis, Valkey ou memcached qu'un opérateur déploierait).
+
+## La CRD complète
+
+```yaml title="cache-crd.yaml" {13,18-45}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: caches.cursus.dev
+spec:
+  group: cursus.dev
+  scope: Namespaced
+  names:
+    plural: caches
+    singular: cache
+    kind: Cache
+    shortNames: [cch]
+    categories: [cursus]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+        scale:
+          specReplicasPath: .spec.replicas
+          statusReplicasPath: .status.replicas
+          labelSelectorPath: .status.selector
+      additionalPrinterColumns:
+        - name: Engine
+          type: string
+          jsonPath: .spec.engine
+        - name: Replicas
+          type: integer
+          jsonPath: .spec.replicas
+        - name: Ready
+          type: integer
+          jsonPath: .status.readyReplicas
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Memory
+          type: string
+          jsonPath: .spec.memory
+          priority: 1
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      selectableFields:
+        - jsonPath: .spec.engine
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [engine]
+              properties:
+                engine:
+                  type: string
+                  enum: [redis, valkey, memcached]
+                replicas:
+                  type: integer
+                  minimum: 0
+                  default: 1
+                memory:
+                  type: string
+                  default: 256Mi
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                replicas:
+                  type: integer
+                readyReplicas:
+                  type: integer
+                selector:
+                  type: string
+```
+
+Trois blocs nouveaux par rapport à la leçon [Une première CRD](/parcours/kubernetes/crd/premiere-crd) : `subresources`, `additionalPrinterColumns` et `selectableFields`. Ils se déclarent **par version** : deux versions d'un même type peuvent avoir des colonnes différentes. `categories` est dans `names`.
+
+## La sous-ressource status
+
+Avec `subresources.status: {}`, l'objet a désormais deux adresses :
+
+| Adresse | Ce qu'elle accepte | Droit RBAC |
+| --- | --- | --- |
+| `…/caches/sessions` | `metadata` et `spec` ; **ignore** `status` | `caches` |
+| `…/caches/sessions/status` | `status` seulement ; **ignore** `spec` | `caches/status` |
+
+« Ignore » est à prendre au pied de la lettre : pas d'erreur, juste rien.
+
+```bash
+$ kubectl get cache sessions -o jsonpath='{.metadata.generation}'; echo
+1
+
+$ kubectl patch cache sessions --type=merge -p '{"status":{"phase":"Ready"}}'
+cache.cursus.dev/sessions patched (no change)
+
+$ kubectl patch cache sessions --subresource=status --type=merge -p '{"status":{"phase":"Ready","replicas":2,"readyReplicas":2,"selector":"app=sessions"}}'
+cache.cursus.dev/sessions patched
+
+$ kubectl get caches
+NAME       ENGINE      REPLICAS   READY   PHASE   AGE
+pages      memcached   1                          0s
+sessions   valkey      2          2       Ready   0s
+
+$ kubectl get cache sessions -o jsonpath='{.metadata.generation}'; echo
+1
+
+$ kubectl patch cache sessions --subresource=status --type=merge -p '{"spec":{"replicas":5}}'
+cache.cursus.dev/sessions patched (no change)
+
+$ kubectl get cache sessions -o jsonpath='{.spec.replicas} {.metadata.generation}'; echo
+2 1
+```
+
+Quatre observations :
+
+1. Le premier patch, sur l'adresse principale, voulait écrire `status.phase`. L'API server a retiré le `status` de la requête, constaté qu'il ne restait rien à changer, et répondu `patched (no change)`. Pas d'erreur : c'est ce qui rend le piège sournois. Un script d'opérateur écrit à la main peut « réussir » pendant des semaines sans jamais rien écrire.
+2. Le même patch avec `--subresource=status` (kubectl 1.27 et plus) passe par `…/caches/sessions/status` : le status est écrit, et les colonnes `READY` et `PHASE` se remplissent.
+3. `generation` est resté à 1 : écrire le status n'est pas un changement de spec.
+4. Le dernier patch tente l'inverse, écrire `spec.replicas` par l'adresse du status : ignoré aussi, `replicas` reste à 2.
+
+Le status est **validé** par le schéma comme le reste : `status.replicas: "deux"` serait refusé. Et les défauts s'y appliquent de la même façon.
+
+### generation et observedGeneration
+
+La sous-ressource status change aussi le comportement de `metadata.generation` : il n'augmente plus **que** quand `spec` change (sans elle, toute modification hors `metadata` le fait monter, status compris). C'est ce qui permet le contrat que tu verras au chapitre 20 : le contrôleur recopie la `generation` qu'il a traitée dans `status.observedGeneration`. Tant que les deux diffèrent, le status décrit une ancienne version de la spec (le mécanisme est détaillé dans [resourceVersion et generation](/parcours/kubernetes/api-en-profondeur/versions-et-concurrence)). `kubectl rollout status` et `kubectl wait` reposent sur cette comparaison pour les types intégrés.
+
+### Le RBAC qui suit
+
+Les deux adresses ont des droits séparés : un utilisateur qui a `update` sur `caches` ne peut pas écrire le status, et le ServiceAccount de l'opérateur peut recevoir `caches/status` sans pouvoir modifier la spec que les équipes ont écrite. C'est la règle à suivre dans un Role d'opérateur :
+
+```yaml
+rules:
+  - apiGroups: [cursus.dev]
+    resources: [caches]
+    verbs: [get, list, watch]
+  - apiGroups: [cursus.dev]
+    resources: [caches/status]
+    verbs: [update, patch]
+```
+
+<Encadre type="attention" title="kubectl apply et le status">
+Avec la sous-ressource activée, un `status:` dans un fichier appliqué est ignoré en silence. Sans elle, un `kubectl apply` du même fichier par l'équipe **écrase** le status écrit par l'opérateur. C'est l'erreur la plus fréquente des CRD faites à la main : active toujours la sous-ressource status dès qu'un contrôleur écrit un état.
+</Encadre>
+
+## La sous-ressource scale
+
+`subresources.scale` branche ton type sur l'interface standard de mise à l'échelle, celle qu'utilisent `kubectl scale`, le HPA (chapitre 14, [Le HPA](/parcours/kubernetes/depannage/hpa)) et les PodDisruptionBudgets. Trois chemins JSON la décrivent :
+
+- `specReplicasPath` : où lire et écrire le nombre voulu (`.spec.replicas`) ;
+- `statusReplicasPath` : où lire le nombre actuel (`.status.replicas`) ;
+- `labelSelectorPath` (facultatif) : une **chaîne** de sélecteur, dans le status, qui dit quels Pods compter. Le HPA en a besoin pour trouver les Pods dont il lit la consommation.
+
+```bash
+$ kubectl scale cache sessions --replicas=4
+cache.cursus.dev/sessions scaled
+
+$ kubectl get cache sessions -o jsonpath='{.spec.replicas} {.metadata.generation}'; echo
+4 2
+
+$ kubectl get --raw /apis/cursus.dev/v1/namespaces/default/caches/sessions/scale | jq .
+{
+  "kind": "Scale",
+  "apiVersion": "autoscaling/v1",
+  "metadata": {
+    "name": "sessions",
+    "namespace": "default",
+    "uid": "5cb80b96-9f7f-4c1e-a8ed-89266002a8a5",
+    "resourceVersion": "2694",
+    "creationTimestamp": "2026-12-12T11:04:35Z"
+  },
+  "spec": {
+    "replicas": 4
+  },
+  "status": {
+    "replicas": 2,
+    "selector": "app=sessions"
+  }
+}
+```
+
+`kubectl scale` ne connaît pas le type `Cache` : il écrit un objet `Scale` (groupe `autoscaling/v1`, le même que pour un Deployment) sur la sous-ressource `/scale`, et l'API server le traduit en écriture de `.spec.replicas`. `generation` passe à 2 : c'est bien un changement de spec. L'objet `Scale` renvoyé recopie `spec.replicas` (4, le voulu), `status.replicas` (2, ce que l'opérateur a observé en dernier) et le sélecteur.
+
+Le HPA utilise exactement cette interface. Branché sur le Cache :
+
+```bash
+$ kubectl autoscale cache sessions --min=2 --max=6 --cpu=70%
+horizontalpodautoscaler.autoscaling/sessions autoscaled
+
+$ kubectl describe hpa sessions | sed -n '/Conditions/,$p'
+Conditions:
+  Type           Status  Reason                   Message
+  ----           ------  ------                   -------
+  AbleToScale    True    SucceededGetScale        the HPA controller was able to get the target's current scale
+  ScalingActive  False   FailedGetResourceMetric  the HPA was unable to compute the replica count: failed to get cpu utilization: unable to get metrics for resource cpu: unable to fetch metrics from resource metrics API: the server could not find the requested resource (get pods.metrics.k8s.io)
+…
+```
+
+`AbleToScale True SucceededGetScale` : le HPA a lu la sous-ressource scale du Cache sans rien savoir de ce type. `ScalingActive False` vient d'ailleurs : ce cluster n'a pas de metrics-server (le groupe `pods.metrics.k8s.io` est introuvable, c'est le sujet de la leçon [L'agrégation d'API](/parcours/kubernetes/crd/api-aggregation)), et il n'y a de toute façon aucun Pod `app=sessions` à mesurer. Avec un vrai opérateur qui crée les Pods et un metrics-server, le HPA ajusterait `spec.replicas` du Cache, et l'opérateur suivrait.
+
+Deux contraintes sur les chemins : `specReplicasPath` doit être sous `.spec` et `statusReplicasPath` sous `.status`, tous deux des entiers dans le schéma. Si le status ne contient pas encore le nombre de réplicas, `/scale` répond `status.replicas: 0`.
+
+## Les colonnes de kubectl get
+
+Sans `additionalPrinterColumns`, `kubectl get caches` n'affiche que `NAME` et `AGE`. Chaque colonne est un chemin JSON dans l'objet, avec un type (`string`, `integer`, `number`, `boolean`, `date`) qui règle l'affichage (`date` devient un âge relatif) :
+
+```bash
+$ kubectl apply -f caches.yaml
+cache.cursus.dev/sessions created
+cache.cursus.dev/pages created
+
+$ kubectl get caches
+NAME       ENGINE      REPLICAS   READY   PHASE   AGE
+pages      memcached   1                          0s
+sessions   valkey      2                          0s
+
+$ kubectl get caches -o wide
+NAME       ENGINE      REPLICAS   READY   PHASE   MEMORY   AGE
+pages      memcached   1                          1Gi      0s
+sessions   valkey      2                          256Mi    0s
+```
+
+- **`priority: 1`** range une colonne dans `-o wide` seulement. `priority: 0` (par défaut) l'affiche toujours.
+- Une colonne dont le chemin n'existe pas reste **vide** (`Ready` et `Phase`, tant que personne n'a écrit le status).
+- Déclarer des colonnes **remplace** la colonne `AGE` automatique : il faut la redéclarer (`.metadata.creationTimestamp`, type `date`), sinon elle disparaît.
+
+### Des colonnes calculées par le serveur
+
+Ces colonnes ne sont pas calculées par kubectl : c'est l'API server qui renvoie un **tableau** prêt à afficher. kubectl le demande dans l'en-tête `Accept` :
+
+```bash
+$ kubectl get caches -v=8 2>&1 | grep -i 'accept:' | head -1
+	Accept: application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json
+
+$ kubectl get --raw /apis/cursus.dev/v1/namespaces/default/caches | jq '.items | length'
+2
+```
+
+`as=Table` : l'API server applique lui-même les `additionalPrinterColumns` et renvoie des lignes. N'importe quel client (Lens, k9s, un tableau de bord) obtient donc les mêmes colonnes sans connaître ton type. Les types intégrés font pareil, avec des colonnes écrites en Go.
+
+## Noms courts et catégories
+
+- `shortNames: [cch]` : `kubectl get cch`. Évite de reprendre un nom court existant (`cm`, `deploy`, `svc`…) : kubectl choisirait l'un des deux.
+- `categories: [cursus]` : `kubectl get cursus` liste **tous** les types de cette catégorie, comme `kubectl get all` liste les types de la catégorie `all`.
+
+```bash
+$ kubectl get cursus
+NAME       ENGINE      REPLICAS   READY   PHASE   AGE
+pages      memcached   1                          0s
+sessions   valkey      2                          0s
+
+$ kubectl api-resources --api-group=cursus.dev -o wide
+NAME      SHORTNAMES   APIVERSION      NAMESPACED   KIND     VERBS                                                        CATEGORIES
+backups   bk           cursus.dev/v1   true         Backup   delete,deletecollection,get,list,patch,create,update,watch   
+caches    cch          cursus.dev/v1   true         Cache    delete,deletecollection,get,list,patch,create,update,watch   cursus
+tags                   cursus.dev/v1   true         Tag      delete,deletecollection,get,list,patch,create,update,watch   
+```
+
+<Encadre type="attention" title="La catégorie all">
+Ajouter `all` aux catégories de ta CRD la fait apparaître dans `kubectl get all`, et donc dans tous les scripts qui l'utilisent pour « tout supprimer » (`kubectl delete all --all`). La convention est de ne **pas** la mettre, sauf pour un type qui ressemble vraiment à une charge de travail.
+</Encadre>
+
+## Filtrer par champ : selectableFields
+
+Les field selectors (chapitre 4, [Field selectors](/parcours/kubernetes/organisation/field-selectors)) filtrent côté serveur, mais seulement sur les champs que chaque type autorise (`status.phase` pour un Pod, `spec.nodeName`…). Pour une CR, seuls `metadata.name` et `metadata.namespace` le sont par défaut. `selectableFields` en ajoute, jusqu'à **8** par version :
+
+```bash
+$ kubectl get caches --field-selector spec.engine=valkey
+NAME       ENGINE   REPLICAS   READY   PHASE   AGE
+sessions   valkey   4          2       Ready   0s
+
+$ kubectl get caches --field-selector spec.memory=1Gi
+Error from server (BadRequest): Unable to find "cursus.dev/v1, Resource=caches" that match label selector "", field selector "spec.memory=1Gi": field label not supported: spec.memory
+```
+
+La fonctionnalité est **GA depuis 1.32**. En 1.36, la feature gate `CustomResourceFieldSelectors` existe encore, toujours active (la métrique `kubernetes_feature_enabled` de l'API server la liste avec la valeur 1, sans stade, ce qui signale une fonctionnalité stable). Le filtre est appliqué **par l'API server**, avant l'envoi : un contrôleur qui ne s'intéresse qu'aux caches Valkey peut ouvrir un watch filtré, au lieu de recevoir tous les caches du cluster et de trier lui-même. Les champs sélectionnables doivent être des chaînes, des entiers ou des booléens. Pointer sur un objet est refusé dès l'écriture de la CRD :
+
+```bash
+$ grep -A1 selectableFields cache-sel-objet.yaml
+      selectableFields:
+        - jsonPath: .status
+
+$ kubectl apply -f cache-sel-objet.yaml --dry-run=server
+The CustomResourceDefinition "caches.cursus.dev" is invalid: spec.selectableFields[0].jsonPath: Invalid value: ".status": must point to a field of type string, boolean or integer. Enum string fields and strings with formats are allowed.
+```
+
+Le filtre accepte `=`, `==` et `!=`, comme pour les types intégrés. Les noms des champs sélectionnables apparaissent aussi dans la découverte, et un contrôleur écrit avec client-go les utilise tels quels dans un informer filtré (chapitre 20).
+
+## Essaie
+
+Dans le playground ou dans le cluster du [lab CRD](/parcours/kubernetes/crd/lab-crd) :
+
+<Etapes>
+<Etape title="Installer le type Cache">
+Crée `cache-crd.yaml` et les deux caches de la leçon, puis `kubectl get caches` et `kubectl get caches -o wide`.
+</Etape>
+<Etape title="Jouer l'opérateur">
+Écris le status avec `kubectl patch … --subresource=status`, comme dans la leçon, et vérifie que `generation` ne bouge pas. Essaie le même patch sans `--subresource=status`.
+</Etape>
+<Etape title="kubectl scale">
+`kubectl scale cache sessions --replicas=4`, puis `kubectl get --raw /apis/cursus.dev/v1/namespaces/default/caches/sessions/scale | jq .`
+</Etape>
+<Etape title="Filtrer">
+`kubectl get caches --field-selector spec.engine=valkey`, puis la même chose sur `spec.memory`. Lis l'erreur.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Symptôme ou message | Cause |
+| --- | --- |
+| `patched (no change)` en écrivant le status | sous-ressource status activée : il faut `--subresource=status` |
+| le status écrit par l'opérateur disparaît après un `kubectl apply` | pas de sous-ressource status : le fichier de l'équipe l'écrase |
+| `kubectl scale` refuse le type | pas de sous-ressource scale dans cette version de la CRD |
+| HPA : `AbleToScale True` mais aucune métrique calculée | `labelSelectorPath` absent, status sans sélecteur, ou pas de metrics-server (`could not find the requested resource (get pods.metrics.k8s.io)`) |
+| colonne vide dans `kubectl get` | chemin JSON faux, ou champ pas encore écrit |
+| plus de colonne `AGE` | des colonnes déclarées sans redéclarer `.metadata.creationTimestamp` |
+| `field label not supported: spec.memory` | champ absent de `selectableFields` |
+
+## À retenir
+
+- Sans `subresources.status`, `status` est un champ ordinaire, écrasable par n'importe quel `apply`. Avec : deux adresses, deux droits RBAC (`caches`, `caches/status`), chaque chemin ignore l'autre moitié, et `generation` ne suit plus que `spec`.
+- `subresources.scale` (`specReplicasPath`, `statusReplicasPath`, `labelSelectorPath`) rend le type compatible avec `kubectl scale`, le HPA et les PDB, via la sous-ressource `/scale` au format `autoscaling/v1`.
+- `additionalPrinterColumns` : des colonnes calculées **par l'API server** (réponse `Table`), donc les mêmes pour tous les clients. `priority: 1` pour `-o wide`, et redéclarer `AGE`.
+- `shortNames` et `categories` pour kubectl ; jamais la catégorie `all` sans bonne raison.
+- `selectableFields` (GA depuis 1.32, 8 champs au plus) : des field selectors filtrés côté serveur, utiles aux contrôleurs.

@@ -1,0 +1,246 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# L'apprenant construit, question après question, la CRD databases.data.cursus.dev à partir de
+# /root/database-crd.yaml (refusé au départ : nom de CRD faux, schéma non structurel).
+# Les checks ne regardent pas le YAML de la CRD : ils soumettent des objets Database valides et
+# invalides (kubectl create --dry-run=server, qui passe par l'élagage, les défauts, le schéma et CEL
+# sans rien enregistrer), et, pour les règles de transition, de vrais objets « verif-… » qu'ils suppriment.
+# Les solve sont cumulatifs (patchs JSON sur la CRD) : chaque question part de l'état de la précédente.
+#
+# Relevé sur un cluster kubeadm 1.36 : la règle de la question 7 sans maxLength sur users[].name
+# est refusée à l'écriture de la CRD (coût estimé hors budget), même avec maxItems: 20.
+
+cluster:
+  workers: 0
+
+tasks:
+  - title: "Le fichier /root/database-crd.yaml est refusé par l'API server. Corrige-le (sans rien y ajouter d'autre) et installe la CRD : elle doit être Established, et un objet Database avec une liste users doit être accepté."
+    hint: "Piste : kubectl apply -f /root/database-crd.yaml, et lis l'erreur en entier : il y en a deux. Méthode : le nom d'une CRD est imposé (pluriel + « . » + groupe), et un schéma structurel donne un type à chaque nœud, éléments de liste compris. Commande : après correction, kubectl apply -f /root/database-crd.yaml puis kubectl apply -f /root/exemples/ok-minimal.yaml."
+    solution: |
+      # 1. metadata.name doit valoir <pluriel>.<groupe> :
+      #      name: databases.data.cursus.dev
+      # 2. les éléments de users n'ont pas de type (schéma non structurel) :
+      #      items:
+      #        type: object
+      #        properties: …
+      kubectl apply -f /root/database-crd.yaml
+      kubectl wait --for condition=Established crd/databases.data.cursus.dev
+      kubectl apply -f /root/exemples/ok-minimal.yaml
+    solve: |
+      sed -i 's/name: database.data.cursus.dev/name: databases.data.cursus.dev/; s/^                    properties:$/                    type: object\n                    properties:/' /root/database-crd.yaml
+      kubectl apply -f /root/database-crd.yaml
+      # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+      timeout 30 bash -c 'until kubectl wait --for=condition=Established crd/databases.data.cursus.dev --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+    check: |
+      test "$(kubectl get crd databases.data.cursus.dev -o jsonpath='{.status.conditions[?(@.type=="Established")].status}')" = "True"
+      db() { printf '{"apiVersion":"data.cursus.dev/v1","kind":"Database","metadata":{"name":"verif"},"spec":%s}' "$1"; }
+      db '{"engine":"postgres","version":"17","storageGi":10,"users":[{"name":"app","role":"read"}]}' | kubectl create --dry-run=server -f - >/dev/null
+
+  - title: "Applique le schéma du cahier des charges pour engine, version, storageGi, replicas et tier : champs obligatoires, valeurs permises, bornes et valeurs par défaut. Les exemples ok-… doivent passer, ko-moteur, ko-version et ko-sans-stockage être refusés."
+    hint: "Piste : tout se règle avec des mots-clés OpenAPI, sans CEL : required, enum, pattern, minimum, maximum, default. Méthode : required se place dans l'objet parent (spec), pas dans le champ. Un défaut ne s'applique que si spec existe. Commande : kubectl apply -f /root/database-crd.yaml, puis kubectl create --dry-run=server -o yaml -f /root/exemples/ok-minimal.yaml pour voir les défauts ajoutés."
+    solution: |
+      # Dans spec.versions[0].schema.openAPIV3Schema.properties.spec :
+      #   required: [engine, version, storageGi]
+      #   properties:
+      #     engine:    {type: string, enum: [postgres, mysql]}
+      #     version:   {type: string, pattern: '^[0-9]+(\.[0-9]+)?$'}
+      #     replicas:  {type: integer, minimum: 1, maximum: 5, default: 1}
+      #     storageGi: {type: integer, minimum: 1, maximum: 1000}
+      #     tier:      {type: string, enum: [dev, prod], default: dev}
+      kubectl apply -f /root/database-crd.yaml
+      kubectl create --dry-run=server -o yaml -f /root/exemples/ok-minimal.yaml | grep -A6 '^spec:'
+      for f in /root/exemples/ko-moteur.yaml /root/exemples/ko-version.yaml /root/exemples/ko-sans-stockage.yaml; do kubectl create --dry-run=server -f $f; done
+    solve: |
+      kubectl patch crd databases.data.cursus.dev --type=json --patch-file=/dev/stdin <<'EOF'
+      [
+        {"op": "add", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/required", "value": ["engine", "version", "storageGi"]},
+        {"op": "replace", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/engine", "value": {"type": "string", "enum": ["postgres", "mysql"]}},
+        {"op": "replace", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/version", "value": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$"}},
+        {"op": "replace", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/replicas", "value": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1}},
+        {"op": "replace", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/storageGi", "value": {"type": "integer", "minimum": 1, "maximum": 1000}},
+        {"op": "replace", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/tier", "value": {"type": "string", "enum": ["dev", "prod"], "default": "dev"}}
+      ]
+      EOF
+    check: |
+      db() { printf '{"apiVersion":"data.cursus.dev/v1","kind":"Database","metadata":{"name":"verif"},"spec":%s}' "$1"; }
+      ok() { db "$1" | kubectl create --dry-run=server -f - >/dev/null 2>&1; }
+      ko() { if ok "$1"; then echo "accepté à tort : $1" >&2; return 1; fi; }
+      ok '{"engine":"postgres","version":"17","storageGi":10}'
+      ok '{"engine":"mysql","version":"8.4","storageGi":1000,"replicas":5,"tier":"prod"}'
+      test "$(db '{"engine":"mysql","version":"8.4","storageGi":5}' | kubectl create --dry-run=server -o jsonpath='{.spec.replicas}/{.spec.tier}' -f -)" = "1/dev"
+      ko '{"engine":"oracle","version":"19","storageGi":10}'
+      ko '{"version":"17","storageGi":10}'
+      ko '{"engine":"postgres","version":"latest","storageGi":10}'
+      ko '{"engine":"postgres","version":"17.2.1","storageGi":10}'
+      ko '{"engine":"postgres","version":"17"}'
+      ko '{"engine":"postgres","version":"17","storageGi":0}'
+      ko '{"engine":"postgres","version":"17","storageGi":1001}'
+      ko '{"engine":"postgres","version":"17","storageGi":10,"replicas":0}'
+      ko '{"engine":"postgres","version":"17","storageGi":10,"replicas":6}'
+      ko '{"engine":"postgres","version":"17","storageGi":10,"tier":"staging"}'
+
+  - title: "Le champ parameters (réglages propres au moteur, de forme libre) doit être conservé tel quel, sous-objets compris. Tout autre champ inconnu doit rester élagué."
+    hint: "Piste : crée ok-prod.yaml avec --validate=false et regarde ce qui reste de parameters. Méthode : par défaut, l'API server supprime tout champ absent du schéma ; une extension x-kubernetes-… lève cet élagage pour un sous-arbre seulement. Commande : kubectl create --dry-run=server --validate=false -o yaml -f /root/exemples/ok-prod.yaml."
+    solution: |
+      # Dans properties de spec :
+      #   parameters:
+      #     type: object
+      #     x-kubernetes-preserve-unknown-fields: true
+      kubectl apply -f /root/database-crd.yaml
+      kubectl create --dry-run=server --validate=false -o jsonpath='{.spec.parameters}' -f /root/exemples/ok-prod.yaml
+    solve: |
+      kubectl patch crd databases.data.cursus.dev --type=json -p '[{"op":"add","path":"/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/parameters","value":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}]'
+    check: |
+      db() { printf '{"apiVersion":"data.cursus.dev/v1","kind":"Database","metadata":{"name":"verif"},"spec":%s}' "$1"; }
+      out=$(db '{"engine":"postgres","version":"17","storageGi":10,"parameters":{"max_connections":"200","wal":{"level":"replica"}},"tpyo":true}' | kubectl create --dry-run=server --validate=false -o json -f -)
+      test "$(jq -r '.spec.parameters.max_connections' <<<"$out")" = "200"
+      test "$(jq -r '.spec.parameters.wal.level' <<<"$out")" = "replica"
+      test "$(jq -r '.spec.tpyo // "élagué"' <<<"$out")" = "élagué"
+
+  - title: "En prod, une base doit avoir 3 ou 5 réplicas. Écris la règle CEL : l'erreur doit désigner le champ spec.replicas et indiquer le nombre de réplicas demandé."
+    hint: "Piste : la règle compare deux champs (tier et replicas), elle se place donc sur spec, dans x-kubernetes-validations. Méthode : rule pour la condition, messageExpression pour un message calculé (avec format(), comme dans la leçon : '… %d …'.format([self.replicas]) ; une concaténation avec string() est refusée pour son coût estimé), fieldPath pour désigner le champ fautif. Commande : kubectl create --dry-run=server -f /root/exemples/ko-prod-4.yaml doit afficher « spec.replicas » et « 4 »."
+    solution: |
+      # Dans spec (au même niveau que properties) :
+      #   x-kubernetes-validations:
+      #     - rule: "self.tier != 'prod' || self.replicas in [3, 5]"
+      #       messageExpression: "'en prod, il faut 3 ou 5 réplicas : %d demandé(s)'.format([self.replicas])"
+      #       fieldPath: .replicas
+      kubectl apply -f /root/database-crd.yaml
+      kubectl create --dry-run=server -f /root/exemples/ko-prod-4.yaml
+      # The Database "ko-prod-4" is invalid: spec.replicas: Invalid value: "object": en prod, il faut 3 ou 5 réplicas : 4 demandé(s)
+    solve: |
+      kubectl patch crd databases.data.cursus.dev --type=json --patch-file=/dev/stdin <<'EOF'
+      [{"op": "add", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/x-kubernetes-validations", "value": [
+        {"rule": "self.tier != 'prod' || self.replicas in [3, 5]", "messageExpression": "'en prod, il faut 3 ou 5 réplicas : %d demandé(s)'.format([self.replicas])", "fieldPath": ".replicas"}
+      ]}]
+      EOF
+    check: |
+      db() { printf '{"apiVersion":"data.cursus.dev/v1","kind":"Database","metadata":{"name":"verif"},"spec":%s}' "$1"; }
+      ok() { db "$1" | kubectl create --dry-run=server -f - >/dev/null 2>&1; }
+      err() { db "$1" | kubectl create --dry-run=server -f - 2>&1 >/dev/null || true; }
+      ok '{"engine":"postgres","version":"17","storageGi":10,"tier":"prod","replicas":3}'
+      ok '{"engine":"postgres","version":"17","storageGi":10,"tier":"prod","replicas":5}'
+      ok '{"engine":"postgres","version":"17","storageGi":10,"replicas":2}'
+      e4=$(err '{"engine":"postgres","version":"17","storageGi":10,"tier":"prod","replicas":4}')
+      e2=$(err '{"engine":"postgres","version":"17","storageGi":10,"tier":"prod","replicas":2}')
+      e1=$(err '{"engine":"postgres","version":"17","storageGi":10,"tier":"prod"}')
+      for e in "$e4" "$e2" "$e1"; do grep -q 'is invalid' <<<"$e"; grep -q 'spec\.replicas' <<<"$e"; done
+      grep -q 4 <<<"$e4"
+      grep -q 2 <<<"$e2"
+
+  - title: "Applique les règles de la liste users : 20 utilisateurs au plus, chacun avec un name et un role (read, write ou admin), un nom unique, et un seul admin par base."
+    hint: "Piste : ko-doublon.yaml est accepté aujourd'hui, car rien ne dit à l'API que name identifie un élément. Méthode : une liste associative (x-kubernetes-list-type: map, avec ses clés) refuse les doublons de clé sans CEL ; pour « un seul admin », une règle CEL sur la liste, avec filter() et size(). Commande : kubectl create --dry-run=server -f sur ko-doublon.yaml, ko-deux-admins.yaml, puis ok-prod.yaml."
+    solution: |
+      # users:
+      #   type: array
+      #   maxItems: 20
+      #   x-kubernetes-list-type: map
+      #   x-kubernetes-list-map-keys: [name]
+      #   x-kubernetes-validations:
+      #     - rule: "self.filter(u, u.role == 'admin').size() <= 1"
+      #       message: un seul utilisateur admin par base
+      #   items:
+      #     type: object
+      #     required: [name, role]          # une clé de liste associative est obligatoire
+      #     properties:
+      #       name: {type: string}
+      #       role: {type: string, enum: [read, write, admin]}
+      kubectl apply -f /root/database-crd.yaml
+      kubectl create --dry-run=server -f /root/exemples/ko-doublon.yaml       # Duplicate value
+      kubectl create --dry-run=server -f /root/exemples/ko-deux-admins.yaml   # un seul utilisateur admin
+    solve: |
+      kubectl patch crd databases.data.cursus.dev --type=json --patch-file=/dev/stdin <<'EOF'
+      [{"op": "replace", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/users", "value": {
+        "type": "array", "maxItems": 20,
+        "x-kubernetes-list-type": "map", "x-kubernetes-list-map-keys": ["name"],
+        "x-kubernetes-validations": [{"rule": "self.filter(u, u.role == 'admin').size() <= 1", "message": "un seul utilisateur admin par base"}],
+        "items": {"type": "object", "required": ["name", "role"], "properties": {
+          "name": {"type": "string"},
+          "role": {"type": "string", "enum": ["read", "write", "admin"]}}}}}]
+      EOF
+    check: |
+      db() { printf '{"apiVersion":"data.cursus.dev/v1","kind":"Database","metadata":{"name":"verif"},"spec":%s}' "$1"; }
+      ok() { db "$1" | kubectl create --dry-run=server -f - >/dev/null 2>&1; }
+      ko() { if ok "$1"; then echo "accepté à tort : $1" >&2; return 1; fi; }
+      B='"engine":"postgres","version":"17","storageGi":10'
+      ok "{$B,\"users\":[{\"name\":\"app\",\"role\":\"write\"},{\"name\":\"dba\",\"role\":\"admin\"},{\"name\":\"bi\",\"role\":\"read\"}]}"
+      ko "{$B,\"users\":[{\"name\":\"app\",\"role\":\"read\"},{\"name\":\"app\",\"role\":\"write\"}]}"
+      ko "{$B,\"users\":[{\"name\":\"alice\",\"role\":\"admin\"},{\"name\":\"bob\",\"role\":\"admin\"}]}"
+      ko "{$B,\"users\":[{\"name\":\"app\",\"role\":\"superuser\"}]}"
+      ko "{$B,\"users\":[{\"role\":\"read\"}]}"
+      many=$(for i in $(seq 1 21); do printf '{"name":"u%s","role":"read"},' "$i"; done)
+      ko "{$B,\"users\":[${many%,}]}"
+
+  - title: "Ajoute les règles de transition : engine ne peut plus changer après la création, et storageGi ne peut qu'augmenter (un volume ne rétrécit pas). Les autres modifications restent permises."
+    hint: "Piste : ces règles comparent la nouvelle valeur à l'ancienne. Méthode : dans une règle CEL, oldSelf est la valeur avant la mise à jour ; une règle qui l'utilise ne s'évalue qu'aux mises à jour. Place-la sur le champ lui-même. Commande : crée ok-minimal.yaml, puis kubectl patch db catalogue --type=merge -p '{\"spec\":{\"engine\":\"mysql\"}}' doit être refusé."
+    solution: |
+      #   engine:
+      #     type: string
+      #     enum: [postgres, mysql]
+      #     x-kubernetes-validations:
+      #       - rule: self == oldSelf
+      #         message: engine ne peut plus changer après la création
+      #   storageGi:
+      #     type: integer
+      #     minimum: 1
+      #     maximum: 1000
+      #     x-kubernetes-validations:
+      #       - rule: self >= oldSelf
+      #         message: un volume ne peut pas rétrécir
+      kubectl apply -f /root/database-crd.yaml
+      kubectl apply -f /root/exemples/ok-minimal.yaml
+      kubectl patch db catalogue --type=merge -p '{"spec":{"engine":"mysql"}}'    # refusé
+      kubectl patch db catalogue --type=merge -p '{"spec":{"storageGi":5}}'       # refusé
+      kubectl patch db catalogue --type=merge -p '{"spec":{"storageGi":20}}'      # accepté
+    solve: |
+      kubectl patch crd databases.data.cursus.dev --type=json --patch-file=/dev/stdin <<'EOF'
+      [
+        {"op": "add", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/engine/x-kubernetes-validations", "value": [{"rule": "self == oldSelf", "message": "engine ne peut plus changer après la création"}]},
+        {"op": "add", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/storageGi/x-kubernetes-validations", "value": [{"rule": "self >= oldSelf", "message": "un volume ne peut pas rétrécir"}]}
+      ]
+      EOF
+    check: |
+      n=verif-transitions
+      kubectl delete db $n --ignore-not-found --wait=true >/dev/null
+      trap 'kubectl delete db $n --ignore-not-found --wait=false >/dev/null 2>&1' EXIT
+      printf '{"apiVersion":"data.cursus.dev/v1","kind":"Database","metadata":{"name":"%s"},"spec":{"engine":"postgres","version":"16","storageGi":10}}' $n | kubectl create -f - >/dev/null
+      if kubectl patch db $n --type=merge -p '{"spec":{"engine":"mysql"}}' >/dev/null 2>&1; then echo "engine a pu changer" >&2; exit 1; fi
+      if kubectl patch db $n --type=merge -p '{"spec":{"storageGi":5}}' >/dev/null 2>&1; then echo "storageGi a pu baisser" >&2; exit 1; fi
+      kubectl patch db $n --type=merge -p '{"spec":{"storageGi":20}}' >/dev/null
+      kubectl patch db $n --type=merge -p '{"spec":{"version":"17","replicas":2}}' >/dev/null
+      test "$(kubectl get db $n -o jsonpath='{.spec.engine}/{.spec.storageGi}/{.spec.version}')" = "postgres/20/17"
+
+  - title: "Dernière exigence : ajoute sur spec.users, telle quelle, la règle self.all(u, u.name.matches('^[a-z][a-z0-9_]*$')). L'API server la refuse. Fais-la accepter sans modifier la règle : ko-nom.yaml doit alors être refusé, et ok-prod.yaml accepté."
+    hint: "Piste : lis l'erreur : ce n'est pas la syntaxe qui pose problème, c'est le coût estimé. Méthode : l'API server calcule le pire cas ; pour une liste, il multiplie par le nombre maximal d'éléments, et matches() coûte selon la longueur maximale de la chaîne. Sans borne sur une chaîne, il prend la taille maximale d'une requête. Commande : donne une maxLength à users[].name (63 suffit), dans le même kubectl apply que la règle."
+    solution: |
+      # users:
+      #   …
+      #   x-kubernetes-validations:
+      #     - rule: "self.filter(u, u.role == 'admin').size() <= 1"
+      #       message: un seul utilisateur admin par base
+      #     - rule: "self.all(u, u.name.matches('^[a-z][a-z0-9_]*$'))"
+      #       message: noms d'utilisateurs en minuscules, chiffres et _
+      #   items:
+      #     properties:
+      #       name:
+      #         type: string
+      #         maxLength: 63          # sans cette borne : « estimated rule cost exceeds budget »
+      kubectl apply -f /root/database-crd.yaml
+      kubectl create --dry-run=server -f /root/exemples/ko-nom.yaml    # refusé
+      kubectl create --dry-run=server -f /root/exemples/ok-prod.yaml   # accepté
+    solve: |
+      kubectl patch crd databases.data.cursus.dev --type=json --patch-file=/dev/stdin <<'EOF'
+      [
+        {"op": "add", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/users/items/properties/name/maxLength", "value": 63},
+        {"op": "add", "path": "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/users/x-kubernetes-validations/-", "value": {"rule": "self.all(u, u.name.matches('^[a-z][a-z0-9_]*$'))", "message": "noms d'utilisateurs en minuscules, chiffres et _"}}
+      ]
+      EOF
+    check: |
+      kubectl get crd databases.data.cursus.dev -o json | jq -e '[.. | objects | .["x-kubernetes-validations"]? // empty | .[].rule | select(test("matches"))] | length > 0' >/dev/null
+      db() { printf '{"apiVersion":"data.cursus.dev/v1","kind":"Database","metadata":{"name":"verif"},"spec":%s}' "$1"; }
+      ok() { db "$1" | kubectl create --dry-run=server -f - >/dev/null 2>&1; }
+      ko() { if ok "$1"; then echo "accepté à tort : $1" >&2; return 1; fi; }
+      B='"engine":"postgres","version":"17","storageGi":10'
+      ok "{$B,\"users\":[{\"name\":\"app_ro\",\"role\":\"read\"},{\"name\":\"dba2\",\"role\":\"admin\"}]}"
+      ko "{$B,\"users\":[{\"name\":\"App-Admin\",\"role\":\"read\"}]}"
+      ko "{$B,\"users\":[{\"name\":\"9lives\",\"role\":\"read\"}]}"
