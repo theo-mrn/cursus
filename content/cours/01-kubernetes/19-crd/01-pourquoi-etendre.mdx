@@ -1,0 +1,235 @@
+---
+title: "Pourquoi étendre l'API (CRD, API agrégée, ou simplement une ConfigMap ?)"
+description: "Ce qu'un type d'objet gagne à vivre dans l'API (stockage, watch, RBAC, kubectl, admission), les trois façons de l'obtenir, comment l'API server est découpé en trois serveurs chaînés, et ce que coûtent des centaines de CRD."
+duration: 15
+---
+
+L'équipe plateforme de ton entreprise gère les sauvegardes des bases de données. Aujourd'hui, chaque équipe ouvre un ticket : « sauvegarde la base `compta` toutes les nuits, garde 7 jours ». Quelqu'un écrit un CronJob à la main. Personne ne sait quelles sauvegardes existent, ni si la dernière a réussi.
+
+L'idée qui vient vite : que chaque équipe **déclare** sa sauvegarde dans le cluster, comme elle déclare un Deployment, et qu'un programme s'occupe du reste. Il faut donc un endroit où ranger cette déclaration. Cette leçon compare les trois endroits possibles, montre comment l'API server est construit pour accueillir des types qu'il ne connaît pas, et ce que ça coûte.
+
+## Ce qu'un objet gagne à vivre dans l'API
+
+Tu as manipulé des dizaines de types d'objets dans la partie 1. Tous ont reçu gratuitement, du seul fait d'être des types de l'API, une liste de services que l'on oublie tant elle est familière :
+
+| Service | Ce que ça donne | Vu dans |
+| --- | --- | --- |
+| stockage dans etcd | durable, sauvegardé avec le reste (`etcdctl snapshot save`) | [chapitre 15](/parcours/kubernetes/administration/sauvegarde-etcd) |
+| `resourceVersion` | concurrence optimiste : deux écritures simultanées ne s'écrasent pas | [chapitre 18](/parcours/kubernetes/api-en-profondeur/versions-et-concurrence) |
+| watch | un programme est prévenu de chaque changement, sans interroger en boucle | [chapitre 18](/parcours/kubernetes/api-en-profondeur/watch-et-informers) |
+| RBAC par type et par verbe | « l'équipe compta peut créer des Backups, pas les supprimer » | [chapitre 13](/parcours/kubernetes/securite/rbac) |
+| kubectl | `get`, `describe`, `explain`, `apply`, `-o yaml`, `diff`, `wait` | partout |
+| namespaces et quotas | `count/backups.cursus.dev: 10` dans un ResourceQuota | [chapitre 9](/parcours/kubernetes/scheduling/quotas-et-limitranges) |
+| admission | politiques et webhooks s'appliquent comme aux types intégrés | [chapitre 21](/parcours/kubernetes/admission/chaine-d-admission) |
+| ownerReferences, finalizers | suppression en cascade, nettoyage garanti | [chapitre 18](/parcours/kubernetes/api-en-profondeur/finalizers-et-gc) |
+| server-side apply | qui possède quel champ, conflits détectés | [chapitre 18](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance) |
+| audit, events | qui a changé quoi, quand | [chapitre 14](/parcours/kubernetes/depannage/events) |
+
+Ces services, c'est ce qui rend possible le modèle **déclaratif** du [chapitre 3](/parcours/kubernetes/manifestes/apply-create-replace) : tu écris l'état voulu, un contrôleur fait converger le réel. Un type qui vit dans l'API peut être réalisé par un contrôleur exactement comme un Deployment (c'est tout le [chapitre 20](/parcours/kubernetes/operateurs/boucle-de-controle)).
+
+## Première idée : une ConfigMap
+
+La solution la plus rapide : une ConfigMap par sauvegarde, avec la déclaration en YAML dans une clé.
+
+```yaml title="cm-config.yaml"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup-compta
+data:
+  backup.yaml: |
+    database: compta
+    schedule: "tous les jours"
+    retentionDays: beaucoup
+```
+
+```bash
+$ kubectl apply -f cm-config.yaml
+configmap/backup-compta created
+```
+
+Accepté sans un mot. Pour l'API server, `backup.yaml` est une **chaîne de caractères** : il ne sait pas qu'elle contient du YAML, encore moins ce qu'est une rétention valide. Les erreurs ne se verront qu'au moment où le programme qui lit cette ConfigMap tentera de l'interpréter, bien loin de la personne qui l'a écrite.
+
+Les autres limites suivent :
+
+- **Pas de type.** `kubectl get configmaps` mélange les sauvegardes avec toutes les autres ConfigMaps. Il faut une convention de labels pour les retrouver, que rien n'impose.
+- **Un RBAC trop large.** Donner le droit d'écrire des sauvegardes, c'est donner le droit d'écrire **toutes** les ConfigMaps du namespace, y compris la configuration des applis.
+- **Pas de status.** Où écrire « dernière sauvegarde réussie à 3 h 02 » ? Dans une autre clé, que l'équipe peut écraser par erreur.
+- **Un watch bruyant.** Le contrôleur des sauvegardes doit surveiller toutes les ConfigMaps du cluster et trier.
+
+Une ConfigMap reste **le bon choix** quand la donnée est de la configuration consommée par **une** appli (chapitre 7), sans cycle de vie à elle. Dès qu'il y a un contrat entre plusieurs équipes, un état à remonter, des droits à séparer, il faut un vrai type.
+
+## Deuxième idée : une CRD
+
+Une **CustomResourceDefinition** (CRD) est un objet de l'API qui en décrit un autre : son groupe, son nom, sa portée, ses versions et son **schéma**. Dès que tu la crées, l'API server se met à servir un nouveau point d'accès, par exemple `/apis/cursus.dev/v1/namespaces/<ns>/backups`, et tous les services du tableau s'appliquent au nouveau type. Les objets de ce type s'appellent des **custom resources** (CR). Tu en as déjà installé sans les écrire : Gateway API, au [chapitre 12](/parcours/kubernetes/ingress/gateway-api), n'est fait que de CRD.
+
+Il n'y a **aucun code à écrire ni à faire tourner** pour l'API elle-même : c'est l'API server qui stocke, valide (schéma OpenAPI et règles CEL), convertit et sert. Le code, s'il y en a, est dans le **contrôleur** qui réalise les objets, et il est facultatif : une CRD sans contrôleur est un simple stockage typé et validé, ce qui suffit parfois (inventaire, configuration partagée).
+
+Ce qu'une CRD ne sait **pas** faire :
+
+- stocker ailleurs que dans etcd, ou **calculer** une réponse à chaque lecture ;
+- inventer des verbes (comme `pods/exec` ou `pods/log`) : seules les sous-ressources `status` et `scale` existent ;
+- une validation qui lit **d'autres objets** (« ce PVC existe-t-il ? ») : le schéma et CEL ne voient que l'objet lui-même. Pour ça, il faut un webhook d'admission (chapitre 21) ;
+- des objets de plus de **1,5 Mio** environ, la taille maximale d'une écriture dans etcd.
+
+## Troisième idée : une API agrégée
+
+Quand une CRD ne suffit pas, il reste l'option lourde : **écrire ton propre serveur d'API** et demander à l'API server de lui transmettre toutes les requêtes d'un groupe. C'est l'**agrégation d'API**, avec un objet `APIService`. Tu en as déjà un sous les yeux si tu as installé metrics-server au [chapitre 14](/parcours/kubernetes/depannage/metriques) : `kubectl top` interroge `metrics.k8s.io`, un groupe que kube-apiserver ne sert pas lui-même.
+
+Ton serveur fait ce qu'il veut : stocker dans une base SQL, calculer à la volée, exposer des verbes sur mesure. En échange, tu dois tout écrire et tout faire tourner : le stockage, la gestion des versions, l'authentification déléguée, les certificats, la haute disponibilité. Et quand ton serveur tombe, il gêne le reste du cluster (la leçon [L'agrégation d'API](/parcours/kubernetes/crd/api-aggregation) montre comment).
+
+| | ConfigMap | CRD | API agrégée |
+| --- | --- | --- | --- |
+| Validation par l'API | aucune | schéma OpenAPI + CEL | ton code |
+| Stockage | etcd | etcd | où tu veux |
+| Status, RBAC, kubectl, watch | partiel (pas de type) | tout | tout, si tu l'implémentes |
+| Verbes sur mesure, réponses calculées | non | non (`status`, `scale`) | oui |
+| Code à écrire pour l'API | aucun | aucun | un serveur complet |
+| Si ça tombe | rien | rien, sauf un webhook de conversion (leçon 5) | erreurs de découverte, namespaces bloqués |
+| Exemples | configuration d'une appli | Gateway API, cert-manager, Argo CD | metrics-server, custom metrics |
+
+En pratique, l'immense majorité des extensions sont des CRD. L'agrégation se réserve aux cas où les données ne doivent pas, ou ne peuvent pas, vivre dans etcd.
+
+## Sous le capot : trois serveurs dans un seul binaire
+
+Comment kube-apiserver peut-il servir un type qu'il ne connaissait pas au démarrage ? Le processus `kube-apiserver` contient en fait **trois serveurs HTTP chaînés**, qui partagent le même port 6443 :
+
+<Etapes>
+<Etape title="kube-aggregator, en tête">
+Il reçoit toutes les requêtes. Pour chaque groupe/version, un objet **APIService** dit qui le sert. S'il désigne un Service (`kube-system/metrics-server`), la requête part sur le réseau. Sinon (`Local`), elle passe au serveur suivant.
+</Etape>
+<Etape title="Le serveur des API intégrées">
+Pods, Deployments, Services… tout ce qui est compilé dans le binaire. S'il ne connaît pas le chemin, il délègue.
+</Etape>
+<Etape title="apiextensions-apiserver, en dernier">
+Il sert les CRD. Il lit les objets CustomResourceDefinition et monte à chaud un gestionnaire par type. S'il ne connaît pas non plus le chemin : 404.
+</Etape>
+</Etapes>
+
+Les APIService se voient comme n'importe quel objet :
+
+```bash
+$ kubectl get apiservices
+NAME                              SERVICE   AVAILABLE   AGE
+v1.                               Local     True        18s
+v1.admissionregistration.k8s.io   Local     True        18s
+v1.apiextensions.k8s.io           Local     True        18s
+v1.apps                           Local     True        18s
+v1.authentication.k8s.io          Local     True        18s
+v1.authorization.k8s.io           Local     True        18s
+v1.autoscaling                    Local     True        18s
+v1.batch                          Local     True        18s
+v1.certificates.k8s.io            Local     True        18s
+v1.coordination.k8s.io            Local     True        18s
+v1.discovery.k8s.io               Local     True        18s
+v1.events.k8s.io                  Local     True        18s
+v1.flowcontrol.apiserver.k8s.io   Local     True        18s
+v1.networking.k8s.io              Local     True        18s
+v1.node.k8s.io                    Local     True        18s
+v1.policy                         Local     True        18s
+v1.rbac.authorization.k8s.io      Local     True        18s
+v1.resource.k8s.io                Local     True        18s
+v1.scheduling.k8s.io              Local     True        18s
+v1.storage.k8s.io                 Local     True        18s
+v2.autoscaling                    Local     True        18s
+```
+
+Une ligne par groupe/version. `Local` : servi à l'intérieur du processus. Une CRD ajoute la sienne sans que tu le demandes : un contrôleur interne de l'API server (`crd-autoregister`) crée un APIService `Local` pour chaque groupe/version de CRD. C'est ce qui rend ton nouveau type visible dans la **découverte** (`/apis`, que kubectl lit pour savoir que `backups` existe, voir [L'API vue de près](/parcours/kubernetes/api-en-profondeur/api-rest-et-discovery)). Tu le verras à la leçon suivante, en créant ta première CRD.
+
+<Schema src="/schemas/kubernetes/api-aggregation.png" alt="kubectl s'adresse à kube-apiserver sur le port 6443. Dans ce processus, kube-aggregator lit les APIService : en local, il passe la requête aux API intégrées, qui délèguent à apiextensions-apiserver pour les CRD, puis 404. Pour un APIService distant comme v1beta1.metrics.k8s.io, il transmet la requête en HTTPS au Service metrics-server, qui ne stocke rien dans etcd." />
+
+## Combien coûte une CRD ?
+
+Une CRD ne coûte rien à écrire, mais elle n'est pas gratuite pour l'API server. Pour chaque type, il garde en mémoire un gestionnaire de requêtes, le schéma compilé (et ses règles CEL), une entrée dans les documents OpenAPI et de découverte, et un cache de watch. Avec quelques CRD, c'est invisible. Certains outils en installent pourtant des **centaines** : un fournisseur Crossplane pour un grand cloud en apporte plusieurs centaines à lui seul.
+
+L'expérience : 200 CRD minimales, et on mesure.
+
+```bash
+$ kubectl get --raw /metrics | grep -E '^process_resident_memory_bytes'
+process_resident_memory_bytes 2.7650048e+08
+
+$ time kubectl api-resources --cache-dir=$(mktemp -d) >/dev/null
+real	0m0.046s
+…
+
+$ kubectl create -f 200-crd.json | tail -2
+customresourcedefinition.apiextensions.k8s.io/widgets.g198.charge.cursus.dev created
+customresourcedefinition.apiextensions.k8s.io/widgets.g199.charge.cursus.dev created
+
+$ kubectl get apiservices | wc -l
+     222
+
+$ kubectl get --raw /metrics | grep -E '^process_resident_memory_bytes'
+process_resident_memory_bytes 5.38533888e+08
+
+$ time kubectl api-resources --cache-dir=$(mktemp -d) >/dev/null
+real	0m0.112s
+…
+
+$ kubectl get --raw /openapi/v2 | wc -c
+ 5169764
+```
+
+Les chiffres, sur un cluster kind de deux nœuds (ils varient d'une machine à l'autre, l'ordre de grandeur reste) :
+
+| Mesure | Sans CRD | Avec 200 CRD |
+| --- | --- | --- |
+| mémoire résidente de kube-apiserver | 276 Mo | 538 Mo |
+| APIService | 21 | 221 (une par groupe, chaque CRD a ici son propre groupe) |
+| `kubectl api-resources`, cache vide | 0,046 s | 0,112 s |
+| document `/openapi/v2` | 2,2 Mo | 5,2 Mo |
+
+Environ **1,3 Mo de mémoire par CRD**, pour des CRD minimales (un champ, pas de règle CEL). Un schéma riche coûte davantage. Le document OpenAPI, que kubectl télécharge pour `explain` et que chaque client qui valide côté client lit, a plus que doublé.
+
+Après `kubectl delete -f 200-crd.json`, le document OpenAPI revient à 2,2 Mo, mais la mémoire de l'API server, elle, ne redescend pas : elle était à 660 Mo quelques minutes plus tard. Le ramasse-miettes de Go a bien libéré les objets, mais le processus garde la mémoire pour plus tard. Supprimer des CRD ne rend donc pas la mémoire tout de suite ; seul un redémarrage de l'API server le fait.
+
+Deux réflexes en découlent. N'installe que les CRD dont tu te sers (beaucoup de charts Helm permettent de choisir les groupes de CRD). Et si `kubectl` affiche `Waited for 1.2s due to client-side throttling, not priority and fairness`, regarde d'abord le nombre de groupes de l'API : c'est la découverte qui fait patienter le client.
+
+<Encadre type="info" title="La découverte agrégée">
+Jusqu'en 1.26, kubectl devait faire **une requête par groupe/version** pour découvrir l'API : avec 300 groupes, 300 requêtes, d'où les attentes. La **découverte agrégée** (GA en 1.30) renvoie toute la liste en deux requêtes (`/api` et `/apis` avec un en-tête `Accept` particulier), mise en cache dans `~/.kube/cache/discovery`. Le problème a beaucoup reculé, mais la taille des documents et la mémoire de l'API server restent proportionnelles au nombre de types.
+</Encadre>
+
+### Une limite dure : la taille d'un objet
+
+Un objet est écrit d'un bloc dans etcd, dont la limite par écriture est de 1,5 Mio par défaut (option `--max-request-bytes` d'etcd). L'API server, lui, refuse les requêtes de plus de 3 Mio. Une CR n'est donc **pas** un endroit pour stocker des fichiers ou des listes sans fin :
+
+```bash
+$ ls -l enorme.json trop-enorme.json | awk '{print $5, $9}'
+2097360 enorme.json
+4194517 trop-enorme.json
+
+$ kubectl create -f enorme.json
+Error from server: error when creating "enorme.json": rpc error: code = ResourceExhausted desc = trying to send message larger than max (2097628 vs. 2097152)
+
+$ kubectl create -f trop-enorme.json
+Error from server (RequestEntityTooLarge): error when creating "trop-enorme.json": Request entity too large: limit is 3145728
+```
+
+Deux messages différents selon le maillon qui refuse. Le fichier de 4 Mio n'atteint même pas le décodage : l'API server coupe à la lecture de la requête (3 145 728 octets, soit 3 Mio, code 413). Celui de 2 Mio passe ce premier filtre, traverse validation et admission, puis c'est le client etcd intégré à l'API server qui refuse de l'envoyer : l'objet sérialisé (2 097 628 octets, métadonnées comprises) dépasse son plafond de 2 Mio. Entre 1,5 et 2 Mio, c'est etcd lui-même qui refuse. Dans tous les cas, l'erreur arrive tard, après tout le travail de l'API server. Un statut qui grossit sans fin (l'historique de toutes les sauvegardes, par exemple) finit par rendre l'objet impossible à mettre à jour : borne les listes, et garde l'historique ailleurs.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Les APIService">
+`kubectl get apiservices`. Combien sont `Local` ? Repère les groupes que tu connais (`apps`, `batch`, `networking.k8s.io`).
+</Etape>
+<Etape title="La découverte">
+`kubectl get --raw /apis | jq -r '.groups[].name'`, puis `kubectl api-resources --api-group=apps`. Ce sont les mêmes informations, vues par kubectl.
+</Etape>
+<Etape title="La ConfigMap qui accepte tout">
+Crée la ConfigMap `backup-compta` de la leçon, puis remplace `retentionDays: beaucoup` par n'importe quoi d'autre. L'API server ne dira jamais rien.
+</Etape>
+<Etape title="Les CRD déjà là">
+`kubectl get crd`. Sur un cluster neuf, la liste est vide : tout ce que tu vois ensuite vient de ce que tu installes (Gateway API, un contrôleur Ingress…).
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Un type de l'API reçoit gratuitement le stockage, `resourceVersion`, le watch, le RBAC par type, kubectl, l'admission, les finalizers et server-side apply. C'est ce qui permet le modèle déclaratif et les contrôleurs.
+- **ConfigMap** pour de la configuration lue par une appli. **CRD** pour un nouveau type déclaratif, validé, avec status et RBAC, sans code côté API. **API agrégée** seulement si les données ne vivent pas dans etcd ou s'il faut des verbes sur mesure.
+- kube-apiserver enchaîne trois serveurs : **kube-aggregator** (lit les APIService), les API intégrées, puis **apiextensions-apiserver** (les CRD). Chaque groupe/version de CRD reçoit un APIService `Local` créé automatiquement.
+- Une CRD n'est pas gratuite : schéma, OpenAPI, découverte et cache par type. Des centaines de CRD se paient en mémoire et en temps de découverte.
+- Une CR est limitée par etcd (1,5 Mio par écriture) et par l'API server (3 Mio par requête) : on n'y stocke ni fichiers ni historiques sans fin.

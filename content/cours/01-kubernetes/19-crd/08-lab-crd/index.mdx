@@ -1,0 +1,48 @@
+---
+title: "Lab : concevoir une CRD qui refuse les objets invalides (CEL)"
+description: "Construire pas à pas le type Database : réparer une CRD refusée, poser le schéma, les défauts et l'élagage, puis les règles CEL (entre champs, sur une liste, de transition) jusqu'à la règle refusée pour son coût."
+duration: 25
+---
+
+L'équipe plateforme veut proposer des bases de données « en libre-service » : chaque équipe décrira sa base dans un objet **`Database`** (groupe `data.cursus.dev`), et un opérateur s'occupera du reste (chapitre 20). Avant l'opérateur, il faut un **contrat** : un type qui refuse dès l'API tout ce qui est invalide. C'est ton travail.
+
+Tu pars de **`/root/database-crd.yaml`**, un premier jet que l'API server refuse. Tu le feras évoluer d'une question à l'autre, et tu le réappliqueras à chaque fois avec `kubectl apply -f`. Le dossier **`/root/exemples/`** contient des objets pour tester : les `ok-…` doivent être acceptés, les `ko-…` refusés (le commentaire en tête de chaque fichier dit pourquoi).
+
+## Le cahier des charges
+
+Tout se passe dans `spec` :
+
+| Champ | Exigences |
+| --- | --- |
+| `engine` | obligatoire ; `postgres` ou `mysql` ; ne peut plus changer après la création |
+| `version` | obligatoire ; une chaîne comme `17` ou `8.4` (expression régulière `^[0-9]+(\.[0-9]+)?$`) |
+| `storageGi` | obligatoire ; entier de 1 à 1000 ; ne peut qu'augmenter |
+| `replicas` | entier de 1 à 5, **1 par défaut** ; en `prod`, 3 ou 5 seulement |
+| `tier` | `dev` ou `prod`, **`dev` par défaut** |
+| `users` | au plus 20 éléments `{name, role}`, les deux obligatoires ; `role` vaut `read`, `write` ou `admin` ; deux utilisateurs ne portent pas le même nom ; un seul `admin` ; noms en minuscules, chiffres et `_` |
+| `parameters` | réglages propres au moteur, de forme libre : conservés tels quels |
+| tout autre champ | élagué (supprimé par l'API server) |
+
+Les checks ne lisent pas ta CRD : ils **soumettent des objets** valides et invalides à l'API server, et regardent qui passe. Ton schéma peut donc différer d'une solution « officielle », du moment qu'il se comporte comme le cahier des charges.
+
+## Tester sans rien créer
+
+`--dry-run=server` envoie l'objet à l'API server, qui fait tout le travail (élagage, défauts, schéma, CEL, admission) puis s'arrête avant d'écrire dans etcd. C'est l'outil de ce lab :
+
+| Pour… | Commande |
+| --- | --- |
+| installer ou mettre à jour la CRD | `kubectl apply -f /root/database-crd.yaml` |
+| tester un objet, sans l'enregistrer | `kubectl create --dry-run=server -f /root/exemples/ko-version.yaml` |
+| voir les défauts ajoutés | `kubectl create --dry-run=server -o yaml -f /root/exemples/ok-minimal.yaml` |
+| voir l'élagage (sans le refus de kubectl) | ajouter `--validate=false` |
+| tester tous les exemples | `for f in /root/exemples/*.yaml; do echo "== $f"; kubectl create --dry-run=server -f $f; done` |
+| la documentation d'un champ | `kubectl explain database.spec.users` |
+| l'état de la CRD | `kubectl get crd databases.data.cursus.dev -o yaml` |
+
+<Encadre type="astuce" title="Lire une erreur de CRD">
+Quand l'API server refuse la CRD elle-même, le message donne le **chemin exact** dans la CRD : `spec.validation.openAPIV3Schema.properties[spec].properties[users].items.type: Required value…`. Remonte ce chemin dans ton fichier. Quand il refuse un **objet**, le chemin est celui du champ fautif dans l'objet (`spec.replicas`).
+</Encadre>
+
+<Encadre type="info" title="Rappels de la leçon sur CEL">
+`self` est la valeur du nœud où la règle est posée ; `oldSelf` sa valeur avant une mise à jour (la règle devient alors une **règle de transition**, ignorée à la création). `has(self.x)` teste la présence d'un champ, `'… %d …'.format([n])` insère un nombre dans un message (pas de `+ string(n)`, refusé pour son coût estimé), `l.filter(x, …)`, `l.all(x, …)` et `l.exists(x, …)` parcourent une liste. `messageExpression` calcule le message, `fieldPath` désigne le champ fautif. Le coût d'une règle est estimé **au pire** quand tu écris la CRD : borne les listes (`maxItems`) et les chaînes (`maxLength`) que tes règles parcourent.
+</Encadre>

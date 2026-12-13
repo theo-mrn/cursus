@@ -1,0 +1,310 @@
+---
+title: "ValidatingAdmissionPolicy : des règles en CEL sans webhook (bindings, paramètres, actions)"
+description: Écrire des règles de validation qui tournent dans l'API server. Politique, binding et paramètre ; matchConditions et variables ; les actions Deny, Warn et Audit ; messageExpression, auditAnnotations, typeChecking, et les vrais messages d'échec.
+duration: 22
+---
+
+L'équipe plateforme veut trois règles dans le cluster :
+
+- pas plus de N réplicas par Deployment, avec un N **différent par namespace** (3 pour `dev`, 20 pour `prod`) ;
+- toute image vient du registre de l'entreprise ;
+- un label `equipe` sur chaque Deployment, mais d'abord **sans rien bloquer**, le temps que les équipes s'adaptent.
+
+Il y a quelques années, la réponse était un webhook : un serveur HTTPS à écrire, à déployer en plusieurs exemplaires, à surveiller, avec des certificats à renouveler, et qui ajoute un aller-retour réseau à chaque écriture. Tout ça pour comparer trois champs.
+
+Depuis 1.30, la réponse standard est la **ValidatingAdmissionPolicy** (VAP), stable et active par défaut. La règle est une expression **CEL** (*Common Expression Language*) stockée dans un objet de l'API. Le plugin `ValidatingAdmissionPolicy` (position 22 de la chaîne, [leçon 1](/parcours/kubernetes/admission/chaine-d-admission)) l'évalue **dans le processus de l'API server**, en quelques microsecondes, sans réseau. Tu en as vu une toute petite au chapitre 13. Cette leçon couvre tout le reste.
+
+Les bases de CEL (types, `has()`, macros `all`, `exists`, `filter`, `map`, champs optionnels avec `?`) sont dans [Valider une CRD](/parcours/kubernetes/crd/validation-cel) : c'est le même langage, avec les mêmes bibliothèques.
+
+## Trois objets, trois rôles
+
+Une politique se compose de trois objets, séparés exprès pour que les rôles soient séparés :
+
+- la **ValidatingAdmissionPolicy** porte la **logique** : sur quelles ressources, quelles expressions, quel message. Elle est écrite une fois, par l'auteur de la règle ;
+- le **ValidatingAdmissionPolicyBinding** l'**active**, sur un **périmètre** (quels namespaces, quels objets) et avec des **actions** (refuser, avertir, auditer). Sans binding, une politique ne fait rien ;
+- un **paramètre** facultatif porte les **valeurs** : n'importe quel objet de l'API, une ConfigMap ou une ressource personnalisée. Il permet d'écrire une seule règle pour des seuils différents.
+
+<Schema src="/schemas/kubernetes/vap-politique-binding-parametre.png" alt="Trois objets. La ValidatingAdmissionPolicy limite-replicas porte paramKind ConfigMap, matchConstraints sur les deployments, et l'expression object.spec.replicas inférieur ou égal à params.data.maxReplicas. Le binding limite-replicas pointe la politique par policyName, choisit les namespaces labellisés equipe=oui, l'action Deny, et paramRef name limites. Dans chaque namespace, une ConfigMap limites porte maxReplicas : 3 dans dev, 20 dans prod." />
+
+Une même politique peut avoir **plusieurs bindings** (un en `Deny` pour la production, un en `Warn` ailleurs). Chaque couple binding et paramètre qui correspond à la requête est évalué, et **tous** doivent passer.
+
+## La politique complète
+
+```yaml title="limite-replicas.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: limite-replicas
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "deployments/scale"]
+  matchConditions:
+    - name: pas-les-controleurs-systeme
+      expression: "!request.userInfo.username.startsWith('system:serviceaccount:kube-system:')"
+  variables:
+    - name: max
+      expression: "int(params.data.maxReplicas)"
+  validations:
+    - expression: "object.spec.replicas <= variables.max"
+      messageExpression: "'au plus ' + string(variables.max) + ' réplicas dans ' + request.namespace + ' (demandé : ' + string(object.spec.replicas) + ')'"
+      reason: Forbidden
+  auditAnnotations:
+    - key: replicas-demandes
+      valueExpression: "string(object.spec.replicas)"
+```
+
+Champ par champ :
+
+- **`matchConstraints`** : les requêtes concernées, comme les `rules` d'un webhook (groupe, version, ressource, opération). `deployments/scale` est la sous-ressource qu'utilise `kubectl scale` : sans elle, `kubectl scale --replicas=50` contournerait la règle. Pour une requête sur `scale`, `object` est un objet `Scale` (`autoscaling/v1`), qui a lui aussi un `spec.replicas` : la même expression marche pour les deux.
+- **`paramKind`** : le type du paramètre. Ici une simple ConfigMap, dont les valeurs sont toujours des chaînes : d'où `int(...)`.
+- **`matchConditions`** : des filtres CEL évalués **avant** la politique. Tous doivent être vrais pour que la politique s'applique. Ici, on laisse passer les contrôleurs de `kube-system` (le contrôleur de Deployments, le HPA quand il redimensionne). Ils voient les mêmes variables que les validations, sauf `variables` et `namespaceObject`.
+- **`variables`** : des sous-expressions nommées, lues avec `variables.<nom>`. Elles sont évaluées **paresseusement**, une seule fois par requête, même si plusieurs expressions s'en servent. Une variable peut utiliser les précédentes.
+- **`validations`** : la règle. `expression` doit valoir `true` pour que l'objet passe. `messageExpression` fabrique le message (une chaîne d'une ligne) ; `message` est sa version fixe, utilisée si `messageExpression` échoue. `reason` choisit le code HTTP du refus : `Invalid` (422, par défaut : le message commence alors par « is invalid »), `Forbidden` (403), `Unauthorized` (401) ou `RequestEntityTooLarge` (413).
+- **`auditAnnotations`** : une valeur ajoutée à l'événement d'audit de la requête (chapitre 27, [Les logs d'audit](/parcours/kubernetes/securite-avancee/audit)). Elle doit produire une chaîne, ou `null` pour ne rien ajouter. Attention, en 1.36 le compilateur refuse le ternaire « chaîne ou `null` » qu'on trouve dans certains exemples (`replicas > 3 ? string(replicas) : null`) : `found no matching overload for '_?_:_' applied to '(bool, string, null)'`. On enregistre donc la valeur à chaque requête, et on filtre ensuite dans l'outil qui lit les logs.
+- **`failurePolicy`** : que faire si une expression **plante** (champ absent, paramètre introuvable, conversion impossible). `Fail` refuse la requête, `Ignore` la laisse passer. C'est une question différente de « l'expression vaut `false` ».
+
+Les variables disponibles dans les expressions : `object` (l'objet envoyé, `null` pour un DELETE), `oldObject` (l'objet existant, `null` pour un CREATE), `request` (l'utilisateur, l'opération, le namespace, `dryRun`…), `params`, `namespaceObject` (le namespace de l'objet), `variables`, et `authorizer`, qui interroge RBAC (« cet utilisateur a-t-il le droit de… ? »).
+
+## Le binding et les paramètres par namespace
+
+```yaml title="limite-replicas-binding.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: limite-replicas
+spec:
+  policyName: limite-replicas
+  validationActions: [Deny]
+  paramRef:
+    name: limites
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        equipe: "oui"
+```
+
+- **`matchResources`** restreint encore le périmètre : ici les namespaces qui portent le label `equipe=oui`. On y trouve aussi `objectSelector`, `excludeResourceRules`, et `matchPolicy`.
+- **`paramRef.name`** sans `namespace` : l'API server cherche la ConfigMap `limites` **dans le namespace de la requête**. C'est ce qui donne un seuil par namespace avec un seul binding. Avec `namespace: plateforme`, il chercherait toujours au même endroit. Avec `selector` à la place de `name`, il prendrait toutes les ConfigMaps qui portent ces labels, et la règle devrait passer pour chacune.
+- **`parameterNotFoundAction`** (obligatoire) : que faire si le paramètre n'existe pas. `Allow` laisse passer, `Deny` applique la `failurePolicy` de la politique.
+
+Mise en place, et essais :
+
+```bash
+$ kubectl apply -f limite-replicas.yaml -f limite-replicas-binding.yaml
+validatingadmissionpolicy.admissionregistration.k8s.io/limite-replicas created
+validatingadmissionpolicybinding.admissionregistration.k8s.io/limite-replicas created
+$ kubectl create namespace dev && kubectl label namespace dev equipe=oui
+$ kubectl create configmap limites -n dev --from-literal=maxReplicas=3
+$ kubectl create deployment web -n dev --image=nginx:1.27 --replicas=5
+error: failed to create deployment: deployments.apps "web" is forbidden: ValidatingAdmissionPolicy 'limite-replicas' with binding 'limite-replicas' denied request: au plus 3 réplicas dans dev (demandé : 5)
+$ kubectl create deployment web -n dev --image=nginx:1.27 --replicas=2
+deployment.apps/web created
+$ kubectl scale deployment web -n dev --replicas=8
+Error from server (Forbidden): deployments.apps "web" is forbidden: ValidatingAdmissionPolicy 'limite-replicas' with binding 'limite-replicas' denied request: au plus 3 réplicas dans dev (demandé : 8)
+$ kubectl patch deployment web -n dev --type=merge -p '{"spec":{"replicas":9}}'
+Error from server (Forbidden): deployments.apps "web" is forbidden: ValidatingAdmissionPolicy 'limite-replicas' with binding 'limite-replicas' denied request: au plus 3 réplicas dans dev (demandé : 9)
+```
+
+Le message dit tout : quelle politique, quel binding, et le texte de `messageExpression`. Et `kubectl scale` est bien couvert grâce à `deployments/scale`, comme le `kubectl patch` (une opération `UPDATE`).
+
+Un namespace labellisé mais **sans** ConfigMap `limites` :
+
+```bash
+$ kubectl create namespace qa && kubectl label namespace qa equipe=oui
+$ kubectl create deployment web -n qa --image=nginx:1.27
+error: failed to create deployment: deployments.apps "web" is forbidden: ValidatingAdmissionPolicy 'limite-replicas' with binding 'limite-replicas' denied request: failed to configure binding: no params found for policy binding with `Deny` parameterNotFoundAction
+```
+
+`parameterNotFoundAction: Deny` avec `failurePolicy: Fail` : refusé. C'est un choix de conception. Avec `Deny`, oublier la ConfigMap bloque l'équipe (sûr, mais bruyant). Avec `Allow`, l'oublier désactive la règle (silencieux).
+
+## Quand l'expression plante : failurePolicy
+
+La ConfigMap existe, mais quelqu'un a mal orthographié la clé :
+
+```bash
+$ kubectl create configmap limites -n qa --from-literal=maxreplicas=3
+$ kubectl create deployment web -n qa --image=nginx:1.27
+error: failed to create deployment: deployments.apps "web" is forbidden: ValidatingAdmissionPolicy 'limite-replicas' with binding 'limite-replicas' denied request: expression 'object.spec.replicas <= variables.max' resulted in error: composited variable "max" fails to evaluate: no such key: maxReplicas
+```
+
+L'expression n'a pas valu `false` : elle a **échoué** (`no such key`). Avec `failurePolicy: Fail`, l'échec refuse la requête. Avec `Ignore`, elle passerait sans aucune vérification. Le bon choix dépend de la règle : une règle de sécurité échoue fermée (`Fail`), une règle de confort échoue ouverte (`Ignore`). Pour une VAP, `Fail` est rarement dangereux : contrairement à un webhook, elle ne dépend d'aucun service qui pourrait tomber, seulement de tes propres données.
+
+## Deny, Warn, Audit : déployer sans casser
+
+`validationActions` dit ce qu'on fait d'un échec de validation :
+
+| Action | Effet |
+| --- | --- |
+| `Deny` | la requête est refusée |
+| `Warn` | la requête passe, et le client reçoit un avertissement (en-tête HTTP `Warning`, affiché par kubectl) |
+| `Audit` | la requête passe, et l'échec est écrit dans l'événement d'audit (annotation `validation.policy.admission.k8s.io/validation_failure`) |
+
+On peut combiner `Warn` et `Audit`, ou `Deny` et `Audit`. `Deny` et `Warn` ensemble sont interdits (refuser **et** avertir de la même chose n'a pas de sens).
+
+Le label `equipe` obligatoire, en mode « on prévient » :
+
+```yaml title="label-equipe.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: label-equipe
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  validations:
+    - expression: "'equipe' in object.metadata.?labels.orValue({})"
+      messageExpression: "'le Deployment ' + object.metadata.name + ' doit porter le label equipe'"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: label-equipe
+spec:
+  policyName: label-equipe
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        equipe: "oui"
+```
+
+```bash
+$ kubectl create deployment api -n dev --image=nginx:1.27
+Warning: Validation failed for ValidatingAdmissionPolicy 'label-equipe' with binding 'label-equipe': le Deployment api doit porter le label equipe
+deployment.apps/api created
+```
+
+Le Deployment est créé, l'avertissement s'affiche. `object.metadata.?labels.orValue({})` est la forme sûre de lire une map qui peut être absente : `object.metadata.labels` seul planterait sur un objet sans aucun label.
+
+Et dans le log d'audit (on a activé l'audit sur ce cluster, chapitre 27), l'événement de la requête porte les deux annotations de la politique :
+
+```bash
+$ grep '"api"' /var/log/kubernetes/audit.log | grep -o '"validation.policy.admission.k8s.io[^}]*'
+"validation.policy.admission.k8s.io/validation_failure":"[{\"message\":\"le Deployment api doit porter le label equipe\",\"policy\":\"label-equipe\",\"binding\":\"label-equipe\",\"expressionIndex\":0,\"validationActions\":[\"Warn\",\"Audit\"]
+```
+
+L'annotation de `limite-replicas` est là aussi, préfixée par le nom de la politique, y compris pour le `kubectl patch` refusé plus haut : une requête refusée est tracée comme les autres :
+
+```bash
+$ grep 'replicas-demandes' /var/log/kubernetes/audit.log | grep -o '"limite-replicas/replicas-demandes":"[0-9]*"' | tail -n 1
+"limite-replicas/replicas-demandes":"9"
+```
+
+`Audit` laisse une trace exploitable par ton outil de collecte de logs, sans que personne ne soit gêné. C'est la première étape de tout déploiement de règle : on mesure combien d'objets la violent, on prévient, puis seulement on bloque (leçon 6).
+
+## typeChecking : l'API server relit ta politique
+
+Une faute de frappe dans une expression CEL ne se voit pas à la création :
+
+```yaml title="faute.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: faute
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["deployments"]
+  validations:
+    - expression: "object.spec.replica <= 10"
+```
+
+```bash
+$ kubectl apply -f faute.yaml
+validatingadmissionpolicy.admissionregistration.k8s.io/faute created
+```
+
+Acceptée : la **syntaxe** est correcte. Mais quelques secondes plus tard, un contrôleur de l'API server a **vérifié les types** de l'expression contre le schéma des ressources visées, et rangé le résultat dans le status :
+
+```bash
+$ kubectl get validatingadmissionpolicy faute -o jsonpath='{.status}'
+{"observedGeneration":1,"typeChecking":{"expressionWarnings":[{"fieldRef":"spec.validations[0].expression","warning":"apps/v1, Kind=Deployment: ERROR: \u003cinput\u003e:1:12: undefined field 'replica'\n | object.spec.replica \u003c= 10\n | ...........^\n"}]}}
+```
+
+`undefined field 'replica'` : le champ s'appelle `replicas`. Le status ne change **rien** au comportement : la politique s'applique quand même, et à l'exécution, l'expression échouera (donc `failurePolicy`). Une faute dans un `has()` est plus sournoise encore : `has(c.readinesProbe)` ne plante pas, il vaut simplement `false`, et la règle refuse tous les objets, même corrects ; seul le status la signale. Lis toujours `status.typeChecking` après avoir créé une politique. Vide, c'est bon signe. Absent, la vérification n'a pas encore eu lieu. Elle ne couvre pas les CRD, ni les règles avec `"*"`.
+
+## Le coût d'une expression
+
+L'API server ne peut pas laisser une expression boucler pendant des secondes sur chaque requête. CEL a donc un **budget de coût**, vérifié deux fois :
+
+- **à la création**, l'API server **estime** le coût au pire de chaque expression, d'après les tailles maximales connues des listes (`maxItems`) ;
+- **à l'exécution**, il compte le coût réel, et arrête l'évaluation si le budget est dépassé : `operation cancelled: actual cost limit exceeded`.
+
+Les types intégrés (Pod, Deployment) ont des listes sans taille maximale déclarée : l'estimation est donc pessimiste, et une triple boucle imbriquée (`all` sur les conteneurs, puis sur leurs `env`, puis sur leurs `ports`) peut être refusée dès la création. Garde les expressions plates, et range les sous-calculs dans des `variables`, évaluées une seule fois.
+
+## Ce que voit l'API server : les métriques
+
+Chaque évaluation est comptée :
+
+```bash
+$ kubectl get --raw /metrics | grep '^apiserver_validating_admission_policy_check_total'
+apiserver_validating_admission_policy_check_total{enforcement_action="audit",error_type="invalid_error",policy="label-equipe",policy_binding="label-equipe"} 11
+apiserver_validating_admission_policy_check_total{enforcement_action="deny",error_type="invalid_error",policy="limite-replicas",policy_binding="limite-replicas"} 4
+apiserver_validating_admission_policy_check_total{enforcement_action="warn",error_type="invalid_error",policy="label-equipe",policy_binding="label-equipe"} 11
+```
+
+Le compteur est ventilé par politique, binding, action et type d'erreur : c'est ce qu'on met dans un tableau de bord pour voir une règle en `Audit` monter avant de passer en `Deny`.
+
+## Le piège des contrôleurs
+
+Une politique sur les **Pods** (et non sur les Deployments) bloque les Pods créés par les contrôleurs. Le `kubectl apply` du Deployment réussit, et rien ne démarre :
+
+```bash
+$ kubectl get deploy,rs -n dev -l app=cache
+NAME                    READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/cache   0/1     0            0           8s
+
+NAME                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/cache-c4954b8c   1         0         0       8s
+$ kubectl describe rs -n dev -l app=cache | tail -n 3
+  Warning  FailedCreate  8s               replicaset-controller  Error creating: pods "cache-c4954b8c-x2kwn" is forbidden: ValidatingAdmissionPolicy 'pods-memoire' with binding 'pods-memoire' denied request: chaque conteneur doit avoir une limite de mémoire
+  Warning  FailedCreate  7s               replicaset-controller  Error creating: pods "cache-c4954b8c-9m79r" is forbidden: ValidatingAdmissionPolicy 'pods-memoire' with binding 'pods-memoire' denied request: chaque conteneur doit avoir une limite de mémoire
+  Warning  FailedCreate  3s (x2 over 6s)  replicaset-controller  (combined from similar events): Error creating: pods "cache-c4954b8c-xc97f" is forbidden: ValidatingAdmissionPolicy 'pods-memoire' with binding 'pods-memoire' denied request: chaque conteneur doit avoir une limite de mémoire
+```
+
+Deux réponses possibles. Écrire la règle aussi pour les objets qui contiennent un modèle de Pod (Deployment, StatefulSet, DaemonSet, Job, CronJob), sur `spec.template.spec` : l'erreur arrive alors à l'utilisateur, au bon moment. Ou garder la règle sur les Pods, qui reste le filet de sécurité ultime (un Pod créé directement, ou par un contrôleur inconnu). En pratique, on fait les deux. Kyverno sait générer automatiquement ces variantes (leçon 5).
+
+## Essaie
+
+Dans le [lab du chapitre](/parcours/kubernetes/admission/lab-vap), ou dans le [playground](/playgrounds/kubernetes) :
+
+1. Recrée `limite-replicas` et son binding. Essaie `kubectl create deployment`, `kubectl scale` et `kubectl edit` (UPDATE) au-delà du seuil.
+2. Retire `deployments/scale` de la politique, et vérifie que `kubectl scale` passe maintenant au-dessus du seuil.
+3. Passe le binding en `[Warn, Audit]` : tout passe, avec un avertissement.
+4. Écris une politique `registre-maison` qui exige que chaque image des conteneurs d'un Pod commence par `registry.cursus.dev/`. Indice : `object.spec.containers.all(c, c.image.startsWith('...'))`. Pense aux `initContainers`, qui peuvent être absents. Teste-la avec `kubectl run --dry-run=server`.
+5. Introduis une faute dans une expression et lis `status.typeChecking`.
+
+## Les erreurs fréquentes
+
+- **Une politique sans binding.** Elle ne fait rien, sans aucun message. `kubectl get validatingadmissionpolicybindings` en premier.
+- **`object.metadata.labels.equipe` sur un objet sans labels.** L'expression plante (`no such key`) au lieu de valoir `false` : avec `Fail`, le message est obscur ; avec `Ignore`, la règle ne s'applique jamais. Utilise `'equipe' in object.metadata.?labels.orValue({})`.
+- **Oublier `deployments/scale`, ou les UPDATE.** La règle ne couvre que la création, et `kubectl scale` ou `kubectl edit` la contournent.
+- **`Deny` et `Warn` ensemble.** Refusé à la création du binding. Choisis `[Deny]` ou `[Warn, Audit]`.
+- **Compter sur `namespaceObject` dans une `matchCondition`.** Il y vaut toujours `null`. Pour filtrer par labels de namespace, utilise `namespaceSelector`.
+- **Paramètre introuvable non prévu.** `parameterNotFoundAction` décide : réfléchis à ce que doit faire un namespace qui n'a pas encore sa ConfigMap.
+
+## À retenir
+
+- Une VAP est évaluée **dans l'API server**, sans réseau : rapide, sans service à maintenir, et sans risque de panne extérieure. Stable depuis 1.30.
+- Trois objets : la **politique** (logique), le **binding** (périmètre et actions, obligatoire), le **paramètre** facultatif (valeurs). Un binding sans `namespace` dans `paramRef` cherche le paramètre dans le namespace de la requête.
+- `matchConstraints` choisit les requêtes, `matchConditions` les filtre en CEL avant tout, `variables` factorise, `validations` décide, `messageExpression` explique, `auditAnnotations` trace.
+- `validationActions` : `Deny`, `Warn`, `Audit`, combinables sauf `Deny` avec `Warn`. On commence toujours par `Warn` ou `Audit`.
+- `failurePolicy` traite les **erreurs** d'évaluation (champ absent, paramètre introuvable), pas les refus.
+- Lis `status.typeChecking` après chaque création : il trouve les champs mal nommés, sans changer le comportement.
+- Une règle sur les Pods bloque les contrôleurs en silence : couvre aussi les modèles de Pods, et lis les events `FailedCreate`.

@@ -1,0 +1,403 @@
+---
+title: "L'agrégation d'API (APIService) : l'exemple de metrics-server"
+description: "Comment kube-aggregator transmet un groupe entier à un autre serveur : l'objet APIService, la confiance dans les deux sens (caBundle, certificats du proxy, en-têtes X-Remote-User, authentification déléguée), et ce qui casse dans tout le cluster quand le serveur agrégé tombe."
+duration: 15
+---
+
+`kubectl top pods` ressemble à n'importe quelle commande : une requête à l'API server, une réponse. Pourtant, aucune des données qu'elle affiche n'est dans etcd, et kube-apiserver ne sait pas les calculer. Il se contente de **passer la requête** à un autre programme, metrics-server, et de renvoyer sa réponse. C'est l'**agrégation d'API**, la deuxième façon d'étendre Kubernetes (voir [Pourquoi étendre l'API](/parcours/kubernetes/crd/pourquoi-etendre)).
+
+Tu as installé metrics-server au [chapitre 14](/parcours/kubernetes/depannage/metriques), et réparé son erreur de certificat. Cette leçon regarde l'autre moitié : comment l'API server lui fait confiance, comment metrics-server fait confiance à l'API server, et pourquoi un serveur agrégé en panne peut bloquer la suppression de namespaces qui n'ont rien à voir avec lui.
+
+## L'objet APIService
+
+Sur le cluster des leçons précédentes, on installe metrics-server v0.9.1 (manifeste officiel, avec `--kubelet-insecure-tls` ajouté comme au chapitre 14) :
+
+```bash
+$ kubectl get apiservices
+NAME                              SERVICE   AVAILABLE   AGE
+v1.                               Local     True        8m16s
+v1.admissionregistration.k8s.io   Local     True        8m16s
+v1.apiextensions.k8s.io           Local     True        8m16s
+v1.apps                           Local     True        8m16s
+v1.authentication.k8s.io          Local     True        8m16s
+v1.authorization.k8s.io           Local     True        8m16s
+v1.autoscaling                    Local     True        8m16s
+v1.batch                          Local     True        8m16s
+v1.certificates.k8s.io            Local     True        8m16s
+v1.coordination.k8s.io            Local     True        8m16s
+v1.cursus.dev                     Local     True        6m32s
+v1.discovery.k8s.io               Local     True        8m16s
+v1.events.k8s.io                  Local     True        8m16s
+v1.flowcontrol.apiserver.k8s.io   Local     True        8m16s
+v1.networking.k8s.io              Local     True        8m16s
+v1.node.k8s.io                    Local     True        8m16s
+v1.policy                         Local     True        8m16s
+v1.rbac.authorization.k8s.io      Local     True        8m16s
+v1.resource.k8s.io                Local     True        8m16s
+v1.scheduling.k8s.io              Local     True        8m16s
+v1.storage.k8s.io                 Local     True        8m16s
+v1.web.cursus.dev                 Local     True        107s
+v1alpha1.web.cursus.dev           Local     True        76s
+v2.autoscaling                    Local     True        8m16s
+
+$ kubectl apply -f metrics-server.yaml
+…
+apiservice.apiregistration.k8s.io/v1beta1.metrics.k8s.io created
+
+$ kubectl get apiservice v1beta1.metrics.k8s.io
+NAME                     SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   True        48s
+```
+
+Avant l'installation, toutes les lignes sont `Local` (y compris celles des CRD des leçons précédentes, `v1.cursus.dev` et `v1.web.cursus.dev`). metrics-server ajoute la seule qui désigne un Service. Regardons-la en entier :
+
+```bash
+$ kubectl get apiservice v1beta1.metrics.k8s.io -o yaml
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      …
+  creationTimestamp: "2026-12-12T11:07:07Z"
+  labels:
+    k8s-app: metrics-server
+  name: v1beta1.metrics.k8s.io
+  resourceVersion: "3158"
+  uid: bd677b8e-d4cb-4de0-8750-8af4e4ea8bbb
+spec:
+  group: metrics.k8s.io
+  groupPriorityMinimum: 100
+  insecureSkipTLSVerify: true
+  service:
+    name: metrics-server
+    namespace: kube-system
+    port: 443
+  version: v1beta1
+  versionPriority: 100
+status:
+  conditions:
+  - lastTransitionTime: "2026-12-12T11:07:30Z"
+    message: all checks passed
+    reason: Passed
+    status: "True"
+    type: Available
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `group`, `version` | ce que ce serveur sert : tout `/apis/metrics.k8s.io/v1beta1/…` |
+| `service` | où envoyer les requêtes : un Service (namespace, nom, port 443 par défaut) |
+| `caBundle` ou `insecureSkipTLSVerify` | comment vérifier le certificat du serveur agrégé |
+| `groupPriorityMinimum` | ordre du groupe dans la découverte (plus haut = plus prioritaire) |
+| `versionPriority` | ordre des versions dans le groupe |
+| `status.conditions` | `Available`, mis à jour par l'agrégateur qui sonde le serveur en permanence |
+
+Le nom de l'objet est imposé : `<version>.<groupe>`.
+
+<Encadre type="attention" title="insecureSkipTLSVerify: true">
+Le manifeste officiel de metrics-server **ne vérifie pas** le certificat de metrics-server : il en génère un auto-signé au démarrage (`--cert-dir=/tmp`), que personne ne peut connaître à l'avance. Le trafic est chiffré, mais l'API server enverrait les requêtes (et l'identité des utilisateurs) à quiconque se ferait passer pour le Service. En production, on fournit un certificat signé (par exemple par cert-manager) et on remplace `insecureSkipTLSVerify` par `caBundle`.
+</Encadre>
+
+### Ce que voit le client
+
+```bash
+$ kubectl get --raw /apis/metrics.k8s.io/v1beta1 | jq .
+{
+  "kind": "APIResourceList",
+  "apiVersion": "v1",
+  "groupVersion": "metrics.k8s.io/v1beta1",
+  "resources": [
+    {
+      "name": "nodes",
+      "singularName": "",
+      "namespaced": false,
+      "kind": "NodeMetrics",
+      "verbs": [
+        "get",
+        "list"
+      ]
+    },
+    {
+      "name": "pods",
+      "singularName": "",
+      "namespaced": true,
+      "kind": "PodMetrics",
+      "verbs": [
+        "get",
+        "list"
+      ]
+    }
+  ]
+}
+
+$ kubectl get --raw /apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods | jq '.items[0]'
+{
+  "metadata": {
+    "name": "coredns-589f44dc88-pb722",
+    "namespace": "kube-system",
+    "creationTimestamp": "2026-12-12T11:07:56Z",
+    "labels": {
+      "k8s-app": "kube-dns",
+      "pod-template-hash": "589f44dc88"
+    }
+  },
+  "timestamp": "2026-12-12T11:07:42Z",
+  "window": "14.83s",
+  "containers": [
+    {
+      "name": "coredns",
+      "usage": {
+        "cpu": "1573432n",
+        "memory": "19168Ki"
+      }
+    }
+  ]
+}
+```
+
+Pour le client, rien ne distingue `metrics.k8s.io` d'un groupe intégré : même découverte, mêmes URL, même format de liste. `kubectl top` n'est qu'un client de cette API :
+
+```bash
+$ kubectl top pods -n kube-system -v=6 2>&1 | grep -E 'GET|Response' | head -4
+I1212 12:07:56.118078   65751 round_trippers.go:632] "Response" verb="GET" url="https://controlplane:6443/api" status="200 OK" milliseconds=5
+I1212 12:07:56.119447   65751 round_trippers.go:632] "Response" verb="GET" url="https://controlplane:6443/apis" status="200 OK" milliseconds=0
+I1212 12:07:56.121645   65751 round_trippers.go:632] "Response" verb="GET" url="https://controlplane:6443/apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods" status="200 OK" milliseconds=1
+```
+
+## La confiance dans les deux sens
+
+Une requête agrégée traverse deux serveurs. Chacun doit faire confiance à l'autre, et ça ne va pas de soi.
+
+### L'API server vers metrics-server
+
+L'API server a déjà authentifié l'utilisateur (son certificat, son jeton) et vérifié par RBAC qu'il peut faire `get` sur `pods.metrics.k8s.io` (voir [Qui parle à l'API](/parcours/kubernetes/securite/qui-parle-a-l-api)). Il ne transmet **pas** les identifiants du client : il ouvre sa propre connexion TLS avec un **certificat client de proxy**, et indique l'identité de l'utilisateur dans des en-têtes HTTP :
+
+```
+X-Remote-User: kubernetes-admin
+X-Remote-Group: kubeadm:cluster-admins
+X-Remote-Group: system:authenticated
+```
+
+Ce certificat et la façon de nommer les en-têtes sont des options de kube-apiserver, posées par kubeadm :
+
+```bash
+$ kubectl -n kube-system get pod kube-apiserver-controlplane -o yaml | grep -E 'requestheader|proxy-client|enable-aggregator'
+    - --proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt
+    - --proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key
+    - --requestheader-allowed-names=front-proxy-client
+    - --requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt
+    - --requestheader-extra-headers-prefix=X-Remote-Extra-
+    - --requestheader-group-headers=X-Remote-Group
+    - --requestheader-username-headers=X-Remote-User
+```
+
+N'importe qui peut écrire un en-tête `X-Remote-User: admin`. metrics-server ne doit donc croire ces en-têtes **que** s'ils arrivent sur une connexion authentifiée par un certificat client signé par l'autorité du proxy (`front-proxy-ca`), avec un nom autorisé (`front-proxy-client`). Ces paramètres sont publiés dans une ConfigMap que tout serveur agrégé lit au démarrage :
+
+```bash
+$ kubectl -n kube-system get configmap extension-apiserver-authentication -o yaml | grep -v '^    [A-Za-z0-9+/=]*$' | head -30
+apiVersion: v1
+data:
+  client-ca-file: |
+    -----BEGIN CERTIFICATE-----
+    -----END CERTIFICATE-----
+  requestheader-allowed-names: '["front-proxy-client"]'
+  requestheader-client-ca-file: |
+    -----BEGIN CERTIFICATE-----
+    -----END CERTIFICATE-----
+  requestheader-extra-headers-prefix: '["X-Remote-Extra-"]'
+  requestheader-group-headers: '["X-Remote-Group"]'
+  requestheader-username-headers: '["X-Remote-User"]'
+kind: ConfigMap
+metadata:
+  creationTimestamp: "2026-12-12T10:58:51Z"
+  name: extension-apiserver-authentication
+  namespace: kube-system
+  resourceVersion: "27"
+  uid: 4055c293-5905-4ba2-b1f0-31c27ba020cb
+```
+
+C'est pour la lire que metrics-server reçoit le RoleBinding `metrics-server-auth-reader` (vers le Role `extension-apiserver-authentication-reader`, dans `kube-system`).
+
+### metrics-server vers l'API server : l'authentification déléguée
+
+Un serveur agrégé peut aussi recevoir des requêtes **directement**, sans passer par l'API server (n'importe quel Pod peut joindre son Service). Il doit alors authentifier et autoriser lui-même, sans connaître les utilisateurs. Il **délègue** :
+
+- l'authentification, en envoyant le jeton reçu à l'API server dans une **TokenReview** ;
+- l'autorisation, en demandant « cet utilisateur peut-il faire ça ? » dans une **SubjectAccessReview**.
+
+Créer ces objets demande un droit : c'est le rôle `system:auth-delegator`, que le manifeste de metrics-server lie à son ServiceAccount :
+
+```bash
+$ kubectl get clusterrolebinding metrics-server:system:auth-delegator -o yaml | sed -n '/^roleRef/,$p'
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: metrics-server
+  namespace: kube-system
+
+$ kubectl get --raw /metrics | grep -E '^apiserver_request_total.*(subjectaccessreviews|tokenreviews)'
+apiserver_request_total{code="201",component="apiserver",dry_run="",group="authentication.k8s.io",resource="tokenreviews",scope="resource",subresource="",verb="POST",version="v1"} 2
+apiserver_request_total{code="201",component="apiserver",dry_run="",group="authorization.k8s.io",resource="subjectaccessreviews",scope="resource",subresource="",verb="POST",version="v1"} 10
+
+$ for i in 1 2 3 4 5; do kubectl top pods -A >/dev/null; done
+
+$ kubectl get --raw /metrics | grep -E '^apiserver_request_total.*(subjectaccessreviews|tokenreviews)'
+apiserver_request_total{code="201",component="apiserver",dry_run="",group="authentication.k8s.io",resource="tokenreviews",scope="resource",subresource="",verb="POST",version="v1"} 2
+apiserver_request_total{code="201",component="apiserver",dry_run="",group="authorization.k8s.io",resource="subjectaccessreviews",scope="resource",subresource="",verb="POST",version="v1"} 11
+```
+
+Les compteurs de l'API server montrent la délégation à l'œuvre. Cinq `kubectl top pods -A` de suite, des requêtes **relayées** par l'API server, ont ajouté **une** SubjectAccessReview et **aucune** TokenReview. Aucune TokenReview : une requête relayée est authentifiée par le certificat de proxy et les en-têtes, pas par un jeton. Une SubjectAccessReview : metrics-server revérifie lui-même le droit de l'utilisateur, même si l'API server l'a déjà fait, puis garde la réponse en cache quelques secondes (d'où une seule pour cinq requêtes). Un serveur agrégé reste responsable de ce qu'il sert.
+
+<Schema src="/schemas/kubernetes/api-aggregation.png" alt="kubectl s'adresse à kube-apiserver. kube-aggregator aiguille : en local vers les API intégrées puis les CRD, ou, pour v1beta1.metrics.k8s.io, vers le Service metrics-server en HTTPS avec l'identité de l'appelant. metrics-server garde ses mesures en mémoire." />
+
+## Quand le serveur agrégé tombe
+
+C'est la différence de fond avec une CRD : une CRD est servie par l'API server lui-même, elle ne tombe qu'avec lui. Un serveur agrégé est un Pod comme un autre, et son indisponibilité se propage. Arrêtons metrics-server :
+
+```bash
+$ kubectl -n kube-system scale deploy metrics-server --replicas=0
+deployment.apps/metrics-server scaled
+
+$ kubectl get apiservice v1beta1.metrics.k8s.io
+NAME                     SERVICE                      AVAILABLE                  AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   False (MissingEndpoints)   62s
+
+$ kubectl get --raw /apis/metrics.k8s.io/v1beta1
+Error from server (ServiceUnavailable): the server is currently unable to handle the request
+
+$ kubectl top nodes
+Error from server (ServiceUnavailable): the server is currently unable to handle the request (get nodes.metrics.k8s.io)
+
+$ kubectl api-resources > /dev/null; echo $?
+0
+
+$ kubectl get --raw /metrics | grep -E '^aggregator_unavailable_apiservice' | grep -v ' 0$'
+aggregator_unavailable_apiservice{name="v1beta1.metrics.k8s.io"} 1
+aggregator_unavailable_apiservice_total{name="v1beta1.metrics.k8s.io",reason="MissingEndpoints"} 1
+```
+
+- L'agrégateur l'a vu tout de suite : `Available` passe à `False`, avec la raison `MissingEndpoints` (le Service n'a plus de Pod derrière). Les autres raisons possibles : `ServiceNotFound`, `FailedDiscoveryCheck` (le serveur répond mal), `MissingEndpoints`.
+- Toute requête vers le groupe reçoit un **503** `ServiceUnavailable`. `kubectl top` et, plus grave, le **HPA** (qui lit `metrics.k8s.io`) sont aveugles : plus aucune mise à l'échelle sur la CPU tant que metrics-server est arrêté.
+- La métrique `aggregator_unavailable_apiservice` de l'API server passe à 1 pour cet APIService. C'est elle qu'il faut surveiller (une alerte « APIService indisponible depuis plus de 5 minutes » est un classique des règles Prometheus pour Kubernetes).
+- `kubectl api-resources`, lui, ne dit **rien** (code de sortie 0) en 1.36 : la découverte agrégée signale le groupe défaillant comme périmé, et kubectl ne l'affiche plus. Les versions plus anciennes de kubectl affichaient `unable to retrieve the complete list of server APIs`. Ne compte donc pas sur kubectl pour te prévenir.
+
+### Le namespace qui ne meurt pas
+
+L'effet le plus traître se voit à la suppression d'un namespace, même vide, même sans aucun rapport avec les métriques :
+
+```bash
+$ kubectl create namespace jetable
+namespace/jetable created
+
+$ kubectl delete namespace jetable --wait=false
+namespace "jetable" deleted
+
+$ kubectl get ns jetable
+Error from server (NotFound): namespaces "jetable" not found
+```
+
+Surprise : vingt secondes plus tard, le namespace a bien disparu, metrics-server toujours arrêté. La découverte avait connu `metrics.k8s.io` quand il marchait, et le contrôleur des namespaces a pu s'en servir pour savoir quoi supprimer (rien : ce groupe n'a que `get` et `list`).
+
+Le scénario dangereux est celui d'un APIService qui **n'a jamais répondu**, ou plus depuis longtemps. On le reproduit avec un APIService qui désigne un Service inexistant :
+
+```yaml title="panne-as.yaml"
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1beta1.panne.cursus.dev
+spec:
+  group: panne.cursus.dev
+  version: v1beta1
+  groupPriorityMinimum: 100
+  versionPriority: 100
+  insecureSkipTLSVerify: true
+  service:
+    name: inexistant
+    namespace: default
+    port: 443
+```
+
+```bash
+$ kubectl apply -f panne-as.yaml
+apiservice.apiregistration.k8s.io/v1beta1.panne.cursus.dev created
+
+$ kubectl get apiservice v1beta1.panne.cursus.dev
+NAME                       SERVICE              AVAILABLE                 AGE
+v1beta1.panne.cursus.dev   default/inexistant   False (ServiceNotFound)   6s
+
+$ kubectl create namespace jetable2
+namespace/jetable2 created
+
+$ kubectl delete namespace jetable2 --wait=false
+namespace "jetable2" deleted
+
+$ kubectl get ns jetable2
+NAME       STATUS        AGE
+jetable2   Terminating   20s
+
+$ kubectl get namespace jetable2 -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+NamespaceDeletionDiscoveryFailure=True DiscoveryFailed: Discovery failed for some groups, 1 failing: unable to retrieve the complete list of server APIs: panne.cursus.dev/v1beta1: stale GroupVersion discovery: panne.cursus.dev/v1beta1
+NamespaceDeletionGroupVersionParsingFailure=False ParsedGroupVersions: All legacy kube types successfully parsed
+NamespaceDeletionContentFailure=False ContentDeleted: All content successfully deleted, may be waiting on finalization
+NamespaceContentRemaining=False ContentRemoved: All content successfully removed
+NamespaceFinalizersRemaining=False ContentHasNoFinalizers: All content-preserving finalizers finished
+```
+
+Le namespace est vide, tout son contenu est supprimé (les trois dernières conditions le disent), et pourtant il reste `Terminating`. Pour supprimer un namespace, le contrôleur des namespaces doit parcourir **tous** les types de l'API qui pourraient avoir des objets dedans, et pour ça, interroger la découverte. Un seul groupe illisible, et il ne peut pas garantir qu'il ne reste rien : il refuse de retirer son finalizer, par prudence, et réessaie en boucle. La condition `NamespaceDeletionDiscoveryFailure` nomme le coupable.
+
+Le remède : réparer le serveur, ou supprimer l'APIService orphelin. Dès que la découverte redevient complète, la suppression se termine d'elle-même :
+
+```bash
+$ kubectl delete apiservice v1beta1.panne.cursus.dev
+apiservice.apiregistration.k8s.io "v1beta1.panne.cursus.dev" deleted
+```
+
+Ne retire **jamais** le finalizer d'un namespace à la main pour « débloquer » : les objets des types que le contrôleur n'a pas pu lister resteraient dans etcd, orphelins, et réapparaîtraient si un namespace du même nom était recréé.
+
+<Encadre type="danger" title="Un APIService orphelin">
+Le cas classique en production : on désinstalle un serveur agrégé (un adaptateur de métriques, un ancien outil) en supprimant son Deployment, mais pas son APIService. Des mois plus tard, plus aucun namespace ne se supprime, et rien dans kubectl ne le signale clairement. Le réflexe : `kubectl get apiservices | grep False`, puis supprimer l'APIService orphelin (ou réparer son serveur).
+</Encadre>
+
+## CRD ou agrégation : le retour d'expérience
+
+| Question | Si oui |
+| --- | --- |
+| Les données peuvent-elles vivre dans etcd, en objets de moins de 1,5 Mio ? | CRD |
+| Faut-il une réponse calculée à chaque lecture (métriques, état d'un système externe) ? | agrégation |
+| Faut-il un stockage à part (volume, historique, base SQL) ? | agrégation |
+| Faut-il des verbes ou sous-ressources sur mesure (comme `exec`, `log`) ? | agrégation |
+| L'équipe peut-elle opérer un serveur d'API hautement disponible, ses certificats, ses mises à jour ? | sinon, CRD |
+
+Les serveurs agrégés courants restent rares : metrics-server, les adaptateurs de métriques personnalisées pour l'autoscaling (`custom.metrics.k8s.io`, `external.metrics.k8s.io`, chapitre 23), et quelques projets qui ont besoin d'un stockage propre. Pour tout le reste, une CRD et un contrôleur.
+
+## Essaie
+
+Dans le playground, avec metrics-server installé comme au [chapitre 14](/parcours/kubernetes/depannage/metriques) :
+
+<Etapes>
+<Etape title="Lire l'APIService">
+`kubectl get apiservice v1beta1.metrics.k8s.io -o yaml`. Repère `service`, `insecureSkipTLSVerify` et la condition `Available`.
+</Etape>
+<Etape title="Parler à l'API agrégée sans kubectl top">
+`kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes | jq '.items[] | {name: .metadata.name, usage}'`.
+</Etape>
+<Etape title="La panne">
+`kubectl -n kube-system scale deployment metrics-server --replicas=0`. Puis `kubectl top nodes`, `kubectl get apiservices | grep False`, et `kubectl get --raw /metrics | grep aggregator_unavailable_apiservice`. Remets ensuite 1 réplica.
+</Etape>
+<Etape title="Le namespace bloqué">
+Crée l'APIService `panne-as.yaml` de la leçon, puis `kubectl create namespace jetable`, `kubectl delete namespace jetable --wait=false`, et 20 secondes plus tard `kubectl get namespace jetable -o yaml`. Supprime l'APIService et regarde le namespace disparaître.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Un objet **APIService** `<version>.<groupe>` dit à kube-aggregator où envoyer un groupe/version : `Local` (dans le processus) ou un **Service**. Sa condition `Available` est sondée en permanence.
+- L'API server authentifie et autorise le client, puis relaie avec **son certificat de proxy** et l'identité dans **`X-Remote-User` / `X-Remote-Group`**. Le serveur agrégé ne croit ces en-têtes que signés par `front-proxy-ca` (ConfigMap `extension-apiserver-authentication`).
+- Pour les requêtes directes, il délègue : **TokenReview** et **SubjectAccessReview**, d'où le rôle `system:auth-delegator`.
+- `insecureSkipTLSVerify: true` (metrics-server par défaut) chiffre sans vérifier : en production, un certificat signé et un `caBundle`.
+- Un serveur agrégé en panne renvoie des 503 (`kubectl top`, le HPA), passe `Available=False` et fait monter `aggregator_unavailable_apiservice` ; `kubectl api-resources` ne dit plus rien. Un APIService dont la découverte est illisible **bloque la suppression des namespaces** (`NamespaceDeletionDiscoveryFailure`). Un APIService orphelin se supprime ; le finalizer d'un namespace ne se retire jamais à la main.
+- L'agrégation est réservée aux données qui ne vivent pas dans etcd ou aux verbes sur mesure. Tout le reste : une CRD.

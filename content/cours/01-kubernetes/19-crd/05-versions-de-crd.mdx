@@ -1,0 +1,392 @@
+---
+title: "Faire évoluer une CRD : versions servies, version stockée, webhook de conversion, migration"
+description: "Ajouter une version à une CRD sans casser les clients : served et storage, la version préférée, la conversion None et ses pièges, un vrai webhook de conversion, puis la migration du stockage et le nettoyage de storedVersions, vérifiés dans etcd."
+duration: 20
+video: /videos/kubernetes/crd-trajet-objet.mp4
+---
+
+Le type `Site` (groupe `web.cursus.dev`) vit depuis des mois en `v1alpha1`. Ses utilisateurs ont des manifestes dans Git, des pipelines, des scripts. L'API se stabilise et passe en `v1`, avec un changement incompatible : `spec.domain` devient `spec.hostname`, plus juste puisque le champ contient un nom d'hôte complet.
+
+Tu ne peux pas demander à tout le monde de migrer le même jour. Il faut, pendant des semaines, servir **les deux versions à la fois**, chacune avec ses noms de champs, sur **les mêmes objets**. Puis, un jour, retirer l'ancienne sans perdre un seul objet. C'est ce que les types intégrés font depuis toujours (les Deployments sont passés par `extensions/v1beta1`, `apps/v1beta1`, `apps/v1beta2` puis `apps/v1`). Cette leçon le fait pour une CRD, en regardant à chaque étape ce qui est réellement écrit dans etcd.
+
+## served, storage, storedVersions
+
+Chaque entrée de `spec.versions` a deux booléens :
+
+- **`served`** : l'API server répond-il sur `/apis/web.cursus.dev/<version>/…` ?
+- **`storage`** : est-ce la version dans laquelle les objets sont **écrits** dans etcd ? Une et une seule version a `storage: true`.
+
+Et dans le status de la CRD, **`storedVersions`** : la liste de toutes les versions qui ont **un jour** été version de stockage. L'API server la complète à chaque changement de `storage`, mais ne la réduit jamais. C'est une promesse de prudence : des objets peuvent encore exister dans chacune de ces versions.
+
+Le point de départ, une seule version :
+
+```bash
+$ kubectl apply -f site-crd.yaml
+customresourcedefinition.apiextensions.k8s.io/sites.web.cursus.dev created
+
+$ kubectl apply -f sites.yaml
+site.web.cursus.dev/blog created
+site.web.cursus.dev/boutique created
+
+$ kubectl get sites
+NAME       DOMAIN                 AGE
+blog       blog.example.com       0s
+boutique   boutique.example.com   0s
+
+$ kubectl get crd sites.web.cursus.dev -o jsonpath='{.status.storedVersions}'; echo
+["v1alpha1"]
+```
+
+## Ajouter v1, sans conversion
+
+Première tentative, la plus simple : ajouter `v1` à côté, avec son schéma, sans rien dire de plus.
+
+```yaml title="site-crd.yaml (extrait)"
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema: …                        # spec.domain (required), spec.replicas
+    - name: v1
+      served: true
+      storage: false
+      schema: …                        # spec.hostname (required), spec.replicas
+```
+
+```bash
+$ kubectl apply -f site-crd.yaml
+customresourcedefinition.apiextensions.k8s.io/sites.web.cursus.dev configured
+
+$ kubectl get sites.v1.web.cursus.dev
+NAME       HOSTNAME   AGE
+blog                  0s
+boutique              0s
+
+$ kubectl get sites.v1.web.cursus.dev blog -o yaml
+apiVersion: web.cursus.dev/v1
+kind: Site
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"web.cursus.dev/v1alpha1","kind":"Site","metadata":{"annotations":{},"name":"blog","namespace":"default"},"spec":{"domain":"blog.example.com"}}
+  creationTimestamp: "2026-12-12T11:05:20Z"
+  generation: 1
+  name: blog
+  namespace: default
+  resourceVersion: "2769"
+  uid: 6906774f-8a88-4264-b0f5-be63c1efd588
+spec:
+  replicas: 1
+
+$ etcd get /registry/web.cursus.dev/sites/default/blog --print-value-only | jq -c '{apiVersion, spec}'
+{"apiVersion":"web.cursus.dev/v1alpha1","spec":{"domain":"blog.example.com","replicas":1}}
+```
+
+Lu en v1, le Site `blog` n'a plus de nom d'hôte du tout, et la colonne `HOSTNAME` est vide. Pourtant etcd contient toujours `domain: blog.example.com` : rien n'est perdu **pour l'instant**. L'API server a lu l'objet en v1alpha1, changé `apiVersion` en v1, puis élagué `domain`, inconnu du schéma v1. `hostname`, obligatoire en v1, manque, et personne ne s'en plaint : la validation ne s'exécute qu'à l'écriture.
+
+Le danger est la première **écriture** en v1. Un utilisateur qui fait `kubectl edit site blog` (en v1, la version préférée) et ajoute un label renvoie un objet sans `domain` ni `hostname` : la validation v1 le refuse, faute de `hostname`. S'il remplit `hostname`, l'objet est converti en v1alpha1 pour le stockage, `hostname` est élagué à son tour, et l'objet stocké n'a plus ni l'un ni l'autre. La donnée est alors vraiment perdue.
+
+La stratégie de conversion par défaut, **`None`**, ne fait qu'une chose : remplacer `apiVersion`. Les champs restent tels quels, puis l'élagage du schéma de la version demandée supprime ceux qu'il ne connaît pas. `None` ne convient donc que si les schémas des versions sont **compatibles** : mêmes champs, mêmes sens, seulement des ajouts facultatifs. C'est le cas le plus fréquent (une `v1beta1` qui devient `v1` sans rien changer), et la seule option sans webhook.
+
+## Un webhook de conversion
+
+Dès qu'un champ change de nom, de forme ou de sens, il faut du code : un **webhook de conversion**. L'API server lui envoie un objet `ConversionReview` (une liste d'objets et la version voulue) et attend les mêmes objets convertis, **dans le même ordre**. Le nôtre tient en une page de Python, bibliothèque standard seulement :
+
+```python title="convert.py (extrait)"
+def convertir(obj, cible):
+    """Renvoie l'objet converti vers l'apiVersion cible (web.cursus.dev/v1 ou /v1alpha1)."""
+    source = obj["apiVersion"].split("/")[1]
+    version = cible.split("/")[1]
+    spec = obj.get("spec", {})
+    if source == "v1alpha1" and version == "v1" and "domain" in spec:
+        spec["hostname"] = spec.pop("domain")
+    elif source == "v1" and version == "v1alpha1" and "hostname" in spec:
+        spec["domain"] = spec.pop("hostname")
+    obj["apiVersion"] = cible
+    return obj
+```
+
+Le reste du programme lit la requête, convertit chaque objet, renvoie `{"response": {"uid": …, "result": {"status": "Success"}, "convertedObjects": [...]}}`, et écrit une ligne de log par appel. Il tourne dans un Deployment (image `python:3.15.3-alpine`, le script monté depuis une ConfigMap), écoute en **HTTPS** sur 8443 derrière un Service `site-conversion` sur 443. L'API server n'appelle un webhook qu'en HTTPS, avec un certificat qu'il peut vérifier : ici, un certificat pour `site-conversion.conversion.svc`, signé par une autorité dont on donne le certificat à la CRD.
+
+```yaml title="site-crd.yaml (suite)"
+  conversion:
+    strategy: Webhook
+    webhook:
+      conversionReviewVersions: [v1]
+      clientConfig:
+        service:
+          namespace: conversion
+          name: site-conversion
+          path: /convert
+        caBundle: LS0tLS1CRUdJTi…       # base64 -w0 ca.crt
+```
+
+```bash
+$ kubectl -n conversion rollout status deploy/site-conversion
+deployment "site-conversion" successfully rolled out
+
+$ kubectl apply -f site-crd.yaml
+customresourcedefinition.apiextensions.k8s.io/sites.web.cursus.dev configured
+
+$ kubectl get sites.v1.web.cursus.dev
+NAME       HOSTNAME               AGE
+blog       blog.example.com       8s
+boutique   boutique.example.com   8s
+
+$ kubectl get sites.v1.web.cursus.dev blog -o jsonpath='{.spec}'; echo
+{"hostname":"blog.example.com","replicas":1}
+
+$ kubectl -n conversion logs deploy/site-conversion
+webhook de conversion prêt sur :8443
+1 objet(s) vers web.cursus.dev/v1 : blog (v1alpha1)
+1 objet(s) vers web.cursus.dev/v1 : blog (v1alpha1)
+1 objet(s) vers web.cursus.dev/v1 : boutique (v1alpha1)
+1 objet(s) vers web.cursus.dev/v1 : boutique (v1alpha1)
+1 objet(s) vers web.cursus.dev/v1 : blog (v1alpha1)
+```
+
+Le nom d'hôte est revenu, lu en v1, sans qu'aucun objet n'ait été réécrit : etcd contient toujours la v1alpha1 avec `domain`. La conversion se fait **à chaque lecture**, à la volée.
+
+Les logs montrent plus d'appels que de lectures : deux commandes kubectl, mais cinq conversions. Chaque objet a été converti dès l'application de la CRD, avant toute commande : l'API server tient un **cache par version servie**, rempli en convertissant chaque objet au moment où le cache se construit. Puis `-o jsonpath` sur `blog` a demandé un GET direct, converti à son tour. Retiens l'ordre de grandeur plutôt que le compte exact : le webhook est appelé au moins une fois par objet, par version servie, à chaque changement, et à chaque lecture qui ne passe pas par le cache.
+
+### Ce qu'un webhook de conversion doit respecter
+
+- **Aller-retour sans perte.** Un objet lu en v1 puis réécrit, ou lu en v1alpha1 puis relu en v1, doit rester identique. Si la v1 ajoute un champ que la v1alpha1 n'a pas, il faut le ranger quelque part pendant le passage en v1alpha1, en général dans une annotation, sinon une simple lecture-écriture par un vieux client l'efface.
+- **Ne toucher à `metadata` que pour les labels et les annotations.** Changer le nom, le namespace ou l'UID fait échouer la requête.
+- **Être rapide et disponible.** Chaque lecture et chaque écriture qui demande une conversion l'appelle, y compris les watch des contrôleurs. Une liste de 500 objets stockés dans l'autre version, c'est 500 objets à convertir. Les opérateurs en production le déploient en plusieurs réplicas avec un PodDisruptionBudget, et le surveillent comme une partie de l'API server. Le délai par défaut est de 30 secondes (`?timeout=30s`, visible dans les erreurs).
+- **Avoir un certificat valide et renouvelé.** En production, cert-manager génère le certificat du webhook et injecte lui-même le `caBundle` dans la CRD (annotation `cert-manager.io/inject-ca-from`). Un certificat expiré, c'est toute l'API du type qui tombe.
+
+Les opérateurs écrits avec kubebuilder suivent le modèle **hub and spoke** : une version « pivot » (souvent la version stockée), et une conversion de chaque autre version vers et depuis le pivot. Avec trois versions, quatre fonctions au lieu de six.
+
+## Changer la version stockée
+
+Les deux versions sont servies et la conversion fonctionne. Étape suivante : écrire désormais en `v1`. On inverse les deux `storage` :
+
+```bash
+$ kubectl apply -f site-crd.yaml
+customresourcedefinition.apiextensions.k8s.io/sites.web.cursus.dev configured
+
+$ kubectl get crd sites.web.cursus.dev -o jsonpath='{.status.storedVersions}'; echo
+["v1alpha1","v1"]
+
+$ kubectl apply -f - <<<'{"apiVersion":"web.cursus.dev/v1alpha1","kind":"Site","metadata":{"name":"docs"},"spec":{"domain":"docs.example.com"}}'
+site.web.cursus.dev/docs created
+
+$ for s in blog boutique docs; do echo -n "$s : "; etcd get /registry/web.cursus.dev/sites/default/$s --print-value-only | jq -c '{apiVersion, spec}'; done
+blog : {"apiVersion":"web.cursus.dev/v1alpha1","spec":{"domain":"blog.example.com","replicas":1}}
+boutique : {"apiVersion":"web.cursus.dev/v1alpha1","spec":{"domain":"boutique.example.com","replicas":3}}
+docs : {"apiVersion":"web.cursus.dev/v1","spec":{"hostname":"docs.example.com","replicas":1}}
+```
+
+Trois constats :
+
+- `storedVersions` contient maintenant **les deux** versions : l'API server a ajouté `v1`, et garde `v1alpha1`, puisque des objets y sont peut-être encore.
+- `docs`, créé **en v1alpha1** (avec `domain`), est stocké **en v1** (avec `hostname`) : le webhook l'a converti avant l'écriture. La version de la requête et la version stockée sont indépendantes.
+- `blog` et `boutique` n'ont **pas bougé**. Changer `storage` ne réécrit aucun objet existant : ils resteront en v1alpha1 jusqu'à leur prochaine écriture, potentiellement pour toujours.
+
+La création de `docs` a coûté plusieurs appels au webhook. Le même essai refait plus tard avec un Site `wiki`, sur un webhook tout juste redémarré, laisse ces lignes :
+
+```bash
+$ kubectl create -f - <<<'{"apiVersion":"web.cursus.dev/v1alpha1","kind":"Site","metadata":{"name":"wiki"},"spec":{"domain":"wiki.example.com"}}'
+site.web.cursus.dev/wiki created
+
+$ kubectl -n conversion logs deploy/site-conversion | grep wiki
+1 objet(s) vers web.cursus.dev/v1 : wiki (v1alpha1)
+1 objet(s) vers web.cursus.dev/v1alpha1 : wiki (v1)
+1 objet(s) vers web.cursus.dev/v1alpha1 : wiki (v1)
+1 objet(s) vers web.cursus.dev/v1alpha1 : wiki (v1)
+```
+
+Un appel pour descendre en v1 avant le stockage, puis trois pour remonter en v1alpha1 : la réponse renvoyée à kubectl, et des mécanismes internes de l'API server (le suivi des `managedFields`, tenu dans la version de chaque gestionnaire, et le cache des watch en v1alpha1). Une seule création, quatre requêtes HTTPS : c'est pour ça qu'un webhook de conversion se dimensionne comme une partie de l'API server.
+
+## Migrer les objets existants
+
+Pour qu'un objet soit réécrit en v1, il faut… l'écrire. Une mise à jour sans changement suffit : l'API server relit l'objet, le convertit en v1, constate que les octets à écrire diffèrent de ceux stockés (l'`apiVersion` au moins a changé) et écrit. C'est tout le principe d'une migration de stockage :
+
+```bash
+$ kubectl get sites -o json | kubectl replace -f -
+site.web.cursus.dev/blog replaced
+site.web.cursus.dev/boutique replaced
+site.web.cursus.dev/docs replaced
+
+$ for s in blog boutique docs; do echo -n "$s : "; etcd get /registry/web.cursus.dev/sites/default/$s --print-value-only | jq -c '{apiVersion, spec}'; done
+blog : {"apiVersion":"web.cursus.dev/v1","spec":{"hostname":"blog.example.com","replicas":1}}
+boutique : {"apiVersion":"web.cursus.dev/v1","spec":{"hostname":"boutique.example.com","replicas":3}}
+docs : {"apiVersion":"web.cursus.dev/v1","spec":{"hostname":"docs.example.com","replicas":1}}
+```
+
+`kubectl get sites -o json` lit tous les Sites en v1 (la version préférée), et `kubectl replace` les renvoie tels quels. Chaque objet est relu, comparé et réécrit en v1. etcd le confirme : plus un seul objet en v1alpha1, et `boutique` a gardé ses 3 réplicas. Pour tous les namespaces, ajoute `-A`.
+
+`replace` plutôt qu'`apply` : `apply` calcule un patch par rapport à `last-applied-configuration`, ne trouve aucune différence, et peut ne rien envoyer du tout. `replace` envoie un `PUT` complet avec le `resourceVersion` lu, ce qui protège aussi d'une modification concurrente.
+
+<Encadre type="info" title="StorageVersionMigration">
+Kubernetes a une API pour ça : un objet **StorageVersionMigration** (groupe `storagemigration.k8s.io`) demande à un contrôleur du plan de contrôle de réécrire tous les objets d'une ressource. En 1.36, elle est encore en **bêta et désactivée par défaut** (feature gate `StorageVersionMigrator`, à activer avec son groupe sur l'API server et le contrôleur) : sur un cluster standard, `kubectl api-resources --api-group=storagemigration.k8s.io` ne renvoie que la ligne d'en-tête. Les opérateurs qui en ont besoin installent aussi le projet séparé kube-storage-version-migrator. Sans eux, la réécriture à la main ci-dessous est la méthode universelle.
+</Encadre>
+
+Sur un gros cluster, la migration à la main demande quelques précautions : paginer (`kubectl get --chunk-size=500`), traiter les conflits 409 (un objet modifié entre la lecture et le `replace` : on le relit et on recommence, voir [resourceVersion et conflits](/parcours/kubernetes/api-en-profondeur/versions-et-concurrence)), et la refaire **sur chaque cluster** où la CRD est installée.
+
+## Quand le webhook tombe
+
+À ce stade, tous les Sites sont stockés en v1 et les deux versions sont servies. Que se passe-t-il si le webhook s'arrête ? On le coupe, et on attend que son Pod ait disparu :
+
+```bash
+$ kubectl -n conversion scale deploy site-conversion --replicas=0
+deployment.apps/site-conversion scaled
+
+$ kubectl -n conversion wait --for=delete pod --all --timeout=90s
+pod/site-conversion-f9879f75c-p7f6h condition met
+
+$ kubectl get sites
+NAME       HOSTNAME               AGE
+blog       blog.example.com       77s
+boutique   boutique.example.com   77s
+docs       docs.example.com       67s
+wiki       wiki.example.com       43s
+
+$ kubectl get sites.v1alpha1.web.cursus.dev blog
+Error from server: conversion webhook for web.cursus.dev/v1, Kind=Site failed: Post "https://site-conversion.conversion.svc:443/convert?timeout=30s": dial tcp 10.96.167.141:443: connect: connection refused
+
+$ kubectl create -f - <<<'{"apiVersion":"web.cursus.dev/v1alpha1","kind":"Site","metadata":{"name":"forum"},"spec":{"domain":"forum.example.com"}}'
+Error from server: error when creating "STDIN": conversion webhook for web.cursus.dev/v1alpha1, Kind=Site failed: Post "https://site-conversion.conversion.svc:443/convert?timeout=30s": dial tcp 10.96.167.141:443: connect: connection refused
+
+$ kubectl create -f - <<<'{"apiVersion":"web.cursus.dev/v1","kind":"Site","metadata":{"name":"forum"},"spec":{"hostname":"forum.example.com"}}'
+site.web.cursus.dev/forum created
+
+$ kubectl get sites.v1alpha1.web.cursus.dev
+Error from server: conversion webhook for web.cursus.dev/v1, Kind=Site failed: Post "https://site-conversion.conversion.svc:443/convert?timeout=30s": dial tcp 10.96.167.141:443: connect: connection refused
+```
+
+La règle : **tout ce qui demande une conversion échoue, le reste marche**. Lire et écrire en v1, la version stockée, ne demande rien au webhook. Lire `blog` en v1alpha1, ou créer un Site en v1alpha1 (qu'il faut convertir en v1 pour le stocker), échoue. Le message dit quelle conversion a échoué (`for web.cursus.dev/v1, Kind=Site` : la conversion depuis la v1 stockée) et pourquoi (`connection refused` : plus personne derrière le Service).
+
+Une subtilité : juste après la coupure, `kubectl get sites.v1alpha1.web.cursus.dev` (la **liste**) répondait encore, servie par le cache de l'API server, rempli de Sites déjà convertis. Dès la création de `forum`, un objet que le cache v1alpha1 ne pouvait plus convertir, la liste a échoué à son tour. Un webhook en panne peut donc sembler marcher quelques instants, puis tout casser au premier changement : ne conclus pas trop vite qu'une coupure est sans effet.
+
+Qui en souffre ? Tous les clients qui utilisent encore v1alpha1 : les vieux manifestes de la CI, et surtout les **contrôleurs** écrits pour v1alpha1, dont les watch tombent en erreur. Pendant la migration, quand le stockage est encore en v1alpha1, c'est l'inverse : les clients v1 cassent. Un webhook de conversion fait partie du chemin critique de l'API, au même titre qu'etcd.
+
+Un détail de plus, vu en préparant cette leçon : `python` lancé comme processus principal d'un conteneur ignore `SIGTERM` (il est le PID 1 et n'a pas de gestionnaire). Un Pod du webhook en cours d'arrêt reste donc `Terminating` les 30 secondes du délai de grâce, et continue de répondre pendant ce temps. Le script du lab installe un gestionnaire de signal pour s'arrêter tout de suite.
+
+## Nettoyer storedVersions, puis retirer v1alpha1
+
+Tous les objets sont en v1, mais l'API server ne le sait pas. Tenter de retirer v1alpha1 maintenant :
+
+```bash
+$ kubectl apply -f site-crd-v1-seule.yaml
+The CustomResourceDefinition "sites.web.cursus.dev" is invalid: status.storedVersions[0]: Invalid value: "v1alpha1": missing from spec.versions; v1alpha1 was previously a storage version, and must remain in spec.versions until a storage migration ensures no data remains persisted in v1alpha1 and removes v1alpha1 from status.storedVersions
+
+$ kubectl patch crd sites.web.cursus.dev --subresource=status --type=merge -p '{"status":{"storedVersions":["v1"]}}'
+customresourcedefinition.apiextensions.k8s.io/sites.web.cursus.dev patched
+
+$ kubectl get crd sites.web.cursus.dev -o jsonpath='{.status.storedVersions}'; echo
+["v1"]
+
+$ kubectl apply -f site-crd-v1-seule.yaml
+customresourcedefinition.apiextensions.k8s.io/sites.web.cursus.dev configured
+
+$ kubectl get crd sites.web.cursus.dev -o jsonpath='{.spec.versions[*].name} {.spec.conversion.strategy} {.status.storedVersions}'; echo
+v1 None ["v1"]
+
+$ kubectl get sites -o custom-columns=NOM:.metadata.name,HOTE:.spec.hostname,REPLICAS:.spec.replicas
+NOM        HOTE                   REPLICAS
+blog       blog.example.com       1
+boutique   boutique.example.com   3
+docs       docs.example.com       1
+```
+
+Le message est explicite : tant que `v1alpha1` figure dans `storedVersions`, l'API server refuse de la retirer de `spec.versions`, car il ne saurait plus lire les objets qui y seraient encore stockés. C'est **à toi** d'affirmer que la migration est faite, en réécrivant `status.storedVersions` par la sous-ressource status de la CRD. L'API server te croit sur parole : il ne vérifie pas etcd. D'où l'importance de la vérification dans etcd juste avant.
+
+Le fichier `site-crd-v1-seule.yaml` ne garde que `v1` et n'a plus de bloc `conversion` : la stratégie revient à `None`, le webhook n'est plus appelé, et son Deployment peut être supprimé. Les trois Sites sont intacts.
+
+Si tu mens (un objet est encore en v1alpha1 dans etcd), le jour où l'API server le lira, il ne saura pas le décoder : l'objet devient illisible, la liste entière échoue. On ne retire de `storedVersions` qu'après une migration vérifiée, **sur chaque cluster**.
+
+## La fin de vie d'une version, côté utilisateurs
+
+Avant de retirer une version, on la **déprécie** pendant un temps, pour que les utilisateurs aient un signal :
+
+```yaml
+    - name: v1alpha1
+      served: true
+      storage: false
+      deprecated: true
+      deprecationWarning: "web.cursus.dev/v1alpha1 Site est obsolète, utilise web.cursus.dev/v1 (champ hostname)"
+```
+
+```bash
+$ kubectl apply -f site-crd.yaml
+customresourcedefinition.apiextensions.k8s.io/sites.web.cursus.dev configured
+
+$ kubectl get sites.v1alpha1.web.cursus.dev
+Warning: web.cursus.dev/v1alpha1 Site est obsolète, utilise web.cursus.dev/v1 (champ hostname)
+NAME       DOMAIN                 AGE
+blog       blog.example.com       11s
+boutique   boutique.example.com   11s
+docs       docs.example.com       1s
+```
+
+L'avertissement voyage dans un en-tête HTTP `Warning` : kubectl l'affiche, et la métrique `apiserver_requested_deprecated_apis` de l'API server compte les clients qui utilisent encore la version. C'est ainsi qu'on sait **qui** il reste à prévenir avant de passer `served: false`.
+
+### La version préférée
+
+`kubectl get sites` (sans version) utilise la **version préférée** du groupe, annoncée par la découverte. Elle est choisie par priorité de nom : `v1` avant `v1beta2` avant `v1beta1` avant `v1alpha1` (les versions « à la Kubernetes » passent avant les noms libres comme `v1foo`), indépendamment de la version stockée. Cette sortie date de l'étape « sans conversion », quand `v1alpha1` était encore la version stockée :
+
+```bash
+$ kubectl get --raw /apis/web.cursus.dev | jq .
+{
+  "kind": "APIGroup",
+  "apiVersion": "v1",
+  "name": "web.cursus.dev",
+  "versions": [
+    {
+      "groupVersion": "web.cursus.dev/v1",
+      "version": "v1"
+    },
+    {
+      "groupVersion": "web.cursus.dev/v1alpha1",
+      "version": "v1alpha1"
+    }
+  ],
+  "preferredVersion": {
+    "groupVersion": "web.cursus.dev/v1",
+    "version": "v1"
+  }
+}
+```
+
+Dès que tu ajoutes `v1`, tous les `kubectl get sites` et `-o yaml` des utilisateurs passent en v1, avec `hostname`. Préviens-les : un script qui lit `.spec.domain` dans `kubectl get site blog -o yaml` casse ce jour-là, même s'il n'a rien changé.
+
+## Le plan complet
+
+| Étape | Changement | Vérification |
+| --- | --- | --- |
+| 1 | ajouter la nouvelle version, `served: true`, `storage: false`, conversion (webhook si les schémas diffèrent) | lire les objets dans les deux versions, logs du webhook |
+| 2 | annoncer : `deprecated`, `deprecationWarning` sur l'ancienne | `apiserver_requested_deprecated_apis` |
+| 3 | `storage: true` sur la nouvelle | `storedVersions` contient les deux |
+| 4 | réécrire tous les objets (mise à jour sans changement, ou StorageVersionMigration) | etcd : plus aucun objet dans l'ancienne version |
+| 5 | retirer l'ancienne de `status.storedVersions` (sous-ressource status de la CRD) | `storedVersions` ne contient que la nouvelle |
+| 6 | `served: false` sur l'ancienne, attendre, puis la retirer de `versions` | les vieux clients ont disparu des métriques |
+| 7 | conversion `None` s'il ne reste qu'une version, retirer le webhook | lire les objets |
+
+Chaque étape est réversible jusqu'à la 5. C'est le sujet du [lab de migration](/parcours/kubernetes/crd/lab-crd-versions), qui la fait de bout en bout.
+
+## Essaie
+
+Le [lab de migration](/parcours/kubernetes/crd/lab-crd-versions) déploie le webhook de cette leçon (le même code, le même certificat). Avant de répondre aux questions, prends le temps de regarder :
+
+<Etapes>
+<Etape title="Le code">
+`cat /root/webhook/convert.py`. Repère la fonction `convertir` et la forme de la réponse.
+</Etape>
+<Etape title="Les logs en direct">
+Dans un second terminal : `kubectl -n conversion logs deploy/site-conversion -f`. Chaque requête qui demande une conversion y laisse une ligne.
+</Etape>
+<Etape title="La conversion None">
+Ajoute d'abord v1 **sans** bloc `conversion`, et lis un Site en v1 : que reste-t-il de son nom de domaine ? Que contient etcd ?
+</Etape>
+</Etapes>
+
+## À retenir
+
+- `served` : la version répond. `storage` : la version écrite dans etcd (une seule). `status.storedVersions` : toutes celles qui l'ont été, jamais réduite par l'API server.
+- Changer la version stockée **ne réécrit rien** : seuls les objets écrits ensuite sont stockés dans la nouvelle version. Une lecture convertit à la volée, sans réécrire.
+- Conversion `None` : seul `apiVersion` change, puis l'élagage. Elle ne convient qu'à des schémas compatibles ; avec un champ renommé, elle fait « disparaître » la donnée en lecture.
+- Un webhook de conversion reçoit des `ConversionReview`, doit être sans perte à l'aller-retour, ne toucher qu'aux labels et annotations de `metadata`, et rester disponible : sans lui, toute requête qui demande une conversion échoue.
+- Migration : réécrire chaque objet (une mise à jour sans changement suffit), vérifier dans etcd, retirer l'ancienne version de `storedVersions` par la sous-ressource status, puis seulement la retirer de `versions`.
+- `deprecated` et `deprecationWarning` préviennent les clients ; la version préférée (`v1` > `v1beta1` > `v1alpha1`) change ce que voit `kubectl get` sans version.

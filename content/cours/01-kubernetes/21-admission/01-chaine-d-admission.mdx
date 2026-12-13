@@ -1,0 +1,246 @@
+---
+title: "La chaîne d'admission en détail : mutation, validation, ordre, plugins intégrés"
+description: Ce que fait vraiment l'API server entre l'autorisation et etcd. Les plugins d'admission d'un cluster kubeadm, leur ordre réel, la place exacte de la validation de schéma, et comment lire un refus pour savoir quel maillon a dit non.
+duration: 18
+video: /videos/kubernetes/chaine-d-admission.mp4
+---
+
+Crée un Pod d'une ligne, puis relis-le :
+
+```bash
+$ kubectl run essai --image=nginx:1.27
+pod/essai created
+$ kubectl get pod essai -o yaml | grep -c ''
+124
+```
+
+Ta demande tenait en une ligne. L'objet stocké, une fois le Pod démarré, en fait 124. Une partie vient des valeurs par défaut de l'API (`restartPolicy: Always`, `dnsPolicy: ClusterFirst`), une autre du scheduler et du kubelet (`nodeName`, `status`). Mais certaines lignes ont été **ajoutées par l'API server lui-même avant l'écriture dans etcd**, par des modules que tu n'as jamais configurés : le volume du jeton de ServiceAccount, deux tolérances de 300 secondes, une priorité à 0.
+
+Et l'inverse existe : une requête authentifiée, autorisée par RBAC, peut encore être refusée, ou rester bloquée dix secondes avant d'échouer parce qu'un service tiers ne répond pas. En production, c'est l'une des pannes les plus spectaculaires de Kubernetes : un webhook d'admission tombe, et plus aucun Pod ne se crée dans tout le cluster.
+
+Tu as vu au chapitre 13 que l'admission est la troisième porte d'une requête ([Qui parle à l'API](/parcours/kubernetes/securite/qui-parle-a-l-api)). Ce chapitre ouvre la porte. Cette première leçon montre la chaîne complète, maillon par maillon, et dans le bon ordre. Les suivantes ajoutent tes propres maillons : en CEL (ValidatingAdmissionPolicy, MutatingAdmissionPolicy), en code (webhooks), puis avec des moteurs de politiques (Kyverno, Gatekeeper).
+
+## Le trajet d'une écriture dans l'API server
+
+Voici ce qui arrive à un `kubectl create`, un `apply`, un `patch` ou un `delete`, dans l'ordre où le code de l'API server l'exécute :
+
+1. **Authentification**, puis **autorisation** (chapitre 13). Échec : `401` ou `403`, avant toute lecture du corps de la requête.
+2. **Décodage et conversion.** Le corps JSON ou YAML est décodé, converti dans la version interne de l'API (un `apps/v1` comme un éventuel `apps/v1beta2`), et les **valeurs par défaut** du schéma sont appliquées (`restartPolicy`, `imagePullPolicy`, `terminationGracePeriodSeconds`…).
+3. **Admission mutante.** Les plugins qui ont le droit de **modifier** l'objet passent, l'un après l'autre, dans un ordre fixe.
+4. **Validation de l'objet.** Le code de la ressource vérifie que l'objet est bien formé : noms, formats, champs obligatoires, champs immuables. Pour une CRD, c'est ici que s'appliquent le schéma OpenAPI et ses règles CEL (chapitre 19, [Valider une CRD](/parcours/kubernetes/crd/validation-cel)). Échec : `422 Unprocessable Entity`, avec le message `is invalid`.
+5. **Admission validante.** Les plugins qui ne font que **dire oui ou non** passent sur l'objet définitif. Aucun ne peut plus le modifier.
+6. **Écriture dans etcd**, puis réponse au client.
+
+<Schema src="/schemas/kubernetes/chaine-d-admission.png" alt="Une requête d'écriture traverse l'API server de gauche à droite : authentification et autorisation, décodage et valeurs par défaut, admission mutante (plugins intégrés, MutatingAdmissionPolicy, webhooks mutants), validation de l'objet (schéma, erreur 422), admission validante (plugins intégrés, ValidatingAdmissionPolicy, webhooks validants, ResourceQuota en dernier), puis etcd. Les lectures get, list et watch ne traversent pas l'admission." />
+
+Deux conséquences, qu'on va vérifier sur le cluster :
+
+- **La validation de l'objet a lieu entre les deux phases d'admission.** Une mutation qui produit un objet invalide est refusée avec `is invalid`, comme si tu l'avais écrit toi-même.
+- **Les validants voient l'objet muté.** Une règle qui exige un label passe si un plugin mutant l'a ajouté, même si ta demande ne le contenait pas.
+
+Les lectures (`get`, `list`, `watch`) ne passent **jamais** par l'admission. Les opérations concernées sont `CREATE`, `UPDATE`, `DELETE` et `CONNECT` (ce dernier pour `kubectl exec`, `attach`, `port-forward` et le proxy) : un plugin peut donc refuser un `kubectl exec`. C'était le rôle de `DenyEscalatingExec`, encore cité par d'anciens tutoriels : il a été supprimé en 1.18, et une politique fait aujourd'hui ce travail.
+
+## Les plugins actifs sur un cluster kubeadm
+
+Un plugin d'admission est un module compilé dans `kube-apiserver`. On ne l'installe pas : on l'allume ou on l'éteint par des options de démarrage. Sur `controlplane` :
+
+```bash
+$ grep -- '-admission' /etc/kubernetes/manifests/kube-apiserver.yaml
+    - --enable-admission-plugins=NodeRestriction
+```
+
+kubeadm n'ajoute qu'un plugin, `NodeRestriction`. Tous les autres viennent de la **liste par défaut** compilée dans le binaire. L'aide de l'API server la donne :
+
+```bash
+$ kubectl -n kube-system exec kube-apiserver-controlplane -- kube-apiserver -h | grep -A1 -- '--enable-admission-plugins strings'
+      --enable-admission-plugins strings             admission plugins that should be enabled in addition to default enabled ones (NamespaceLifecycle, LimitRanger, ServiceAccount, TaintNodesByCondition, PodSecurity, Priority, DefaultTolerationSeconds, DefaultStorageClass, StorageObjectInUseProtection, PodGroupProtection, PersistentVolumeClaimResize, RuntimeClass, CertificateApproval, CertificateSigning, ClusterTrustBundleAttest, CertificateSubjectRestriction, DefaultIngressClass, PodTopologyLabels, PodGroupWorkloadExists, NodeDeclaredFeatureValidator, JobValidation, PodResizeValidator, MutatingAdmissionPolicy, MutatingAdmissionWebhook, ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota). Comma-delimited list of admission plugins: AlwaysAdmit, AlwaysDeny, AlwaysPullImages, …
+```
+
+Une option active un plugin **en plus** de la liste par défaut, une autre en retire : `--disable-admission-plugins`. Leur ordre sur la ligne de commande ne compte pas. L'ordre d'exécution est fixé dans le code (`AllOrderedPlugins`, dans `pkg/kubeapiserver/options/plugins.go`). Voici les plugins actifs par défaut en 1.36, plus `NodeRestriction`, dans cet ordre :
+
+| Ordre | Plugin | Mute | Valide | Ce qu'il fait |
+| --- | --- | --- | --- | --- |
+| 1 | `NamespaceLifecycle` | (refuse) | | refuse, dès la phase mutante et sans rien modifier, toute création dans un namespace qui n'existe pas ou qui est en cours de suppression ; protège `default`, `kube-system`, `kube-public` |
+| 2 | `LimitRanger` | oui | oui | ajoute les requests et limits par défaut d'un LimitRange (mutation), puis vérifie les min et max (validation) |
+| 3 | `ServiceAccount` | oui | oui | met `serviceAccountName: default`, ajoute le volume projeté du jeton, vérifie que le ServiceAccount existe |
+| 4 | `NodeRestriction` | | oui | un kubelet ne modifie que son nœud et les Pods qui y tournent |
+| 5 | `TaintNodesByCondition` | oui | | pose la taint `node.kubernetes.io/not-ready` sur un nœud qui s'enregistre |
+| 6 | `PodSecurity` | | oui | applique les profils Pod Security des labels du namespace (chapitre 13) |
+| 7 | `Priority` | oui | oui | résout `priorityClassName` en `priority`, refuse une classe inconnue |
+| 8 | `DefaultTolerationSeconds` | oui | | ajoute les tolérances `not-ready` et `unreachable` de 300 s |
+| 9 | `DefaultStorageClass` | oui | | met la StorageClass par défaut dans un PVC qui n'en indique pas |
+| 10 | `StorageObjectInUseProtection` | oui | | ajoute les finalizers `kubernetes.io/pvc-protection` et `pv-protection` |
+| 11 | `PodGroupProtection` | oui | | finalizer de protection des PodGroup (ordonnancement de groupe, désactivé tant que sa fonctionnalité alpha l'est) |
+| 12 | `PersistentVolumeClaimResize` | | oui | refuse l'agrandissement d'un PVC si sa StorageClass ne le permet pas |
+| 13 | `RuntimeClass` | oui | oui | ajoute l'`overhead` d'une RuntimeClass, vérifie sa cohérence |
+| 14 à 17 | `CertificateApproval`, `CertificateSigning`, `ClusterTrustBundleAttest`, `CertificateSubjectRestriction` | | oui | qui peut approuver et signer une CSR, et pour quel signataire |
+| 18 | `DefaultIngressClass` | oui | | met l'IngressClass par défaut dans un Ingress |
+| 19 | `PodTopologyLabels`, `PodGroupWorkloadExists`, `NodeDeclaredFeatureValidator`, `JobValidation`, `PodResizeValidator` | | | plugins liés à des fonctionnalités récentes : ils n'agissent que si leur feature gate est active |
+| 20 | **`MutatingAdmissionPolicy`** | oui | | tes règles de mutation en CEL (leçon 3) |
+| 21 | **`MutatingAdmissionWebhook`** | oui | | tes webhooks mutants (leçon 4) |
+| 22 | **`ValidatingAdmissionPolicy`** | | oui | tes règles de validation en CEL (leçon 2) |
+| 23 | **`ValidatingAdmissionWebhook`** | | oui | tes webhooks validants (leçon 4) |
+| 24 | `ResourceQuota` | | oui | compte l'objet dans le quota du namespace, refuse s'il dépasse |
+
+Trois choses à remarquer dans ce tableau :
+
+- **Un plugin peut être des deux côtés.** `LimitRanger` passe deux fois : en phase mutante pour ajouter les valeurs par défaut, en phase validante pour vérifier les bornes. L'API server appelle d'abord la méthode `Admit` de **tous** les plugins mutants dans l'ordre, puis la méthode `Validate` de tous les plugins validants dans le même ordre.
+- **Les points d'extension sont à la fin**, et c'est voulu. Ta politique et ton webhook voient l'objet après toutes les mutations intégrées : le jeton du ServiceAccount, les tolérances, les requests du LimitRange sont déjà là.
+- **`ResourceQuota` est le tout dernier.** Il réserve de la place dans le quota (il écrit dans le status du ResourceQuota). S'il passait avant un webhook qui refuse la requête, le quota compterait un objet qui n'existera jamais.
+
+Le code connaît une trentaine de plugins de plus, éteints par défaut : `AlwaysPullImages` (force `imagePullPolicy: Always`, utile quand plusieurs équipes partagent des nœuds et des images privées), `EventRateLimit`, `PodNodeSelector`, `PodTolerationRestriction`, `ImagePolicyWebhook`, `DenyServiceExternalIPs`, `OwnerReferencesPermissionEnforcement`… On les allume avec `--enable-admission-plugins`, et certains se règlent par un fichier passé avec `--admission-control-config-file` (un `AdmissionConfiguration` : c'est aussi là qu'on change les valeurs par défaut de Pod Security pour tout le cluster).
+
+<Encadre type="info" title="Où est passé PodSecurityPolicy ?">
+PodSecurityPolicy était un plugin d'admission (mutant et validant). Il a été supprimé en 1.25. Le plugin `PodSecurity` le remplace pour les trois profils, et les politiques de ce chapitre pour tout le reste.
+</Encadre>
+
+## Le voir de ses yeux : les métriques de l'admission
+
+L'API server mesure le temps passé dans chaque plugin et chaque phase. La métrique `apiserver_admission_controller_admission_duration_seconds` porte le nom du plugin (`name`) et la phase (`type`, `admit` pour la mutation, `validate` pour la validation) :
+
+```bash
+$ kubectl get --raw /metrics | grep '^apiserver_admission_controller_admission_duration_seconds_count' | grep 'operation="CREATE"' | grep 'name="ServiceAccount"\|name="ResourceQuota"\|name="LimitRanger"'
+apiserver_admission_controller_admission_duration_seconds_count{name="LimitRanger",operation="CREATE",rejected="false",type="admit"} 18
+apiserver_admission_controller_admission_duration_seconds_count{name="LimitRanger",operation="CREATE",rejected="false",type="validate"} 18
+apiserver_admission_controller_admission_duration_seconds_count{name="ResourceQuota",operation="CREATE",rejected="false",type="validate"} 18
+apiserver_admission_controller_admission_duration_seconds_count{name="ServiceAccount",operation="CREATE",rejected="false",type="admit"} 18
+apiserver_admission_controller_admission_duration_seconds_count{name="ServiceAccount",operation="CREATE",rejected="false",type="validate"} 18
+```
+
+`ServiceAccount` et `LimitRanger` apparaissent avec `type="admit"` **et** `type="validate"` : ils passent dans les deux phases. `ResourceQuota` n'apparaît qu'en `validate`. Une autre famille, `apiserver_admission_step_admission_duration_seconds`, agrège par phase entière : c'est celle qu'on surveille en production pour savoir combien l'admission ajoute à chaque écriture.
+
+## Expérience : prouver l'ordre
+
+On va placer deux maillons maison, une mutation et une validation (tu sauras les écrire dans les deux leçons suivantes ; ici, lis seulement leur effet), et regarder ce qui se passe.
+
+**1. Les validants voient le résultat des mutants.** Une ValidatingAdmissionPolicy exige que chaque Pod du namespace `demo` ait un volume dont le nom commence par `kube-api-access-`. Ton manifeste n'en contient aucun :
+
+```yaml title="pod-nu.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nu
+  namespace: demo
+spec:
+  containers:
+    - name: app
+      image: nginx:1.27
+```
+
+```bash
+$ kubectl apply -f pod-nu.yaml
+pod/nu created
+```
+
+Accepté : le plugin `ServiceAccount`, passé avant, a ajouté le volume. La politique a jugé l'objet muté, pas ta demande. La preuve, avec un Pod qui refuse ce volume :
+
+```bash
+$ kubectl run sanstoken -n demo --image=nginx:1.27 --overrides='{"spec":{"automountServiceAccountToken":false}}'
+The pods "sanstoken" is invalid: : ValidatingAdmissionPolicy 'volume-token' with binding 'volume-token' denied request: le Pod doit monter le jeton de son ServiceAccount
+```
+
+**2. La validation de l'objet passe entre les deux phases.** Une MutatingAdmissionPolicy ajoute maintenant à chaque Pod de `demo` le label `equipe` avec une valeur fausse, `"web et api"` (une valeur de label ne peut pas contenir d'espace). Ta demande, elle, est parfaite :
+
+```bash
+$ kubectl run correct -n demo --image=nginx:1.27
+The Pod "correct" is invalid: metadata.labels: Invalid value: "web et api": a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')
+```
+
+Le message n'a rien d'un refus d'admission. C'est l'erreur `422 Invalid` de la validation de l'objet, la même que si tu avais tapé ce label toi-même. Elle arrive **après** la phase mutante, et **avant** la phase validante. Un piège réel : quand une politique ou un webhook mutant produit un objet invalide, l'utilisateur reçoit une erreur sur un champ qu'il n'a jamais écrit.
+
+**3. `--dry-run=server` traverse toute la chaîne.** Avec `--dry-run=server`, l'API server fait tout, admission comprise, sauf l'écriture dans etcd :
+
+```bash
+$ kubectl run essai2 --image=nginx:1.27 --dry-run=server -o yaml | grep -A3 'tolerations:'
+  tolerations:
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 300
+```
+
+Les tolérances de 300 secondes sont là : `DefaultTolerationSeconds` a tourné. C'est la meilleure façon de tester une politique sans rien créer, et on s'en servira dans tous les labs de ce chapitre. Une condition : un webhook appelé lors d'un dry-run doit déclarer qu'il n'a pas d'effet de bord (`sideEffects: None`), sinon la requête est refusée (leçon 4).
+
+## Lire un refus : quel maillon a dit non ?
+
+Chaque maillon a sa signature. Avec elle, tu sais où chercher sans rien deviner :
+
+| Message (extrait) | Code | Maillon |
+| --- | --- | --- |
+| `Unauthorized` | 401 | authentification |
+| `User "x" cannot create resource "pods"` | 403 | autorisation (RBAC) |
+| `unable to create new content in namespace x because it is being terminated` | 403 | `NamespaceLifecycle` |
+| `error looking up service account demo/robot: serviceaccount "robot" not found` | 403 | `ServiceAccount` |
+| `The Pod "x" is invalid: …` | 422 | validation de l'objet (ou une mutation qui l'a rendu invalide) |
+| `violates PodSecurity "restricted:latest": …` | 403 | `PodSecurity` |
+| `ValidatingAdmissionPolicy 'p' with binding 'b' denied request: …` | 403 ou 422 | ta politique CEL |
+| `admission webhook "w" denied the request: …` | 403 | ton webhook a répondu non |
+| `failed calling webhook "w": …` | 500 | ton webhook n'a **pas** répondu (leçon 4) |
+| `exceeded quota: q, requested: …, used: …, limited: …` | 403 | `ResourceQuota` |
+
+Deux de ces messages, relevés sur le cluster. Un namespace en cours de suppression, retenu par un finalizer (chapitre 18) :
+
+```bash
+$ kubectl create configmap x -n bloque --from-literal=a=b
+error: failed to create configmap: configmaps "x" is forbidden: unable to create new content in namespace bloque because it is being terminated
+```
+
+Un ServiceAccount inexistant :
+
+```bash
+$ kubectl run robot -n demo --image=nginx:1.27 --overrides='{"spec":{"serviceAccountName":"robot"}}'
+Error from server (Forbidden): pods "robot" is forbidden: error looking up service account demo/robot: serviceaccount "robot" not found
+```
+
+<Encadre type="attention" title="Un Pod refusé ne se voit pas toujours">
+Quand c'est un contrôleur qui crée le Pod (le ReplicaSet d'un Deployment, un Job), le refus ne t'arrive pas dans le terminal : `kubectl apply` du Deployment a réussi. Le message est dans les events du ReplicaSet, raison `FailedCreate`. Le Deployment reste à `0/3`, sans Pod, donc sans rien à décrire. Premier réflexe : `kubectl describe rs`, ou `kubectl get events --field-selector reason=FailedCreate`.
+</Encadre>
+
+## Mutation : l'ordre, la réinvocation et l'idempotence
+
+Les plugins mutants passent l'un après l'autre. Que se passe-t-il si un webhook mutant (en position 21) ajoute un conteneur, alors que `LimitRanger` (position 2) est déjà passé ? Le nouveau conteneur n'a pas ses requests par défaut.
+
+Kubernetes résout ce problème par la **réinvocation** : si un webhook ou une politique mutante a modifié l'objet, l'API server **rejoue les plugins mutants intégrés** une fois de plus, et rappelle les webhooks et politiques qui l'ont demandé (`reinvocationPolicy: IfNeeded`). Pas plus d'une fois : une mutation qui en déclenche une autre en boucle ne tournera pas indéfiniment. D'où la règle d'or de toute mutation, intégrée ou maison : elle doit être **idempotente**. Appliquée deux fois au même objet, elle doit donner le même résultat (« ajouter le label s'il manque », jamais « ajouter un conteneur »).
+
+Côté validation, pas de réinvocation : les politiques validantes et les webhooks validants voient l'objet final, une seule fois. Les webhooks validants sont même appelés **en parallèle**, alors que les mutants sont appelés en série. Le temps d'admission d'une requête est donc la **somme** des webhooks mutants, plus le **plus lent** des webhooks validants.
+
+## Ce qui n'est pas de l'admission
+
+Trois mécanismes ressemblent à de l'admission et n'en sont pas. Les confondre fait chercher au mauvais endroit :
+
+- **Les valeurs par défaut du schéma** (`imagePullPolicy: IfNotPresent` pour un tag précis, `protocol: TCP`) sont posées au décodage, avant toute admission. Aucun plugin ne peut empêcher leur apparition.
+- **La validation de l'objet** (étape 4) ne se désactive pas : aucun plugin ne peut laisser passer un nom de Pod avec une majuscule.
+- **Les contrôleurs** (ReplicaSet, scheduler, garbage collector) agissent **après** l'écriture, en réaction. Un Pod accepté puis jamais démarré n'est pas un problème d'admission.
+
+## Et les objets d'admission eux-mêmes ?
+
+Les objets qui configurent l'admission (ValidatingAdmissionPolicy, ses bindings, MutatingAdmissionPolicy, les configurations de webhooks) ne passent **pas** dans les webhooks ni dans les politiques créés par l'API. C'est volontaire : un webhook qui refuserait la modification de sa propre configuration rendrait le cluster irréparable. Conséquence pratique : **on peut toujours supprimer un webhook cassé**, même quand plus rien d'autre ne se crée (leçon 4). Conséquence moins agréable : un administrateur peut supprimer tes politiques, et rien dans l'admission ne l'en empêche.
+
+Kubernetes 1.36 ajoute une réponse à ce dernier problème, en **alpha** : l'admission par manifestes (*manifest-based admission control*, feature gate `ManifestBasedAdmissionControlConfig`, éteinte par défaut). Des politiques et des webhooks déclarés dans des **fichiers sur le control plane**, chargés avant que l'API server ne serve la moindre requête, et impossibles à supprimer par l'API. On y revient en fin de chapitre ([Les politiques en pratique](/parcours/kubernetes/admission/politiques-en-pratique)).
+
+## Essaie
+
+Dans le [playground](/playgrounds/kubernetes) :
+
+1. Relève la liste des plugins actifs : `grep admission` dans le manifeste statique de l'API server (onglet **ssh controlplane**), puis la liste par défaut dans `kube-apiserver -h`.
+2. Crée un Pod d'une ligne, et retrouve dans `kubectl get pod -o yaml` ce qu'ont ajouté `ServiceAccount`, `DefaultTolerationSeconds` et `Priority`.
+3. Crée un LimitRange avec une request mémoire par défaut de `64Mi` dans un namespace, puis un Pod sans requests avec `--dry-run=server -o yaml` : les requests sont là, sans rien écrire dans etcd.
+4. Lis la métrique `apiserver_admission_controller_admission_duration_seconds_count` pour `LimitRanger`, avant et après : le compteur `type="admit"` a augmenté.
+5. Crée un namespace, mets-lui un finalizer inventé (`kubectl patch ns … -p '{"metadata":{"finalizers":["cursus.dev/bloque"]}}'`), supprime-le, et tente d'y créer une ConfigMap. Lis le message, puis retire le finalizer pour libérer le namespace.
+
+## Les erreurs fréquentes
+
+- **Chercher dans RBAC un refus d'admission.** `is forbidden` apparaît dans les deux cas. La différence est dans la suite : `cannot create resource` (RBAC) contre le nom d'un plugin, d'une politique ou d'un webhook (admission).
+- **Croire qu'une règle « exige le label X » vérifie ta demande.** Elle vérifie l'objet muté. Si une politique mutante ajoute le label, la règle passe toujours.
+- **Tester une politique en créant pour de vrai.** `--dry-run=server` fait passer toute la chaîne sans rien stocker. `--dry-run=client`, lui, ne parle même pas à l'API server : il ne teste aucune admission.
+- **Oublier les contrôleurs.** Une politique sur les Pods ne bloque pas `kubectl apply` d'un Deployment : elle bloque le ReplicaSet, en silence. Le message est dans ses events.
+
+## À retenir
+
+- Une écriture traverse, dans l'ordre : authentification, autorisation, décodage et valeurs par défaut, **admission mutante**, **validation de l'objet** (erreur 422 `is invalid`), **admission validante**, etcd. Les lectures ne passent pas par l'admission.
+- Les plugins sont compilés dans l'API server. kubeadm n'ajoute que `NodeRestriction` ; une vingtaine d'autres sont actifs par défaut. L'ordre d'exécution est fixé dans le code, pas par l'option.
+- Un plugin peut muter **et** valider (`LimitRanger`, `ServiceAccount`). Les points d'extension (politiques CEL, webhooks) passent après tous les plugins intégrés, et `ResourceQuota` en tout dernier.
+- Les validants voient l'objet **muté**. Une mutation qui produit un objet invalide donne une erreur 422 à l'utilisateur.
+- Les mutations doivent être **idempotentes** : l'API server peut les rejouer (réinvocation). Les webhooks validants sont appelés en parallèle, les mutants en série.
+- `--dry-run=server` traverse toute la chaîne sans écrire : c'est l'outil de test de tout ce chapitre.
+- Le message d'erreur nomme toujours le maillon qui a refusé. Un Pod refusé à un contrôleur se lit dans les events `FailedCreate`.

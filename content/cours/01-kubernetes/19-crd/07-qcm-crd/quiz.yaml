@@ -1,0 +1,109 @@
+# Questions du quiz. « answer » : le texte exact de la bonne option, ou une liste s'il y en a plusieurs.
+questions:
+  - question: "Une équipe veut stocker la liste des fonctionnalités activées de son appli, lue uniquement par cette appli au démarrage. Une autre veut un objet « Backup » que des équipes créent, qu'un opérateur réalise, avec un état visible par kubectl get et des droits RBAC propres. Une troisième veut exposer en lecture des mesures calculées à la volée depuis un système externe, qui n'ont rien à faire dans etcd. Quel choix pour chacune ?"
+    options:
+      - "ConfigMap, CRD, API agrégée"
+      - "CRD, CRD, CRD"
+      - "ConfigMap, API agrégée, CRD"
+      - "CRD, ConfigMap, API agrégée"
+    answer: "ConfigMap, CRD, API agrégée"
+    explanation: "Une configuration lue par une seule appli n'a besoin ni de validation par l'API, ni de status, ni de RBAC par type : une ConfigMap suffit. Un objet déclaratif réalisé par un contrôleur, avec status, colonnes et RBAC, c'est exactement ce qu'apporte une CRD, sans écrire de serveur. Des données qui ne sont pas stockées dans etcd (calculées, ou dans un autre système) demandent un serveur à soi, branché par un APIService : c'est ce que fait metrics-server."
+
+  - question: "La CRD Backup ne déclare pas de champ retention. Avec kubectl 1.36 et ses options par défaut, quelqu'un applique un Backup contenant spec.retention: 30. Que se passe-t-il ?"
+    options:
+      - "La requête est refusée : unknown field \"spec.retention\""
+      - "L'objet est créé, et retention est enregistré tel quel"
+      - "L'objet est créé, sans retention, avec un simple avertissement"
+      - "L'objet est créé, sans retention, sans aucun message"
+    answer: "La requête est refusée : unknown field \"spec.retention\""
+    explanation: "kubectl demande par défaut une validation stricte des champs (--validate=strict, paramètre fieldValidation=Strict de la requête) : l'API server, qui connaît le schéma, refuse l'objet. Avec --validate=warn, l'objet est créé et l'avertissement affiché ; avec --validate=false (ou un client qui ne demande rien), le champ est élagué en silence : il n'arrive jamais dans etcd."
+
+  - question: "Le schéma déclare retentionDays avec default: 7, et une règle CEL sur spec : self.retentionDays <= 30 || self.target.type == 's3'. Un objet est créé sans retentionDays, avec une cible pvc. Que se passe-t-il ?"
+    options:
+      - "Il est accepté : le défaut (7) est posé avant la validation, et la règle passe"
+      - "Il est refusé : no such key: retentionDays"
+      - "Il est accepté, mais retentionDays reste absent dans etcd"
+      - "Il est refusé : une règle CEL ne peut pas lire un champ qui a un défaut"
+    answer: "Il est accepté : le défaut (7) est posé avant la validation, et la règle passe"
+    explanation: "L'ordre est fixe : élagage, défauts, puis validation du schéma et des règles CEL. La règle voit donc l'objet complété, et le défaut est enregistré avec l'objet. Sans défaut, un champ absent ferait échouer la règle avec « no such key » : il faudrait écrire !has(self.retentionDays) || …"
+
+  - question: "Sur un champ facultatif spec.owner, une règle de transition self == oldSelf doit le rendre immuable. Un objet est créé sans owner, puis mis à jour pour en ajouter un. Que se passe-t-il ?"
+    options:
+      - "La mise à jour est acceptée : une règle de transition n'est pas évaluée quand l'ancienne valeur n'existe pas"
+      - "La mise à jour est refusée : owner a changé"
+      - "La création elle-même avait été refusée, faute de oldSelf"
+      - "La mise à jour est refusée : oldSelf vaut null"
+    answer: "La mise à jour est acceptée : une règle de transition n'est pas évaluée quand l'ancienne valeur n'existe pas"
+    explanation: "Une règle qui utilise oldSelf ne s'applique qu'aux mises à jour où l'ancienne et la nouvelle valeur existent toutes les deux. Pour interdire l'ajout ou le retrait, on place la règle sur le parent (has(oldSelf.owner) == has(self.owner) && …), ou on pose optionalOldSelf: true et on manipule oldSelf comme une valeur facultative (oldSelf.hasValue())."
+
+  - question: "kubectl apply d'une CRD échoue : « estimated rule cost exceeds budget by factor of more than 100x ». La règle est self.all(t, t.matches('^[a-z-]+$')) sur une liste de chaînes. Quelle est la bonne correction ?"
+    options:
+      - "Ajouter maxItems à la liste et maxLength à ses chaînes"
+      - "Remplacer all() par exists()"
+      - "Passer la règle dans messageExpression"
+      - "Augmenter le budget CEL avec une option de l'API server"
+    answer: "Ajouter maxItems à la liste et maxLength à ses chaînes"
+    explanation: "Le coût est estimé au pire, à l'écriture de la CRD. Sans borne, l'API server suppose une liste et des chaînes aussi grandes que la plus grosse requête possible (3 Mio) : matches() sur chaque élément explose le budget (10 millions d'unités par règle, 100 millions pour toute la CRD). Les bornes rendent le pire cas calculable. Ces budgets ne se règlent pas."
+
+  - question: "On resserre une CRD : retentionDays passe d'un maximum de 365 à 90. Un objet existant a retentionDays: 120. Quelqu'un le met à jour pour passer suspend à true, sans toucher retentionDays. Que se passe-t-il en 1.36 ?"
+    options:
+      - "La mise à jour est acceptée : le champ invalide n'a pas changé (ratcheting)"
+      - "La mise à jour est refusée : l'objet doit d'abord respecter le nouveau maximum"
+      - "L'API server ramène retentionDays à 90 et accepte"
+      - "L'objet devient illisible jusqu'à ce qu'on le corrige"
+    answer: "La mise à jour est acceptée : le champ invalide n'a pas changé (ratcheting)"
+    explanation: "Le ratcheting (GA depuis 1.33) tolère une erreur de validation sur une partie de l'objet que la mise à jour ne modifie pas. Passer retentionDays de 120 à 100 serait en revanche refusé : la valeur change et reste invalide. Le ratcheting ne couvre pas tout : une règle de transition, un changement de required ou de type de liste restent appliqués."
+
+  - question: "Une CRD active la sous-ressource status. Un contrôleur fait kubectl patch cache sessions --type=merge -p '{\"status\":{\"phase\":\"Ready\"}}'. Résultat ?"
+    options:
+      - "« patched (no change) » : le status envoyé sur la ressource principale est ignoré ; il faut --subresource=status"
+      - "Le status est mis à jour, et generation augmente"
+      - "La requête est refusée : status est en lecture seule"
+      - "Le status est mis à jour, mais seulement si le contrôleur a le droit caches/status"
+    answer: "« patched (no change) » : le status envoyé sur la ressource principale est ignoré ; il faut --subresource=status"
+    explanation: "Avec la sous-ressource status, l'API server ignore toute modification du status faite par la ressource principale, et toute modification de spec faite par /status. Les deux chemins ont leurs propres droits RBAC (caches et caches/status), et seul un changement de spec fait monter metadata.generation."
+
+  - question: "Une CRD passe sa version stockée de v1alpha1 à v1. Juste après, que contient etcd ?"
+    options:
+      - "Les objets existants restent en v1alpha1 ; seuls les objets créés ou modifiés depuis sont écrits en v1"
+      - "Tous les objets sont convertis en v1 dans les secondes qui suivent"
+      - "Tous les objets sont convertis en v1 à leur prochaine lecture"
+      - "Les objets v1alpha1 sont supprimés s'ils ne passent pas le schéma de v1"
+    answer: "Les objets existants restent en v1alpha1 ; seuls les objets créés ou modifiés depuis sont écrits en v1"
+    explanation: "Changer la version stockée ne réécrit rien. Une lecture convertit à la volée sans réécrire. Seule une écriture enregistre l'objet dans la nouvelle version : c'est pourquoi status.storedVersions garde v1alpha1 tant que personne n'a migré les objets (une mise à jour sans changement de chacun, ou une StorageVersionMigration)."
+
+  - question: "Tous les objets ont été réécrits en v1. On retire v1alpha1 de spec.versions, mais l'API server refuse la CRD. Pourquoi ?"
+    options:
+      - "v1alpha1 est encore dans status.storedVersions : il faut d'abord la retirer de ce champ, par la sous-ressource status de la CRD"
+      - "Une version ne se retire jamais : on peut seulement la passer à served: false"
+      - "Le webhook de conversion est encore configuré"
+      - "Il faut d'abord supprimer les objets créés en v1alpha1"
+    answer: "v1alpha1 est encore dans status.storedVersions : il faut d'abord la retirer de ce champ, par la sous-ressource status de la CRD"
+    explanation: "L'API server ne sait pas si des objets sont encore stockés dans une version : il se fie à storedVersions, qu'il ne fait que compléter. C'est à toi de le nettoyer, une fois la migration vérifiée : kubectl patch crd … --subresource=status --type=merge -p '{\"status\":{\"storedVersions\":[\"v1\"]}}'. Ensuite seulement, la version peut quitter spec.versions."
+
+  - question: "Le webhook de conversion d'une CRD (v1alpha1 stockée, v1 servie aussi) tombe en panne. Quelles requêtes échouent ?"
+    options:
+      - "Lire un objet précis en v1 (kubectl get sites.v1.web.cursus.dev blog)"
+      - "Créer un objet en v1"
+      - "Lire un objet précis en v1alpha1"
+      - "Lire la CRD elle-même (kubectl get crd sites.web.cursus.dev)"
+    answer: ["Lire un objet précis en v1 (kubectl get sites.v1.web.cursus.dev blog)", "Créer un objet en v1"]
+    explanation: "Toute requête qui doit convertir entre la version demandée et la version stockée échoue (« conversion webhook for web.cursus.dev/…, Kind=Site failed »), en lecture comme en écriture, watch compris. Lire ou écrire dans la version stockée ne demande aucune conversion, et la CRD est un objet intégré. Une liste peut encore répondre quelques instants depuis le cache de l'API server, puis échoue au premier changement. Un webhook de conversion est donc sur le chemin critique : plusieurs réplicas, un PodDisruptionBudget, de la surveillance."
+
+  - question: "Un adaptateur de métriques a été désinstallé il y a des mois en supprimant son Deployment, mais son APIService v1beta1.custom.metrics.k8s.io est resté. Que peut-on observer sur un cluster 1.36 ?"
+    options:
+      - "kubectl get apiservices montre cet APIService à False (ServiceNotFound)"
+      - "Un namespace supprimé reste en Terminating, avec la condition NamespaceDeletionDiscoveryFailure"
+      - "kubectl api-resources échoue avec un code de sortie non nul"
+      - "Les Pods des autres namespaces sont redémarrés"
+    answer: ["kubectl get apiservices montre cet APIService à False (ServiceNotFound)", "Un namespace supprimé reste en Terminating, avec la condition NamespaceDeletionDiscoveryFailure"]
+    explanation: "L'agrégateur sonde le Service désigné et passe l'APIService à Available=False. Le contrôleur des namespaces doit découvrir tous les types pour vider un namespace ; un groupe dont la découverte est illisible l'empêche de garantir qu'il ne reste rien, il garde son finalizer et réessaie. kubectl api-resources, lui, ne signale plus rien en 1.36 (code de sortie 0) : la découverte agrégée écarte le groupe défaillant. Le remède : supprimer l'APIService orphelin, jamais le finalizer du namespace."
+
+  - question: "Deux équipes gèrent la liste spec.notify d'un même Backup par server-side apply, chacune avec son field manager, et chacune n'envoie que son entrée. La liste est déclarée x-kubernetes-list-type: map avec la clé channel. Que contient l'objet après les deux applies ?"
+    options:
+      - "Les deux entrées : chaque gestionnaire possède la sienne, identifiée par sa clé"
+      - "Seulement l'entrée du dernier apply : une liste est remplacée en entier"
+      - "Un conflit : deux gestionnaires ne peuvent pas posséder la même liste"
+      - "Les deux entrées, mais seulement avec --force-conflicts"
+    answer: "Les deux entrées : chaque gestionnaire possède la sienne, identifiée par sa clé"
+    explanation: "Une liste associative se fusionne élément par élément, par sa clé : chaque entrée a son propriétaire dans managedFields. Sans x-kubernetes-list-type (liste atomique par défaut), la liste entière appartiendrait à un seul gestionnaire, et le second apply serait en conflit ou remplacerait tout. La clé sert aussi à refuser les doublons à la validation."

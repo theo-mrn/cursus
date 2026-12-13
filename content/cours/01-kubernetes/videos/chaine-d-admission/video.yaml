@@ -1,0 +1,130 @@
+# Vidéo de l'étape admission/chaine-d-admission (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/chaine-d-admission
+# Fidèle à la leçon et au lab-webhook-casse : ordre réel des plugins (AllOrderedPlugins, Kubernetes 1.36),
+# webhook garde (namespace garde, Service garde, failurePolicy Fail), messages relevés sur un cluster de lab.
+kicker: "<b>kubernetes</b> · politiques et admission"
+
+scenes:
+  - title: "Une écriture entre dans l'API server"
+    beats:
+      - text: "Une écriture : `kubectl run web`. Elle entre dans l'**API server**."
+        hide: [rc-1, rc-2, rc-3]
+        focus: [kubectl, st-auth]
+        flow: [{ path: l-kubectl, at: 0.6, dur: 0.8 }]
+      - text: "D'abord l'authentification et l'autorisation : qui es-tu, as-tu le droit ?"
+        focus: [st-auth]
+      - text: "Puis l'**admission**, en deux phases. Et entre les deux, la validation de l'objet."
+        focus: [st-mut, st-schema, st-val]
+
+  - title: "Phase 1 : les mutants modifient"
+    beats:
+      - text: "Les plugins **mutants** passent l'un après l'autre. ServiceAccount ajoute le jeton du Pod."
+        focus: [st-mut, obj]
+        flow: [{ path: l-auth-mut, at: 0.3, dur: 0.4 }]
+        set:
+          - { id: mut-list, text: "<b>ServiceAccount</b>\nDefaultTolerationSeconds\nMutatingAdmissionPolicy\nwebhooks mutants" }
+          - { id: obj-body, text: "metadata:\n  name: web\nspec:\n  containers: [{image: nginx:1.27}]\n  <b>volumes: [kube-api-access-…]</b>", at: 1.2 }
+      - text: "DefaultTolerationSeconds ajoute deux tolérances de 300 secondes."
+        focus: [st-mut, obj]
+        set:
+          - { id: mut-list, text: "ServiceAccount\n<b>DefaultTolerationSeconds</b>\nMutatingAdmissionPolicy\nwebhooks mutants" }
+          - { id: obj-body, text: "metadata:\n  name: web\nspec:\n  containers: [{image: nginx:1.27}]\n  volumes: [kube-api-access-…]\n  <b>tolerations: [not-ready 300s, unreachable 300s]</b>", at: 1.0 }
+      - text: "Puis tes politiques : une **MutatingAdmissionPolicy** pose le label `equipe` du namespace."
+        focus: [st-mut, obj]
+        set:
+          - { id: mut-list, text: "ServiceAccount\nDefaultTolerationSeconds\n<b>MutatingAdmissionPolicy</b>\nwebhooks mutants" }
+          - { id: obj-body, text: "metadata:\n  name: web\n  <b>labels: {equipe: paiement}</b>\nspec:\n  containers: [{image: nginx:1.27}]\n  volumes: [kube-api-access-…]\n  tolerations: [not-ready 300s, unreachable 300s]", at: 1.2 }
+      - text: "Personne n'a écrit ces lignes. C'est l'objet **muté** qui continue son chemin."
+        set: [{ id: mut-list, text: "ServiceAccount\nDefaultTolerationSeconds\nMutatingAdmissionPolicy\nwebhooks mutants" }]
+        focus: [obj]
+
+  - title: "Entre les deux : la validation de l'objet"
+    beats:
+      - text: "L'objet muté est validé comme si tu l'avais écrit : formats, champs obligatoires."
+        focus: [st-schema]
+        flow: [{ path: l-mut-schema, at: 0.3, dur: 0.4 }]
+      - text: "Une mutation qui produit une valeur invalide échoue ici : **422 Invalid**, sans le nom de la politique."
+        show: [tag-422]
+        focus: [st-schema, tag-422]
+
+  - title: "Phase 2 : les validants jugent"
+    beats:
+      - text: "Les **validants** jugent l'objet final. Ils ne peuvent plus le modifier."
+        hide: [tag-422]
+        show: [tag-final]
+        focus: [st-val]
+        flow: [{ path: l-schema-val, at: 0.3, dur: 0.4 }]
+      - text: "PodSecurity, tes ValidatingAdmissionPolicy, puis le webhook **garde** : un service HTTPS dans le cluster."
+        hide: [tag-final]
+        set: [{ id: val-list, text: "PodSecurity\nValidatingAdmissionPolicy\n<b>webhook garde</b>\nResourceQuota (en dernier)" }]
+        focus: [st-val, svc, pod-garde]
+        flow:
+          - { path: l-val-svc, at: 1.2, dur: 0.7 }
+          - { path: l-svc-pod, at: 1.9, dur: 0.5 }
+      - text: "garde reçoit un AdmissionReview, et répond `allowed: true`."
+        focus: [pod-garde, st-val]
+        flow:
+          - { path: l-svc-pod, at: 0.3, dur: 0.5, reverse: true }
+          - { path: l-val-svc, at: 0.8, dur: 0.7, reverse: true }
+      - text: "ResourceQuota compte l'objet, en tout dernier. Puis il est écrit dans **etcd**."
+        set:
+          - { id: val-list, text: "PodSecurity\nValidatingAdmissionPolicy\nwebhook garde\n<b>ResourceQuota (en dernier)</b>" }
+          - { id: kubectl-out, text: "<span class='ok'>pod/web created</span>", at: 1.8 }
+        focus: [st-val, etcd, kubectl]
+        flow: [{ path: l-val-etcd, at: 0.8, dur: 0.6 }]
+
+  - title: "Le webhook tombe"
+    beats:
+      - text: "Une maintenance supprime le Pod garde. Le Service n'a plus personne derrière lui."
+        set:
+          - { id: val-list, text: "PodSecurity\nValidatingAdmissionPolicy\nwebhook garde\nResourceQuota (en dernier)" }
+          - { id: kubectl-out, text: " " }
+          - { id: pod-garde-st, text: "supprimé" }
+        cls:
+          - { id: pod-garde, add: ko, at: 0.6 }
+          - { id: pod-garde-st, remove: ok, add: ko, at: 0.6 }
+        focus: [pod-garde, svc]
+      - text: "Nouvelle création. L'API server appelle garde… et personne ne répond."
+        set: [{ id: val-list, text: "PodSecurity\nValidatingAdmissionPolicy\n<b>webhook garde</b>\nResourceQuota (en dernier)" }]
+        focus: [st-val, svc]
+        flow: [{ path: l-val-svc, at: 0.4, dur: 0.7 }]
+        show: [tag-refused]
+      - text: "`failurePolicy: Fail` : l'appel a échoué, la requête est refusée."
+        show: [tag-fail]
+        set: [{ id: kubectl-out, text: "<span class='ko'>failed calling webhook \"images.garde.cursus.dev\": … connection refused</span>", at: 0.8 }]
+        focus: [tag-fail, kubectl]
+      - text: "**failed calling** : une panne. Rien à voir avec **denied the request**, la décision d'un webhook qui répond."
+        focus: [kubectl]
+
+  - title: "Le webhook qui se bloque lui-même"
+    beats:
+      - text: "Le ReplicaSet de garde veut recréer son Pod. Sa création passe par l'admission…"
+        hide: [tag-refused]
+        show: [rs-garde, l-rs-api]
+        focus: [rs-garde, st-val]
+        flow: [{ path: l-rs-api, at: 0.6, dur: 0.6 }]
+      - text: "… donc par garde, qui n'existe plus. Refusé. Le cluster ne peut plus se réparer seul."
+        show: [tag-loop]
+        focus: [rs-garde, tag-loop, svc]
+        flow: [{ path: l-val-svc, at: 0.3, dur: 0.7 }]
+      - text: "La sortie : exclure le namespace **garde** et **kube-system** avec un `namespaceSelector`."
+        hide: [tag-loop, tag-fail]
+        show: [tag-sel]
+        focus: [tag-sel, ns-garde]
+      - text: "La configuration d'un webhook ne passe jamais par un webhook : on peut toujours la corriger."
+        focus: [tag-sel]
+      - text: "Le Pod garde renaît, sans passer par lui-même. Le webhook répond de nouveau."
+        set: [{ id: pod-garde-st, text: "Running" }]
+        cls:
+          - { id: pod-garde, remove: ko, at: 0.6 }
+          - { id: pod-garde-st, remove: ko, add: ok, at: 0.6 }
+        focus: [pod-garde]
+        flow: [{ path: l-rs-api, at: 0.2, dur: 0.6 }]
+
+  - title: En résumé
+    beats:
+      - text: "Trois idées à garder."
+        hide: [kubectl, api, st-auth, st-mut, st-schema, st-val, etcd, obj, ns-garde, svc, pod-garde, rs-garde, tag-sel, l-kubectl, l-auth-mut, l-mut-schema, l-schema-val, l-val-etcd, l-val-svc, l-svc-pod, l-rs-api]
+        show: [rc-1, rc-2, rc-3]
+        hold: 8
+        focus: []

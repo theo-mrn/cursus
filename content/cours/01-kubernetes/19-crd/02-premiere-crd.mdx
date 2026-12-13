@@ -1,0 +1,393 @@
+---
+title: "Une première CRD : groupe, noms, portée, schéma OpenAPI v3 structurel"
+description: "Écrire et installer une CustomResourceDefinition, suivre ce que l'API server en fait (conditions, APIService, découverte, OpenAPI), comprendre le schéma structurel et l'élagage des champs inconnus, et lire une CR telle qu'elle est stockée dans etcd."
+duration: 20
+---
+
+La leçon précédente a tranché : les sauvegardes de l'équipe plateforme seront un nouveau type de l'API, **`Backup`**. Cette leçon écrit sa CRD, champ par champ, puis suit ce que l'API server en fait, jusqu'aux octets dans etcd. Le schéma reste volontairement minimal ici : la validation fine (bornes, défauts, CEL) est l'objet de la leçon suivante.
+
+## La CRD, champ par champ
+
+```yaml title="backup-crd.yaml"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: backups.cursus.dev        # <pluriel>.<groupe>, imposé
+spec:
+  group: cursus.dev
+  scope: Namespaced
+  names:
+    plural: backups
+    singular: backup
+    kind: Backup
+    shortNames: [bk]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                database:
+                  type: string
+                schedule:
+                  type: string
+                retentionDays:
+                  type: integer
+```
+
+| Champ | Rôle | Pièges |
+| --- | --- | --- |
+| `metadata.name` | identifiant de la CRD | doit valoir exactement `<plural>.<group>` |
+| `group` | le groupe d'API, dans l'URL `/apis/<group>/…` | un nom de domaine que tu possèdes, **avec au moins un point** ; `*.k8s.io` et `*.kubernetes.io` sont réservés |
+| `scope` | `Namespaced` ou `Cluster` | **immuable** après la création |
+| `names.plural` | le nom de la ressource dans l'URL et le RBAC | minuscules ; c'est lui que tu écris dans un Role |
+| `names.kind` | le `kind:` des objets | CamelCase, au singulier |
+| `names.singular`, `shortNames` | ce que kubectl accepte en plus | `kubectl get backup`, `kubectl get bk` |
+| `versions[]` | les versions servies, avec leur schéma | **une seule** a `storage: true` (leçon [Faire évoluer une CRD](/parcours/kubernetes/crd/versions-de-crd)) |
+| `schema.openAPIV3Schema` | le schéma des objets de cette version | obligatoire, et **structurel** (plus bas) |
+
+`apiVersion`, `kind` et `metadata` des objets n'ont pas à être décrits : l'API server les connaît et les valide lui-même.
+
+## Ce que fait l'API server
+
+```bash
+$ kubectl apply -f backup-crd.yaml
+customresourcedefinition.apiextensions.k8s.io/backups.cursus.dev created
+
+$ kubectl get crd backups.cursus.dev -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+NamesAccepted=True NoConflicts
+Established=True InitialNamesAccepted
+
+$ kubectl wait --for condition=Established crd/backups.cursus.dev
+customresourcedefinition.apiextensions.k8s.io/backups.cursus.dev condition met
+
+$ kubectl api-resources --api-group=cursus.dev
+NAME      SHORTNAMES   APIVERSION      NAMESPACED   KIND
+backups   bk           cursus.dev/v1   true         Backup
+
+$ kubectl get apiservice v1.cursus.dev -o yaml
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  creationTimestamp: "2026-12-12T11:00:35Z"
+  labels:
+    kube-aggregator.kubernetes.io/automanaged: "true"
+  name: v1.cursus.dev
+  resourceVersion: "2261"
+  uid: 7f75e51f-f483-4766-8d12-60380c6cc35b
+spec:
+  group: cursus.dev
+  groupPriorityMinimum: 1000
+  version: v1
+  versionPriority: 100
+status:
+  conditions:
+  - lastTransitionTime: "2026-12-12T11:00:35Z"
+    message: Local APIServices are always available
+    reason: Local
+    status: "True"
+    type: Available
+
+$ kubectl get --raw /apis/cursus.dev/v1 | jq -c '.resources[] | {name, singularName, namespaced, kind, verbs, shortNames}'
+{"name":"backups","singularName":"backup","namespaced":true,"kind":"Backup","verbs":["delete","deletecollection","get","list","patch","create","update","watch"],"shortNames":["bk"]}
+```
+
+Quatre choses se sont passées, toutes dans le processus kube-apiserver, en moins d'une seconde :
+
+1. **Le contrôle des noms** (`NamesAccepted`) : aucune autre CRD n'utilise déjà `backups`, `Backup` ou `bk` dans ce groupe. En cas de collision, la condition passe à `False` avec la raison, et la CRD reste inutilisable.
+2. **L'établissement** (`Established`) : le gestionnaire de requêtes du type est monté, l'URL répond. Un script qui crée une CRD puis aussitôt ses objets doit attendre cette condition : c'est le rôle de `kubectl wait --for condition=Established`. Sans elle, la création des objets échoue de temps en temps, kubectl ne trouvant pas encore le type `Backup` dans la découverte : tout dépend de la course entre les deux.
+3. **L'APIService `v1.cursus.dev`**, en `Local`, posé par un contrôleur interne (le label `automanaged` le signale ; ne le modifie pas, il serait recréé). `groupPriorityMinimum: 1000` et `versionPriority: 100` règlent l'ordre d'affichage des groupes et le choix de la version préférée dans la découverte.
+4. **La découverte** : le groupe apparaît dans `/apis`, avec les verbes du type. Les huit verbes standard, ni plus ni moins : une CRD n'en invente pas.
+
+Côté RBAC, rien n'est créé : personne, à part les administrateurs (le groupe `system:masters` ou un `cluster-admin`), n'a encore le droit de toucher aux Backups. Pour l'équipe compta, il faudra un Role qui cite `apiGroups: ["cursus.dev"]` et `resources: ["backups"]`, exactement comme pour un type intégré.
+
+## Une première Backup
+
+```yaml title="nuit.yaml"
+apiVersion: cursus.dev/v1
+kind: Backup
+metadata:
+  name: nuit
+spec:
+  database: compta
+  schedule: "0 3 * * *"
+  retentionDays: 7
+```
+
+```bash
+$ kubectl apply -f nuit.yaml
+backup.cursus.dev/nuit created
+
+$ kubectl get backups
+NAME   AGE
+nuit   0s
+
+$ kubectl get bk nuit -o yaml
+apiVersion: cursus.dev/v1
+kind: Backup
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"cursus.dev/v1","kind":"Backup","metadata":{"annotations":{},"name":"nuit","namespace":"default"},"spec":{"database":"compta","retentionDays":7,"schedule":"0 3 * * *"}}
+  creationTimestamp: "2026-12-12T11:00:38Z"
+  generation: 1
+  name: nuit
+  namespace: default
+  resourceVersion: "2268"
+  uid: cd3c000f-1f32-4835-9df5-ca0d66ea2715
+spec:
+  database: compta
+  retentionDays: 7
+  schedule: 0 3 * * *
+```
+
+Le type se comporte comme un type intégré : `get`, `describe`, `-o yaml`, `delete`, `edit`, `apply`. Sans `additionalPrinterColumns`, `kubectl get` n'affiche que le nom et l'âge (on y remédie à la leçon [Sous-ressources et colonnes](/parcours/kubernetes/crd/sous-ressources-et-colonnes)). Et rien ne se passe : aucun programme ne réalise ces objets. Une CRD seule, c'est un stockage typé.
+
+## Dans etcd
+
+Les objets sont rangés sous `/registry/<groupe>/<pluriel>/<namespace>/<nom>`. Avec `etcdctl`, depuis le Pod statique d'etcd (une seule ligne, à définir une fois ; les options viennent du [chapitre 15](/parcours/kubernetes/administration/sauvegarde-etcd)) :
+
+```bash
+$ etcd() { kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key "$@"; }
+```
+
+```bash
+$ etcd get /registry/cursus.dev --prefix --keys-only
+/registry/cursus.dev/backups/default/faute
+
+/registry/cursus.dev/backups/default/nuit
+
+$ etcd get /registry/cursus.dev/backups/default/nuit --print-value-only | jq -c '{apiVersion, kind, spec}'
+{"apiVersion":"cursus.dev/v1","kind":"Backup","spec":{"database":"compta","retentionDays":7,"schedule":"0 3 * * *"}}
+
+$ etcd get /registry/configmaps/default/kube-root-ca.crt --print-value-only | head -c 64 | od -c | head -2
+0000000    k   8   s  \0  \n 017  \n 002   v   1 022  \t   C   o   n   f
+0000020    i   g   M   a   p 022 352  \f  \n 206 004  \n 020   k   u   b
+
+$ etcd get /registry/apiextensions.k8s.io/customresourcedefinitions/backups.cursus.dev --print-value-only | head -c 48 | od -c
+0000000    {   "   k   i   n   d   "   :   "   C   u   s   t   o   m   R
+0000020    e   s   o   u   r   c   e   D   e   f   i   n   i   t   i   o
+0000040    n   "   ,   "   a   p   i   V   e   r   s   i   o   n   "   :
+0000060
+```
+
+Trois constats :
+
+- La Backup est stockée **en JSON**, lisible telle quelle avec `jq`. L'objet complet contient aussi `metadata` (avec `managedFields`, l'annotation de `kubectl apply`, l'`uid`), mais pas `resourceVersion` : c'est la révision etcd de la clé, que l'API server recopie à la lecture (voir [Versions et concurrence](/parcours/kubernetes/api-en-profondeur/versions-et-concurrence)).
+- Une ConfigMap commence par les octets `k8s\0` : c'est le préfixe du format **protobuf** de Kubernetes, plus compact et plus rapide à décoder. Les types intégrés sont stockés ainsi. Les CR, elles, n'ont pas de définition protobuf (le schéma est connu à l'exécution, pas à la compilation) : JSON est le seul format possible. Un objet de CRD pèse donc plus lourd dans etcd et coûte plus cher à décoder que l'équivalent intégré.
+- Même la CRD elle-même est en JSON : `apiextensions.k8s.io` est servi par apiextensions-apiserver, qui n'utilise pas protobuf pour le stockage.
+
+Le champ `apiVersion` stocké (`cursus.dev/v1`) est la **version de stockage**. Il prendra tout son sens à la leçon [Faire évoluer une CRD](/parcours/kubernetes/crd/versions-de-crd), quand deux versions coexisteront.
+
+## Le schéma structurel
+
+`apiextensions.k8s.io/v1` exige un schéma **structurel** (*structural schema*). Les règles tiennent en quatre lignes :
+
+1. **Chaque nœud a un `type`** : la racine, chaque propriété d'un objet, les éléments d'un tableau (`items`). Deux exceptions : `x-kubernetes-int-or-string: true` et `x-kubernetes-preserve-unknown-fields: true` (plus bas).
+2. Tout champ mentionné dans un `allOf`, `anyOf`, `oneOf` ou `not` est **aussi déclaré en dehors**, avec son type.
+3. `type`, `default`, `description`, `nullable` et `additionalProperties` ne se mettent **jamais** dans ces quantificateurs.
+4. Dans `metadata`, seules des contraintes sur `name` et `generateName` sont permises.
+
+Pourquoi tant d'exigence ? Parce qu'avec un schéma structurel, l'API server connaît **à coup sûr** le type de chaque champ, sans évaluer de logique. C'est ce qui lui permet d'élaguer les champs inconnus, d'appliquer des valeurs par défaut, d'estimer le coût des règles CEL, de publier un OpenAPI exact pour `kubectl explain`, et de faire du server-side apply champ par champ. La « structure » est l'ossature, la validation vient par-dessus.
+
+Ajoute aussi `additionalProperties: false` et `uniqueItems: true` à la liste des refus : l'élagage fait déjà le premier travail, et les listes associatives font le second (leçon suivante). `$ref`, `definitions` et `patternProperties` sont aussi interdits : le schéma doit être entièrement déplié.
+
+## L'élagage des champs inconnus
+
+Un champ absent du schéma n'existe pas pour l'API server. Que se passe-t-il quand un client en envoie un ? Une faute de frappe classique :
+
+```yaml title="faute.yaml" {8}
+apiVersion: cursus.dev/v1
+kind: Backup
+metadata:
+  name: faute
+spec:
+  database: compta
+  schedule: "0 3 * * *"
+  retention: 30
+```
+
+```bash
+$ kubectl apply -f faute.yaml
+Error from server (BadRequest): error when creating "faute.yaml": Backup in version "v1" cannot be handled as a Backup: strict decoding error: unknown field "spec.retention"
+
+$ kubectl apply -f faute.yaml --validate=warn
+Warning: unknown field "spec.retention"
+backup.cursus.dev/faute created
+
+$ kubectl get bk faute -o jsonpath='{.spec}'; echo
+{"database":"compta","schedule":"0 3 * * *"}
+
+$ kubectl delete bk faute
+backup.cursus.dev "faute" deleted from default namespace
+
+$ kubectl apply -f faute.yaml --validate=false
+backup.cursus.dev/faute created
+
+$ kubectl get bk faute -o jsonpath='{.spec}'; echo
+{"database":"compta","schedule":"0 3 * * *"}
+```
+
+Le champ `retention` n'est pas dans le schéma. Selon ce que le client demande, l'API server refuse la requête ou **élague** le champ (*pruning*) : il le retire avant de stocker l'objet. Dans les deux derniers cas, la Backup existe, sans rétention : la valeur 30 a disparu.
+
+C'est kubectl qui choisit le comportement, par un paramètre de la requête. On le voit avec `-v=8` :
+
+```bash
+$ kubectl apply -f faute.yaml --validate=false -v=8 2>&1 | grep -E 'verb="PATCH"'
+I1212 12:00:38.752122   60288 round_trippers.go:527] "Request" verb="PATCH" url="https://controlplane:6443/apis/cursus.dev/v1/namespaces/default/backups/faute?fieldManager=kubectl-client-side-apply&fieldValidation=Ignore" headers=<
+```
+
+Et sans aucun paramètre, avec curl à travers `kubectl proxy` :
+
+```bash
+$ curl -s -i -X POST -H 'Content-Type: application/yaml' --data-binary @faute.yaml localhost:8098/apis/cursus.dev/v1/namespaces/default/backups | grep -iE '^HTTP|^warning'
+HTTP/1.1 201 Created
+Warning: 299 - "unknown field \"spec.retention\""
+```
+
+| `--validate=` | Paramètre de la requête | Champ inconnu |
+| --- | --- | --- |
+| `strict` (défaut de kubectl) | `fieldValidation=Strict` | requête refusée, `unknown field` |
+| `warn` | `fieldValidation=Warn` | objet créé sans le champ, avertissement affiché |
+| `false` (ou `ignore`) | `fieldValidation=Ignore` | objet créé sans le champ, en silence |
+
+Le défaut d'un client qui n'envoie rien (un script curl, une vieille bibliothèque) est `Warn` côté serveur : l'avertissement passe dans un en-tête HTTP que personne ne lit. C'est le scénario dangereux : une équipe croit avoir réglé `retention`, l'objet est accepté, et le champ n'existe nulle part.
+
+### Garder un sous-arbre libre : x-kubernetes-preserve-unknown-fields
+
+Parfois, une partie de l'objet doit rester libre : des options propres à chaque moteur de base de données, un bloc de configuration transmis tel quel à un outil. On lève l'élagage **pour ce sous-arbre** :
+
+```yaml
+                options:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+```
+
+L'essai, avec la CRD complète de la leçon suivante (qui déclare ce bloc `options`) et une Backup qui porte des options imbriquées et un champ `inconnu: 1` directement dans `spec` :
+
+```bash
+$ kubectl apply -f opts.yaml --validate=false
+backup.cursus.dev/options created
+
+$ kubectl get bk options -o jsonpath='{.spec.options}'; echo
+{"compression":"zstd","niveau":9,"pg_dump":{"jobs":4}}
+
+$ kubectl get bk options -o jsonpath='{.spec.inconnu}'; echo
+
+```
+
+Tout ce qui est sous `options` est gardé, sous-objets compris, quelle qu'en soit la forme ; `inconnu`, hors du sous-arbre libre, a été élagué. Si tu redéclares des `properties` sous ce nœud, l'élagage reprend pour elles. Deux extensions voisines :
+
+- `x-kubernetes-embedded-resource: true` : le champ contient un objet Kubernetes complet (`apiVersion`, `kind`, `metadata` validés), comme le `template` d'un Deployment ;
+- `x-kubernetes-int-or-string: true` : un entier **ou** une chaîne, comme `maxUnavailable: 1` ou `maxUnavailable: 25%` (leçon suivante).
+
+<Encadre type="attention" title="preserve-unknown-fields à la racine">
+Une CRD qui met `x-kubernetes-preserve-unknown-fields: true` sur toute sa `spec` accepte n'importe quoi : c'est une ConfigMap déguisée, avec tous ses défauts. On la croise dans de vieux charts (CRD migrées depuis `v1beta1`). Réserve l'extension aux sous-arbres vraiment libres, et documente-les.
+</Encadre>
+
+## Publié pour les clients : OpenAPI et kubectl explain
+
+Le schéma n'est pas seulement un filtre : l'API server le publie dans son document OpenAPI v3, d'où `kubectl explain`, la complétion de l'éditeur, la validation de `kubectl` et la génération de clients.
+
+```bash
+$ kubectl explain backup.spec
+error: couldn't find resource for "cursus.dev/v1, Resource=backups"
+
+$ kubectl explain backup.spec
+GROUP:      cursus.dev
+KIND:       Backup
+VERSION:    v1
+
+FIELD: spec <Object>
+
+
+DESCRIPTION:
+    <empty>
+FIELDS:
+  database	<string>
+    <no description>
+
+  retentionDays	<integer>
+    <no description>
+
+  schedule	<string>
+    <no description>
+
+$ kubectl get --raw /openapi/v3 | jq -r '.paths | keys[]' | grep cursus
+apis/cursus.dev/v1
+```
+
+Le premier essai, lancé dans la seconde qui suit la création de la CRD, a échoué : la publication du schéma dans OpenAPI est **asynchrone**, quelques secondes après `Established`. Un script qui enchaîne création de la CRD et `kubectl explain` (ou une validation côté client) doit en tenir compte. Le second essai, quelques secondes plus tard, répond.
+
+`<no description>` partout : une `description` sur chaque champ du schéma s'affiche ici : c'est la documentation de ton API, au même endroit que celle des types intégrés.
+
+## Les erreurs à l'installation
+
+```bash
+$ kubectl apply -f crd-nom.yaml
+The CustomResourceDefinition "backup.cursus.dev" is invalid: metadata.name: Invalid value: "backup.cursus.dev": must be spec.names.plural+"."+spec.group
+
+$ kubectl apply -f crd-groupe.yaml
+The CustomResourceDefinition "backups.cursus" is invalid: spec.group: Invalid value: "cursus": should be a domain with at least one dot
+
+$ kubectl apply -f crd-k8sio.yaml
+The CustomResourceDefinition "backups.cursus.k8s.io" is invalid: metadata.annotations[api-approved.kubernetes.io]: Required value: protected groups must have approval annotation "api-approved.kubernetes.io", see https://github.com/kubernetes/enhancements/pull/1111
+
+$ kubectl apply -f crd-sans-type.yaml
+The CustomResourceDefinition "backups.cursus.dev" is invalid: spec.validation.openAPIV3Schema.properties[spec].properties[retentionDays].type: Required value: must not be empty for specified object fields
+
+$ kubectl apply -f crd-cluster.yaml
+The CustomResourceDefinition "backups.cursus.dev" is invalid: spec.scope: Invalid value: "Cluster": field is immutable
+
+$ kubectl apply -f typage.yaml --validate=false
+The Backup "typage" is invalid: spec.retentionDays: Invalid value: "string": spec.retentionDays in body must be of type integer: "string"
+```
+
+| Message (extrait) | Cause |
+| --- | --- |
+| `metadata.name: Invalid value: … must be spec.names.plural+"."+spec.group` | nom de la CRD |
+| `spec.group: Invalid value: … should be a domain with at least one dot` | groupe sans point |
+| `api-approved.kubernetes.io` annotation | groupe en `k8s.io` ou `kubernetes.io`, réservé au projet |
+| `…type: Required value: must not be empty for specified object fields` | schéma non structurel : un nœud sans `type` |
+| `spec.scope: Invalid value: … field is immutable` | changer la portée : supprimer et recréer |
+| `… in body must be of type integer` | un objet dont un champ a le mauvais type : refusé quel que soit `--validate`, qui ne règle que les champs inconnus |
+
+<Encadre type="danger" title="Supprimer une CRD supprime tous ses objets">
+`kubectl delete crd backups.cursus.dev` supprime **tous** les Backups de tous les namespaces, sans confirmation. Pendant la suppression, la CRD porte un finalizer, `customresourcecleanup.apiextensions.k8s.io`, et une condition `Terminating` de raison `InstanceDeletionInProgress` : l'API server efface d'abord chaque objet, puis la CRD. Une désinstallation de chart qui retire les CRD peut donc effacer les données de toute une plateforme. Helm, par prudence, n'en supprime jamais (chapitre 16).
+</Encadre>
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Installer">
+Crée `backup-crd.yaml`, applique-le, puis `kubectl get crd backups.cursus.dev -o yaml`. Lis le `status` : conditions, `acceptedNames`, `storedVersions`.
+</Etape>
+<Etape title="Ce qui apparaît ailleurs">
+`kubectl get apiservice v1.cursus.dev`, `kubectl api-resources --api-group=cursus.dev`, `kubectl explain backup.spec`.
+</Etape>
+<Etape title="L'élagage">
+Crée `faute.yaml` trois fois : sans option, avec `--validate=warn`, avec `--validate=false` (supprime l'objet entre deux essais). Compare les messages et le `spec` obtenu.
+</Etape>
+<Etape title="etcd">
+Définis la fonction `etcd`, puis lis `/registry/cursus.dev/backups/default/nuit` et une ConfigMap. Compare les premiers octets.
+</Etape>
+<Etape title="Casser la CRD">
+Rejoue une des erreurs du tableau : un groupe sans point, un `type` retiré.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Une CRD déclare un groupe (un domaine avec un point, hors `k8s.io`), des noms (`plural`, `kind`, `shortNames`), une portée (immuable) et des versions avec leur schéma. Son nom est `<plural>.<group>`.
+- À l'installation : conditions `NamesAccepted` puis `Established`, un APIService `Local` créé automatiquement, de nouvelles entrées dans la découverte et dans OpenAPI (`kubectl explain`).
+- Les CR sont stockées **en JSON** dans etcd, sous `/registry/<groupe>/<pluriel>/<ns>/<nom>`, alors que les types intégrés sont en protobuf.
+- Le schéma doit être **structurel** : un `type` partout, rien de structurant dans les quantificateurs. C'est ce qui permet l'élagage, les défauts, CEL, OpenAPI et server-side apply.
+- Un champ inconnu est **élagué** avant le stockage. kubectl demande par défaut un refus (`--validate=strict`), mais un client qui ne demande rien obtient un élagage silencieux. `x-kubernetes-preserve-unknown-fields` garde un sous-arbre libre.
+- Supprimer une CRD supprime tous ses objets.

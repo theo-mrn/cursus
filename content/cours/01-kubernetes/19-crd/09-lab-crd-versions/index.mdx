@@ -1,0 +1,54 @@
+---
+title: "Lab : passer une CRD de v1alpha1 à v1 sans perdre d'objets"
+description: "Une vraie migration de version : ajouter v1 avec un champ renommé, brancher un webhook de conversion, changer la version stockée, réécrire les objets dans etcd, nettoyer storedVersions, puis retirer l'ancienne version."
+duration: 25
+---
+
+Le type **`Site`** (groupe `web.cursus.dev`) existe depuis des mois en `v1alpha1`. Cinq équipes s'en servent, et cinq objets sont en place : trois dans `equipe-a`, deux dans `equipe-b`. L'API se stabilise : elle passe en **`v1`**, avec une seule différence, mais elle casse la compatibilité :
+
+| v1alpha1 | v1 |
+| --- | --- |
+| `spec.domain` | `spec.hostname` |
+| `spec.replicas` | `spec.replicas` (inchangé) |
+
+Ta mission : amener le cluster à une CRD qui ne connaît plus que `v1`, avec ses cinq objets intacts, **stockés en v1 dans etcd**. Pendant toute la migration, les clients qui parlent encore `v1alpha1` doivent continuer à fonctionner.
+
+Ce qui est déjà en place :
+
+- **`/root/site-crd.yaml`** : la CRD telle qu'elle est installée (une seule version, `v1alpha1`). C'est le fichier que tu feras évoluer.
+- **Un webhook de conversion qui tourne déjà**, dans le namespace `conversion` : le Service `site-conversion` (port 443) devant un Pod Python. Son code est dans **`/root/webhook/convert.py`** (lis-le : la fonction `convertir` tient en dix lignes), son déploiement dans `/root/webhook/deploiement.yaml`. Il présente un certificat valable pour `site-conversion.conversion.svc`, signé par l'autorité **`/root/webhook/ca.crt`**.
+
+Il ne fait rien tant que la CRD ne l'appelle pas. Chaque conversion qu'il fait est écrite dans ses logs : `kubectl -n conversion logs deploy/site-conversion -f` dans un deuxième terminal te montre en direct qui convertit quoi.
+
+| Pour… | Commande |
+| --- | --- |
+| lire les Sites dans une version précise | `kubectl get sites.v1.web.cursus.dev -A`, `kubectl get sites.v1alpha1.web.cursus.dev -A` |
+| la version préférée (celle de `kubectl get sites`) | `kubectl get --raw /apis/web.cursus.dev \| jq .preferredVersion` |
+| les versions servies, stockée, et déjà stockées | `kubectl get crd sites.web.cursus.dev -o jsonpath='{.spec.versions[*].name} {.status.storedVersions}'` |
+| le caBundle (base64 sur une ligne) | `base64 -w0 /root/webhook/ca.crt` |
+| ce que voit le webhook | `kubectl -n conversion logs deploy/site-conversion` |
+
+## Lire etcd
+
+La seule façon de savoir **dans quelle version** un objet est réellement enregistré, c'est de lire etcd. `etcdctl` est dans le Pod statique `etcd-controlplane`. Définis cette fonction une fois dans ton terminal (une seule ligne) :
+
+```bash
+$ etcd() { kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key "$@"; }
+```
+
+Puis :
+
+```bash
+$ etcd get /registry/web.cursus.dev/sites/ --prefix --keys-only
+$ etcd get /registry/web.cursus.dev/sites/equipe-a/blog --print-value-only | jq -c '{apiVersion, spec}'
+```
+
+Les objets personnalisés sont stockés en **JSON** : `jq` les lit directement.
+
+<Encadre type="attention" title="L'ordre compte">
+Une migration de version se fait en étapes, et chacune n'est sûre que si la précédente est terminée : servir la nouvelle version (avec la conversion), la stocker, réécrire les objets existants, nettoyer `storedVersions`, et seulement alors retirer l'ancienne. Sauter une étape, c'est soit un refus de l'API server, soit, pire, des objets illisibles.
+</Encadre>
+
+<Encadre type="info" title="Un certificat de lab">
+Le certificat du webhook et sa clé ont été générés une fois pour toutes pour ce lab (valables jusqu'en 2046). En production, c'est cert-manager qui génère le certificat, le renouvelle, et injecte lui-même le `caBundle` dans la CRD (annotation `cert-manager.io/inject-ca-from`).
+</Encadre>
