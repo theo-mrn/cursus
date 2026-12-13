@@ -1,0 +1,228 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation :
+# - namespaces dev (env=dev), prod (env=prod), sandbox (env=sandbox), staging (env=staging), outils ;
+# - ConfigMap limites (clé max) dans dev (2) et prod (10) ; aucune dans sandbox ;
+# - un Deployment web (1 réplica) dans dev, pour tester kubectl scale ;
+# - ServiceAccount outils/deployeur, avec le rôle edit dans prod (pour --as) ;
+# - VAP images-maison (images de registry.cursus.dev/ seulement) et son binding, dont le namespaceSelector
+#   vise env=production au lieu de env=prod : la règle n'a aucun effet (question 1) ;
+# - VAP sondes-obligatoires (readinessProbe obligatoire dans staging) avec une faute de frappe
+#   (readinesProbe) : has() sur ce champ inconnu vaut toujours false, donc tout Pod de staging est refusé, même avec
+#   une readinessProbe ; seul status.typeChecking signale undefined field 'readinesProbe' (question 6).
+# Toutes les vérifications passent par --dry-run=server : elles traversent l'admission sans rien créer
+# (une image de registry.cursus.dev n'est jamais téléchargée).
+
+cluster:
+  workers: 1
+
+setup: |
+  for ns in dev prod sandbox staging; do kubectl create namespace $ns >/dev/null; kubectl label namespace $ns env=$ns >/dev/null; done
+  kubectl create namespace outils >/dev/null
+  kubectl create configmap limites -n dev --from-literal=max=2 >/dev/null
+  kubectl create configmap limites -n prod --from-literal=max=10 >/dev/null
+  kubectl create serviceaccount deployeur -n outils >/dev/null
+  kubectl create rolebinding deployeur-edit -n prod --clusterrole=edit --serviceaccount=outils:deployeur >/dev/null
+  kubectl create deployment web -n dev --image=nginx:1.27 >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: admissionregistration.k8s.io/v1
+  kind: ValidatingAdmissionPolicy
+  metadata:
+    name: images-maison
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [""]
+          apiVersions: ["v1"]
+          operations: ["CREATE", "UPDATE"]
+          resources: ["pods"]
+    variables:
+      - name: images
+        expression: "object.spec.containers.map(c, c.image) + object.spec.?initContainers.orValue([]).map(c, c.image)"
+    validations:
+      - expression: "variables.images.all(i, i.startsWith('registry.cursus.dev/'))"
+        messageExpression: "'images autorisées : registry.cursus.dev/ seulement (reçu : ' + variables.images.join(', ') + ')'"
+  ---
+  apiVersion: admissionregistration.k8s.io/v1
+  kind: ValidatingAdmissionPolicyBinding
+  metadata:
+    name: images-maison
+  spec:
+    policyName: images-maison
+    validationActions: [Deny]
+    matchResources:
+      namespaceSelector:
+        matchLabels:
+          env: production
+  ---
+  apiVersion: admissionregistration.k8s.io/v1
+  kind: ValidatingAdmissionPolicy
+  metadata:
+    name: sondes-obligatoires
+  spec:
+    failurePolicy: Fail
+    matchConstraints:
+      resourceRules:
+        - apiGroups: [""]
+          apiVersions: ["v1"]
+          operations: ["CREATE"]
+          resources: ["pods"]
+    validations:
+      - expression: "object.spec.containers.all(c, has(c.readinesProbe))"
+        message: "chaque conteneur doit avoir une readinessProbe"
+  ---
+  apiVersion: admissionregistration.k8s.io/v1
+  kind: ValidatingAdmissionPolicyBinding
+  metadata:
+    name: sondes-obligatoires
+  spec:
+    policyName: sondes-obligatoires
+    validationActions: [Deny]
+    matchResources:
+      namespaceSelector:
+        matchLabels:
+          env: staging
+  EOF
+  kubectl -n dev rollout status deployment/web --timeout=120s >/dev/null
+
+tasks:
+  - title: "La politique images-maison devrait refuser dans prod toute image qui ne vient pas de registry.cursus.dev/. Elle existe, son binding aussi, et pourtant nginx:1.27 passe. Trouve pourquoi et répare, sans toucher aux autres namespaces."
+    hint: "Une politique s'applique là où son binding la met. Compare le namespaceSelector du binding avec les labels réels de prod (kubectl get ns --show-labels). Teste avec kubectl run x -n prod --image=nginx:1.27 --dry-run=server."
+    solution: |
+      kubectl run x -n prod --image=nginx:1.27 --dry-run=server        # passe : rien ne bloque
+      kubectl get validatingadmissionpolicybinding images-maison -o yaml | grep -A3 namespaceSelector
+      kubectl get ns prod --show-labels                                 # env=prod, pas env=production
+      kubectl patch validatingadmissionpolicybinding images-maison --type=merge -p '{"spec":{"matchResources":{"namespaceSelector":{"matchLabels":{"env":"prod"}}}}}'
+      kubectl run x -n prod --image=nginx:1.27 --dry-run=server        # refusé
+    check: |
+      out=$(kubectl run x -n prod --image=nginx:1.27 --dry-run=server 2>&1 || true)
+      grep -q "ValidatingAdmissionPolicy 'images-maison'" <<<"$out"
+      kubectl run x -n prod --image=registry.cursus.dev/web:1.0 --dry-run=server >/dev/null
+      kubectl run x -n dev --image=nginx:1.27 --dry-run=server >/dev/null
+
+  - title: "Écris une politique limite-replicas : dans dev et prod, un Deployment ne doit pas dépasser la valeur max de la ConfigMap limites de son namespace (2 dans dev, 10 dans prod). Un namespace sans ConfigMap limites (sandbox) n'est pas limité. Le refus doit afficher « maximum N réplicas dans <namespace> »."
+    hint: "paramKind ConfigMap dans la politique, et dans le binding un paramRef par name, sans namespace : il est alors cherché dans le namespace de la requête. parameterNotFoundAction décide pour sandbox. Les valeurs d'une ConfigMap sont des chaînes : int(params.data.max). Le message : messageExpression."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata:
+        name: limite-replicas
+      spec:
+        failurePolicy: Fail
+        paramKind:
+          apiVersion: v1
+          kind: ConfigMap
+        matchConstraints:
+          resourceRules:
+            - apiGroups: ["apps"]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["deployments"]
+        validations:
+          - expression: "object.spec.replicas <= int(params.data.max)"
+            messageExpression: "'maximum ' + params.data.max + ' réplicas dans ' + request.namespace"
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata:
+        name: limite-replicas
+      spec:
+        policyName: limite-replicas
+        validationActions: [Deny]
+        paramRef:
+          name: limites
+          parameterNotFoundAction: Allow
+      EOF
+    check: |
+      out=$(kubectl create deployment t -n dev --image=nginx:1.27 --replicas=3 --dry-run=server 2>&1 || true)
+      grep -q "maximum 2 réplicas dans dev" <<<"$out"
+      kubectl create deployment t -n dev --image=nginx:1.27 --replicas=2 --dry-run=server >/dev/null
+      kubectl create deployment t -n prod --image=registry.cursus.dev/web:1.0 --replicas=10 --dry-run=server >/dev/null
+      out=$(kubectl create deployment t -n prod --image=registry.cursus.dev/web:1.0 --replicas=11 --dry-run=server 2>&1 || true)
+      grep -q "maximum 10 réplicas dans prod" <<<"$out"
+      kubectl create deployment t -n sandbox --image=nginx:1.27 --replicas=50 --dry-run=server >/dev/null
+
+  - title: "Un collègue contourne ta règle : kubectl scale deployment web -n dev --replicas=5 passe. Bouche le trou, sans casser ce qui marche."
+    hint: "kubectl scale ne modifie pas le Deployment : il écrit dans sa sous-ressource scale. Ajoute-la aux ressources de matchConstraints. L'objet reçu est alors un Scale (autoscaling/v1), qui a lui aussi un spec.replicas."
+    solution: |
+      kubectl scale deployment web -n dev --replicas=5 --dry-run=server      # passe
+      kubectl patch validatingadmissionpolicy limite-replicas --type=json -p '[{"op":"replace","path":"/spec/matchConstraints/resourceRules/0/resources","value":["deployments","deployments/scale"]}]'
+      kubectl scale deployment web -n dev --replicas=5 --dry-run=server      # refusé
+    check: |
+      out=$(kubectl scale deployment web -n dev --replicas=5 --dry-run=server 2>&1 || true)
+      grep -q "maximum 2 réplicas dans dev" <<<"$out"
+      kubectl scale deployment web -n dev --replicas=2 --dry-run=server >/dev/null
+      out=$(kubectl create deployment t -n dev --image=nginx:1.27 --replicas=3 --dry-run=server 2>&1 || true)
+      grep -q "maximum 2 réplicas dans dev" <<<"$out"
+
+  - title: "Nouvelle règle, à introduire en douceur : dans tous les namespaces qui portent un label env, un Deployment sans label equipe doit être signalé à l'utilisateur et tracé dans l'audit, mais jamais refusé. Nomme la politique label-equipe."
+    hint: "validationActions du binding : Warn et Audit (Deny est interdit avec Warn). namespaceSelector avec matchExpressions et l'opérateur Exists. Un objet peut n'avoir aucun label : 'equipe' in object.metadata.?labels.orValue({})."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata:
+        name: label-equipe
+      spec:
+        matchConstraints:
+          resourceRules:
+            - apiGroups: ["apps"]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["deployments"]
+        validations:
+          - expression: "'equipe' in object.metadata.?labels.orValue({})"
+            message: "le label equipe est obligatoire"
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata:
+        name: label-equipe
+      spec:
+        policyName: label-equipe
+        validationActions: [Warn, Audit]
+        matchResources:
+          namespaceSelector:
+            matchExpressions:
+              - key: env
+                operator: Exists
+      EOF
+    check: |
+      out=$(kubectl create deployment t -n sandbox --image=nginx:1.27 --dry-run=server 2>&1)
+      grep -q "^Warning: .*'label-equipe'" <<<"$out"
+      grep -q "created (server dry run)" <<<"$out"
+      out=$(kubectl create deployment t -n outils --image=nginx:1.27 --dry-run=server 2>&1)
+      ! grep -q "label-equipe" <<<"$out"
+      kubectl get validatingadmissionpolicybindings -o json | jq -e '[.items[] | select(.spec.policyName == "label-equipe") | .spec.validationActions | sort == ["Audit","Warn"]] | any' >/dev/null
+
+  - title: "L'outil de déploiement de l'équipe plateforme (le ServiceAccount deployeur du namespace outils) doit pouvoir utiliser des images publiques dans prod. Exempte-le de images-maison, et seulement lui."
+    hint: "Une matchCondition dans la politique images-maison, sur request.userInfo.username. Le nom d'un ServiceAccount vu par l'API : system:serviceaccount:<namespace>:<nom>. Pour tester : kubectl run … --as=system:serviceaccount:outils:deployeur."
+    solution: |
+      kubectl patch validatingadmissionpolicy images-maison --type=json -p '[{"op":"add","path":"/spec/matchConditions","value":[{"name":"pas-le-deployeur","expression":"request.userInfo.username != \"system:serviceaccount:outils:deployeur\""}]}]'
+      kubectl run x -n prod --image=nginx:1.27 --dry-run=server --as=system:serviceaccount:outils:deployeur   # passe
+      kubectl run x -n prod --image=nginx:1.27 --dry-run=server                                               # refusé
+    solve: |
+      kubectl patch validatingadmissionpolicy images-maison --type=json -p '[{"op":"add","path":"/spec/matchConditions","value":[{"name":"pas-le-deployeur","expression":"request.userInfo.username != \"system:serviceaccount:outils:deployeur\""}]}]'
+    check: |
+      kubectl run x -n prod --image=nginx:1.27 --dry-run=server --as=system:serviceaccount:outils:deployeur >/dev/null
+      out=$(kubectl run x -n prod --image=nginx:1.27 --dry-run=server 2>&1 || true)
+      grep -q "ValidatingAdmissionPolicy 'images-maison'" <<<"$out"
+      out=$(kubectl run x -n prod --image=nginx:1.27 --dry-run=server --as=system:serviceaccount:outils:intrus --as-group=system:masters 2>&1 || true)
+      grep -q "ValidatingAdmissionPolicy 'images-maison'" <<<"$out"
+
+  - title: "Dans staging, plus aucun Pod ne se crée, même un Pod parfaitement correct avec une readinessProbe. Trouve la faute dans la politique sondes-obligatoires et répare-la : un Pod avec readinessProbe passe, un Pod sans est refusé."
+    hint: "Le message est celui de la règle, même pour un Pod qui a une readinessProbe : l'expression vaut false à tort. Relis-la lettre par lettre, ou demande à l'API server : kubectl get validatingadmissionpolicy sondes-obligatoires -o jsonpath='{.status.typeChecking}'."
+    solution: |
+      kubectl run x -n staging --image=nginx:1.27 --dry-run=client -o json | jq '.spec.containers[0].readinessProbe = {"httpGet":{"path":"/","port":80}}' | kubectl create -f - --dry-run=server
+      # … denied request: chaque conteneur doit avoir une readinessProbe   (alors qu'il en a une)
+      kubectl get validatingadmissionpolicy sondes-obligatoires -o jsonpath='{.status.typeChecking}'; echo
+      # … undefined field 'readinesProbe'
+      kubectl patch validatingadmissionpolicy sondes-obligatoires --type=json -p '[{"op":"replace","path":"/spec/validations/0/expression","value":"object.spec.containers.all(c, has(c.readinessProbe))"}]'
+    solve: |
+      kubectl patch validatingadmissionpolicy sondes-obligatoires --type=json -p '[{"op":"replace","path":"/spec/validations/0/expression","value":"object.spec.containers.all(c, has(c.readinessProbe))"}]'
+    check: |
+      kubectl run x -n staging --image=nginx:1.27 --dry-run=client -o json | jq '.spec.containers[0].readinessProbe = {"httpGet":{"path":"/","port":80}}' | kubectl create -f - --dry-run=server >/dev/null
+      out=$(kubectl run x -n staging --image=nginx:1.27 --dry-run=server 2>&1 || true)
+      grep -q "chaque conteneur doit avoir une readinessProbe" <<<"$out"

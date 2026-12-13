@@ -1,0 +1,558 @@
+---
+title: "Kyverno : valider, muter, générer, vérifier les images"
+description: Kyverno 1.20 et ses politiques en CEL (ValidatingPolicy, MutatingPolicy, GeneratingPolicy), son architecture en quatre contrôleurs, une installation minimale mesurée, les PolicyReports, les PolicyException, et la fin des ClusterPolicy.
+duration: 22
+---
+
+Les politiques natives couvrent les règles qui se décident sur l'objet seul. Une équipe plateforme a vite besoin de plus :
+
+- **voir l'existant** : combien de Deployments violent déjà la règle qu'on s'apprête à activer ?
+- **générer** : une NetworkPolicy « tout fermé » dans chaque nouveau namespace, un Secret de registre recopié partout ;
+- **muter l'existant** (en option), pas seulement ce qui arrive ;
+- **vérifier les images** contre leurs signatures ;
+- **gérer des exceptions** sans toucher aux règles.
+
+**Kyverno** (projet *graduated* de la CNCF) fait tout ça. C'est un webhook d'admission ([leçon 4](/parcours/kubernetes/admission/webhooks)), doublé de contrôleurs qui travaillent en arrière-plan.
+
+## Kyverno 1.20 : le grand ménage
+
+Kyverno a longtemps eu son propre format de règles, la **ClusterPolicy** (`kyverno.io/v1`), avec des motifs YAML (`pattern`), des variables JMESPath, des sections `validate`, `mutate`, `generate`. La plupart des tutoriels que tu trouveras l'utilisent encore.
+
+C'est fini. Depuis 1.14, Kyverno a introduit des politiques fondées sur **CEL**, calquées sur les politiques natives de Kubernetes : `ValidatingPolicy` est un sur-ensemble de ValidatingAdmissionPolicy, `MutatingPolicy` de MutatingAdmissionPolicy. En 1.19 (août 2026), elles ont atteint la parité de fonctionnalités, et ClusterPolicy a été dépréciée. En **1.20** (novembre 2026), Kyverno **n'exécute plus** les anciennes politiques. Avec la CLI de Kyverno :
+
+```bash
+$ kyverno apply ancienne-clusterpolicy.yaml --resource pods.yaml
+Error: failed to load file ancienne-clusterpolicy.yaml: failed to process kyverno.io/v1, Kind=ClusterPolicy: kyverno.io/v1 ClusterPolicy: Kyverno v1.20 removed execution of legacy kyverno.io policy types and no longer accepts create or update requests for them; the API remains available for read, list, export, and delete. Migrate to ValidatingPolicy, MutatingPolicy, GeneratingPolicy or ImageValidatingPolicy (policies.kyverno.io), see https://kyverno.io/docs/guides/migration-to-cel/
+```
+
+Et sur le cluster :
+
+```bash
+$ kubectl apply -f ancienne-clusterpolicy.yaml
+Warning: kyverno.io/v1 ClusterPolicy is deprecated and will be removed in a future release; migrate to ValidatingPolicy, MutatingPolicy, GeneratingPolicy or ImageValidatingPolicy (policies.kyverno.io), see https://kyverno.io/docs/guides/migration-to-cel/
+Error from server: error when creating "ancienne-clusterpolicy.yaml": admission webhook "validate-policy.kyverno.svc" denied the request: kyverno.io/v1 ClusterPolicy: Kyverno v1.20 removed execution of legacy kyverno.io policy types and no longer accepts create or update requests for them; the API remains available for read, list, export, and delete. Migrate to ValidatingPolicy, MutatingPolicy, GeneratingPolicy or ImageValidatingPolicy (policies.kyverno.io), see https://kyverno.io/docs/guides/migration-to-cel/
+```
+
+C'est Kyverno lui-même, par son propre webhook, qui refuse la création. L'API recommandée est donc `policies.kyverno.io/v1`, avec cinq types, chacun avec une variante limitée à un namespace (`NamespacedValidatingPolicy`…) :
+
+```bash
+$ kubectl api-resources --api-group=policies.kyverno.io
+NAME                                SHORTNAMES   APIVERSION               NAMESPACED   KIND
+deletingpolicies                    dpol         policies.kyverno.io/v1   false        DeletingPolicy
+generatingpolicies                  gpol         policies.kyverno.io/v1   false        GeneratingPolicy
+imagevalidatingpolicies             ivpol        policies.kyverno.io/v1   false        ImageValidatingPolicy
+mutatingpolicies                    mpol         policies.kyverno.io/v1   false        MutatingPolicy
+namespaceddeletingpolicies          ndpol        policies.kyverno.io/v1   true         NamespacedDeletingPolicy
+…
+policyexceptions                                 policies.kyverno.io/v1   true         PolicyException
+validatingpolicies                  vpol         policies.kyverno.io/v1   false        ValidatingPolicy
+```
+
+
+| Type | Rôle | Équivalent natif |
+| --- | --- | --- |
+| `ValidatingPolicy` | accepter ou refuser, et rapporter | ValidatingAdmissionPolicy |
+| `MutatingPolicy` | modifier, à l'admission (et sur l'existant, en option) | MutatingAdmissionPolicy |
+| `GeneratingPolicy` | créer ou recopier des objets en réaction à un autre | aucun |
+| `ImageValidatingPolicy` | vérifier signatures et attestations d'images | aucun |
+| `DeletingPolicy` | supprimer des objets selon un calendrier | aucun |
+
+Si tu sais écrire une VAP, tu sais écrire une ValidatingPolicy : mêmes `matchConstraints`, `matchConditions`, `variables`, `validations`, `validationActions`. Kyverno y ajoute des bibliothèques CEL (lire d'autres objets avec `resource.Get`, appeler une API avec `http.Get`, `image.*`…), des réglages de webhook, et l'évaluation en arrière-plan. Les versions et la compatibilité figées pour ce cours : **Kyverno 1.20.0**, chart Helm **3.10.0**, testé par le projet de Kubernetes 1.34 à 1.37.
+
+## L'architecture : quatre contrôleurs
+
+```bash
+$ kubectl get deploy -n kyverno
+NAME                            READY   UP-TO-DATE   AVAILABLE   AGE
+kyverno-admission-controller    1/1     1            1           31s
+kyverno-background-controller   1/1     1            1           31s
+kyverno-reports-controller      1/1     1            1           31s
+```
+
+| Contrôleur | Rôle |
+| --- | --- |
+| `kyverno-admission-controller` | le webhook : valide et mute à l'admission. Il crée et tient à jour lui-même ses configurations de webhooks, d'après les politiques présentes |
+| `kyverno-background-controller` | génération, et mutation des objets existants, à partir d'**UpdateRequests** |
+| `kyverno-reports-controller` | scanne l'existant et agrège les résultats en **PolicyReports** |
+| `kyverno-cleanup-controller` | DeletingPolicy, et le label `cleanup.kyverno.io/ttl` (absent ici : on ne l'installe pas, voir plus bas) |
+
+Le contrôleur d'admission enregistre ses webhooks tout seul :
+
+```bash
+$ kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations
+NAME                                                                                                        WEBHOOKS   AGE
+validatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-cel-exception-validating-webhook-cfg    1          8s
+validatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-exception-validating-webhook-cfg        1          8s
+validatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-global-context-validating-webhook-cfg   1          8s
+validatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-policy-validating-webhook-cfg           1          8s
+validatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-resource-validating-webhook-cfg         1          8s
+
+NAME                                                                                              WEBHOOKS   AGE
+mutatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-policy-mutating-webhook-cfg     1          8s
+mutatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-resource-mutating-webhook-cfg   0          8s
+mutatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-verify-mutating-webhook-cfg     1          8s
+```
+
+Les `policy` et `exception` valident tes politiques et tes exceptions elles-mêmes ; les `resource` portent tes règles sur les objets. `kyverno-resource-mutating-webhook-cfg` a `0` webhook : aucune MutatingPolicy n'existe encore. Kyverno ajoute et retire ses webhooks au fil des politiques.
+
+Et la prudence de la leçon 4 ? Ses webhooks sont en `failurePolicy: Fail`, `timeoutSeconds: 10`, avec un `namespaceSelector` vide : l'exclusion se fait **dans Kyverno**, par une liste de filtres (`resourceFilters`, dans la ConfigMap `kyverno`) :
+
+```bash
+$ kubectl get cm kyverno -n kyverno -o jsonpath='{.data.resourceFilters}'
+[*/*,kyverno,*] [Event,*,*] [*/*,kube-system,*] [*/*,kube-public,*] [*/*,kube-node-lease,*] [Node,*,*] [Node/?*,*,*] [APIService,*,*] [APIService/?*,*,*] [TokenReview,*,*] [SubjectAccessReview,*,*] [SelfSubjectAccessReview,*,*] [Binding,*,*] [Pod/binding,*,*] [ReplicaSet,*,*] …
+```
+
+Chaque filtre est `[type,namespace,nom]`. Son propre namespace, `kube-system`, les Events et les Nodes sont écartés. Le revers : si les Pods de Kyverno tombent, l'API server ne peut plus les joindre, et toute requête qui passe par ses webhooks échoue (`Fail`). D'où les réplicas en production, plus bas. Le chart propose aussi `features.forceFailurePolicyIgnore.enabled=true` pour échouer ouvert, au prix de règles qui sautent pendant une panne.
+
+## Une installation minimale, mesurée
+
+Pour un cluster de lab, on garde trois contrôleurs sur quatre (pas de DeletingPolicy dans ce chapitre), un réplica chacun, et on active les PolicyException, désactivées par défaut :
+
+```bash
+$ helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version 3.10.0 -n kyverno --create-namespace --set cleanupController.enabled=false --set features.policyExceptions.enabled=true --set features.policyExceptions.namespace=kyverno
+NAME: kyverno
+LAST DEPLOYED: Sat Dec 12 18:16:56 2026
+NAMESPACE: kyverno
+STATUS: deployed
+REVISION: 1
+DESCRIPTION: Install complete
+NOTES:
+Chart version: 3.10.0
+Kyverno version: v1.20.0
+…
+⚠️  WARNING: Setting the admission controller replica count below 2 means Kyverno is not running in high availability mode.
+…
+```
+
+`features.policyExceptions.namespace` limite les exceptions à **un** namespace : seuls ceux qui peuvent y écrire peuvent exempter quelque chose. C'est la clé de la gouvernance des exceptions (leçon 6).
+
+Sur le cluster de lab, `helm install` rend la main en 17 secondes, et les trois contrôleurs sont prêts 31 secondes plus tard (images comprises). Ce que ça coûte, relevé sur `node01`, où tournent les trois Pods :
+
+```bash
+$ crictl stats --label io.kubernetes.pod.namespace=kyverno
+CONTAINER           NAME                CPU %               MEM                 DISK                INODES              SWAP
+afb8afcae6b8e       controller          0.28                51.86MB             49.15kB             12                  0B
+e685c3f6334fc       controller          0.46                81.48MB             53.25kB             13                  0B
+e6ed97a3a0466       kyverno             0.44                122.5MB             53.25kB             13                  0B
+```
+
+Le contrôleur d'admission (`kyverno`) prend 120 Mo, le reports controller 80, le background controller 50 : environ 250 Mo au repos, avant toute politique. C'est le premier critère face aux politiques natives, qui ne coûtent rien de plus que l'API server. Sur un gros cluster, le reports controller grossit avec le nombre d'objets scannés : c'est lui qu'on surveille.
+
+Pour la production, le chart le rappelle dès l'installation (l'avertissement ci-dessus) : il faut au moins deux réplicas, et la documentation en recommande trois du contrôleur d'admission (`admissionController.replicas=3`) et deux de chacun des autres : sans ça, un redémarrage de Kyverno bloque les créations couvertes par une règle en `Deny`.
+
+## Valider : Audit, rapport, puis Deny
+
+Toujours dans l'ordre de la leçon 6 : on observe d'abord. Une règle qui exige une limite de mémoire sur chaque conteneur, en `Audit` :
+
+```yaml title="limites-memoire.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: limites-memoire
+spec:
+  validationActions: [Audit]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "object.spec.containers.all(c, 'memory' in c.?resources.?limits.orValue({}))"
+      messageExpression: "'chaque conteneur de ' + object.metadata.name + ' doit avoir une limite de mémoire'"
+```
+
+`c.?resources.?limits.orValue({})` : chaque `?` rend l'accès optionnel. Sans eux, `c.resources.limits` sur un conteneur sans limites **plante** au lieu de valoir faux, et la règle passe en erreur.
+
+```bash
+$ kubectl apply -f limites-memoire.yaml
+validatingpolicy.policies.kyverno.io/limites-memoire created
+$ kubectl get validatingpolicy limites-memoire
+NAME              AGE   READY
+limites-memoire   5s    true
+```
+
+`READY` à `true` : le webhook est configuré. La politique vise les Pods, et pourtant on va la voir juger des Deployments. C'est l'**autogénération pour les contrôleurs de Pods** (`autogen.podControllers`), active par défaut : Kyverno dérive de la règle une variante pour chaque objet qui contient un modèle de Pod, sur `spec.template.spec` (ou `spec.jobTemplate.spec.template.spec` pour un CronJob). Elle est visible dans le status :
+
+```bash
+$ kubectl get validatingpolicy limites-memoire -o yaml | sed -n '/^status:/,$p'
+status:
+  autogen:
+    configs:
+      cronjobs:
+        …
+      defaults:
+        spec:
+          matchConstraints:
+            resourceRules:
+            - apiGroups:
+              - apps
+              …
+              resources:
+              - daemonsets
+              - deployments
+              - replicasets
+              - statefulsets
+            …
+          validations:
+          - expression: object.spec.template.spec.containers.all(c, 'memory' in c.?resources.?limits.orValue({}))
+            …
+```
+
+C'est la réponse au « piège des contrôleurs » de la [leçon 2](/parcours/kubernetes/admission/validating-admission-policy) : l'erreur arrive sur le Deployment, à l'utilisateur, et non dans les events d'un ReplicaSet.
+
+### Les PolicyReports
+
+Dès sa création, le reports controller évalue la politique sur **tous les objets existants** concernés, et range les résultats dans des **PolicyReports** (`wgpolicyk8s.io/v1alpha2`), un par objet, dans son namespace. Le namespace `boutique` contient trois Deployments : `catalogue` (avec une limite de mémoire), `panier` et `ancien` (sans) :
+
+```bash
+$ kubectl get policyreports -n boutique
+NAME                                   KIND         NAME                         PASS   FAIL   WARN   ERROR   SKIP   AGE
+0e39b65a-6615-435e-bb0f-074d0e188bf4   Deployment   ancien                       0      1      0      0       0      5s
+150882e7-5379-4d32-9387-50554ccbcd39   Deployment   panier                       0      1      0      0       0      5s
+569b7d0e-ebd6-4296-b799-eec6ec952992   ReplicaSet   catalogue-6844f9997f         1      0      0      0       0      5s
+58489b63-7320-4184-babf-e606ab32662e   ReplicaSet   ancien-d5c4c545b             0      1      0      0       0      5s
+5c33d85f-9324-4377-b0d8-e192ea000dfd   Pod          catalogue-6844f9997f-flxb7   1      0      0      0       0      35s
+8d8bde8c-34a5-42c6-88a2-4582de6702b5   Pod          ancien-d5c4c545b-h5lmn       0      1      0      0       0      35s
+9ea6d595-c0ce-45b0-94db-4975efb1de34   ReplicaSet   panier-85688595c             0      1      0      0       0      5s
+c159cef1-247c-43ac-a2cd-a4a755462aee   Deployment   catalogue                    1      0      0      0       0      5s
+f275133a-fe02-48c4-86a6-c1fb0e30c733   Pod          panier-85688595c-xlnzj       0      1      0      0       0      35s
+$ kubectl get policyreport -n boutique 0e39b65a-6615-435e-bb0f-074d0e188bf4 -o yaml
+apiVersion: wgpolicyk8s.io/v1alpha2
+kind: PolicyReport
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+  name: 0e39b65a-6615-435e-bb0f-074d0e188bf4
+  namespace: boutique
+  ownerReferences:
+  - apiVersion: apps/v1
+    kind: Deployment
+    name: ancien
+    uid: 0e39b65a-6615-435e-bb0f-074d0e188bf4
+  …
+results:
+- message: chaque conteneur de ancien doit avoir une limite de mémoire
+  policy: limites-memoire
+  properties:
+    cel.validationIndex: "0"
+    process: background scan
+  result: fail
+  rule: validation
+  scored: true
+  source: KyvernoValidatingPolicy
+  …
+scope:
+  apiVersion: apps/v1
+  kind: Deployment
+  name: ancien
+  namespace: boutique
+  uid: 0e39b65a-6615-435e-bb0f-074d0e188bf4
+summary:
+  error: 0
+  fail: 1
+  pass: 0
+  skip: 0
+  warn: 0
+```
+
+Le rapport porte le nom (l'UID) de l'objet qu'il décrit, et lui appartient (`ownerReferences`) : supprimer l'objet supprime son rapport. Les Pods sont là depuis 35 secondes, leurs Deployments depuis 5 : les Pods ont été jugés à leur création (le contrôleur d'admission rapporte aussi), le reste par le scan d'arrière-plan. Le scan se refait à chaque modification d'un objet ou de la politique, et périodiquement (toutes les heures par défaut, option `--backgroundScanInterval`). Les colonnes `PASS`, `FAIL`, `WARN`, `ERROR`, `SKIP` font un tableau de bord tout trouvé, et des outils comme *Policy Reporter* les affichent dans une interface.
+
+### Passer en Deny
+
+```bash
+$ kubectl patch validatingpolicy limites-memoire --type=merge -p '{"spec":{"validationActions":["Deny"]}}'
+$ kubectl run sans-limite -n boutique --image=nginx:1.27
+Error from server: admission webhook "vpol.validate.kyverno.svc-fail" denied the request: Policy limites-memoire failed: chaque conteneur de sans-limite doit avoir une limite de mémoire
+```
+
+Le message nomme le webhook de Kyverno (`vpol.validate.kyverno.svc-fail` : les ValidatingPolicy en `failurePolicy: Fail`), la politique et le message de la règle. Et pour un Deployment, grâce à l'autogénération :
+
+```bash
+$ kubectl create deployment api -n boutique --image=nginx:1.27
+error: failed to create deployment: admission webhook "vpol.validate.kyverno.svc-fail" denied the request: Policy limites-memoire failed: chaque conteneur de api doit avoir une limite de mémoire
+```
+
+## PolicyException : exempter sans toucher à la règle
+
+Le Deployment `ancien` de `boutique`, un outil tiers qu'on ne peut pas modifier tout de suite, doit pouvoir continuer à redémarrer. Ce n'est plus le cas :
+
+```bash
+$ kubectl rollout restart deploy/ancien -n boutique
+error: failed to patch: admission webhook "vpol.validate.kyverno.svc-fail" denied the request: Policy limites-memoire failed: chaque conteneur de ancien doit avoir une limite de mémoire
+```
+
+On l'exempte, et lui seul, dans le namespace des exceptions. Les annotations ne servent qu'aux humains, mais elles rendent la revue des exceptions possible (leçon 6) :
+
+```yaml title="exception-ancien.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: outil-ancien
+  namespace: kyverno
+  annotations:
+    cursus.dev/expire: "2027-03-01"
+    cursus.dev/proprietaire: equipe-data
+spec:
+  policyRefs:
+    - name: limites-memoire
+      kind: ValidatingPolicy
+  matchConditions:
+    - name: le-deployment-ancien
+      expression: "object.metadata.namespace == 'boutique' && object.metadata.?labels['app'].orValue('') == 'ancien'"
+```
+
+```bash
+$ kubectl apply -f exception-ancien.yaml
+policyexception.policies.kyverno.io/outil-ancien created
+$ kubectl rollout restart deploy/ancien -n boutique
+deployment.apps/ancien restarted
+$ kubectl get policyreports -n boutique -o wide | grep ancien
+0e39b65a-6615-435e-bb0f-074d0e188bf4   Deployment   ancien                       0      0      0      0       1      59s
+43ebdbfa-e905-4b6b-b4bd-ae5fdfe9468e   ReplicaSet   ancien-68c765bd49            0      0      0      0       1      20s
+58489b63-7320-4184-babf-e606ab32662e   ReplicaSet   ancien-d5c4c545b             0      0      0      0       1      59s
+9c0531a9-c2e5-4ef6-8b65-0998cb95d805   Pod          ancien-68c765bd49-wg8nh      0      0      0      0       1      20s
+$ kubectl get policyreport -n boutique 0e39b65a-6615-435e-bb0f-074d0e188bf4 -o jsonpath='{.results[0].message}'; echo
+rule is skipped due to policy exception: kyverno/outil-ancien
+```
+
+Le rapport garde la trace : le résultat passe de `fail` à `skip`, avec le nom de l'exception. `panier`, lui, reste en `fail`. Et une PolicyException créée **hors** du namespace autorisé ?
+
+```bash
+$ kubectl apply -f exception-sauvage.yaml
+Warning: PolicyException resource namespace must match the defined namespace.
+policyexception.policies.kyverno.io/exception-sauvage created
+```
+
+Acceptée, avec un simple avertissement… mais sans effet : avec `features.policyExceptions.namespace=kyverno`, Kyverno ne lit que les exceptions de ce namespace. L'avertissement est le seul signal ; c'est une raison de plus pour contrôler par RBAC qui peut créer des PolicyException, et où.
+
+## Muter
+
+Une MutatingPolicy a la forme d'une MutatingAdmissionPolicy ([leçon 3](/parcours/kubernetes/admission/mutating-admission-policy)), sans `reinvocationPolicy` obligatoire. Le label `equipe` du namespace, recopié sur chaque Pod qui ne l'a pas :
+
+```yaml title="label-equipe.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: label-equipe
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchExpressions:
+        - key: equipe
+          operator: Exists
+  matchConditions:
+    - name: sans-label-equipe
+      expression: "!('equipe' in object.metadata.?labels.orValue({}))"
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >
+          Object{
+            metadata: Object.metadata{
+              labels: {"equipe": namespaceObject.metadata.labels["equipe"]}
+            }
+          }
+```
+
+```bash
+$ kubectl apply -f label-equipe.yaml
+mutatingpolicy.policies.kyverno.io/label-equipe created
+$ kubectl run neuf -n boutique --image=nginx:1.27 --overrides='{"spec":{"containers":[{"name":"neuf","image":"nginx:1.27","resources":{"limits":{"memory":"64Mi"}}}]}}'
+pod/neuf created
+$ kubectl get pods -n boutique --show-labels
+NAME                         READY   STATUS    RESTARTS   AGE     LABELS
+ancien-68c765bd49-wg8nh      1/1     Running   0          94s     app=ancien,pod-template-hash=68c765bd49
+catalogue-6844f9997f-flxb7   1/1     Running   0          2m33s   app=catalogue,pod-template-hash=6844f9997f
+neuf                         1/1     Running   0          20s     equipe=paiement,run=neuf
+panier-85688595c-xlnzj       1/1     Running   0          2m33s   app=panier,pod-template-hash=85688595c
+```
+
+`neuf` a reçu le label ; les Pods déjà en place, non : une mutation d'admission ne touche que ce qui passe par l'API server. Comme pour la validation, l'autogénération a aussi produit une variante pour les modèles de Pod des Deployments, StatefulSets, Jobs… (`status.autogen`).
+
+Pour muter l'existant, une MutatingPolicy a l'option `evaluation.mutateExisting`. Le travail est alors fait par le **background controller**, avec son propre ServiceAccount, et il lui faut le droit de modifier les objets visés. Le chart ne le lui donne pas pour les Pods :
+
+```bash
+$ kubectl auth can-i update pods --as=system:serviceaccount:kyverno:kyverno-background-controller -n boutique
+no
+```
+
+Il ne reçoit d'avance que la lecture (le rôle `view`) et l'écriture sur quelques types courants. On lui ajoute un ClusterRole, que Kyverno agrège à son rôle grâce à un label :
+
+```yaml title="background-pods.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kyverno-background-pods
+  labels:
+    rbac.kyverno.io/aggregate-to-background-controller: "true"
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["update", "patch"]
+```
+
+Sans lui, la mutation de l'existant ne peut pas se faire, et personne n'est prévenu : il faut lire les **UpdateRequests** (`kubectl get updaterequests -n kyverno`) et les logs du background controller. Et même avec les droits, sur notre cluster de test, créer la politique avec `mutateExisting` n'a pas relabellisé à lui seul les Pods déjà en place : teste ce comportement sur ta version avant d'en dépendre. Pour l'existant, un simple redémarrage des Deployments (qui recrée les Pods, donc les fait passer par l'admission) reste la méthode la plus prévisible.
+
+## Générer : une NetworkPolicy par namespace
+
+C'est ce qu'aucune politique native ne sait faire. Chaque nouveau namespace reçoit une NetworkPolicy qui refuse toutes les entrées (chapitre 13, [NetworkPolicy](/parcours/kubernetes/securite/network-policies)) ; l'équipe ouvre ensuite ce dont elle a besoin.
+
+```yaml title="netpol-par-defaut.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: GeneratingPolicy
+metadata:
+  name: netpol-par-defaut
+spec:
+  evaluation:
+    synchronize:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["namespaces"]
+  matchConditions:
+    - name: pas-les-namespaces-systeme
+      expression: "!(object.metadata.name in ['kube-system', 'kube-public', 'kube-node-lease', 'kyverno'])"
+  variables:
+    - name: ns
+      expression: "object.metadata.name"
+  generate:
+    - template:
+        interpolate: cel
+        value: |
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: refuser-entrees
+            namespace: (( variables.ns ))
+          spec:
+            podSelector: {}
+            policyTypes: [Ingress]
+```
+
+- **`generate`** : ici un **modèle YAML** (`template`, en bêta depuis 1.19), où chaque `(( ... ))` est une expression CEL remplacée par sa valeur (`interpolate: cel`). L'autre forme, entièrement en CEL, appelle `generator.Apply(<namespace>, <liste d'objets>)` dans une `expression` : plus souple (boucles, conditions), moins lisible ;
+- **`variables`** et **`matchConditions`** : les mêmes que dans une VAP. La condition écarte les namespaces système et celui de Kyverno ;
+- **`synchronize`** : Kyverno surveille ce qu'il a créé. Si quelqu'un supprime ou modifie la NetworkPolicy, il la remet. Si le namespace déclencheur disparaît, elle disparaît avec lui.
+
+```bash
+$ kubectl apply -f netpol-par-defaut.yaml
+generatingpolicy.policies.kyverno.io/netpol-par-defaut created
+$ kubectl create namespace equipe-data
+namespace/equipe-data created
+$ kubectl get networkpolicy -n equipe-data
+NAME              POD-SELECTOR   AGE
+refuser-entrees   <none>         11s
+$ kubectl get networkpolicy refuser-entrees -n equipe-data -o yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kyverno
+    generate.kyverno.io/policy-name: netpol-par-defaut
+    generate.kyverno.io/trigger-group: ""
+    generate.kyverno.io/trigger-kind: Namespace
+    generate.kyverno.io/trigger-name: equipe-data
+    …
+  name: refuser-entrees
+  namespace: equipe-data
+  …
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+$ kubectl delete networkpolicy refuser-entrees -n equipe-data
+networkpolicy.networking.k8s.io "refuser-entrees" deleted from equipe-data namespace
+$ kubectl get networkpolicy -n equipe-data
+NAME              POD-SELECTOR   AGE
+refuser-entrees   <none>         10s
+```
+
+Les labels `generate.kyverno.io/…` relient l'objet à sa politique et à son déclencheur : c'est grâce à eux que Kyverno le retrouve pour le resynchroniser. Supprimée, la NetworkPolicy est revenue en quelques secondes. Seuls les namespaces créés **après** la politique en reçoivent une : `boutique`, plus ancien, n'en a pas.
+
+Ici, rien à ajouter côté RBAC, on le vérifie :
+
+```bash
+$ kubectl auth can-i create networkpolicies --as=system:serviceaccount:kyverno:kyverno-background-controller -n boutique
+yes
+$ kubectl auth can-i create secrets --as=system:serviceaccount:kyverno:kyverno-background-controller -n boutique
+no
+```
+
+Le chart donne d'avance au background controller le droit de créer, modifier et supprimer des NetworkPolicies, des ConfigMaps, des Roles et RoleBindings, des ResourceQuotas et des LimitRanges (valeur `backgroundController.rbac.coreClusterRole.extraResources`). Pour générer autre chose, par exemple recopier un Secret de registre dans chaque namespace, il faut un ClusterRole agrégé comme celui de la section précédente, avec `secrets`. C'est la cause numéro un d'une génération qui « ne fait rien ».
+
+## Vérifier les images
+
+`ImageValidatingPolicy` vérifie, à l'admission, qu'une image est signée (cosign, Notary) par une clé ou une identité attendue, et qu'elle porte des attestations (SBOM, provenance). Elle demande une chaîne d'approvisionnement complète (signer, publier, stocker les signatures) : c'est le sujet du chapitre 27 ([La chaîne d'approvisionnement](/parcours/kubernetes/securite-avancee/chaine-d-approvisionnement)) et de son lab, où on l'utilise pour n'accepter que des images signées. On ne la montre donc pas ici.
+
+## Kyverno, ou l'API server ?
+
+Kyverno sait **générer une ValidatingAdmissionPolicy** à partir d'une ValidatingPolicy qui n'utilise que du CEL standard (`spec.autogen.validatingAdmissionPolicy.enabled: true`), et une MutatingAdmissionPolicy à partir d'une MutatingPolicy. Une condition, découverte en essayant : l'autogénération pour les contrôleurs de Pods doit être coupée (`podControllers.controllers: []`), sinon le status répond `skip generating ValidatingAdmissionPolicy: pod controllers autogen is enabled.` La règle est écrite, rapportée et testée dans Kyverno, mais **exécutée dans l'API server** : plus rapide, et indifférente à une panne de Kyverno.
+
+```yaml title="pas-de-latest.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: pas-de-latest
+spec:
+  validationActions: [Deny]
+  autogen:
+    podControllers:
+      controllers: []
+    validatingAdmissionPolicy:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "object.spec.containers.all(c, !c.image.endsWith(':latest'))"
+      message: "le tag latest est interdit"
+```
+
+```bash
+$ kubectl apply -f pas-de-latest.yaml
+validatingpolicy.policies.kyverno.io/pas-de-latest created
+$ kubectl get validatingadmissionpolicies,validatingadmissionpolicybindings | grep latest
+validatingadmissionpolicy.admissionregistration.k8s.io/vpol-pas-de-latest   1             <unset>        8s
+validatingadmissionpolicybinding.admissionregistration.k8s.io/vpol-pas-de-latest-binding   vpol-pas-de-latest   <unset>     8s
+$ kubectl run dernier --image=nginx:latest --dry-run=server
+The pods "dernier" is invalid: : ValidatingAdmissionPolicy 'vpol-pas-de-latest' with binding 'vpol-pas-de-latest-binding' denied request: le tag latest est interdit
+```
+
+Le refus vient bien de l'API server (`ValidatingAdmissionPolicy 'vpol-pas-de-latest'`), plus du webhook de Kyverno. Attention : une VAP générée ne connaît pas les `resourceFilters` de Kyverno, et s'applique aussi à `kube-system`. C'est le meilleur des deux mondes pour les règles simples. Les règles qui lisent d'autres objets, appellent des API ou vérifient des images restent dans le webhook de Kyverno.
+
+## Essaie
+
+Dans le [lab du chapitre](/parcours/kubernetes/admission/lab-kyverno), où Kyverno est déjà installé :
+
+1. Liste les configurations de webhooks avant et après la création d'une politique : Kyverno les tient à jour tout seul.
+2. Pose `limites-memoire` en `Audit`, lis les PolicyReports, puis passe-la en `Deny`.
+3. Exempte un seul Deployment avec une PolicyException, et vérifie qu'un autre est toujours refusé.
+4. Écris la GeneratingPolicy, crée un namespace, supprime sa NetworkPolicy : elle revient.
+
+## Les erreurs fréquentes
+
+- **Copier une ClusterPolicy d'un vieux tutoriel.** Kyverno 1.20 la refuse. Cherche l'équivalent en `policies.kyverno.io/v1`, ou passe par le guide de migration.
+- **Un accès non optionnel dans une expression** (`c.resources.limits`) : erreur d'évaluation au lieu d'un refus clair. Utilise `?` et `orValue()`.
+- **Oublier les droits du background controller.** Générer ou muter l'existant se fait avec **son** ServiceAccount, qui n'a pas tous les droits : et rien ne prévient l'utilisateur. Le chart couvre NetworkPolicy, ConfigMap, Role, RoleBinding, ResourceQuota et LimitRange ; pas les Secrets, ni les Pods.
+- **Une PolicyException hors du namespace autorisé**, ou sans `features.policyExceptions.enabled=true` : elle est refusée ou ignorée.
+- **Un seul réplica du contrôleur d'admission en production**, avec des règles en `Deny` : chaque redémarrage bloque des créations.
+
+## À retenir
+
+- Kyverno 1.20 (chart 3.10.0) n'exécute plus les ClusterPolicy : l'API actuelle est `policies.kyverno.io/v1`, en CEL : `ValidatingPolicy`, `MutatingPolicy`, `GeneratingPolicy`, `ImageValidatingPolicy`, `DeletingPolicy`, et leurs variantes `Namespaced…`.
+- Quatre contrôleurs : admission (webhooks, gérés tout seuls), background (génération, mutation de l'existant), reports (PolicyReports), cleanup (suppressions).
+- Une ValidatingPolicy s'écrit comme une VAP, en `Audit` d'abord : les **PolicyReports** montrent l'existant, puis `Deny`.
+- Les **PolicyException** séparent l'exception de la règle, dans un namespace dédié contrôlé par RBAC.
+- `MutatingPolicy` mute à l'admission, et propose `mutateExisting` (à tester avant d'en dépendre) ; `GeneratingPolicy` crée et synchronise des objets. Le background controller a besoin des droits RBAC correspondants.
+- Les règles simples peuvent être poussées dans l'API server (autogénération de VAP et de MAP). La vérification d'images est au chapitre 27.

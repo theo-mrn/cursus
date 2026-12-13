@@ -1,0 +1,434 @@
+---
+title: "Les webhooks d'admission : TLS, failurePolicy, délais, et comment un webhook bloque tout un cluster"
+description: Écrire un vrai webhook de validation (Python sans dépendance, certificat openssl, caBundle), lire l'AdmissionReview qu'il reçoit, régler failurePolicy, timeoutSeconds, namespaceSelector, objectSelector et matchConditions, puis provoquer et reconnaître chacune de ses pannes.
+duration: 20
+---
+
+Un vendredi soir, l'équipe sécurité installe un webhook qui vérifie les images. Le lundi, le nœud qui hébergeait son unique Pod est redémarré. Le Pod du webhook doit être recréé ailleurs… mais la création d'un Pod passe par le webhook, qui ne répond plus. Plus aucun Pod ne se crée, **y compris celui du webhook**. Les Deployments ne se réparent plus, les Jobs ne démarrent plus, et `kubectl run` répond aussitôt :
+
+```
+$ kubectl run web --image=nginx:1.27
+Error from server (InternalError): Internal error occurred: failed calling webhook "images.garde.cursus.dev": failed to call webhook: Post "https://garde.garde.svc:443/valider?timeout=5s": dial tcp 10.96.240.96:443: connect: connection refused
+```
+
+C'est la panne la plus connue de l'admission, et elle a touché de très gros clusters. Pour la comprendre et l'éviter, il faut avoir écrit un webhook. C'est ce qu'on fait ici : une cinquantaine de lignes de Python, sans aucune bibliothèque, dans un Pod.
+
+## Quand un webhook, et pas une politique CEL ?
+
+Les leçons précédentes ont montré que la plupart des règles s'écrivent en CEL, dans l'API server. Un webhook reste nécessaire quand la décision demande ce que CEL n'a pas :
+
+- des **données extérieures** : une base d'inventaire, un registre d'images, la signature d'une image (chapitre 27) ;
+- une **logique** trop lourde pour le budget de coût de CEL, ou du code existant ;
+- des **effets** : créer un enregistrement, appeler un autre service (à éviter, on le verra) ;
+- un moteur de politiques complet : Kyverno et Gatekeeper **sont** des webhooks (leçons 5 et 6).
+
+Le prix : un service réseau dans le chemin critique de chaque écriture concernée.
+
+## Le contrat : AdmissionReview
+
+L'API server envoie une requête `POST` HTTPS au webhook, avec un objet `AdmissionReview` (`admission.k8s.io/v1`). Voici, abrégée, celle que reçoit notre webhook pour un `kubectl run` :
+
+```json
+{
+  "kind": "AdmissionReview",
+  "apiVersion": "admission.k8s.io/v1",
+  "request": {
+    "uid": "162d4679-80bd-4a8a-9202-251e8431bc87",
+    "kind": {"group": "", "version": "v1", "kind": "Pod"},
+    "resource": {"group": "", "version": "v1", "resource": "pods"},
+    "requestKind": {"group": "", "version": "v1", "kind": "Pod"},
+    "requestResource": {"group": "", "version": "v1", "resource": "pods"},
+    "name": "revue",
+    "namespace": "default",
+    "operation": "CREATE",
+    "userInfo": {
+      "username": "kubernetes-admin",
+      "groups": ["kubeadm:cluster-admins", "system:authenticated"],
+      …
+    },
+    "object": {
+      "kind": "Pod",
+      "apiVersion": "v1",
+      "metadata": {"name": "revue", "namespace": "default", "labels": {"run": "revue"}, …},
+      "spec": {
+        "volumes": [{"name": "kube-api-access-lbcvv", "projected": {…}}],
+        "containers": [{"name": "revue", "image": "nginx:1.27", …}],
+        "serviceAccountName": "default",
+        "tolerations": [
+          {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300},
+          {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}
+        ],
+        "priority": 0,
+        …
+      },
+      "status": {"phase": "Pending", "qosClass": "BestEffort"}
+    },
+    "oldObject": null,
+    "dryRun": false,
+    "options": {"kind": "CreateOptions", "apiVersion": "meta.k8s.io/v1", "fieldManager": "kubectl-run"}
+  }
+}
+```
+
+Les champs utiles : `uid` (à recopier dans la réponse), `kind` et `resource`, `subResource`, `operation` (`CREATE`, `UPDATE`, `DELETE`, `CONNECT`), `userInfo` (qui), `object` et `oldObject`, `dryRun`. Remarque le volume `kube-api-access-…` et les tolérances : le webhook reçoit l'objet **après** les plugins mutants intégrés ([leçon 1](/parcours/kubernetes/admission/chaine-d-admission)).
+
+La réponse est un `AdmissionReview` avec seulement le champ `response` :
+
+```json
+{
+  "apiVersion": "admission.k8s.io/v1",
+  "kind": "AdmissionReview",
+  "response": {
+    "uid": "<le même uid>",
+    "allowed": false,
+    "status": {"code": 403, "message": "image sans tag précis : nginx"}
+  }
+}
+```
+
+Un webhook mutant ajoute `patchType: JSONPatch` et `patch` (le JSONPatch encodé en base64). Les deux peuvent ajouter `warnings` (affichés par kubectl) et `auditAnnotations`.
+
+## Le webhook
+
+Il refuse les Pods dont une image n'a pas de tag précis (`nginx`, `nginx:latest`). Le même travail qu'une VAP de trois lignes, mais c'est le principe qui compte :
+
+```python title="garde.py"
+import json, ssl, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def verdict(req):
+    pod = req["object"]
+    spec = pod.get("spec", {})
+    bad = [c["image"] for c in spec.get("containers", []) + spec.get("initContainers", [])
+           if ":" not in c["image"].split("/")[-1] or c["image"].endswith(":latest")]
+    if bad:
+        return False, "image sans tag précis : " + ", ".join(bad)
+    return True, ""
+
+class Garde(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+
+    def do_POST(self):
+        review = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        req = review["request"]
+        if self.path.startswith("/lent"):
+            time.sleep(15)
+        allowed, msg = verdict(req)
+        print(f'{req["operation"]} {req["kind"]["kind"]} {req["namespace"]}/{req.get("name") or req["object"]["metadata"].get("generateName", "")} '
+              f'par {req["userInfo"]["username"]} dryRun={req.get("dryRun")} -> {"OK" if allowed else "REFUS"}', flush=True)
+        resp = {"uid": req["uid"], "allowed": allowed}
+        if not allowed:
+            resp["status"] = {"code": 403, "message": msg}
+        body = json.dumps({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": resp}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
+srv = ThreadingHTTPServer(("", 8443), Garde)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+print("garde écoute sur :8443", flush=True)
+srv.serve_forever()
+```
+
+- `ThreadingHTTPServer` : un fil par requête. L'API server peut appeler le webhook des dizaines de fois par seconde ;
+- `ssl.SSLContext` : l'API server n'appelle un webhook **qu'en HTTPS**. Le serveur présente le certificat monté depuis un Secret ;
+- `/healthz` en `GET`, pour la sonde de disponibilité ;
+- le chemin `/lent` attend 15 secondes avant de répondre : il servira à montrer les délais.
+
+## Le certificat et le caBundle
+
+L'API server vérifie le certificat du webhook comme n'importe quel client HTTPS : il doit être signé par une autorité qu'il connaît, et porter le **nom DNS du Service** dans ses SAN. Ce nom est `<service>.<namespace>.svc` : ici `garde.garde.svc`. L'autorité, on la fabrique, et on la donne à l'API server dans le champ `caBundle` de la configuration du webhook. Rien à voir avec la CA du cluster.
+
+Sur `controlplane` (onglet **ssh controlplane**, où `openssl` est installé ; rappel sur la lecture des certificats au chapitre 15, [Les certificats du cluster](/parcours/kubernetes/administration/certificats)) :
+
+```bash
+$ openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 365 -subj "/CN=garde-ca"
+$ openssl req -newkey rsa:2048 -nodes -keyout tls.key -out tls.csr -subj "/CN=garde.garde.svc"
+$ openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 90 -out tls.crt -extfile <(printf "subjectAltName=DNS:garde.garde.svc")
+Certificate request self-signature ok
+subject=CN=garde.garde.svc
+$ export KUBECONFIG=/etc/kubernetes/admin.conf
+$ kubectl create namespace garde
+$ kubectl create secret tls garde-tls -n garde --cert=tls.crt --key=tls.key
+$ kubectl create configmap garde -n garde --from-file=garde.py
+```
+
+Trois fichiers comptent : `ca.crt` (pour le `caBundle`), `tls.crt` et `tls.key` (pour le serveur). `ca.key` signe : en vrai, il ne traîne pas sur un nœud. En production, **cert-manager** fabrique et renouvelle le certificat, et son *CA injector* recopie la CA dans le `caBundle` tout seul (une annotation `cert-manager.io/inject-ca-from` sur la configuration du webhook).
+
+Le Deployment et le Service :
+
+```yaml title="garde.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: garde
+  namespace: garde
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: garde
+  template:
+    metadata:
+      labels:
+        app: garde
+    spec:
+      containers:
+        - name: garde
+          image: python:3.14-alpine
+          command: ["python", "-u", "/app/garde.py"]
+          ports:
+            - containerPort: 8443
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /healthz
+              port: 8443
+            periodSeconds: 2
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            - name: tls
+              mountPath: /tls
+      volumes:
+        - name: app
+          configMap:
+            name: garde
+        - name: tls
+          secret:
+            secretName: garde-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garde
+  namespace: garde
+spec:
+  selector:
+    app: garde
+  ports:
+    - port: 443
+      targetPort: 8443
+```
+
+## La configuration du webhook
+
+```yaml title="webhook.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: garde
+webhooks:
+  - name: images.garde.cursus.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        namespace: garde
+        name: garde
+        path: /valider
+      caBundle: <ca.crt en base64, sur une ligne>
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "garde"]
+    matchConditions:
+      - name: pas-les-noeuds
+        expression: "!request.userInfo.username.startsWith('system:node:')"
+```
+
+```bash
+$ sed "s#<ca.crt en base64, sur une ligne>#$(base64 -w0 ca.crt)#" webhook.yaml | kubectl apply -f -
+validatingwebhookconfiguration.admissionregistration.k8s.io/garde created
+```
+
+Chaque champ a une raison d'être :
+
+| Champ | Valeur par défaut | Rôle |
+| --- | --- | --- |
+| `name` | (obligatoire) | identifiant du webhook, au format d'un nom de domaine. C'est lui qui apparaît dans les messages d'erreur |
+| `admissionReviewVersions` | (obligatoire) | les versions d'`AdmissionReview` que le webhook comprend |
+| `sideEffects` | (obligatoire) | `None` : aucun effet de bord, le webhook peut être appelé pendant un `--dry-run=server`. `NoneOnDryRun` : il en a, mais pas quand `dryRun` est vrai. Sinon, un dry-run est refusé |
+| `failurePolicy` | `Fail` | si l'appel **échoue** (réseau, délai, TLS, réponse illisible) : `Fail` refuse la requête, `Ignore` la laisse passer |
+| `timeoutSeconds` | `10` (de 1 à 30) | au-delà, l'appel échoue, et `failurePolicy` décide |
+| `clientConfig` | | `service` (dans le cluster, port 443 par défaut) ou `url` (en dehors). `caBundle` : la CA qui a signé le certificat du serveur |
+| `rules` | | opérations, groupes, versions, ressources, `scope` (`Namespaced`, `Cluster`, `*`) |
+| `matchPolicy` | `Equivalent` | appeler aussi le webhook pour la même ressource demandée dans une autre version d'API (un Deployment en `apps/v1beta2`) |
+| `namespaceSelector` | tout | sélection par labels **du namespace** de l'objet |
+| `objectSelector` | tout | sélection par labels **de l'objet** lui-même (et de l'ancien, pour un UPDATE) |
+| `matchConditions` | aucune | jusqu'à 64 expressions CEL, évaluées **dans l'API server avant l'appel** : si l'une est fausse, pas d'appel du tout |
+
+`matchConditions` est le réglage le plus rentable. Chaque requête qu'elle écarte est un aller-retour réseau en moins. Ici, on ne dérange pas le webhook pour les Pods miroirs que les kubelets créent pour les Pods statiques.
+
+## Ça marche
+
+```bash
+$ kubectl run sanstag --image=nginx
+Error from server: admission webhook "images.garde.cursus.dev" denied the request: image sans tag précis : nginx
+$ kubectl run avectag --image=nginx:1.27
+pod/avectag created
+$ kubectl logs -n garde deploy/garde
+garde écoute sur :8443
+CREATE Pod default/sanstag par kubernetes-admin dryRun=False -> REFUS
+CREATE Pod default/avectag par kubernetes-admin dryRun=False -> OK
+CREATE Pod default/essai3 par kubernetes-admin dryRun=True -> OK
+CREATE Pod default/deploye-858fd47d98-xp4q5 par system:serviceaccount:kube-system:replicaset-controller dryRun=False -> OK
+```
+
+Le message vient du webhook (`admission webhook "images.garde.cursus.dev" denied the request`), avec son texte. Les logs montrent chaque appel, y compris ceux de `--dry-run=server` (`dryRun=True`) et ceux du **contrôleur de ReplicaSet** quand il crée des Pods pour un Deployment : le webhook voit tout ce qui crée un Pod, pas seulement kubectl.
+
+## Les pannes, une par une
+
+On va maintenant casser le webhook de toutes les manières qui arrivent en vrai. À chaque fois, `kubectl run x --image=nginx:1.27`, une image **valide** : seule la panne peut la refuser.
+
+**Plus aucun Pod derrière le Service** (le Deployment est à 0, le nœud est tombé, les Pods ne sont pas prêts) :
+
+```bash
+$ kubectl scale deploy garde -n garde --replicas=0
+$ kubectl run x --image=nginx:1.27
+Error from server (InternalError): Internal error occurred: failed calling webhook "images.garde.cursus.dev": failed to call webhook: Post "https://garde.garde.svc:443/valider?timeout=5s": dial tcp 10.96.240.96:443: connect: connection refused
+```
+
+**Le mauvais caBundle** (une autre CA, ou la CA du cluster par erreur) :
+
+```bash
+$ kubectl run x --image=nginx:1.27
+Error from server (InternalError): Internal error occurred: failed calling webhook "images.garde.cursus.dev": failed to call webhook: Post "https://garde.garde.svc:443/valider?timeout=5s": tls: failed to verify certificate: x509: certificate signed by unknown authority (possibly because of "crypto/rsa: verification error" while trying to verify candidate authority certificate "garde-ca")
+```
+
+**Un certificat expiré** :
+
+```bash
+$ kubectl run x --image=nginx:1.27
+Error from server (InternalError): Internal error occurred: failed calling webhook "images.garde.cursus.dev": failed to call webhook: Post "https://garde.garde.svc:443/valider?timeout=5s": tls: failed to verify certificate: x509: certificate has expired or is not yet valid: current time 2026-12-12T17:09:55Z is after 2026-02-01T00:00:00Z
+```
+
+**Un certificat qui ne porte pas le bon nom** (fait pour `garde.default.svc`, ou sans SAN) :
+
+```bash
+$ kubectl run x --image=nginx:1.27
+Error from server (InternalError): Internal error occurred: failed calling webhook "images.garde.cursus.dev": failed to call webhook: Post "https://garde.garde.svc:443/valider?timeout=5s": tls: failed to verify certificate: x509: certificate is valid for garde.default.svc, not garde.garde.svc
+```
+
+**Un webhook trop lent** (le chemin `/lent`, qui répond en 15 secondes, avec `timeoutSeconds: 5`) :
+
+```bash
+$ time kubectl run x --image=nginx:1.27
+Error from server (InternalError): Internal error occurred: failed calling webhook "images.garde.cursus.dev": failed to call webhook: Post "https://garde.garde.svc:443/lent?timeout=5s": context deadline exceeded
+
+real	0m5.066s
+```
+
+Le schéma est toujours le même : `failed calling webhook "<nom>": failed to call webhook: <cause>`. **failed calling** veut dire que le webhook n'a **pas** répondu ; **denied the request** veut dire qu'il a répondu non. Le premier est une panne, le second une décision. La cause est la fin du message : `connect: connection refused` (personne derrière le Service : l'API server appelle l'adresse du Service, et kube-proxy rejette la connexion), `x509: certificate signed by unknown authority` (caBundle), `x509: certificate has expired` (date), `x509: certificate is valid for …, not …` (SAN), `context deadline exceeded` (délai).
+
+Les mêmes pannes avec `failurePolicy: Ignore` :
+
+```bash
+$ kubectl patch validatingwebhookconfiguration garde --type=json -p '[{"op":"replace","path":"/webhooks/0/failurePolicy","value":"Ignore"}]'
+$ kubectl run y --image=nginx
+pod/y created
+```
+
+La requête passe, **même avec une image interdite** : quand le webhook est en panne, il n'y a plus de règle du tout. Aucun message pour l'utilisateur ; seul le journal de l'API server le note :
+
+```bash
+$ kubectl -n kube-system logs kube-apiserver-controlplane | grep -i 'failing open' | tail -n 1
+W1212 17:13:59.911407       1 dispatcher.go:205] Failed calling webhook, failing open images.garde.cursus.dev: failed calling webhook "images.garde.cursus.dev": failed to call webhook: Post "https://garde.garde.svc:443/valider?timeout=5s": dial tcp 10.96.240.96:443: connect: connection refused
+```
+
+## Le webhook qui se bloque lui-même
+
+Revenons à l'histoire du début. Remets `failurePolicy: Fail`, retire `garde` de la liste du `namespaceSelector`, et simule la perte du nœud : le Pod disparaît, puis le ReplicaSet doit en recréer un.
+
+```bash
+$ kubectl scale deploy garde -n garde --replicas=0
+$ kubectl patch validatingwebhookconfiguration garde --type=json -p '[{"op":"replace","path":"/webhooks/0/namespaceSelector/matchExpressions/0/values","value":["kube-system"]}]'
+$ kubectl scale deploy garde -n garde --replicas=1
+$ kubectl get deploy,pods -n garde
+NAME                    READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/garde   0/1     0            0           6m49s
+$ kubectl get events -n garde --field-selector reason=FailedCreate | tail -n 1
+5s          Warning   FailedCreate   replicaset/garde-57c96887f4   Error creating: Internal error occurred: failed calling webhook "images.garde.cursus.dev": failed to call webhook: Post "https://garde.garde.svc:443/valider?timeout=5s": dial tcp 10.96.240.96:443: connect: connection refused
+```
+
+Le ReplicaSet veut recréer le Pod du webhook ; la création passe par le webhook ; le webhook n'existe plus. Le système ne peut **pas** se réparer seul. Et si le webhook couvrait aussi `kube-system`, CoreDNS, kube-proxy ou le CNI ne pourraient plus être recréés non plus : la panne s'étendrait au réseau de tout le cluster.
+
+<Schema src="/schemas/kubernetes/webhook-qui-se-bloque.png" alt="Le ReplicaSet garde tente de créer le Pod du webhook. L'API server appelle le webhook garde pour valider ce Pod, mais le Service garde n'a plus aucun Pod derrière lui : connection refused, failurePolicy Fail, création refusée. Le Pod qui réparerait le webhook ne peut pas naître. La sortie : exclure le namespace garde et kube-system par namespaceSelector, ou supprimer la configuration du webhook, qui ne passe jamais par les webhooks." />
+
+La sortie existe toujours, parce que les objets de configuration de l'admission **ne passent jamais** par les webhooks :
+
+```bash
+$ kubectl delete validatingwebhookconfiguration garde
+validatingwebhookconfiguration.admissionregistration.k8s.io "garde" deleted
+$ kubectl get pods -n garde
+NAME                     READY   STATUS    RESTARTS   AGE
+garde-57c96887f4-zsqpn   1/1     Running   0          14s
+```
+
+En urgence, supprimer la configuration (ou passer `failurePolicy` à `Ignore`) débloque tout en quelques secondes : le ReplicaSet réessaie de lui-même. Puis on corrige, puis on la remet. Pour que ça n'arrive pas :
+
+- **exclure `kube-system` et le namespace du webhook** par `namespaceSelector` (`kubernetes.io/metadata.name`, label posé automatiquement sur chaque namespace et impossible à falsifier) ;
+- **ne pas intercepter ce qui fait vivre le cluster** : `nodes`, `leases`, `events`, les objets de `kube-node-lease`. Un webhook en panne sur les `leases` empêche les kubelets de renouveler leur bail, et tous les nœuds passent `NotReady` ;
+- **au moins deux réplicas**, un PodDisruptionBudget, une PriorityClass élevée, et des Pods répartis sur plusieurs nœuds ;
+- **un délai court** (1 à 5 s) : avec 10 s par défaut, un webhook lent ralentit **chaque** écriture de 10 s avant d'échouer ;
+- **`failurePolicy: Fail` seulement si la règle le mérite.** Une règle de sécurité échoue fermée ; une règle de confort (ajouter un label) échoue ouverte ;
+- **surveiller les métriques de l'API server** : `apiserver_admission_webhook_request_total` (par code de retour), `apiserver_admission_webhook_admission_duration_seconds`, `apiserver_admission_webhook_rejection_count` (par type d'erreur, `calling_webhook_error` pour une panne).
+
+```bash
+$ kubectl get --raw /metrics | grep '^apiserver_admission_webhook_rejection_count' | grep garde
+apiserver_admission_webhook_rejection_count{error_type="calling_webhook_error",name="images.garde.cursus.dev",operation="CREATE",rejection_code="503",type="validating"} 6
+apiserver_admission_webhook_rejection_count{error_type="no_error",name="images.garde.cursus.dev",operation="CREATE",rejection_code="403",type="validating"} 2
+```
+
+<Encadre type="danger" title="Ne jamais intercepter tout le cluster">
+`rules` avec `apiGroups: ["*"]`, `resources: ["*"]`, sans `namespaceSelector` et avec `failurePolicy: Fail` : c'est la configuration qui transforme une panne de ton service en panne de tout le cluster. Kyverno, Gatekeeper et les outils sérieux excluent `kube-system` et leur propre namespace par défaut. Vérifie-le à chaque installation.
+</Encadre>
+
+## Mutant ou validant ?
+
+Une `MutatingWebhookConfiguration` a les mêmes champs, plus `reinvocationPolicy` (`Never` par défaut, `IfNeeded`). Les webhooks mutants sont appelés **en série**, dans l'ordre alphabétique des noms de configuration puis l'ordre de la liste ; les validants, **en parallèle**. Un webhook mutant qui ajoute un sidecar doit donc être idempotent, et ne peut pas compter sur le passage d'un autre webhook mutant après lui. Pour vérifier l'état final d'un objet, seul un webhook (ou une politique) **validant** voit la version définitive.
+
+## Essaie
+
+Dans le [playground](/playgrounds/kubernetes) (le code complet est dans cette leçon) :
+
+1. Déploie `garde` : certificat sur `controlplane`, Secret, ConfigMap, Deployment, Service, puis la configuration.
+2. Lance `kubectl logs -n garde deploy/garde -f` dans un terminal, et dans l'autre, un `kubectl run`, un `--dry-run=server` et un `kubectl create deployment` à 3 réplicas : compte les appels.
+3. Provoque chaque panne de la liste, lis le message, répare.
+4. Passe `timeoutSeconds` à 2 et le chemin à `/lent` : mesure avec `time kubectl run …` le temps perdu par requête.
+5. Retire `garde` du `namespaceSelector`, supprime le Pod du webhook, et sors du blocage.
+
+Le [lab du chapitre](/parcours/kubernetes/admission/lab-webhook-casse) te met devant un cluster déjà bloqué.
+
+## Les erreurs fréquentes
+
+- **Confondre `failed calling webhook` et `denied the request`.** Le premier est une panne (réseau, TLS, délai), le second une décision.
+- **Un `caBundle` qui n'est pas la CA du certificat servi.** `x509: certificate signed by unknown authority`. Le `caBundle` est en base64, sur une ligne, et contient la CA, pas le certificat du serveur.
+- **Un SAN qui ne porte pas `<service>.<namespace>.svc`.** Le CN ne suffit pas : depuis Go 1.15, seuls les SAN comptent.
+- **`sideEffects: Unknown` ou `Some`** : les `--dry-run=server` sont refusés.
+- **Un webhook qui se couvre lui-même**, ou couvre `kube-system`. Exclus-les toujours.
+- **Le délai par défaut de 10 s.** Chaque écriture couverte peut attendre 10 s quand le webhook va mal.
+
+## À retenir
+
+- Un webhook reçoit un `AdmissionReview` en `POST` HTTPS, et répond avec le même `uid`, `allowed`, un `status`, et pour un mutant un `patch` JSONPatch en base64.
+- L'API server exige le TLS : un certificat avec le nom `<service>.<namespace>.svc` dans ses SAN, signé par la CA donnée dans `caBundle`. En production, cert-manager les gère.
+- `failurePolicy` (défaut `Fail`) décide quand l'**appel** échoue ; un refus explicite refuse toujours. `timeoutSeconds` vaut 10 par défaut, 30 au plus.
+- `namespaceSelector`, `objectSelector` et `matchConditions` réduisent les appels. `matchConditions` s'évalue dans l'API server, sans réseau.
+- `failed calling webhook` + `connection refused` / `x509` / `context deadline exceeded` : c'est une panne, et le message dit laquelle.
+- Un webhook qui couvre son propre namespace ne peut pas redémarrer. Exclus son namespace et `kube-system`, mets plusieurs réplicas, et souviens-toi : **la configuration d'un webhook se supprime toujours**.

@@ -1,0 +1,244 @@
+---
+title: "Les politiques en pratique : audit avant blocage, exceptions, tests, Gatekeeper en comparaison"
+description: Déployer une règle sur un cluster qui vit déjà sans casser la production, gérer les exceptions sans les laisser pourrir, tester les politiques avant le cluster, protéger les politiques elles-mêmes, et situer Gatekeeper face à Kyverno et aux politiques natives.
+duration: 15
+---
+
+Écrire une règle est la partie facile. La difficulté commence quand on la pose sur un cluster qui tourne depuis deux ans, avec 400 Deployments écrits par vingt équipes. La règle « chaque conteneur a une limite de mémoire » est juste. Activée en `Deny` un mardi matin, elle bloque le prochain déploiement de la moitié des équipes, le correctif urgent de l'équipe paiement, et le redémarrage d'un DaemonSet de supervision qu'aucune équipe ne possède vraiment.
+
+Cette leçon rassemble ce qui fait la différence entre une politique qui protège et une politique qu'on désactive au premier incident.
+
+## Toujours mesurer avant de bloquer
+
+Le cycle de vie d'une règle a trois temps, quel que soit l'outil :
+
+1. **Observer.** La règle est en `Audit` (Kyverno, VAP) ou `Warn` (VAP, Gatekeeper `dryrun`/`warn`). Rien n'est bloqué. On compte les violations sur l'existant (rapports, scans d'arrière-plan) et sur les nouvelles requêtes (audit, avertissements).
+2. **Prévenir.** Les équipes voient l'avertissement à chaque `kubectl apply` et dans leur CI. On publie la date de passage en blocage.
+3. **Bloquer.** `Deny`, quand le compteur est à zéro (ou que les restes sont couverts par des exceptions explicites).
+
+Ce qui donne le compteur dépend de l'outil :
+
+| Outil | Violations des nouvelles requêtes | Violations de l'existant |
+| --- | --- | --- |
+| ValidatingAdmissionPolicy | `Warn` (au client), `Audit` (log d'audit), métrique `apiserver_validating_admission_policy_check_total` | rien : une VAP n'évalue que les requêtes |
+| Kyverno | PolicyReport (résultat `fail`), métriques | scan d'arrière-plan du reports controller, à la création de la politique puis périodiquement |
+| Gatekeeper | `enforcementAction: dryrun` ou `warn`, métriques | contrôleur d'audit, toutes les 60 secondes par défaut, dans `status.violations` de chaque contrainte |
+
+La colonne de droite est la raison principale pour laquelle les équipes plateforme installent Kyverno ou Gatekeeper même quand les règles tiennent en CEL : une VAP ne dit rien des objets déjà dans le cluster. Pour mesurer l'existant avec une VAP seule, on rejoue les objets en `--dry-run=server`, à la main ou en CI :
+
+```bash
+$ kubectl get deploy -A -o json | jq -c '.items[] | del(.metadata.resourceVersion, .metadata.uid, .metadata.managedFields)' | while read -r o; do echo "$o" | kubectl replace --dry-run=server -f - 2>&1 | grep '^Warning'; done
+Warning: Validation failed for ValidatingAdmissionPolicy 'label-equipe' with binding 'label-equipe': le Deployment api doit porter le label equipe
+Warning: Validation failed for ValidatingAdmissionPolicy 'label-equipe' with binding 'label-equipe': le Deployment cache doit porter le label equipe
+Warning: Validation failed for ValidatingAdmissionPolicy 'label-equipe' with binding 'label-equipe': le Deployment web doit porter le label equipe
+```
+
+`kubectl replace` plutôt que `kubectl apply` : sur des objets créés sans `apply`, celui-ci ajouterait à chaque ligne un avertissement sur l'annotation `last-applied-configuration`, qui noierait ceux des politiques.
+
+## Les exceptions, sans les laisser pourrir
+
+Il y aura des exceptions : un outil tiers qui tourne en root, un Job de migration ancien. La question n'est pas « faut-il des exceptions ? », mais « comment éviter qu'elles deviennent la règle ? ». Les mécanismes disponibles :
+
+- **dans la VAP** : `matchConditions` (sur l'utilisateur, un label, une annotation), `excludeResourceRules` et `objectSelector` dans le binding. Simple, mais l'exception vit dans la politique : la modifier demande les droits de l'auteur de la politique ;
+- **dans Kyverno** : l'objet **PolicyException** (`policies.kyverno.io/v1`, leçon 5), séparé de la politique, dans un namespace dédié dont l'accès est contrôlé par RBAC. C'est le modèle le plus propre : l'équipe plateforme possède les politiques, une procédure de revue possède les exceptions ;
+- **dans Gatekeeper** : `excludedNamespaces` dans une contrainte, ou le `Config` global.
+
+Trois règles d'hygiène, quel que soit l'outil :
+
+- **une exception est étroite.** Un objet précis (nom, label), dans un namespace précis, pour une règle précise. Jamais « tout le namespace `legacy` pour toutes les règles » ;
+- **une exception a une date de fin et un propriétaire.** Une annotation (`cursus.dev/expire: 2027-03-01`, `cursus.dev/proprietaire: equipe-data`) et un rapport hebdomadaire. Kyverno peut même supprimer une exception expirée avec une DeletingPolicy, ou le label `cleanup.kyverno.io/ttl` ;
+- **une exception passe en revue de code.** Elle est dans Git, à côté des politiques, et `CODEOWNERS` oblige la relecture de l'équipe sécurité.
+
+<Encadre type="attention" title="L'exception par label est un trou">
+« Les Pods qui portent `securite.cursus.dev/exempt: "true"` sont exemptés » : quiconque peut créer un Pod peut mettre ce label. Une exception fondée sur un label de l'objet n'est sûre que si une autre règle interdit ce label à ceux qui n'ont pas à l'utiliser. Les identités (`request.userInfo`) et les namespaces (`kubernetes.io/metadata.name`, posé par l'API server et impossible à falsifier) sont des critères plus solides.
+</Encadre>
+
+## Tester les politiques avant le cluster
+
+Une politique est du code qui s'exécute sur chaque écriture du cluster. Elle se teste comme du code, dans la CI, avant d'arriver dans le cluster :
+
+**Contre un cluster de test, avec `--dry-run=server`.** La méthode universelle : un cluster kind en CI, les politiques appliquées, puis des manifestes « doivent passer » et « doivent échouer ». C'est ce que font les vérifications de tous les labs de ce chapitre.
+
+**Sans cluster, avec la CLI de Kyverno.** `kyverno apply` évalue des politiques contre des fichiers, et `kyverno test` rejoue des cas attendus décrits dans un fichier de test. La CLI sait aussi évaluer des ValidatingAdmissionPolicy natives :
+
+```bash
+$ kyverno apply limites-memoire.yaml --resource pods.yaml
+
+Applying 1 policy rule(s) to 2 resource(s)...
+policy limites-memoire -> resource default/Pod/mauvais failed:
+1 - validation chaque conteneur de mauvais doit avoir une limite de mémoire
+
+pass: 1, fail: 1, warn: 0, error: 0, skip: 0
+$ kyverno apply limites-memoire-vap.yaml --resource pods.yaml
+…
+policy limites-memoire-vap -> resource default/Pod/mauvais failed:
+1 - limites-memoire-vap limite de mémoire obligatoire
+
+pass: 1, fail: 1, warn: 0, error: 0, skip: 0
+```
+
+La première politique est une ValidatingPolicy de Kyverno (leçon 5), la seconde une VAP native : même verdict, sans cluster. Le code de sortie vaut `1` dès qu'un résultat est `fail`, ce qui suffit à arrêter un pipeline de CI. Pour figer les résultats attendus, un fichier de test :
+
+```yaml title="kyverno-test.yaml"
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: limites-memoire
+policies:
+  - limites-memoire.yaml
+resources:
+  - pods.yaml
+results:
+  - policy: limites-memoire
+    resources: [bon]
+    kind: Pod
+    result: pass
+  - policy: limites-memoire
+    resources: [mauvais]
+    kind: Pod
+    result: fail
+```
+
+```bash
+$ kyverno test .
+Loading test limites-memoire ( kyverno-test.yaml ) ...
+…
+  Applying 1 policy to 2 resources with 0 exceptions ...
+  Checking results ...
+
+│────│─────────────────│────────────│────────────────────────│────────│────────│
+│ ID │ POLICY          │ RULE       │ RESOURCE               │ RESULT │ REASON │
+│────│─────────────────│────────────│────────────────────────│────────│────────│
+│ 1  │ limites-memoire │ validation │ v1/Pod/default/bon     │ Pass   │ Ok     │
+│ 2  │ limites-memoire │ validation │ v1/Pod/default/mauvais │ Pass   │ Ok     │
+│────│─────────────────│────────────│────────────────────────│────────│────────│
+
+
+Test Summary: 2 tests passed and 0 tests failed
+```
+
+Attention à la lecture : `Pass` dans la colonne `RESULT` veut dire que le résultat **attendu** est obtenu. Le Pod `mauvais` échoue bien à la politique, comme le fichier le prévoit, donc le test passe. On versionne politiques, manifestes et tests ensemble, et la CI lance `kyverno test` à chaque modification.
+
+**Pour Gatekeeper**, `gator test` et `gator verify` font la même chose avec des ConstraintTemplates.
+
+Dans tous les cas, teste les **deux** sens : ce qui doit être refusé, et surtout ce qui doit passer. Une politique trop large qui bloque les contrôleurs système est bien plus dangereuse qu'une politique trop permissive.
+
+## Protéger les politiques elles-mêmes
+
+On l'a vu en leçon 1 : les objets d'admission ne passent pas par l'admission. Un administrateur (ou un attaquant avec ses droits) peut supprimer une VAP, un binding, la configuration du webhook de Kyverno. Trois défenses, de la plus courante à la plus récente :
+
+- **RBAC** : très peu d'identités ont le droit de modifier `validatingadmissionpolicies`, `*webhookconfigurations` et les politiques Kyverno. `cluster-admin` pour tous est incompatible avec des politiques sérieuses ;
+- **GitOps** (chapitre 28) : un outil comme Argo CD remet en place toute politique supprimée ou modifiée à la main, en quelques minutes ;
+- **l'admission par manifestes** (Kubernetes 1.36, **alpha**, feature gate `ManifestBasedAdmissionControlConfig`) : des politiques déclarées dans des **fichiers** sur chaque control plane, référencées par `staticManifestsDir` dans l'`AdmissionConfiguration` de l'API server. Elles sont chargées **avant** que l'API server ne serve la moindre requête (pas de trou au démarrage ni après une restauration d'etcd), ne peuvent pas être supprimées par l'API, et **peuvent** intercepter les objets d'admission eux-mêmes : une politique sur disque peut donc interdire la suppression des politiques de l'API. Leurs noms finissent obligatoirement par `.static.k8s.io`. Contreparties : pas de `paramKind`, des webhooks par URL seulement, et un fichier à déployer sur chaque control plane (sans synchronisation entre eux). Alpha en 1.36 : à suivre, pas encore à mettre en production.
+
+## Gatekeeper, en comparaison
+
+**OPA Gatekeeper** (projet de la CNCF, version 3.24.0 en décembre 2026) est l'autre grand moteur de politiques. Il est né avant Kyverno, autour d'**OPA** (*Open Policy Agent*) et de son langage **Rego**.
+
+Son modèle a deux étages :
+
+- un **ConstraintTemplate** définit un type de règle, avec son code (Rego, ou CEL) et le schéma de ses paramètres. Gatekeeper en fabrique une **CRD** ;
+- une **Constraint** est une instance de ce type, avec ses paramètres et sa portée.
+
+```yaml title="labels-obligatoires.yaml"
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiredlabels
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredLabels
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            labels:
+              type: array
+              items: {type: string}
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiredlabels
+        violation[{"msg": msg}] {
+          manquants := {l | l := input.parameters.labels[_]; not input.review.object.metadata.labels[l]}
+          count(manquants) > 0
+          msg := sprintf("labels manquants : %v", [manquants])
+        }
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: deployments-equipe
+spec:
+  enforcementAction: dryrun
+  match:
+    kinds:
+      - apiGroups: ["apps"]
+        kinds: ["Deployment"]
+  parameters:
+    labels: ["equipe"]
+```
+
+Ce qui le distingue :
+
+- **Rego** est un vrai langage de requête : très expressif (jointures sur d'autres objets du cluster, répliqués dans le cache de Gatekeeper via sa ressource `Config`), mais à apprendre. Les ConstraintTemplates peuvent aussi être écrits en **CEL** (moteur `K8sNativeValidation`) ;
+- Gatekeeper **génère des ValidatingAdmissionPolicy** à partir de ses templates CEL (fonction en bêta, active par défaut depuis 3.20) : l'évaluation se fait alors dans l'API server, comme pour les autogénérations de Kyverno ;
+- l'**audit** tourne périodiquement (60 s par défaut) et écrit les violations dans le status de chaque contrainte ;
+- le webhook est en **`failurePolicy: Ignore` par défaut** : Gatekeeper en panne n'arrête pas le cluster, mais n'applique plus aucune règle (son audit les rattrape après coup). Kyverno, lui, échoue fermé par défaut pour ses politiques en `Deny` ;
+- la **mutation** existe (`Assign`, `AssignMetadata`, `ModifySet`, `AssignImage`) mais avec des objets dédiés, et **pas de génération** d'objets ;
+- une grande bibliothèque de templates prêts à l'emploi (`gatekeeper-library`), y compris l'équivalent des profils Pod Security.
+
+## Quel outil pour quelle règle ?
+
+| Besoin | Natif (VAP, MAP) | Kyverno | Gatekeeper |
+| --- | --- | --- | --- |
+| règle simple sur l'objet | **oui**, le meilleur choix | oui | oui |
+| paramètres par namespace | oui (`paramRef`) | oui | oui (paramètres des contraintes) |
+| mutation | oui (MAP, 1.36) | oui, et l'existant en option | oui, objets dédiés |
+| générer des objets | non | **oui** | non |
+| rapports sur l'existant | non | **oui** (PolicyReports) | **oui** (audit) |
+| données d'autres objets ou d'API externes | non | oui | oui (cache, données externes) |
+| vérifier des signatures d'images | non | **oui** (ImageValidatingPolicy) | via un fournisseur externe |
+| exceptions séparées de la règle | non | **oui** (PolicyException) | partiel |
+| aucun service à exploiter | **oui** | non (4 contrôleurs) | non |
+| langage | CEL | CEL (+ bibliothèques) | Rego ou CEL |
+
+En pratique, en 2026, la combinaison courante est : **les règles simples en VAP** (elles ne peuvent pas tomber), **Kyverno pour le reste** (génération, rapports, images, exceptions), et Gatekeeper là où Rego et OPA sont déjà la norme de l'entreprise. Kyverno et Gatekeeper savent tous deux pousser leurs règles CEL dans l'API server sous forme de VAP : on écrit dans l'outil, on exécute dans l'API server.
+
+## À grande échelle
+
+Quelques chiffres et réflexes de production :
+
+- **Chaque webhook ajoute sa latence à chaque écriture couverte.** Un webhook à 20 ms sur les Pods, c'est 20 ms de plus sur chaque création de Pod du cluster, et un contrôleur qui crée 500 Pods en paie 500 fois le prix. `matchConditions` et des `rules` précises réduisent le nombre d'appels ; la métrique `apiserver_admission_webhook_admission_duration_seconds` les mesure.
+- **Une VAP coûte des microsecondes**, mais son coût CEL est borné : une expression trop chère est refusée à la création.
+- **Les événements et les leases ne doivent jamais passer par un webhook.** Kyverno ignore par défaut les `Event`, les `Node`, les `TokenReview` et `SubjectAccessReview`, et tout ce qui vit dans `kube-system`, `kube-public` et `kube-node-lease` (où sont les leases des nœuds) : c'est la liste `resourceFilters` de sa ConfigMap `kyverno`.
+- **Les rapports coûtent de la mémoire et de l'espace dans etcd** : un PolicyReport par ressource scannée. Sur de gros clusters, Kyverno propose de les stocker hors d'etcd (*reports-server*).
+- **Un moteur de politiques est un composant critique** : au moins trois réplicas de son contrôleur d'admission, un PDB, une PriorityClass, des alertes sur ses erreurs d'appel.
+
+## Essaie
+
+Dans le [lab Kyverno](/parcours/kubernetes/admission/lab-kyverno) :
+
+1. Pose une règle en `Audit`, lis le rapport, puis passe-la en `Deny` seulement quand le rapport est propre ou que les restes sont couverts par une exception.
+2. Écris une PolicyException étroite (un Deployment, un namespace), et vérifie qu'un autre Deployment du même namespace est toujours refusé.
+
+Et dans le [playground](/playgrounds/kubernetes) : écris une VAP en `Warn`, puis rejoue tous les Deployments du cluster en `--dry-run=server` pour compter les avertissements.
+
+## Les erreurs fréquentes
+
+- **Passer directement en `Deny`.** Le premier incident fera désactiver la règle, et elle ne reviendra jamais.
+- **Des exceptions larges et éternelles.** Un namespace entier, sans date, sans propriétaire. Au bout d'un an, la moitié du cluster est exemptée.
+- **Une exception fondée sur un label que tout le monde peut poser.**
+- **Tester seulement le refus.** C'est l'acceptation des objets légitimes (et des contrôleurs système) qu'il faut prouver en premier.
+- **Donner `cluster-admin` à tout le monde** et s'étonner que les politiques disparaissent.
+
+## À retenir
+
+- Une règle se déploie en trois temps : **observer** (`Audit`, `Warn`, rapports), **prévenir**, **bloquer**. Toujours mesurer l'existant avant.
+- Une VAP ne voit que les requêtes, jamais l'existant. Kyverno (scans d'arrière-plan) et Gatekeeper (audit) rapportent sur les objets déjà dans le cluster.
+- Une exception est étroite, datée, possédée, et revue. Kyverno la sépare de la règle (PolicyException) ; c'est le modèle le plus sain.
+- Les politiques se testent en CI : `--dry-run=server` sur un cluster de test, `kyverno test`, `gator test`. Les deux sens : refusé **et** accepté.
+- Les politiques se protègent par RBAC et GitOps. L'admission par manifestes (alpha en 1.36) ajoute des politiques sur disque, impossibles à supprimer par l'API.
+- Gatekeeper : ConstraintTemplate (Rego ou CEL) et Constraint, audit périodique, `failurePolicy: Ignore` par défaut, pas de génération. Kyverno : CEL, génération, rapports, exceptions, images. Natif : les règles simples, sans service à exploiter.

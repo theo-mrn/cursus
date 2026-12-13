@@ -1,0 +1,292 @@
+---
+title: "MutatingAdmissionPolicy : modifier les objets en CEL"
+description: La mutation déclarative, stable en Kubernetes 1.36. ApplyConfiguration contre JSONPatch, paramètres, réinvocation, ordre face aux webhooks, idempotence, et les pièges d'une modification que personne n'a écrite.
+duration: 18
+---
+
+Certaines règles ne se contentent pas de refuser : elles **complètent**. Ajouter le label `equipe` que tout le monde oublie, mettre des requests par défaut, poser `allowPrivilegeEscalation: false` sur chaque conteneur, noter qui a créé un objet. Jusqu'à récemment, il fallait pour ça un **webhook mutant** : un serveur HTTPS dans le chemin critique de chaque écriture, avec ses certificats et ses pannes (leçon 4).
+
+La **MutatingAdmissionPolicy** (MAP) fait la même chose en CEL, dans l'API server, comme la ValidatingAdmissionPolicy de la [leçon précédente](/parcours/kubernetes/admission/validating-admission-policy). Même structure (politique, binding, paramètre), mêmes `matchConstraints`, `matchConditions` et `variables`. La différence : au lieu de `validations`, une liste de `mutations`.
+
+## Où en est-elle en 1.36 ?
+
+Elle a mis du temps à arriver : alpha en 1.32, bêta en 1.34 (mais **éteinte** par défaut, il fallait une feature gate et `--runtime-config`), et **stable en 1.36**, avec l'API `admissionregistration.k8s.io/v1`, active par défaut. Ne crois pas un tutoriel sur parole, vérifie sur le cluster :
+
+```bash
+$ kubectl api-resources --api-group=admissionregistration.k8s.io
+NAME                                SHORTNAMES   APIVERSION                        NAMESPACED   KIND
+mutatingadmissionpolicies                        admissionregistration.k8s.io/v1   false        MutatingAdmissionPolicy
+mutatingadmissionpolicybindings                  admissionregistration.k8s.io/v1   false        MutatingAdmissionPolicyBinding
+mutatingwebhookconfigurations                    admissionregistration.k8s.io/v1   false        MutatingWebhookConfiguration
+validatingadmissionpolicies                      admissionregistration.k8s.io/v1   false        ValidatingAdmissionPolicy
+validatingadmissionpolicybindings                admissionregistration.k8s.io/v1   false        ValidatingAdmissionPolicyBinding
+validatingwebhookconfigurations                  admissionregistration.k8s.io/v1   false        ValidatingWebhookConfiguration
+$ kubectl get --raw /metrics | grep 'kubernetes_feature_enabled{name="MutatingAdmissionPolicy"'
+kubernetes_feature_enabled{name="MutatingAdmissionPolicy",stage=""} 1
+```
+
+Les deux ressources `mutatingadmissionpolicies` et `mutatingadmissionpolicybindings` sont servies, la feature gate est à `1`, et `kubectl explain` confirme la version :
+
+```bash
+$ kubectl explain mutatingadmissionpolicy | head -n 3
+GROUP:      admissionregistration.k8s.io
+KIND:       MutatingAdmissionPolicy
+VERSION:    v1
+```
+
+Sur un cluster 1.34 ou 1.35, tu trouverais seulement `v1beta1`, et rien du tout sans `--feature-gates=MutatingAdmissionPolicy=true` et `--runtime-config=admissionregistration.k8s.io/v1beta1=true` dans le manifeste statique de l'API server. Les fournisseurs de clusters gérés ne permettent pas toujours de toucher ces options : en 1.36, la question ne se pose plus.
+
+## Une première mutation : ApplyConfiguration
+
+Chaque Pod reçoit le label `equipe` de son namespace, s'il ne l'a pas déjà :
+
+```yaml title="label-equipe.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: label-equipe
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: sans-label-equipe
+      expression: "!('equipe' in object.metadata.?labels.orValue({}))"
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >
+          Object{
+            metadata: Object.metadata{
+              labels: {"equipe": namespaceObject.metadata.?labels["equipe"].orValue("inconnue")}
+            }
+          }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: label-equipe
+spec:
+  policyName: label-equipe
+```
+
+L'expression ne renvoie pas un objet complet, mais un **morceau d'objet** : `Object{...}` construit un objet du type de la ressource (ici un Pod), `Object.metadata{...}` son champ `metadata`, et ainsi de suite. L'API server **fusionne** ce morceau dans l'objet reçu, avec les règles du server-side apply (chapitre 18, [Server-side apply en profondeur](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)) : les labels existants sont gardés, le nouveau est ajouté.
+
+```bash
+$ kubectl apply -f label-equipe.yaml
+mutatingadmissionpolicy.admissionregistration.k8s.io/label-equipe created
+mutatingadmissionpolicybinding.admissionregistration.k8s.io/label-equipe created
+$ kubectl create namespace boutique && kubectl label namespace boutique equipe=paiement
+$ kubectl run web -n boutique --image=nginx:1.27
+pod/web created
+$ kubectl get pod web -n boutique --show-labels
+NAME   READY   STATUS              RESTARTS   AGE   LABELS
+web    0/1     ContainerCreating   0          0s    equipe=paiement,run=web
+```
+
+Le Pod porte `equipe=paiement`, que personne n'a écrit. `stage=""` dans la métrique veut dire « stable » : les fonctionnalités alpha et bêta y affichent `ALPHA` ou `BETA`. Et un Pod qui a déjà son label, ou qui naît dans un namespace sans label `equipe` :
+
+```bash
+$ kubectl run moi -n boutique --image=nginx:1.27 --labels=equipe=moi
+pod/moi created
+$ kubectl run ailleurs --image=nginx:1.27
+pod/ailleurs created
+$ kubectl get pods moi -n boutique --show-labels; kubectl get pod ailleurs --show-labels
+NAME   READY   STATUS              RESTARTS   AGE   LABELS
+moi    0/1     ContainerCreating   0          0s    equipe=moi
+NAME       READY   STATUS              RESTARTS   AGE   LABELS
+ailleurs   0/1     ContainerCreating   0          0s    equipe=inconnue,run=ailleurs
+```
+
+Trois détails :
+
+- **`reinvocationPolicy` est obligatoire** en `v1` (`Never` ou `IfNeeded`, on y revient plus bas). Sans lui : `The MutatingAdmissionPolicy "…" is invalid: spec.reinvocationPolicy: Required value` ;
+
+- la **matchCondition** évite de toucher un Pod qui a déjà le label. Sans elle, l'expression écraserait la valeur choisie par l'utilisateur ;
+- **le binding n'a ni action ni paramètre**. Une mutation n'a pas de mode « avertir » : elle s'applique, ou pas. Le binding sert à restreindre le périmètre (`matchResources`) et à fournir un paramètre (`paramRef`), exactement comme pour une VAP.
+
+## Fusionner dans une liste : les requests par défaut
+
+Plus intéressant : des requests pour chaque conteneur qui n'en a pas. La liste `containers` d'un Pod est une **liste associative**, indexée par le champ `name` (chapitre 18). Une ApplyConfiguration peut donc viser un conteneur précis par son nom, sans toucher aux autres :
+
+```yaml title="requests-par-defaut.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: requests-par-defaut
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  failurePolicy: Fail
+  reinvocationPolicy: IfNeeded
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >
+          Object{
+            spec: Object.spec{
+              containers: object.spec.containers.filter(c, !has(c.resources) || !has(c.resources.requests)).map(c,
+                Object.spec.containers{
+                  name: c.name,
+                  resources: Object.spec.containers.resources{
+                    requests: {"cpu": "50m", "memory": "64Mi"}
+                  }
+                })
+            }
+          }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: requests-par-defaut
+spec:
+  policyName: requests-par-defaut
+```
+
+```bash
+$ kubectl run deux -n boutique --image=nginx:1.27 --overrides='{"spec":{"containers":[{"name":"web","image":"nginx:1.27","resources":{"requests":{"cpu":"200m"}}},{"name":"journal","image":"busybox:1.37","command":["sleep","infinity"]}]}}'
+pod/deux created
+$ kubectl get pod deux -n boutique -o jsonpath='{range .spec.containers[*]}{.name}: {.resources.requests}{"\n"}{end}'
+web: {"cpu":"200m"}
+journal: {"cpu":"50m","memory":"64Mi"}
+```
+
+Le conteneur `web` garde sa request de CPU, et ne reçoit **pas** de mémoire : la politique ne vise que les conteneurs **sans** requests (le `filter`). Le conteneur `journal`, qui n'en avait aucune, reçoit les deux valeurs. La fusion s'est faite conteneur par conteneur, grâce à la clé `name` de la liste associative : la politique n'a renvoyé que `journal`, et `web` n'a pas bougé. Le test `!has(c.resources) || …` protège le cas d'un conteneur sans aucun champ `resources` : ne lis jamais un champ imbriqué sans vérifier son parent.
+
+<Encadre type="attention" title="Ce qu'une ApplyConfiguration ne peut pas faire">
+Elle ne peut pas modifier une structure, une map ou une liste **atomique** (marquée `x-kubernetes-map-type: atomic` ou `x-kubernetes-list-type: atomic` dans le schéma) : la fusion remplacerait tout le contenu, et effacerait des valeurs sans le dire. L'API server refuse alors la mutation. Pour ces champs, et pour **retirer** quelque chose, on utilise un JSONPatch.
+</Encadre>
+
+## L'autre forme : JSONPatch
+
+Un JSONPatch (RFC 6902) est une liste d'opérations explicites : `add`, `remove`, `replace`, `test`, `copy`, `move`, chacune sur un chemin (`/metadata/annotations/...`). L'expression CEL renvoie cette liste. Exemple : noter dans une annotation qui a créé chaque Deployment :
+
+```yaml title="annotation-createur.yaml"
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: annotation-createur
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["deployments"]
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >
+          (has(object.metadata.annotations) ? [] :
+            [JSONPatch{op: "add", path: "/metadata/annotations", value: {}}]) +
+          [JSONPatch{op: "add", path: "/metadata/annotations/" + jsonpatch.escapeKey("cursus.dev/cree-par"), value: request.userInfo.username}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: annotation-createur
+spec:
+  policyName: annotation-createur
+```
+
+```bash
+$ kubectl create deployment api -n boutique --image=nginx:1.27
+deployment.apps/api created
+$ kubectl get deployment api -n boutique -o jsonpath='{.metadata.annotations}'
+{"cursus.dev/cree-par":"kubernetes-admin","deployment.kubernetes.io/revision":"1"}
+```
+
+Deux pièges de JSONPatch sont dans cet exemple :
+
+- **`add` sur un chemin dont le parent n'existe pas échoue.** Si le Deployment n'a aucune annotation, `/metadata/annotations/...` n'a pas de parent : il faut d'abord créer la map vide. Mais créer la map vide **quand elle existe déjà l'écrase**, avec toutes les annotations de l'utilisateur. D'où le test `has(...)`.
+- **Les `/` et `~` d'une clé doivent être échappés** (`~1` et `~0`) : c'est ce que fait `jsonpatch.escapeKey()`. Sans lui, `cursus.dev/cree-par` serait lu comme deux niveaux.
+
+ApplyConfiguration est plus sûre (pas de chemins, pas d'index, fusion qui respecte les listes associatives) ; JSONPatch est plus puissant (supprimer, remplacer, toucher aux listes atomiques). Préfère la première, garde la seconde pour ce qu'elle seule sait faire.
+
+## Ce qui sort d'une mutation passe encore la validation
+
+Une mutation n'est pas une porte dérobée. Son résultat traverse ensuite la validation de l'objet, puis toute l'admission validante ([leçon 1](/parcours/kubernetes/admission/chaine-d-admission)). Une erreur dans l'expression qui produit une valeur invalide, et l'utilisateur reçoit :
+
+```bash
+$ kubectl run test -n boutique --image=nginx:1.27
+The Pod "test" is invalid: metadata.labels: Invalid value: "Paris Nord": a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')
+```
+
+Le message parle d'un champ que l'utilisateur n'a pas écrit, sans nommer la politique. C'est le pire message à déboguer. Teste toujours une politique mutante avec `--dry-run=server -o yaml`, et relis l'objet produit.
+
+Si c'est l'**évaluation** de l'expression qui échoue (champ absent, mauvais type), `failurePolicy` décide, comme pour une VAP, et le message nomme alors la politique :
+
+```bash
+$ kubectl run test2 -n boutique --image=nginx:1.27
+The pods "test2" is invalid: : policy 'priorite' with binding 'priorite' denied request: expression 'Object{metadata: Object.metadata{labels: {"priorite": string(int(object.metadata.annotations["cursus.dev/priorite"]) + 1)}}}
+' resulted in error: no such key: annotations
+```
+
+## L'ordre, et la réinvocation
+
+Dans la chaîne, le plugin `MutatingAdmissionPolicy` passe **avant** `MutatingAdmissionWebhook`, et après tous les plugins mutants intégrés. Entre plusieurs politiques mutantes, l'ordre n'est pas un contrat documenté : n'écris jamais deux politiques qui dépendent l'une de l'autre.
+
+Le cas classique : une première mutation ajoute un conteneur (un sidecar), une seconde pose des requests sur les conteneurs qui n'en ont pas. Si la seconde passe en premier, le sidecar arrive trop tard et reste sans requests. `reinvocationPolicy: IfNeeded` règle ce cas : si un autre plugin modifie l'objet **après** le passage de la politique, l'API server la rappelle une fois de plus. Une seule : ne compte pas sur une chaîne de réinvocations.
+
+D'où la règle d'or, déjà vue en leçon 1, qui devient vitale ici : **une mutation doit être idempotente**. Appliquée deux fois, elle donne le même objet. « Ajouter le label s'il manque » l'est. « Ajouter un conteneur » ne l'est pas, sauf si on vérifie d'abord qu'il n'est pas déjà là. Une ApplyConfiguration est naturellement idempotente (fusionner deux fois la même chose ne change rien) ; un JSONPatch avec `add` sur une liste ne l'est pas.
+
+## Mutations et outils déclaratifs
+
+Une mutation change l'objet **stocké** par rapport à ce que l'utilisateur a envoyé. Avec `kubectl apply` côté client, ou un outil GitOps (chapitre 28), ça peut créer une **dérive** perpétuelle : l'outil voit une différence entre Git et le cluster, la corrige, la politique la remet, et ainsi de suite.
+
+Deux habitudes évitent la plupart des problèmes :
+
+- **muter les Pods plutôt que leurs modèles.** Un Pod n'est géré par aucun outil déclaratif : son propriétaire est un ReplicaSet. Muter le Deployment lui-même, c'est entrer en conflit avec l'outil qui le gère ;
+- **muter seulement ce qui est absent** (une `matchCondition` ou un `filter`) : l'outil ne voit pas de différence sur les champs qu'il gère, et le server-side apply (chapitre 18) attribue les champs ajoutés à un autre gestionnaire.
+
+## MAP, webhook mutant ou Kyverno ?
+
+| | MutatingAdmissionPolicy | Webhook mutant | Kyverno (MutatingPolicy) |
+| --- | --- | --- | --- |
+| Où ça tourne | dans l'API server | ton service HTTPS | le service de Kyverno (webhook) |
+| Langage | CEL | ce que tu veux | CEL (+ bibliothèques Kyverno) |
+| Panne possible | aucune dépendance externe | le service tombe, les certificats expirent | idem webhook |
+| Données externes | non (seulement le paramètre) | oui | oui (autres objets, appels HTTP) |
+| Objets existants | non, seulement à l'admission | non | en option (`mutateExisting`) |
+| Rapports | métriques | à toi de les écrire | PolicyReports |
+
+Kyverno sait d'ailleurs **générer** des MutatingAdmissionPolicy à partir de ses propres politiques (leçon 5) : l'écriture dans Kyverno, l'exécution dans l'API server.
+
+## Essaie
+
+Dans le [playground](/playgrounds/kubernetes) :
+
+1. Vérifie toi-même la maturité : `kubectl api-resources | grep mutating`, puis `kubectl explain mutatingadmissionpolicy.spec.mutations`.
+2. Crée `label-equipe`, puis un Pod dans un namespace sans label `equipe` : quelle valeur reçoit-il ?
+3. Crée un Pod qui a déjà `equipe=moi` : vérifie que la politique ne l'a pas écrasé. Retire la `matchCondition` et recommence.
+4. Écris une politique qui pose `securityContext.allowPrivilegeEscalation: false` sur chaque conteneur de chaque Pod (ApplyConfiguration sur `Object.spec.containers`, comme les requests). Vérifie avec `--dry-run=server -o yaml`.
+5. Transforme `annotation-createur` en retirant le test `has(...)`, puis crée un Deployment avec une annotation : elle a disparu. Remets le test.
+
+## Les erreurs fréquentes
+
+- **Chercher MutatingAdmissionPolicy en `v1beta1` sur un cluster 1.36**, ou en `v1` sur un 1.35. Vérifie avec `kubectl api-resources`.
+- **Oublier le binding.** Comme pour une VAP, la politique seule ne fait rien.
+- **Une mutation non idempotente.** Un `add` sur une liste qui s'ajoute à chaque réinvocation, un compteur qu'on incrémente.
+- **Écraser ce que l'utilisateur a choisi.** Sans `matchCondition` ou `filter`, la politique remplace la valeur existante.
+- **Un JSONPatch `add` sur une map absente**, ou qui recrée une map présente. Teste `has()` avant.
+- **Une mutation qui produit un objet invalide.** L'erreur 422 qui en résulte ne nomme pas la politique. `--dry-run=server` avant de déployer.
+
+## À retenir
+
+- MutatingAdmissionPolicy est **stable et active par défaut en 1.36** (`admissionregistration.k8s.io/v1`). En 1.34 et 1.35, elle était en bêta, éteinte, derrière une feature gate et `--runtime-config`.
+- Même structure qu'une VAP : politique, binding (périmètre, paramètre, **pas d'action**), paramètre facultatif. `mutations` remplace `validations`.
+- **ApplyConfiguration** : un morceau d'objet (`Object{...}`) fusionné comme en server-side apply ; sûre, respecte les listes associatives, impossible sur les champs atomiques. **JSONPatch** : des opérations explicites ; puissante, mais attention aux parents absents et aux clés à échapper.
+- Les mutations passent avant les webhooks mutants. `reinvocationPolicy: IfNeeded` rappelle la politique si l'objet change après elle. Toute mutation doit être **idempotente**.
+- Le résultat d'une mutation passe encore la validation de l'objet et toute l'admission validante. Teste avec `--dry-run=server -o yaml`.
+- Mute de préférence les Pods, et seulement ce qui est absent, pour ne pas te battre avec les outils déclaratifs.

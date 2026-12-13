@@ -1,0 +1,51 @@
+---
+title: "Lab : plus rien ne se crée dans le cluster (un webhook en panne)"
+description: Un webhook de validation en panne empêche toute création de Pod, y compris la sienne. Lis les vrais messages de l'API server, sors du blocage sans débrancher la règle, répare le TLS, puis rends le webhook assez solide pour que ça ne recommence pas.
+duration: 20
+---
+
+Lundi matin. Vendredi, l'équipe sécurité a installé **garde**, un webhook de validation qui refuse les images sans tag précis (`nginx`, `nginx:latest`). Pendant le week-end, quelqu'un a « fait des économies » sur le namespace `garde`. Depuis, plus aucun Pod ne se crée : la mise à jour de l'appli `boutique` (de `nginx:1.27` à `nginx:1.28`) est bloquée, et `kubectl run` échoue partout.
+
+La règle de garde doit **rester en vigueur** : pas question de supprimer sa configuration ni de la passer en `failurePolicy: Ignore` pour s'en débarrasser. (En vraie urgence, supprimer la configuration est la sortie de secours : elle ne passe jamais par les webhooks. Ici, on répare proprement.)
+
+Ce qui est en place :
+
+- namespace **`garde`** : le Deployment `garde` (Python, `/app/garde.py`), son Service `garde` (443 vers 8443), le Secret `garde-tls` (`tls.crt`, `tls.key`, et `ca.crt`, l'autorité qui a signé le certificat) ;
+- la **ValidatingWebhookConfiguration** `garde` ;
+- namespace **`boutique`** : le Deployment `boutique`, deux réplicas.
+
+Le code du webhook est dans `/root/garde/garde.py`, si tu veux le lire.
+
+<Etapes>
+<Etape title="Lire le message">
+`failed calling webhook` (l'appel a échoué) ou `denied the request` (le webhook a dit non) ? Puis la cause, à la fin : `connection refused`, `x509`, `context deadline exceeded`.
+</Etape>
+<Etape title="Remonter du message à l'objet">
+Le nom du webhook mène à sa configuration (`kubectl get validatingwebhookconfigurations`), qui mène au Service, qui mène aux Pods.
+</Etape>
+<Etape title="Penser à la boucle">
+Qui valide la création du Pod du webhook ? Si c'est lui-même, il ne peut pas renaître.
+</Etape>
+<Etape title="Tester sans rien créer">
+`kubectl run x --image=nginx:1.27 --dry-run=server` traverse toute l'admission sans rien écrire. Avec `--image=nginx`, garde doit refuser.
+</Etape>
+</Etapes>
+
+| Pour… | Commande |
+| --- | --- |
+| voir la configuration complète | `kubectl get validatingwebhookconfiguration garde -o yaml` |
+| la modifier | `kubectl edit validatingwebhookconfiguration garde`, ou `kubectl patch … --type=json` |
+| les échecs de création d'un contrôleur | `kubectl describe rs -n <ns>`, ou `kubectl get events -n <ns> --field-selector reason=FailedCreate` |
+| les endpoints d'un Service | `kubectl get endpointslices -n garde` |
+| lire une clé d'un Secret, en base64 | `kubectl get secret garde-tls -n garde -o jsonpath='{.data.ca\.crt}'` |
+| ce que garde a vu | `kubectl logs -n garde deploy/garde` |
+
+<Encadre type="astuce" title="Patcher un champ d'une liste">
+La configuration contient une liste `webhooks`. Un patch JSON vise le premier élément par son index : `kubectl patch validatingwebhookconfiguration garde --type=json -p '[{"op":"replace","path":"/webhooks/0/timeoutSeconds","value":3}]'`.
+</Encadre>
+
+<Encadre type="info" title="Le namespace cursus-lab">
+Il sert à la préparation du lab. Ce n'est pas une panne : n'y touche pas.
+</Encadre>
+
+Rappels : [Les webhooks d'admission](/parcours/kubernetes/admission/webhooks), et la lecture des certificats au chapitre 15 ([Les certificats du cluster](/parcours/kubernetes/administration/certificats)).

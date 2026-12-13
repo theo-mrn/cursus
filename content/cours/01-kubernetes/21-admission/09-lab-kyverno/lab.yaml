@@ -1,0 +1,181 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation :
+# - Kyverno 1.20.0 (chart Helm 3.10.0, version figée), installation minimale : sans cleanup controller,
+#   PolicyException activées et limitées au namespace kyverno. Mesuré : cluster et setup prêts en 74 à 142 s
+#   (lab:test) ; mémoire au plus haut 1,2 Gio pour controlplane, 0,55 Gio pour node01 ; les trois contrôleurs
+#   de Kyverno pèsent ~250 Mo au repos (admission 120, reports 80, background 50).
+# - namespace boutique (label equipe=paiement) et trois Deployments d'un réplica :
+#   catalogue (limite de mémoire), panier et ancien (sans limite).
+# Les vérifications de refus passent par --dry-run=server : Kyverno déclare ses webhooks sans effet de bord.
+
+cluster:
+  workers: 1
+
+setup: |
+  helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version 3.10.0 -n kyverno --create-namespace --set cleanupController.enabled=false --set features.policyExceptions.enabled=true --set features.policyExceptions.namespace=kyverno >/dev/null
+  kubectl create namespace boutique >/dev/null
+  kubectl label namespace boutique equipe=paiement >/dev/null
+  kubectl create deployment catalogue -n boutique --image=nginx:1.27 --dry-run=client -o json | jq '.spec.template.spec.containers[0].resources = {"limits": {"memory": "128Mi"}}' | kubectl apply -f - >/dev/null
+  kubectl create deployment panier -n boutique --image=nginx:1.27 >/dev/null
+  kubectl create deployment ancien -n boutique --image=nginx:1.27 >/dev/null
+  kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=240s >/dev/null
+  kubectl -n boutique wait --for=condition=Available deployment --all --timeout=120s >/dev/null
+
+tasks:
+  - title: "Écris une ValidatingPolicy limites-memoire (policies.kyverno.io/v1) qui exige une limite de mémoire sur chaque conteneur de chaque Pod. Pour commencer, elle ne doit rien refuser : seulement rapporter."
+    hint: "Même forme qu'une ValidatingAdmissionPolicy, en un seul objet : validationActions [Audit], matchConstraints sur les pods (CREATE, UPDATE), une validation. Une limite peut manquer à deux niveaux : 'memory' in c.?resources.?limits.orValue({}). Puis kubectl get validatingpolicy : la colonne READY doit passer à True."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: policies.kyverno.io/v1
+      kind: ValidatingPolicy
+      metadata:
+        name: limites-memoire
+      spec:
+        validationActions: [Audit]
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["pods"]
+        validations:
+          - expression: "object.spec.containers.all(c, 'memory' in c.?resources.?limits.orValue({}))"
+            messageExpression: "'chaque conteneur de ' + object.metadata.name + ' doit avoir une limite de mémoire'"
+      Y
+      kubectl get validatingpolicy limites-memoire
+    check: |
+      test "$(kubectl get validatingpolicy limites-memoire -o jsonpath='{.spec.validationActions}')" = '["Audit"]'
+      kubectl run x -n boutique --image=nginx:1.27 --dry-run=server >/dev/null
+      kubectl get policyreports -n boutique -o json | jq -e '[.items[].results[]? | select(.policy == "limites-memoire" and .result == "fail")] | length > 0' >/dev/null
+
+  - type: input
+    title: "Attends une minute, puis lis les PolicyReports du namespace boutique. Le Deployment ancien viole la règle, c'est connu. Quel autre Deployment de boutique la viole ?"
+    hint: "kubectl get policyreports -n boutique -o wide donne une ligne par objet, avec ses colonnes PASS et FAIL. Le nom de l'objet est dans la colonne KIND/NAME (ou .scope.name en JSON)."
+    answer: "panier"
+    solution: |
+      kubectl get policyreports -n boutique -o wide
+      kubectl get policyreports -n boutique -o json | jq -r '.items[] | select(.summary.fail > 0) | .scope.kind + "/" + .scope.name'
+
+  - title: "Les équipes sont prévenues : passe limites-memoire en mode bloquant. Un Pod sans limite de mémoire doit être refusé à la création, un Pod avec limite accepté."
+    hint: "Une seule valeur à changer : validationActions, de Audit à Deny (kubectl patch --type=merge, ou kubectl edit). Teste avec kubectl run x -n boutique --image=nginx:1.27 --dry-run=server."
+    solution: |
+      kubectl patch validatingpolicy limites-memoire --type=merge -p '{"spec":{"validationActions":["Deny"]}}'
+      kubectl run x -n boutique --image=nginx:1.27 --dry-run=server     # refusé
+    solve: |
+      kubectl patch validatingpolicy limites-memoire --type=merge -p '{"spec":{"validationActions":["Deny"]}}'
+    check: |
+      out=$(kubectl run x -n boutique --image=nginx:1.27 --dry-run=server 2>&1 || true)
+      grep -q "limites-memoire" <<<"$out"
+      kubectl run x -n boutique --image=nginx:1.27 --dry-run=client -o json | jq '.spec.containers[0].resources = {"limits": {"memory": "64Mi"}}' | kubectl create -f - --dry-run=server >/dev/null
+
+  - title: "L'équipe data ne peut pas modifier ancien avant mars, mais ses Pods doivent pouvoir être recréés. Exempte de limites-memoire les Pods portant le label app=ancien du namespace boutique, et eux seuls, sans toucher à la politique."
+    hint: "Une PolicyException (policies.kyverno.io/v1), dans le namespace kyverno (le seul où cette installation les accepte) : policyRefs vers la ValidatingPolicy limites-memoire, et une matchCondition CEL sur object.metadata.namespace et le label app. Un label peut manquer : object.metadata.?labels['app'].orValue('')."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: policies.kyverno.io/v1
+      kind: PolicyException
+      metadata:
+        name: outil-ancien
+        namespace: kyverno
+      spec:
+        policyRefs:
+          - name: limites-memoire
+            kind: ValidatingPolicy
+        matchConditions:
+          - name: les-pods-ancien
+            expression: "object.metadata.namespace == 'boutique' && object.metadata.?labels['app'].orValue('') == 'ancien'"
+      Y
+      kubectl rollout restart deployment/ancien -n boutique
+    check: |
+      kubectl run x -n boutique --image=nginx:1.27 --labels=app=ancien --dry-run=server >/dev/null
+      out=$(kubectl run x -n boutique --image=nginx:1.27 --labels=app=panier --dry-run=server 2>&1 || true)
+      grep -q "limites-memoire" <<<"$out"
+      out=$(kubectl run x -n default --image=nginx:1.27 --labels=app=ancien --dry-run=server 2>&1 || true)
+      grep -q "limites-memoire" <<<"$out"
+      test "$(kubectl get validatingpolicy limites-memoire -o jsonpath='{.spec.validationActions}')" = '["Deny"]'
+
+  - title: "Chaque nouveau namespace doit recevoir une NetworkPolicy refuser-entrees qui bloque toutes les entrées vers tous ses Pods, et la retrouver si quelqu'un la supprime. Écris la GeneratingPolicy netpol-par-defaut."
+    hint: "matchConstraints sur les namespaces (CREATE), une variable avec object.metadata.name, et generate avec un template (interpolate: cel) dont le namespace vaut (( variables.ns )). La NetworkPolicy : podSelector {} et policyTypes [Ingress], sans aucune règle ingress. Pour qu'elle revienne : evaluation.synchronize.enabled. Essaie : kubectl create namespace essai, puis kubectl get networkpolicy -n essai."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: policies.kyverno.io/v1
+      kind: GeneratingPolicy
+      metadata:
+        name: netpol-par-defaut
+      spec:
+        evaluation:
+          synchronize:
+            enabled: true
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE"]
+              resources: ["namespaces"]
+        variables:
+          - name: ns
+            expression: "object.metadata.name"
+        generate:
+          - template:
+              interpolate: cel
+              value: |
+                apiVersion: networking.k8s.io/v1
+                kind: NetworkPolicy
+                metadata:
+                  name: refuser-entrees
+                  namespace: (( variables.ns ))
+                spec:
+                  podSelector: {}
+                  policyTypes: [Ingress]
+      Y
+      kubectl create namespace essai
+      sleep 5
+      kubectl get networkpolicy -n essai
+    check: |
+      ns=verif-$(date +%s%N)
+      kubectl create namespace $ns >/dev/null
+      trap "kubectl delete namespace $ns --wait=false >/dev/null 2>&1" EXIT
+      for i in $(seq 1 10); do kubectl get networkpolicy refuser-entrees -n $ns >/dev/null 2>&1 && break; sleep 2; done
+      kubectl get networkpolicy refuser-entrees -n $ns -o json | jq -e '.spec.podSelector == {} and .spec.policyTypes == ["Ingress"] and ((.spec.ingress // []) | length == 0)' >/dev/null
+      kubectl delete networkpolicy refuser-entrees -n $ns >/dev/null
+      for i in $(seq 1 10); do sleep 2; kubectl get networkpolicy refuser-entrees -n $ns >/dev/null 2>&1 && break; done
+      kubectl get networkpolicy refuser-entrees -n $ns >/dev/null
+
+  - title: "Dernière règle : un Pod créé dans un namespace qui porte le label equipe reçoit ce label, avec la même valeur, s'il ne l'a pas déjà. Écris la MutatingPolicy label-equipe."
+    hint: "Comme une MutatingAdmissionPolicy : matchConstraints sur les pods (CREATE) avec un namespaceSelector (equipe, Exists), une matchCondition qui écarte les Pods déjà labellisés, et une mutation ApplyConfiguration qui lit namespaceObject.metadata.labels['equipe']. Vérifie avec kubectl run … --dry-run=server -o yaml (avec une limite de mémoire, sinon limites-memoire refuse)."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: policies.kyverno.io/v1
+      kind: MutatingPolicy
+      metadata:
+        name: label-equipe
+      spec:
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE"]
+              resources: ["pods"]
+          namespaceSelector:
+            matchExpressions:
+              - key: equipe
+                operator: Exists
+        matchConditions:
+          - name: sans-label-equipe
+            expression: "!('equipe' in object.metadata.?labels.orValue({}))"
+        mutations:
+          - patchType: ApplyConfiguration
+            applyConfiguration:
+              expression: >
+                Object{
+                  metadata: Object.metadata{
+                    labels: {"equipe": namespaceObject.metadata.labels["equipe"]}
+                  }
+                }
+      Y
+    check: |
+      pod() { kubectl run x -n "$1" --image=nginx:1.27 $2 --dry-run=client -o json | jq '.spec.containers[0].resources = {"limits": {"memory": "64Mi"}}' | kubectl create -f - --dry-run=server -o json; }
+      test "$(pod boutique | jq -r '.metadata.labels.equipe')" = "paiement"
+      test "$(pod boutique --labels=equipe=moi | jq -r '.metadata.labels.equipe')" = "moi"
+      test "$(pod default | jq -r '.metadata.labels.equipe // "aucun"')" = "aucun"
