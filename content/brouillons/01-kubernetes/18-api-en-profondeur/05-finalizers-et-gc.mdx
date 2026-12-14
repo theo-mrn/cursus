@@ -1,0 +1,370 @@
+---
+title: "ownerReferences, garbage collector (foreground, background, orphan), finalizers et objets coincés en Terminating"
+description: "Qui supprime les ReplicaSets et les Pods d'un Deployment supprimé : le garbage collector et ses ownerReferences. Les trois politiques de propagation observées seconde par seconde, l'adoption d'orphelins, les références invalides qui font disparaître des objets, puis les finalizers, la suppression d'un namespace et ses cinq conditions, et pourquoi forcer /finalize laisse des zombies dans etcd."
+duration: 20
+---
+
+Tu supprimes un Deployment, et ses ReplicaSets et ses Pods disparaissent. Ce n'est pas l'API server qui fait ce ménage : il n'a supprimé **que** le Deployment. Le reste est l'œuvre d'un contrôleur du controller-manager, le **garbage collector** (ramasse-miettes, « GC »).
+
+À l'inverse, tu supprimes un namespace, et il reste `Terminating` pendant des heures. Ou une ConfigMap qui refuse de partir. Ces objets attendent quelque chose : un **finalizer**. Ces deux mécanismes sont la source de quelques-unes des pannes les plus pénibles en production, parce que la tentation de les contourner « à la main » est forte, et ses conséquences sont invisibles sur le moment. Cette leçon démonte les deux, avec des relevés réels.
+
+## ownerReferences : qui appartient à qui
+
+Un objet **dépendant** désigne son ou ses **propriétaires** dans `metadata.ownerReferences`. Le ReplicaSet d'un Deployment, puis l'un de ses Pods :
+
+```bash
+$ kubectl -n gc get rs -o json | jq -c '.items[0].metadata.ownerReferences'
+[{"apiVersion":"apps/v1","blockOwnerDeletion":true,"controller":true,"kind":"Deployment","name":"fg","uid":"e23578ac-0feb-42d2-995f-fbae9c88aeb1"}]
+$ kubectl -n gc get pod -o json | jq -c '.items[0].metadata.ownerReferences'
+[{"apiVersion":"apps/v1","blockOwnerDeletion":true,"controller":true,"kind":"ReplicaSet","name":"fg-66f459cb99","uid":"130fac6b-9a17-4bc4-ac4a-158d5c708089"}]
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `apiVersion`, `kind`, `name` | désignent le propriétaire, lisiblement |
+| `uid` | l'identifie **vraiment** : c'est ce champ que le GC vérifie |
+| `controller: true` | ce propriétaire est **le** contrôleur de l'objet (un seul au plus). C'est ce qui empêche deux ReplicaSets de se disputer un Pod |
+| `blockOwnerDeletion: true` | en suppression *foreground* (plus bas), le propriétaire attend la disparition de cet objet |
+
+Un objet peut avoir plusieurs propriétaires : il n'est ramassé que quand **tous** ont disparu.
+
+### Comment travaille le GC
+
+Le GC surveille **toutes** les ressources du cluster qui acceptent la suppression, avec des informers de **métadonnées** seules (le format `PartialObjectMetadata` de la leçon 1 : il n'a pas besoin du contenu). Il en tire un graphe des dépendances, en mémoire. Quand un propriétaire disparaît du graphe, il examine chaque dépendant : si plus aucun de ses propriétaires n'existe, il le supprime (avec une précondition sur l'`uid`, leçon 2).
+
+« Le propriétaire existe » veut dire : un objet avec ce **kind**, ce **nom** et cet **uid**, **dans le même namespace** que le dépendant. Les trois cas suivants ont été relevés sur un cluster de test. D'abord, un propriétaire légitime et un `uid` qui ne correspond à rien :
+
+```bash
+$ PUID=$(kubectl -n gc get cm parent -o jsonpath='{.metadata.uid}')
+$ kubectl -n gc apply -f enfants.yaml      # enfant-ok → uid de parent ; enfant-mauvais-uid → 11111111-2222-…
+configmap/enfant-ok created
+configmap/enfant-mauvais-uid created
+$ sleep 5; kubectl -n gc get cm
+NAME               DATA   AGE
+enfant-ok          0      5s
+kube-root-ca.crt   1      2m
+parent             0      5s
+```
+
+`enfant-mauvais-uid` a disparu en moins de cinq secondes. Pour le GC, son propriétaire n'existe pas, donc c'est un orphelin à ramasser. Ensuite, un dépendant dans un **autre namespace** que son propriétaire :
+
+```bash
+$ kubectl -n default apply -f enfant-autre-ns.yaml    # ownerReference vers gc/parent
+configmap/enfant-autre-ns created
+$ sleep 5; kubectl -n default get cm enfant-autre-ns
+Error from server (NotFound): configmaps "enfant-autre-ns" not found
+$ kubectl -n default get events --field-selector involvedObject.name=enfant-autre-ns
+LAST SEEN   TYPE      REASON                     OBJECT                      MESSAGE
+5s          Warning   OwnerRefInvalidNamespace   configmap/enfant-autre-ns   ownerRef [v1/ConfigMap, namespace: default, name: parent, uid: 7e6f7246-1971-44ce-9462-ef4afac2696a] does not exist in namespace "default"
+```
+
+Une `ownerReference` ne peut pas traverser les namespaces : le GC cherche le propriétaire **dans le namespace du dépendant**. Un objet global (un nœud, un ClusterRole) peut posséder des objets namespacés ; l'inverse est invalide.
+
+<Encadre type="danger" title="Restaurer du YAML exporté avec ses ownerReferences">
+Le scénario classique : on exporte des objets d'un cluster avec `kubectl get -o yaml`, et on les applique dans un autre (migration, restauration à la main). Les `ownerReferences` sont copiées avec leurs `uid`, qui n'existent pas dans le nouveau cluster. Les objets sont créés… puis **supprimés par le GC** quelques secondes plus tard, sans erreur pour l'utilisateur. Retire toujours `ownerReferences`, `uid`, `resourceVersion` et `managedFields` d'un export avant de le réappliquer. Les outils de sauvegarde (Velero, par exemple) le font pour toi.
+</Encadre>
+
+## Les trois politiques de propagation
+
+Au moment de supprimer un propriétaire, le client choisit ce qui arrive aux dépendants, dans le corps du `DELETE` (`propagationPolicy`) ou avec `kubectl delete --cascade=` :
+
+```bash
+$ kubectl -n demo delete cm jet2 -v=8 2>&1 | grep -A1 'Request Body" body=<'
+I1212 11:47:01.012077   51007 helper.go:202] "Request Body" body=<
+	{"propagationPolicy":"Background"}
+```
+
+`kubectl delete` envoie toujours explicitement `Background`, son défaut.
+
+<Schema src="/schemas/kubernetes/finalizers-et-gc.png" alt="Trois politiques de suppression d'un Deployment. Background : le Deployment disparaît tout de suite, le GC supprime ensuite le ReplicaSet et les Pods. Foreground : le Deployment reçoit un deletionTimestamp et le finalizer foregroundDeletion, le GC supprime d'abord les Pods puis le ReplicaSet, et le Deployment disparaît en dernier. Orphan : le Deployment reçoit le finalizer orphan, le GC retire les ownerReferences du ReplicaSet, qui continue à tourner avec ses Pods." />
+
+### Background : tout de suite, le ménage après
+
+Le propriétaire est retiré d'etcd immédiatement ; l'API répond un `Status` `Success`. Le GC voit ensuite des dépendants sans propriétaire et les supprime, à son rythme. Pendant quelques instants, des Pods tournent sans ReplicaSet ni Deployment.
+
+### Foreground : les enfants d'abord
+
+Pour l'observer, il faut des Pods qui mettent du temps à mourir. Ces Pods exécutent `sleep`, qui ignore le signal d'arrêt : le kubelet attend donc tout leur délai de grâce (10 s ici) avant de les tuer.
+
+```bash
+$ kubectl -n gc delete deploy lent --cascade=foreground --wait=false
+deployment.apps "lent" deleted from gc namespace
+```
+
+Puis une ligne par seconde, les finalizers du Deployment, ceux du ReplicaSet, et l'état des Pods :
+
+```text
+t+1:  deploy=["foregroundDeletion"] rs=["foregroundDeletion"] pods=Terminating Terminating
+t+2:  deploy=["foregroundDeletion"] rs=["foregroundDeletion"] pods=Terminating Terminating
+…
+t+10: deploy=["foregroundDeletion"] rs=["foregroundDeletion"] pods=Terminating Terminating
+t+11: deploy=["foregroundDeletion"] rs=["foregroundDeletion"] pods=Terminating Error
+t+12: deploy=["foregroundDeletion"] rs=["foregroundDeletion"] pods=Error
+t+13: deploy=absent rs= pods=
+```
+
+Et pendant ce temps, l'objet Deployment :
+
+```bash
+$ kubectl -n gc get deploy lent2 -o yaml | grep -E 'deletion|finalizers' -A1
+  deletionGracePeriodSeconds: 0
+  deletionTimestamp: "2026-12-12T10:31:54Z"
+  finalizers:
+  - foregroundDeletion
+```
+
+Le mécanisme : l'API server pose un `deletionTimestamp` et le finalizer `foregroundDeletion`, puis s'arrête là. Le GC voit ce finalizer, applique la même politique au ReplicaSet (qui reçoit à son tour `foregroundDeletion`), supprime les Pods, attend qu'ils aient **vraiment** disparu, retire le finalizer du ReplicaSet, puis celui du Deployment. Le Deployment est le **dernier** à partir, au bout de 13 secondes. Ne sont attendus que les dépendants marqués `blockOwnerDeletion: true`.
+
+C'est la politique à choisir quand un script doit savoir que **tout** est parti avant de continuer (recréer un objet du même nom, par exemple) : `kubectl delete --cascade=foreground --wait` ne rend la main qu'à la fin.
+
+### Orphan : couper le lien
+
+```bash
+$ kubectl -n gc delete deploy orph --cascade=orphan
+deployment.apps "orph" deleted from gc namespace
+$ kubectl -n gc get deploy,rs,pod -l app=orph
+NAME                              DESIRED   CURRENT   READY   AGE
+replicaset.apps/orph-7c7748fcdb   2         2         2       3s
+
+NAME                        READY   STATUS    RESTARTS   AGE
+pod/orph-7c7748fcdb-2nzj6   1/1     Running   0          3s
+pod/orph-7c7748fcdb-5b2fm   1/1     Running   0          3s
+$ kubectl -n gc get rs -l app=orph -o jsonpath='{.items[0].metadata.ownerReferences}{"\n"}'
+
+```
+
+Le Deployment reçoit le finalizer `orphan` ; le GC **retire les `ownerReferences`** de ses dépendants, puis le finalizer. Le ReplicaSet et ses Pods continuent à tourner, sans propriétaire.
+
+Recrée maintenant un Deployment identique (même sélecteur, même gabarit de Pod) :
+
+```bash
+$ kubectl -n gc apply -f orph.yaml
+$ kubectl -n gc get rs -l app=orph -o json | jq -c '.items[] | {name: .metadata.name, owner: .metadata.ownerReferences[0].name, uid: .metadata.ownerReferences[0].uid}'
+{"name":"orph-7c7748fcdb","owner":"orph","uid":"07a122fb-15bd-4c65-96f7-3c500f396a33"}
+$ kubectl -n gc get deploy orph -o jsonpath='{.metadata.uid}{"\n"}'
+07a122fb-15bd-4c65-96f7-3c500f396a33
+$ kubectl -n gc get pod -l app=orph
+NAME                    READY   STATUS    RESTARTS   AGE
+orph-7c7748fcdb-2nzj6   1/1     Running   0          5s
+orph-7c7748fcdb-5b2fm   1/1     Running   0          5s
+```
+
+Le nouveau Deployment a **adopté** le ReplicaSet orphelin (son sélecteur correspond, et le hash du gabarit est le même) : aucun Pod n'a été recréé. Les contrôleurs adoptent ce qui correspond à leur sélecteur et n'a pas de contrôleur.
+
+C'est la technique pour changer un champ **immuable** sans couper le service. L'exemple de production le plus courant : les `volumeClaimTemplates` d'un StatefulSet ne se modifient pas. On supprime le StatefulSet en `--cascade=orphan`, ses Pods et leurs volumes continuent à tourner, on le recrée avec le champ modifié, et il adopte les Pods existants.
+
+## Les finalizers
+
+Un **finalizer** est une simple chaîne dans `metadata.finalizers`. Sa présence dit : « quelqu'un doit faire un travail avant que cet objet disparaisse ». Les règles, toutes vérifiables :
+
+```bash
+$ kubectl -n coince apply -f verrou.yaml        # ConfigMap avec finalizers: ["cursus.io/sauvegarde"]
+configmap/verrou created
+$ kubectl -n coince delete cm verrou --wait=false
+configmap "verrou" deleted from coince namespace
+$ kubectl -n coince get cm verrou -o jsonpath='{.metadata.deletionTimestamp} {.metadata.deletionGracePeriodSeconds} {.metadata.finalizers}{"\n"}'
+2026-12-12T10:32:18Z 0 ["cursus.io/sauvegarde"]
+```
+
+1. Un `DELETE` sur un objet qui a des finalizers ne le supprime pas : l'API server pose un `deletionTimestamp`, et c'est tout. kubectl affiche `deleted`, ce qui trompe tout le monde.
+2. L'objet reste lisible et **modifiable** :
+
+   ```bash
+   $ kubectl -n coince patch cm verrou -p '{"data":{"a":"2"}}'
+   configmap/verrou patched
+   ```
+
+3. On ne peut **plus ajouter** de finalizer :
+
+   ```bash
+   $ kubectl -n coince patch cm verrou --type=json -p '[{"op":"add","path":"/metadata/finalizers/-","value":"autre.io/x"}]'
+   The ConfigMap "verrou" is invalid: metadata.finalizers: Forbidden: no new finalizers can be added if the object is being deleted, found new finalizers []string{"autre.io/x"}
+   ```
+
+4. Le `deletionTimestamp` ne peut pas être retiré : il n'y a **pas d'annulation** d'une suppression.
+5. Quand la liste devient vide, l'API server supprime l'objet pour de bon.
+
+Celui qui a posé le finalizer (un contrôleur, en général) surveille les objets qui ont un `deletionTimestamp`, fait son travail (supprimer un équilibreur de charge chez le fournisseur cloud, sauvegarder des données, libérer une adresse), puis **retire sa chaîne** par un patch. Si ce contrôleur n'existe plus, personne ne retirera jamais la chaîne : l'objet est coincé.
+
+Les finalizers que tu croiseras le plus :
+
+| Finalizer | Posé par | Attend |
+| --- | --- | --- |
+| `kubernetes.io/pvc-protection` | contrôleur de protection | qu'aucun Pod n'utilise plus le PVC |
+| `kubernetes.io/pv-protection` | contrôleur de protection | que le PV ne soit plus lié |
+| `foregroundDeletion`, `orphan` | l'API server, à la demande | le GC (plus haut) |
+| `service.kubernetes.io/load-balancer-cleanup` | contrôleur de Services | la suppression de l'équilibreur cloud |
+| `batch.kubernetes.io/job-tracking` | contrôleur de Jobs | que le Job ait compté ce Pod |
+| les tiens, `<domaine>/<nom>` | ton opérateur (chapitre 20) | ton code de nettoyage |
+
+Un exemple sans rien d'exotique : un PVC encore monté.
+
+```bash
+$ kubectl -n gc delete pvc donnees --wait=false
+persistentvolumeclaim "donnees" deleted from gc namespace
+$ kubectl -n gc get pvc donnees
+NAME      STATUS        VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+donnees   Terminating   pvc-10a10f33-81b1-4b20-bd77-ea9cf4a8411b   1Gi        RWO            standard       <unset>                 6s
+$ kubectl -n gc describe pvc donnees | grep -E 'Status|Finalizers|Used By'
+Status:        Terminating (lasts 3s)
+Finalizers:    [kubernetes.io/pvc-protection]
+Used By:       base
+```
+
+`Used By: base` donne la réponse : le PVC partira quand le Pod `base` sera supprimé. Ce finalizer protège tes données d'une suppression accidentelle ; le retirer à la main pendant que le Pod écrit, c'est risquer de les perdre.
+
+## La suppression d'un namespace
+
+Un namespace a **deux** sortes de finalizers. Ceux de `metadata.finalizers`, comme tout objet. Et `spec.finalizers`, qui contient `kubernetes` : c'est la place du **contrôleur de namespaces**. Quand tu supprimes un namespace, il passe en phase `Terminating`, et ce contrôleur :
+
+1. interroge la **discovery** (leçon 1) pour connaître toutes les ressources namespacées du cluster, CRD et API agrégées comprises ;
+2. supprime les Pods en premier (`OrderedNamespaceDeletion`, stable en 1.36 : une NetworkPolicy ne doit pas disparaître pendant que les Pods qu'elle protège tournent encore), puis tout le reste ;
+3. attend que chaque objet ait vraiment disparu, finalizers compris ;
+4. retire `kubernetes` de `spec.finalizers`, et le namespace disparaît.
+
+À chaque passage, il écrit son diagnostic dans `status.conditions`. Un namespace coincé par la ConfigMap `verrou` (son finalizer n'a pas de contrôleur) :
+
+```bash
+$ kubectl delete ns coince --wait=false
+$ kubectl get ns coince -o json | jq '{spec, status}'
+{
+  "spec": { "finalizers": ["kubernetes"] },
+  "status": {
+    "conditions": [
+      { "type": "NamespaceDeletionDiscoveryFailure", "status": "False", "reason": "ResourcesDiscovered",
+        "message": "All resources successfully discovered" },
+      { "type": "NamespaceDeletionGroupVersionParsingFailure", "status": "False", "reason": "ParsedGroupVersions",
+        "message": "All legacy kube types successfully parsed" },
+      { "type": "NamespaceDeletionContentFailure", "status": "False", "reason": "ContentDeleted",
+        "message": "All content successfully deleted, may be waiting on finalization" },
+      { "type": "NamespaceContentRemaining", "status": "True", "reason": "SomeResourcesRemain",
+        "message": "Some resources are remaining: configmaps. has 1 resource instances" },
+      { "type": "NamespaceFinalizersRemaining", "status": "True", "reason": "SomeFinalizersRemain",
+        "message": "Some content in the namespace has finalizers remaining: cursus.io/sauvegarde in 1 resource instances" }
+    ],
+    "phase": "Terminating"
+  }
+}
+```
+
+(Sortie remise en forme, sans les dates.) Les cinq conditions se lisent comme une checklist. Toute condition à `True` est une piste :
+
+| Condition à `True` | Sens | Où chercher |
+| --- | --- | --- |
+| `NamespaceDeletionDiscoveryFailure` | la discovery a échoué pour un groupe : le contrôleur ne **peut pas savoir** ce qui reste | `kubectl get apiservices`, une ligne `False` |
+| `NamespaceDeletionGroupVersionParsingFailure` | un groupe/version illisible | rare |
+| `NamespaceDeletionContentFailure` | des suppressions ont échoué | le message donne l'erreur |
+| `NamespaceContentRemaining` | des objets restent, par type | lister ces types dans le namespace |
+| `NamespaceFinalizersRemaining` | des objets restants ont des finalizers, avec leur nom | le contrôleur qui les gère existe-t-il encore ? |
+
+### La deuxième cause classique : une API agrégée en panne
+
+Un `APIService` pointe vers un Service qui n'existe plus (un metrics-server désinstallé à moitié, par exemple). Un namespace **vide** ne peut alors plus être supprimé :
+
+```bash
+$ kubectl get apiservice v1beta1.metriques.cursus.io
+NAME                          SERVICE                     AVAILABLE                 AGE
+v1beta1.metriques.cursus.io   kube-system/metriques-api   False (ServiceNotFound)   3s
+$ kubectl create ns bloque; kubectl delete ns bloque --wait=false
+$ kubectl get ns bloque -o json | jq -c '.status.conditions[] | select(.status=="True") | {type, message}'
+{"type":"NamespaceDeletionDiscoveryFailure","message":"Discovery failed for some groups, 1 failing: unable to retrieve the complete list of server APIs: metriques.cursus.io/v1beta1: stale GroupVersion discovery: metriques.cursus.io/v1beta1"}
+$ kubectl delete apiservice v1beta1.metriques.cursus.io
+```
+
+Le contrôleur refuse de conclure qu'un namespace est vide tant qu'il ne peut pas interroger **tous** les groupes : il pourrait y rester des objets de `metriques.cursus.io`. Une fois l'APIService supprimé (ou réparé), le namespace est parti en 6 secondes. Note que `kubectl api-resources` ne signale plus rien dans ce cas en 1.36 (la discovery agrégée marque juste le groupe `Stale`) : seul `kubectl get apiservices` le montre.
+
+### Le faux remède : forcer /finalize
+
+Tu trouveras partout sur Internet cette recette : vider `spec.finalizers` par la sous-ressource `finalize` du namespace.
+
+```bash
+$ kubectl get ns coince -o json | jq '.spec.finalizers=[]' | kubectl replace --raw /api/v1/namespaces/coince/finalize -f - | jq -c '{phase: .status.phase, spec}'
+{"phase":"Terminating","spec":{}}
+$ kubectl get ns coince
+Error from server (NotFound): namespaces "coince" not found
+```
+
+Le namespace a disparu. Mais regarde ce qui reste :
+
+```bash
+$ kubectl get cm -A | grep -E 'NAMESPACE|coince'
+NAMESPACE            NAME                                                   DATA   AGE
+coince               verrou                                                 1      16s
+$ kubectl -n kube-system exec etcd-controlplane -- etcdctl --cacert /etc/kubernetes/pki/etcd/ca.crt --cert /etc/kubernetes/pki/etcd/server.crt --key /etc/kubernetes/pki/etcd/server.key get /registry/configmaps/coince --prefix --keys-only
+/registry/configmaps/coince/verrou
+```
+
+La ConfigMap est toujours dans etcd, dans un namespace qui n'existe plus. Et le jour où quelqu'un recrée un namespace du même nom :
+
+```bash
+$ kubectl create ns coince
+namespace/coince created
+$ kubectl -n coince get cm
+NAME               DATA   AGE
+kube-root-ca.crt   1      0s
+verrou             1      17s
+```
+
+Le **zombie** réapparaît, toujours en cours de suppression, avec son finalizer. Avec des CRD gérées par un opérateur, ce sont des ressources « fantômes » qui ressurgissent dans un nouvel environnement. Et le travail que les finalizers protégeaient (supprimer un équilibreur de charge, un disque, une entrée DNS chez un fournisseur cloud) n'a **jamais** été fait : il continue de coûter, sans que personne ne le sache.
+
+La bonne méthode, dans l'ordre :
+
+1. lire les conditions du namespace ;
+2. pour une discovery en échec : réparer ou supprimer l'`APIService` en panne ;
+3. pour des finalizers : faire revenir le contrôleur qui les gère (réinstaller l'opérateur le temps du nettoyage), ou, si le travail de nettoyage est réellement inutile, retirer le finalizer **de l'objet** (pas du namespace) en connaissant ce que tu sautes :
+
+   ```bash
+   $ kubectl -n coince patch cm verrou --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]'
+   ```
+
+Pour lister ce qui reste vraiment dans un namespace (tous les types, pas seulement ceux de `kubectl get all`) :
+
+```bash
+$ kubectl api-resources --verbs=list --namespaced -o name | xargs -n 1 kubectl get -n coince --ignore-not-found --show-kind -o name
+```
+
+## Essaie
+
+Dans le [playground Kubernetes](/playgrounds/kubernetes-solo) (ou le [lab des finalizers](/parcours/kubernetes/api-en-profondeur/lab-finalizers), qui reprend ces pannes sous forme d'enquête).
+
+<Etapes>
+<Etape title="Voir les trois politiques">
+Crée un Deployment de deux Pods `busybox` qui exécutent `sleep 3600`, avec `terminationGracePeriodSeconds: 10`. Supprime-le en `--cascade=foreground --wait=false` et observe chaque seconde les finalizers du Deployment et du ReplicaSet. Recommence en `orphan`, puis recrée le Deployment : les Pods sont-ils recréés ?
+</Etape>
+<Etape title="Faire disparaître un objet par erreur">
+Crée une ConfigMap dont l'`ownerReference` pointe un `uid` inventé. Compte les secondes avant sa disparition.
+</Etape>
+<Etape title="Bloquer une suppression">
+Pose un finalizer `cursus.io/test` sur une ConfigMap, supprime-la, modifie-la, essaie d'ajouter un second finalizer. Puis retire le finalizer.
+</Etape>
+<Etape title="Coincer un namespace, puis le débloquer proprement">
+Mets la ConfigMap à finalizer dans un namespace, supprime le namespace, lis les cinq conditions. Débloque-le en retirant le finalizer de la ConfigMap, et vérifie avec `kubectl get cm -A` qu'il ne reste rien.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="Des objets fraîchement appliqués disparaissent tout seuls">
+Leurs `ownerReferences` pointent un `uid` absent, ou un propriétaire dans un autre namespace (event `OwnerRefInvalidNamespace`). Retire les `ownerReferences` copiées d'un autre cluster.
+</Encadre>
+
+<Encadre type="attention" title="no new finalizers can be added if the object is being deleted">
+L'objet a déjà un `deletionTimestamp`. Un contrôleur doit poser ses finalizers **à la création** (ou à la première réconciliation), jamais au moment de la suppression.
+</Encadre>
+
+<Encadre type="attention" title="Namespace en Terminating depuis des heures">
+Lis `status.conditions`. `NamespaceDeletionDiscoveryFailure` : une `APIService` en panne. `NamespaceFinalizersRemaining` : le message nomme le finalizer et le nombre d'objets. Ne force pas `/finalize` : les objets resteraient dans etcd et réapparaîtraient avec un namespace du même nom.
+</Encadre>
+
+<Encadre type="attention" title="Un PVC reste Terminating">
+`kubernetes.io/pvc-protection` : un Pod l'utilise encore (`Used By` dans `describe`). Supprime le Pod, ou le contrôleur qui le recrée.
+</Encadre>
+
+## À retenir
+
+- L'API server ne supprime que l'objet demandé ; le **garbage collector** du controller-manager supprime les dépendants, d'après leurs `ownerReferences` (vérifiées par `uid`, dans le même namespace).
+- Un `uid` qui ne correspond à rien, ou un propriétaire dans un autre namespace : le dépendant est **supprimé**. Attention aux exports YAML réappliqués.
+- **Background** (défaut de kubectl) : le propriétaire part d'abord. **Foreground** : finalizer `foregroundDeletion`, les dépendants (`blockOwnerDeletion`) partent d'abord. **Orphan** : finalizer `orphan`, les `ownerReferences` sont retirées et les dépendants survivent, prêts à être adoptés.
+- Un **finalizer** bloque la disparition : `deletionTimestamp` posé, objet toujours modifiable, aucun finalizer ajoutable, aucune annulation possible. Celui qui l'a posé doit le retirer.
+- Un namespace se supprime par son contrôleur, guidé par la **discovery** : une `APIService` en panne suffit à le bloquer. Ses cinq conditions disent pourquoi.
+- Forcer `/finalize` laisse les objets dans etcd : ils **réapparaissent** si le namespace est recréé, et leur nettoyage n'a jamais eu lieu. On répare la cause, ou on retire le finalizer de l'objet, en connaissance de cause.

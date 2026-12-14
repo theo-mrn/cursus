@@ -1,0 +1,244 @@
+---
+title: "watch, bookmarks, listes paginées, informers et caches : comment les contrôleurs voient le cluster"
+description: "Le protocole watch vu sur le fil (ADDED, MODIFIED, DELETED, BOOKMARK, ERROR), le 410 Gone et sa cause, la pagination avec limit et continue, les listes en flux (sendInitialEvents), puis la machinerie des informers de client-go : reflector, cache local, listers, file de travail, et ce qu'elle implique pour écrire un contrôleur correct."
+duration: 20
+video: /videos/kubernetes/watch-et-informers.mp4
+---
+
+Le controller-manager fait tourner une quarantaine de contrôleurs. Chacun doit savoir, à tout instant, l'état de milliers d'objets, et réagir en quelques millisecondes quand l'un change. La solution naïve, relister tous les Pods chaque seconde, coûterait une lecture complète par contrôleur et par seconde : sur un cluster de 50 000 Pods, l'API server et etcd ne s'en remettraient pas.
+
+Kubernetes repose sur une autre idée : on lit **une fois**, puis on reçoit **les changements**. C'est le **watch**. Au-dessus, client-go (la bibliothèque Go officielle) construit les **informers**, une mécanique qui donne à chaque contrôleur une copie locale du cluster. Comprendre cette mécanique explique la plupart des comportements « étranges » des contrôleurs : décisions prises sur des données légèrement en retard, réconciliations qui fusionnent plusieurs changements, mémoire qui explose sur les gros clusters.
+
+## Le watch sur le fil
+
+Un watch est un simple `GET` avec `?watch=1`. La différence : la réponse ne se termine pas. L'API server garde la connexion ouverte et y écrit un **événement** par ligne, à chaque changement. Lance-le avec curl en arrière-plan (jeton et CA de la leçon 1), puis crée, modifie et supprime une ConfigMap :
+
+```bash
+$ RV=$(curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" $API/api/v1/namespaces/demo/configmaps | jq -r .metadata.resourceVersion)
+$ curl -sN --cacert ca.crt -H "Authorization: Bearer $TOKEN" "$API/api/v1/namespaces/demo/configmaps?watch=1&resourceVersion=$RV&allowWatchBookmarks=true&timeoutSeconds=8" > watch.out &
+$ kubectl -n demo create configmap w1 --from-literal=a=1
+$ kubectl -n demo patch configmap w1 -p '{"data":{"a":"2"}}'
+$ kubectl -n demo delete configmap w1
+$ wait; jq -c '{type, name: .object.metadata.name, rv: .object.metadata.resourceVersion, data: .object.data}' watch.out
+{"type":"ADDED","name":"w1","rv":"991","data":{"a":"1"}}
+{"type":"MODIFIED","name":"w1","rv":"992","data":{"a":"2"}}
+{"type":"DELETED","name":"w1","rv":"993","data":{"a":"2"}}
+{"type":"BOOKMARK","name":null,"rv":"993","data":null}
+{"type":"BOOKMARK","name":null,"rv":"1000","data":null}
+```
+
+(`-N` désactive le tampon de curl, pour voir les lignes arriver une par une.) Chaque ligne est un objet `{type, object}`, avec l'objet **complet** à cette version, pas une différence. Même `DELETED` transporte le dernier état connu : un contrôleur peut savoir ce qui a disparu. Les types possibles :
+
+| Type | Sens |
+| --- | --- |
+| `ADDED` | un objet est apparu (ou existait déjà, au début d'un watch sans version, voir plus bas) |
+| `MODIFIED` | un objet a changé, y compris son seul `status` |
+| `DELETED` | un objet a été retiré d'etcd (pas seulement marqué pour suppression : ça, c'est un `MODIFIED` qui ajoute un `deletionTimestamp`) |
+| `BOOKMARK` | aucun changement, juste un repère de version (section suivante) |
+| `ERROR` | le watch ne peut pas continuer ; l'objet est un `Status` |
+
+Un watch ne dure pas toujours. `timeoutSeconds` fixe sa durée ; sans lui, l'API server le coupe au bout d'un délai tiré au hasard entre `--min-request-timeout` (1 800 s par défaut) et le double, soit 30 à 60 minutes. Le hasard évite que tous les clients se reconnectent en même temps. Un client correct relance alors un watch **à partir de la dernière `resourceVersion` reçue** : il ne rate rien, et ne reçoit rien en double.
+
+### D'où part le watch ?
+
+Le paramètre `resourceVersion` décide du point de départ :
+
+| `resourceVersion` | Ce que tu reçois d'abord |
+| --- | --- |
+| absent | un `ADDED` **synthétique** pour chaque objet existant, puis les changements |
+| `0` | pareil, depuis le cache (l'état de départ peut être un peu ancien) |
+| une version X | uniquement les changements **après** X, sans état initial |
+
+Avec une version précise, le watch suppose que tu connais déjà l'état à la version X. C'est le schéma **liste, puis watch** : lire la liste, garder sa `resourceVersion`, et ouvrir le watch depuis celle-ci. Rien ne peut se glisser entre les deux. `kubectl get -w` fait exactement cela :
+
+```bash
+$ kubectl get cm -n demo -w -v=6
+I1212 11:42:31.139523   46456 round_trippers.go:632] "Response" verb="GET" url="https://controlplane:6443/api/v1/namespaces/demo/configmaps?limit=500" status="200 OK" milliseconds=5
+I1212 11:42:31.141087   46456 round_trippers.go:632] "Response" verb="GET" url="https://controlplane:6443/api/v1/namespaces/demo/configmaps?resourceVersion=2737&watch=true" status="200 OK" milliseconds=0
+…
+```
+
+## 410 Gone : quand l'historique a disparu
+
+Un watch depuis une version X suppose que l'API server sait encore ce qui s'est passé depuis X. Or cet historique est limité à deux endroits :
+
+- etcd est **compacté** toutes les cinq minutes (leçon précédente) : les révisions plus anciennes sont oubliées ;
+- le **cache de watch** de l'API server ne garde qu'une fenêtre d'événements récents par type, et repart de zéro quand l'API server redémarre.
+
+Treize minutes et un redémarrage de l'API server plus tard, un watch depuis la version notée au début :
+
+```bash
+$ kubectl get --raw "/api/v1/namespaces/demo/configmaps?watch=1&resourceVersion=1040&timeoutSeconds=2"
+{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"too old resource version: 1040 (2575)","reason":"Expired","code":410}}
+```
+
+Deux détails surprennent la première fois :
+
+- la réponse HTTP est **`200 OK`** : l'erreur arrive **dans le flux**, comme un événement `ERROR`. Un client qui ne regarde que le code HTTP ne voit rien ;
+- le message donne entre parenthèses la plus ancienne version encore disponible (`2575`).
+
+Il n'y a qu'une réaction correcte à un `410` : **tout relister** (sans `resourceVersion`), remplacer son état local, et repartir de la nouvelle version. Sur un petit cluster, c'est anodin. Sur un gros, c'est le mode de défaillance redouté : après le redémarrage d'un API server, des centaines de clients reçoivent `410` en même temps et relistent tout, ce qui charge l'API server au moment même où il démarre.
+
+### Les bookmarks
+
+Imagine un contrôleur qui surveille une ressource rarement modifiée. Son watch ne reçoit rien pendant 40 minutes, puis est coupé par le délai. Sa dernière version connue date d'il y a 40 minutes, bien avant la dernière compaction : à la reconnexion, `410`, puis une liste complète, alors que **rien n'avait changé** pour lui.
+
+Les **bookmarks** résolvent ce cas. Avec `allowWatchBookmarks=true`, l'API server envoie de temps en temps un événement `BOOKMARK` qui ne contient qu'une `resourceVersion` : « tout ce qui te concerne jusqu'ici, tu l'as ». Le client avance sa version sans qu'aucun objet n'ait changé, et peut reprendre le watch sans `410`. Dans le relevé du début, deux bookmarks sont arrivés, dont un juste avant la fin du watch (`timeoutSeconds=8`) : l'API server en envoie un avant de couper un watch par délai, pour que la reprise parte du point le plus récent.
+
+Un bookmark est une **optimisation**, pas une garantie : un client doit toujours savoir gérer le `410`.
+
+## Les listes paginées
+
+Lister 50 000 Pods d'un coup, c'est une réponse de plusieurs centaines de mégaoctets, à construire en mémoire côté API server, puis à décoder côté client. La **pagination** découpe la liste : `limit=N` demande N objets au plus, et la réponse porte un jeton `continue` pour la suite.
+
+```bash
+$ kubectl get --raw "/api/v1/namespaces/archives/configmaps?limit=5" | jq -c '{m: .metadata, n: [.items[].metadata.name]}'
+{"m":{"resourceVersion":"3393","continue":"eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6MzM5Mywic3RhcnQiOiIvcmFwcG9ydC0yMDI2LTA0XHUwMDAwIn0","remainingItemCount":8},"n":["kube-root-ca.crt","rapport-2026-01","rapport-2026-02","rapport-2026-03","rapport-2026-04"]}
+$ C=$(kubectl get --raw "/api/v1/namespaces/archives/configmaps?limit=5" | jq -r .metadata.continue)
+$ kubectl get --raw "/api/v1/namespaces/archives/configmaps?limit=5&continue=$C" | jq -c '{m: .metadata, n: [.items[].metadata.name]}'
+{"m":{"resourceVersion":"3393","continue":"eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6MzM5Mywic3RhcnQiOiIvcmFwcG9ydC0yMDI2LTA5XHUwMDAwIn0","remainingItemCount":3},"n":["rapport-2026-05","rapport-2026-06","rapport-2026-07","rapport-2026-08","rapport-2026-09"]}
+```
+
+Le jeton n'est pas secret, c'est du base64 :
+
+```bash
+$ echo eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6MzM5Mywic3RhcnQiOiIvcmFwcG9ydC0yMDI2LTA0XHUwMDAwIn0 | base64 -d
+{"v":"meta.k8s.io/v1","rv":3393,"start":"/rapport-2026-04\u0000"}
+```
+
+Il contient la clé etcd où reprendre (`start`) et, surtout, la **version** de la première page (`rv: 3393`). Toutes les pages sont lues **à la même version** : la deuxième page affiche encore `resourceVersion: 3393`, même si des objets ont changé entre-temps. Tu obtiens une liste cohérente, comme si elle avait été lue d'un coup.
+
+Trois pièges :
+
+- **`remainingItemCount` n'est pas toujours là.** Avec un `labelSelector` ou un `fieldSelector`, l'API server ne peut pas compter les objets restants sans tout lire, et l'omet :
+
+  ```bash
+  $ kubectl get --raw "/api/v1/namespaces/archives/configmaps?limit=5&labelSelector=lot%3Da" | jq -c .metadata
+  {"resourceVersion":"3407","continue":"eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6MzQwNywic3RhcnQiOiIvcmFwcG9ydC0yMDI2LTA0XHUwMDAwIn0"}
+  ```
+
+- **Une page peut contenir moins de `limit` objets** (avec un sélecteur, notamment) sans que ce soit la fin. La fin, c'est l'absence de `continue`, rien d'autre.
+- **Le jeton expire.** Il pointe une version précise ; une fois compactée, la suite est perdue :
+
+  ```bash
+  $ kubectl get --raw "/api/v1/pods?limit=1&continue=$VIEUX_JETON"
+  Error from server (Expired): The provided continue parameter is too old to display a consistent list result. You can start a new list without the continue parameter, or use the continue token in this response to retrieve the remainder of the results. Continuing with the provided token results in an inconsistent list - objects that were created, modified, or deleted between the time the first chunk was returned and now may show up in the list.
+  ```
+
+  Le message propose de continuer avec un nouveau jeton, mais la liste ne serait plus cohérente. Un script qui pagine lentement (une page, un traitement long, la page suivante) doit s'attendre à ce `410`.
+
+`kubectl get` pagine tout seul par paquets de 500 (`?limit=500` dans le relevé plus haut ; option `--chunk-size`).
+
+## Les listes en flux : sendInitialEvents
+
+Même paginée, une liste a un coût : chaque page est construite en entier en mémoire. Au démarrage d'un contrôleur sur un très gros cluster, la liste initiale est le moment où l'API server consomme le plus. Kubernetes propose une alternative : **démarrer un watch qui envoie d'abord l'état initial** sous forme d'événements, un objet à la fois.
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" "$API/api/v1/namespaces/demo/configmaps?watch=1&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true&timeoutSeconds=2" | jq -c '{type, name: .object.metadata.name, rv: .object.metadata.resourceVersion, ann: .object.metadata.annotations["k8s.io/initial-events-end"]}'
+{"type":"ADDED","name":"kube-root-ca.crt","rv":"623","ann":null}
+{"type":"ADDED","name":"reglages","rv":"692","ann":null}
+{"type":"BOOKMARK","name":null,"rv":"1019","ann":"true"}
+```
+
+Les objets existants arrivent en `ADDED`, puis un `BOOKMARK` portant l'annotation `k8s.io/initial-events-end: "true"` dit « l'état initial est complet, à la version 1019 ». La suite est un watch ordinaire. C'est la fonctionnalité **WatchList**, en bêta et activée par défaut en 1.36, côté API server comme côté client-go (`WatchListClient`). Les contrôleurs du cluster l'utilisent déjà : la métrique `apiserver_watch_list_duration_seconds_count` de l'API server compte ces démarrages par ressource.
+
+## Les informers : une copie locale du cluster
+
+Les contrôleurs n'écrivent pas eux-mêmes ces boucles liste-watch. client-go leur fournit une mécanique complète, l'**informer**, que tu retrouveras dans tout contrôleur ou opérateur écrit en Go (chapitre 20). La vidéo de cette leçon la montre en mouvement. Ses pièces, dans l'ordre où passe un événement :
+
+1. Le **reflector** fait la liste initiale (ou le WatchList), puis le watch. Il gère les reconnexions, les bookmarks, et le `410` en relistant.
+2. Chaque événement entre dans une file, la **DeltaFIFO**, qui conserve l'ordre des changements par objet.
+3. L'**indexer** applique les changements à un **cache local** : une table en mémoire de tous les objets surveillés, avec des index (par namespace, par nœud…).
+4. Les **gestionnaires d'événements** (`OnAdd`, `OnUpdate`, `OnDelete`) sont appelés. Dans un contrôleur, ils ne font presque rien : ils calculent une clé `namespace/nom` et la mettent dans une **file de travail** (*workqueue*).
+5. Des **workers** prennent les clés de la file et lancent la **réconciliation** : comparer l'état désiré et l'état réel, puis agir. Pour lire, ils utilisent un **lister**, qui interroge le cache local, **jamais l'API**.
+
+Dans un même programme, un **SharedInformerFactory** partage un seul informer par type entre tous les contrôleurs : le controller-manager n'ouvre qu'un watch sur les Pods, que tous ses contrôleurs lisent. Les métriques de l'API server montrent ces watches, ressource par ressource (extrait) :
+
+```bash
+$ kubectl get --raw /metrics | grep -E '^apiserver_longrunning_requests\{.*WATCH' | sort -t' ' -k2 -nr | head -4
+apiserver_longrunning_requests{component="apiserver",group="",resource="configmaps",scope="resource",subresource="",verb="WATCH",version="v1"} 13
+apiserver_longrunning_requests{component="apiserver",group="discovery.k8s.io",resource="endpointslices",scope="cluster",subresource="",verb="WATCH",version="v1"} 6
+apiserver_longrunning_requests{component="apiserver",group="",resource="namespaces",scope="cluster",subresource="",verb="WATCH",version="v1"} 6
+apiserver_longrunning_requests{component="apiserver",group="",resource="services",scope="cluster",subresource="",verb="WATCH",version="v1"} 5
+```
+
+Et celles du controller-manager prouvent que ses lectures viennent du cache. Sur le même cluster de test (port 10257 du control plane, extrait) :
+
+```text
+rest_client_requests_total{code="200",host="172.21.0.4:6443",method="GET"} 384
+workqueue_adds_total{name="deployment"} 3465
+workqueue_adds_total{name="replicaset"} 110
+```
+
+Plus de 3 400 passages dans la file du contrôleur de Deployments, pour 384 lectures HTTP **en tout**, tous contrôleurs confondus (et ce chiffre compte aussi les ouvertures de watch). Chaque réconciliation a lu le Deployment, ses ReplicaSets et ses Pods dans le cache local.
+
+### Le resync
+
+Un informer peut avoir une **période de resync** : à intervalle régulier, il rappelle `OnUpdate` pour **tous** les objets du cache, sans aucune requête à l'API. Ce n'est pas une relecture du cluster (le nom trompe souvent) : c'est une seconde chance de réconcilier, au cas où une action externe aurait échoué sans laisser de trace dans l'API.
+
+## Ce que ça implique quand on écrit un contrôleur
+
+La mécanique des informers impose quatre règles. Elles reviendront au chapitre 20, quand tu écriras un opérateur.
+
+**Le cache est un peu en retard.** Entre l'écriture dans etcd et la mise à jour du cache, il s'écoule quelques millisecondes, parfois plus. Un contrôleur qui vient de créer un Pod peut ne pas le voir dans son lister à la réconciliation suivante, et en créer un second. Les contrôleurs intégrés utilisent des « attentes » (*expectations*) pour s'en protéger. Et toute écriture faite à partir d'un objet du cache peut recevoir un `409` (leçon précédente) : c'est prévu, on remet la clé en file.
+
+**Les événements fusionnent.** La file de travail ne contient qu'**une fois** chaque clé. Si un objet change dix fois avant qu'un worker ne le traite, il y aura **une** réconciliation, sur l'état le plus récent. Un contrôleur ne doit donc jamais raisonner sur « l'événement » (« on vient de passer de 3 à 4 réplicas ») mais sur **l'état complet** (« il en faut 4, il y en a 3 »). C'est le principe *level-triggered*, par opposition à *edge-triggered*. Il rend la réconciliation **idempotente** : la rejouer ne casse rien.
+
+**Le cache est partagé.** Les objets du lister sont les mêmes en mémoire pour tous les contrôleurs du programme. En modifier un sans le copier (`DeepCopy()` en Go) corrompt le cache des autres, sans erreur.
+
+**Le cache coûte de la mémoire.** Un informer garde **tous** les objets du type surveillé, souvent dans tout le cluster. Un opérateur qui surveille tous les Secrets d'un cluster de 30 000 Secrets les garde tous en mémoire, alors qu'il en utilise peut-être dix. Les parades : un `labelSelector` ou un `fieldSelector` sur l'informer, un seul namespace, ou un informer de **métadonnées** (le format `PartialObjectMetadata` de la leçon 1), comme le fait le garbage collector pour surveiller toutes les ressources du cluster sans charger leur contenu.
+
+<Encadre type="info" title="Un 410 dans les journaux d'un contrôleur">
+Une ligne du type `watch of *v1.Pod ended with: too old resource version` dans les journaux d'un contrôleur n'est **pas** une panne : le reflector a reçu un `410`, il reliste et repart. Ce qui doit inquiéter, c'est la **fréquence** : des relistes en boucle signalent un watch qui ne tient pas (proxy qui coupe les connexions longues, API server qui redémarre).
+</Encadre>
+
+## Essaie
+
+Dans le [playground Kubernetes](/playgrounds/kubernetes-solo), avec le jeton et la CA de la leçon 1 (ou `kubectl proxy` et `localhost:8001`).
+
+<Etapes>
+<Etape title="Ouvrir un watch">
+Lis la liste des ConfigMaps de `demo`, garde sa `resourceVersion`, et ouvre un watch avec curl `-N` et `allowWatchBookmarks=true`. Dans un autre terminal, crée, modifie, puis supprime une ConfigMap. Observe les événements, et le `deletionTimestamp` d'un Pod supprimé (un `MODIFIED` avant le `DELETED`) si tu fais la même chose sur les Pods.
+</Etape>
+<Etape title="Comparer les points de départ">
+Relance le watch sans `resourceVersion`, puis avec `resourceVersion=0`, puis avec la version de la liste. Lesquels envoient des `ADDED` pour les objets existants ?
+</Etape>
+<Etape title="Paginer">
+Crée une quinzaine de ConfigMaps, lis-les par pages de 4, décode le jeton `continue`. Ajoute un `labelSelector` : `remainingItemCount` disparaît.
+</Etape>
+<Etape title="La liste en flux">
+Ouvre un watch avec `sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true` et repère le bookmark `k8s.io/initial-events-end`.
+</Etape>
+<Etape title="Rencontrer le 410">
+Garde un jeton `continue` et une `resourceVersion` de côté. Plus tard dans la session, une fois passées une ou plusieurs compactions (toutes les 5 minutes) et des écritures dans le cluster, réutilise-les. Selon ce que le cache de watch a encore en mémoire, le watch peut encore répondre un moment, mais le jeton `continue`, lui, finit en `410 Expired`.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="too old resource version: X (Y)">
+`410 Expired` dans un watch : la version demandée est sortie de l'historique. Le client doit relister sans `resourceVersion`. Si ça arrive en boucle, vérifie que le client demande des bookmarks et que rien ne coupe ses connexions longues.
+</Encadre>
+
+<Encadre type="attention" title="The provided continue parameter is too old">
+`410` sur une pagination : la première page date d'avant la dernière compaction. Recommence la liste depuis le début, et traite les pages plus vite (ou stocke-les avant traitement).
+</Encadre>
+
+<Encadre type="attention" title="Un watch qui s'arrête au bout de 60 secondes">
+Un équilibreur de charge ou un proxy HTTP coupe les connexions inactives. Le client se reconnecte en permanence, et sans bookmarks finit en `410`. Les connexions vers l'API server doivent supporter des requêtes longues : vérifie le délai d'inactivité de l'équilibreur devant le control plane.
+</Encadre>
+
+<Encadre type="attention" title="Un contrôleur maison sature l'API server">
+Symptôme : beaucoup de `LIST` dans les métriques (`apiserver_request_total{verb="LIST"}`) pour un seul client. Cause typique : un programme qui fait un `List()` à chaque réconciliation au lieu d'utiliser un lister. Toute lecture dans une boucle de réconciliation doit passer par le cache.
+</Encadre>
+
+## À retenir
+
+- Un **watch** est un `GET ?watch=1` qui ne se termine pas : un événement JSON par ligne, `ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK` ou `ERROR`, avec l'objet complet.
+- Le schéma sûr est **liste, puis watch depuis la `resourceVersion` de la liste**. Un watch dure 30 à 60 minutes, puis le client reprend depuis la dernière version reçue.
+- **410 Expired** : la version est sortie de l'historique (compaction etcd toutes les 5 min, fenêtre du cache de watch). Il arrive **dans le flux**, avec un HTTP 200. Seule réponse : tout relister.
+- Les **bookmarks** (`allowWatchBookmarks=true`) font avancer la version sans changement, et évitent la plupart des 410 sur les ressources calmes.
+- La **pagination** (`limit`, `continue`) donne une liste cohérente à une seule version ; `remainingItemCount` disparaît avec un sélecteur ; le jeton expire.
+- **WatchList** (`sendInitialEvents=true`, bêta activée en 1.36) envoie l'état initial en flux, terminé par un bookmark `k8s.io/initial-events-end`.
+- Un **informer** = reflector, DeltaFIFO, cache local indexé, gestionnaires, file de travail. Les lectures passent par le **lister**, jamais par l'API.
+- Conséquences : cache un peu en retard (409 et attentes), événements fusionnés (raisonner sur l'état, pas sur l'événement), objets partagés (copier avant de modifier), mémoire proportionnelle au nombre d'objets surveillés.

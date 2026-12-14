@@ -1,0 +1,452 @@
+---
+title: "L'API vue de près : REST, discovery, OpenAPI, kubectl --raw et -v=8"
+description: "Ce que kubectl demande avant ta première requête (discovery agrégée, ETag, cache), les schémas OpenAPI v3, les vrais verbes HTTP et les quatre types de PATCH, les paramètres qui changent tout (dryRun, fieldValidation), les formats de réponse, et les codes d'erreur de l'objet Status. Tout est prouvé avec curl, kubectl get --raw, -v=8 et kubectl proxy."
+duration: 18
+---
+
+Dans la partie 1, kubectl a toujours été ton intermédiaire. Tu as vu que chaque commande devient une requête HTTP (leçon [Les objets et l'API](/parcours/kubernetes/fondamentaux/objets-et-api)), qu'une adresse se lit `/apis/<groupe>/<version>/namespaces/<ns>/<ressource>/<nom>`, et qu'une requête passe trois portes avant d'être exécutée (leçon [Qui parle à l'API](/parcours/kubernetes/securite/qui-parle-a-l-api)).
+
+À partir de maintenant, kubectl n'est plus qu'un client parmi d'autres. Argo CD, un opérateur, le kubelet, un script de CI parlent tous la même API. Quand l'un d'eux se comporte bizarrement (un champ qui revient, un objet refusé sans raison claire, des erreurs 409 ou 429 dans ses journaux), la seule façon de comprendre est de **lire le HTTP**. Cette leçon t'apprend à le faire, puis à te passer complètement de kubectl.
+
+## Quatre façons d'observer l'API
+
+| Outil | Ce qu'il montre | Quand l'utiliser |
+| --- | --- | --- |
+| `kubectl … -v=6` à `-v=9` | les requêtes que kubectl envoie vraiment | comprendre ce que fait une commande |
+| `kubectl get --raw <chemin>` | la réponse brute d'une adresse, avec ton identité kubectl | lire une adresse précise, en JSON |
+| `kubectl proxy` | un serveur HTTP local, sans authentification, qui relaie vers l'API | jouer avec curl sans gérer de jeton |
+| `curl` avec un jeton et la CA | la vérité nue, comme la voit un Pod ou un outil externe | prouver qu'un client sans kubectl peut faire le travail |
+
+Les niveaux de `-v` utiles : `6` affiche le verbe, l'URL, le code et la durée ; `7` ajoute les en-têtes de la requête ; `8` ajoute les en-têtes de la réponse et un extrait du corps ; `9` affiche les corps sans les tronquer. `kubectl get --raw` a des cousins pour écrire : `kubectl create --raw`, `kubectl replace --raw` et `kubectl delete --raw`.
+
+## Ce que kubectl fait avant ta requête : la discovery
+
+Tape `kubectl get deploy web`. Avant de pouvoir envoyer `GET /apis/apps/v1/namespaces/default/deployments/web`, kubectl doit résoudre une question : `deploy`, c'est quoi ? Quel groupe, quelle version, quelle ressource, namespacée ou pas ? Il ne le sait pas d'avance : un cluster peut avoir des CRD et des API agrégées que kubectl n'a jamais vues. Il le demande donc à l'API server. C'est la **discovery** (« découverte »).
+
+Voici ce que fait kubectl avec un cache vide (`--cache-dir` vers un dossier neuf), en `-v=8`. Sortie raccourcie, relevée sur un cluster de test en 1.36 :
+
+```bash
+$ kubectl get deploy web --cache-dir=/tmp/cache-vide -v=8
+I1212 11:26:54.781364   31205 round_trippers.go:527] "Request" verb="GET" url="https://controlplane:6443/api?timeout=32s" headers=<
+	Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json
+	User-Agent: kubectl/v1.36.1 (…) kubernetes/7569396
+ >
+I1212 11:26:54.785589   31205 round_trippers.go:632] "Response" status="200 OK" headers=<
+	Cache-Control: public
+	Content-Type: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList
+	Etag: "4D7E1BED90B364BC86049DD9E636494980AEF65B7F8CFAA267616FA062B514A8…"
+	Vary: Accept
+	X-Kubernetes-Pf-Flowschema-Uid: eb34c048-6bf6-4c22-8bb6-c174574e3a86
+	X-Kubernetes-Pf-Prioritylevel-Uid: cba9f1c4-741e-49ea-973e-9c13144f50a4
+ > milliseconds=4
+I1212 11:26:54.786669   31205 round_trippers.go:527] "Request" verb="GET" url="https://controlplane:6443/apis?timeout=32s" headers=<
+	Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,…
+ >
+I1212 11:26:54.787337   31205 round_trippers.go:632] "Response" status="200 OK" … milliseconds=0
+I1212 11:26:54.794070   31205 round_trippers.go:527] "Request" verb="GET" url="https://controlplane:6443/apis/apps/v1/namespaces/default/deployments/web" headers=<
+	Accept: application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json
+ >
+I1212 11:26:54.795462   31205 round_trippers.go:632] "Response" status="200 OK" headers=<
+	Content-Type: application/json
+ > milliseconds=1
+I1212 11:26:54.795490   31205 helper.go:105] "Response Body" body="{\"kind\":\"Table\",\"apiVersion\":\"meta.k8s.io/v1\",…"
+```
+
+Trois requêtes, pas une. Lis l'en-tête `Accept` de la première : kubectl demande en priorité un document de type `APIGroupDiscoveryList` du groupe `apidiscovery.k8s.io`, version `v2`. C'est la **discovery agrégée** : `/api` décrit tout le groupe core, `/apis` décrit **tous** les autres groupes, avec toutes leurs ressources, en une seule réponse.
+
+Avant elle (et c'est encore ce que reçoit un client qui n'envoie pas cet en-tête), il fallait une requête par couple groupe/version : `/apis/apps/v1`, `/apis/batch/v1`, `/apis/rbac.authorization.k8s.io/v1`… Une vingtaine de groupes en 1.36, autant d'allers-retours, et beaucoup plus avec des CRD. Sur un cluster qui a 300 CRD, c'était plusieurs secondes de démarrage pour chaque commande kubectl.
+
+### Lire la discovery toi-même
+
+`kubectl get --raw` n'envoie pas l'en-tête spécial. Pour le voir, passe par `kubectl proxy` (détaillé plus bas) et curl :
+
+```bash
+$ kubectl proxy --port=8001 &
+Starting to serve on 127.0.0.1:8001
+$ curl -s localhost:8001/apis -H 'Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList' | jq '{kind, apiVersion, groups: (.items|length)}'
+{
+  "kind": "APIGroupDiscoveryList",
+  "apiVersion": "apidiscovery.k8s.io/v2",
+  "groups": 20
+}
+$ curl -s localhost:8001/apis -H 'Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList' | wc -c
+   44678
+```
+
+Moins de 45 Ko pour décrire les vingt groupes. Voici l'entrée des Deployments :
+
+```bash
+$ curl -s localhost:8001/apis -H 'Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList' | jq '.items[] | select(.metadata.name=="apps") | .versions[0].resources[] | select(.resource=="deployments")'
+{
+  "resource": "deployments",
+  "responseKind": { "group": "", "version": "", "kind": "Deployment" },
+  "scope": "Namespaced",
+  "singularResource": "deployment",
+  "verbs": ["create", "delete", "deletecollection", "get", "list", "patch", "update", "watch"],
+  "shortNames": ["deploy"],
+  "categories": ["all"],
+  "subresources": [
+    { "subresource": "scale",
+      "responseKind": { "group": "autoscaling", "version": "v1", "kind": "Scale" },
+      "verbs": ["get", "patch", "update"] },
+    { "subresource": "status",
+      "responseKind": { "group": "", "version": "", "kind": "Deployment" },
+      "verbs": ["get", "patch", "update"] }
+  ]
+}
+```
+
+(Sortie remise en forme sur moins de lignes.) Tout ce que kubectl sait d'un type vient d'ici :
+
+- `shortNames` : c'est ce qui rend `deploy` valide. Aucun nom court n'est codé en dur dans kubectl.
+- `categories: ["all"]` : `kubectl get all` ne liste pas « tout », il liste les ressources de la **catégorie** `all`. Les ConfigMaps, Secrets ou Ingress n'en font pas partie, d'où la surprise classique.
+- `verbs` : les verbes d'API que la ressource accepte. `deletecollection` est le verbe « supprimer tous les objets qui correspondent à un sélecteur ». Ces mêmes verbes s'écrivent dans les règles RBAC.
+- `subresources` : `scale` répond avec un **autre kind** (`autoscaling/v1 Scale`). Un `group` et une `version` vides veulent dire « les mêmes que la ressource parente ».
+
+À partir de cette liste, kubectl construit sa table de correspondance kind ↔ ressource (le *RESTMapper*). C'est elle qui répond `no matches for kind "Deployment" in version "apps/v1beta1"` quand le couple n'existe pas.
+
+### Cache et ETag
+
+La réponse porte un **ETag** : une empreinte de son contenu. Un client qui renvoie cette empreinte dans `If-None-Match` reçoit `304 Not Modified`, sans corps, tant que rien n'a changé :
+
+```bash
+$ D='Accept: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList'
+$ E=$(curl -sI localhost:8001/apis -H "$D" | grep -i '^etag' | cut -d' ' -f2 | tr -d '\r')
+$ curl -s -o /dev/null -w '%{http_code}\n' localhost:8001/apis -H "$D" -H "If-None-Match: $E"
+304
+```
+
+kubectl garde la discovery sur disque, dans `~/.kube/cache/discovery/<serveur>/` (un fichier `serverresources.json` par groupe/version) et `~/.kube/cache/http/`. Lancée une seconde fois avec le même cache, la commande ne fait plus qu'**une** requête :
+
+```bash
+$ kubectl get deploy web -v=6
+I1212 11:43:08.234406   47078 round_trippers.go:632] "Response" verb="GET" url="https://controlplane:6443/apis/apps/v1/namespaces/default/deployments/web" status="200 OK" milliseconds=5
+```
+
+Le cache est rafraîchi tout seul quand kubectl tombe sur un nom qu'il ne connaît pas. Si une CRD vient d'être installée et que kubectl refuse encore son type, `kubectl api-resources` force une relecture.
+
+### Quand une API agrégée est en panne
+
+Une **API agrégée** est un groupe servi par un autre serveur que l'API server, déclaré par un objet `APIService` : metrics-server (`metrics.k8s.io`) en est l'exemple courant. Si ce serveur tombe, la discovery agrégée ne plante pas : le groupe est marqué `"freshness": "Stale"` (« périmé ») et le reste fonctionne. Mais toute requête vers ce groupe répond `503`, et on verra dans la leçon sur les finalizers qu'un namespace ne peut alors plus être supprimé. Le diagnostic tient en une commande :
+
+```bash
+$ kubectl get apiservices | grep False
+v1beta1.metriques.cursus.io   ancien-projet/metriques-api   False (ServiceNotFound)   10s
+```
+
+## Les schémas : OpenAPI v3
+
+La discovery dit **quelles** ressources existent. Le schéma de chaque champ (son type, s'il est obligatoire, comment le fusionner) est publié en **OpenAPI v3**, une description standard d'API REST. C'est là que lisent `kubectl explain`, les éditeurs de code et les générateurs de clients.
+
+L'index ne contient que des liens, un par groupe/version :
+
+```bash
+$ kubectl get --raw /openapi/v3 | jq '.paths | keys | length'
+47
+$ kubectl get --raw /openapi/v3 | jq '.paths["apis/apps/v1"]'
+{
+  "serverRelativeURL": "/openapi/v3/apis/apps/v1?hash=E6837BF046F7D2603C949276F19DA2050C7521B0E5FA9FC64556E8AA9C500719…"
+}
+```
+
+Le paramètre `hash` est l'empreinte du document. Comme l'URL change dès que le contenu change, l'API server peut déclarer la réponse **immuable** :
+
+```bash
+$ U=$(kubectl get --raw /openapi/v3 | jq -r '.paths["apis/apps/v1"].serverRelativeURL')
+$ curl -sI "localhost:8001$U" | grep -iE 'cache-control|etag'
+Cache-Control: public, immutable
+Etag: "E6837BF046F7D2603C949276F19DA2050C7521B0E5FA9FC64556E8AA9C500719…"
+```
+
+Un client peut garder ce document indéfiniment : il ne redemandera que les groupes dont le hash a changé. Comparé à l'ancien document OpenAPI v2, d'un seul bloc :
+
+```bash
+$ kubectl get --raw "$U" | wc -c
+  711332
+$ kubectl get --raw /openapi/v2 | wc -c
+ 2204564
+```
+
+711 Ko pour `apps/v1` seul, contre 2,2 Mo pour **tout** le cluster en v2, à télécharger en entier au moindre changement.
+
+### Des extensions que tu reverras
+
+Le schéma porte des extensions propres à Kubernetes, préfixées `x-kubernetes-`. Elles pilotent la fusion des listes, et donc le server-side apply (leçon 4 de ce chapitre). Regarde trois listes d'un conteneur :
+
+```bash
+$ kubectl get --raw "$U" | jq '.components.schemas["io.k8s.api.core.v1.Container"].properties.ports | del(.description, .items)'
+{
+  "type": "array",
+  "x-kubernetes-list-map-keys": ["containerPort", "protocol"],
+  "x-kubernetes-list-type": "map",
+  "x-kubernetes-patch-merge-key": "containerPort",
+  "x-kubernetes-patch-strategy": "merge"
+}
+$ kubectl get --raw "$U" | jq -c '.components.schemas["io.k8s.api.core.v1.Container"].properties.args | {"x-kubernetes-list-type"}'
+{"x-kubernetes-list-type":"atomic"}
+$ kubectl get --raw "$U" | jq -c '.components.schemas["io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"].properties.finalizers | {"x-kubernetes-list-type"}'
+{"x-kubernetes-list-type":"set"}
+```
+
+`ports` est une liste **indexée** par le couple `containerPort` + `protocol`, `args` se remplace en bloc, `finalizers` est un ensemble de valeurs uniques. Retiens ces trois mots (`map`, `atomic`, `set`), ils expliqueront plus loin des conflits qui paraissent absurdes.
+
+## Les verbes, pour de vrai
+
+Côté HTTP, il n'y a que cinq méthodes. Côté API (et donc RBAC), il y a plus de verbes, car une même méthode peut viser une collection ou un objet :
+
+| Méthode HTTP | Adresse | Verbe d'API |
+| --- | --- | --- |
+| `GET` | un objet | `get` |
+| `GET` | une collection | `list` |
+| `GET` avec `?watch=1` | une collection ou un objet | `watch` |
+| `POST` | une collection | `create` |
+| `PUT` | un objet | `update` (remplacement complet) |
+| `PATCH` | un objet | `patch` |
+| `DELETE` | un objet | `delete` |
+| `DELETE` | une collection | `deletecollection` |
+
+Une méthode qui n'a pas de sens sur l'adresse visée répond `405` :
+
+```bash
+$ curl -s -X PUT -H 'Content-Type: application/json' localhost:8001/api/v1/namespaces/demo/configmaps -d '{}' | jq -c '{code, reason, message}'
+{"code":405,"reason":"MethodNotAllowed","message":"the server does not allow this method on the requested resource"}
+```
+
+## Parler à l'API avec curl, comme un Pod
+
+Pour prouver qu'un outil peut se passer de kubectl, il lui faut trois choses : l'adresse de l'API, une **preuve d'identité**, et le **certificat de la CA** pour vérifier qu'il parle au vrai API server. Prenons un ServiceAccount `explorateur`, avec le rôle `edit` dans le namespace `demo` :
+
+```bash
+$ kubectl create namespace demo
+$ kubectl -n demo create serviceaccount explorateur
+$ kubectl create rolebinding explorateur-edit -n demo --clusterrole=edit --serviceaccount=demo:explorateur
+$ TOKEN=$(kubectl -n demo create token explorateur --duration=1h)
+$ kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca.crt
+$ API=https://controlplane:6443
+```
+
+Dans un Pod, les mêmes ingrédients sont déjà montés dans `/var/run/secrets/kubernetes.io/serviceaccount/` (`token`, `ca.crt`), et l'adresse est `https://kubernetes.default.svc` (leçon [ServiceAccounts](/parcours/kubernetes/securite/serviceaccounts)). Une lecture, puis une création :
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" $API/api/v1/namespaces/demo/configmaps | jq '{kind, rv: .metadata.resourceVersion, names: [.items[].metadata.name]}'
+{
+  "kind": "ConfigMapList",
+  "rv": "625",
+  "names": ["kube-root-ca.crt"]
+}
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X POST -H 'Content-Type: application/json' $API/api/v1/namespaces/demo/configmaps -d '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"reglages"},"data":{"couleur":"bleu"}}' | jq -c '.metadata | {uid, resourceVersion, managedFields}'
+{"uid":"9c0b8cde-27de-41bb-8ab4-59950fd017ba","resourceVersion":"626","managedFields":[{"manager":"curl","operation":"Update","apiVersion":"v1","time":"2026-12-12T10:27:12Z","fieldsType":"FieldsV1","fieldsV1":{"f:data":{".":{},"f:couleur":{}}}}]}
+```
+
+Regarde `"manager":"curl"`. Faute de paramètre `fieldManager`, l'API server a nommé le gestionnaire de champs d'après l'en-tête `User-Agent` de la requête (`curl/8.x` devient `curl`). Tu sais désormais reconnaître, dans n'importe quel objet, une modification faite à la main avec curl. La même création, rejouée :
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X POST -H 'Content-Type: application/json' $API/api/v1/namespaces/demo/configmaps -d '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"reglages"},"data":{"couleur":"bleu"}}'
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "configmaps \"reglages\" already exists",
+  "reason": "AlreadyExists",
+  "details": { "name": "reglages", "kind": "configmaps" },
+  "code": 409
+}
+```
+
+Toute erreur de l'API a cette forme : un objet **`Status`**, avec un `code` HTTP, une `reason` lisible par un programme (`AlreadyExists`) et un `message` pour les humains. Les clients bien écrits testent la `reason`, jamais le texte du message.
+
+## Les quatre façons de faire un PATCH
+
+`PUT` remplace l'objet entier. `PATCH` n'envoie que la différence, et l'en-tête `Content-Type` dit **comment** l'interpréter. Il y en a quatre, avec quatre comportements différents.
+
+```bash
+$ U=$API/api/v1/namespaces/demo/configmaps/reglages
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PATCH -H 'Content-Type: application/merge-patch+json' $U -d '{"data":{"mode":"normal"}}' | jq -c .data
+{"couleur":"bleu","mode":"normal"}
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PATCH -H 'Content-Type: application/json-patch+json' $U -d '[{"op":"test","path":"/data/couleur","value":"bleu"},{"op":"replace","path":"/data/couleur","value":"vert"}]' | jq -c .data
+{"couleur":"vert","mode":"normal"}
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PATCH -H 'Content-Type: application/json-patch+json' $U -d '[{"op":"test","path":"/data/couleur","value":"bleu"},{"op":"replace","path":"/data/couleur","value":"rouge"}]' | jq -c '{code, reason}'
+{"code":422,"reason":"Invalid"}
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PATCH -H 'Content-Type: application/strategic-merge-patch+json' $U -d '{"data":{"mode":null}}' | jq -c .data
+{"couleur":"vert"}
+```
+
+| `Content-Type` | Norme | Comportement | Pièges |
+| --- | --- | --- | --- |
+| `application/merge-patch+json` | JSON Merge Patch (RFC 7386) | fusionne les dictionnaires, `null` supprime une clé | une **liste** est toujours remplacée en entier |
+| `application/json-patch+json` | JSON Patch (RFC 6902) | une liste d'opérations (`add`, `remove`, `replace`, `test`…) | adresses par index (`/spec/containers/0`) : fragile si la liste bouge |
+| `application/strategic-merge-patch+json` | propre à Kubernetes | fusionne les listes selon `x-kubernetes-patch-merge-key` (les conteneurs par `name`) | n'existe **pas** pour les CRD : `415` |
+| `application/apply-patch+yaml` | propre à Kubernetes | server-side apply : l'objet complet que tu veux, la fusion se fait par propriétaire de champ | exige `?fieldManager=` |
+
+Le deuxième exemple mérite qu'on s'y arrête : l'opération `test` rend le JSON Patch **conditionnel**. Le patch ne s'applique que si `couleur` vaut encore `bleu` ; sinon, tout est refusé avec `422`. C'est une petite serrure, très pratique dans un script. La leçon suivante en montre une plus générale.
+
+C'est aussi ce qui explique les options de `kubectl patch --type=merge|json|strategic` : elles choisissent simplement l'en-tête.
+
+## Les paramètres qui changent tout
+
+Quelques paramètres de requête modifient profondément le traitement. Ils sont valables sur `POST`, `PUT` et `PATCH`.
+
+**`dryRun=All`** : la requête traverse **tout** le chemin (authentification, autorisation, admission, validation, valeurs par défaut) mais rien n'est écrit dans etcd. C'est ce que fait `kubectl apply --dry-run=server`.
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X POST -H 'Content-Type: application/json' "$API/api/v1/namespaces/demo/configmaps?dryRun=All" -d '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"fantome"},"data":{"a":"1"}}' | jq -c '.metadata | {name, uid, resourceVersion}'
+{"name":"fantome","uid":"48cb922d-7b4f-45b5-b03d-417283869ff5","resourceVersion":null}
+$ curl -s -o /dev/null -w '%{http_code}\n' --cacert ca.crt -H "Authorization: Bearer $TOKEN" $API/api/v1/namespaces/demo/configmaps/fantome
+404
+```
+
+Un `uid` a été calculé, mais pas de `resourceVersion` : l'objet n'a jamais touché etcd.
+
+**`fieldValidation`** : que faire d'un champ inconnu (ici `dta` au lieu de `data`) ?
+
+```bash
+$ curl -si --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X POST -H 'Content-Type: application/json' "$API/api/v1/namespaces/demo/configmaps?dryRun=All" -d '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"x"},"dta":{"a":"1"}}' | grep -iE '^HTTP|^warning'
+HTTP/2 201
+warning: 299 - "unknown field \"dta\""
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X POST -H 'Content-Type: application/json' "$API/api/v1/namespaces/demo/configmaps?dryRun=All&fieldValidation=Strict" -d '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"x"},"dta":{"a":"1"}}' | jq -r .message
+ConfigMap in version "v1" cannot be handled as a ConfigMap: strict decoding error: unknown field "dta"
+```
+
+Par défaut (`Warn`), l'objet est **créé quand même**, sans le champ fautif, avec un simple en-tête `Warning`. Un outil qui ignore les avertissements perd donc ta configuration en silence. kubectl envoie `fieldValidation=Strict` (tu le verras dans l'URL en `-v=6`), d'où l'erreur `strict decoding error` que tu connais. `Ignore` supprime même l'avertissement.
+
+**`fieldManager`** nomme le gestionnaire de champs (le `manager` de `managedFields`), et `force=true` tranche les conflits du server-side apply (leçon 4). Pour les lectures, tu connais `labelSelector` et `fieldSelector` ; `limit`, `continue`, `watch` et `resourceVersion` ont leurs propres leçons.
+
+## Choisir la forme de la réponse
+
+L'en-tête `Accept` ne choisit pas seulement JSON ou YAML. Il peut demander une **autre représentation** de la même collection.
+
+**Le tableau.** Tu as vu kubectl demander `as=Table` : les colonnes de `kubectl get` sont **calculées par l'API server**, pas par kubectl. C'est pour cela qu'un vieux kubectl affiche correctement les colonnes d'un type récent, et que les colonnes d'une CRD se déclarent dans la CRD.
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json;as=Table;v=v1;g=meta.k8s.io' $API/api/v1/namespaces/demo/configmaps | jq -c '{kind, cols: [.columnDefinitions[].name], rows: [.rows[].cells]}'
+{"kind":"Table","cols":["Name","Data","Age"],"rows":[["kube-root-ca.crt",1,"27s"],["reglages",1,"27s"]]}
+```
+
+**Les métadonnées seules.** `as=PartialObjectMetadataList` renvoie chaque objet sans `spec`, `data` ni `status`. Le garbage collector s'en sert pour surveiller **toutes** les ressources du cluster sans charger leur contenu (leçon 5) :
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Accept: application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io' $API/api/v1/namespaces/demo/configmaps | jq -c '{kind, keys: [.items[] | keys]}'
+{"kind":"PartialObjectMetadataList","keys":[["apiVersion","kind","metadata"],["apiVersion","kind","metadata"]]}
+```
+
+**Protobuf.** Les composants du cluster (kubelet, controller-manager, scheduler) ne parlent pas JSON entre eux : ils utilisent un encodage binaire, plus compact et plus rapide à décoder.
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.kubernetes.protobuf' $API/api/v1/namespaces/demo/configmaps/reglages | head -c 64 | xxd | head -2
+00000000: 6b38 7300 0a0f 0a02 7631 1209 436f 6e66  k8s.....v1..Conf
+00000010: 6967 4d61 7012 b001 0a9c 010a 0872 6567  igMap........reg
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.kubernetes.protobuf' $API/api/v1/namespaces/demo/configmaps/reglages | wc -c
+     204
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" $API/api/v1/namespaces/demo/configmaps/reglages | wc -c
+     606
+```
+
+Trois fois plus petit, avec l'en-tête magique `k8s\0`. Protobuf n'existe que pour les types intégrés : une CRD n'a pas de schéma protobuf, ses clients parlent JSON. Un troisième encodage, CBOR, est en alpha en 1.36 (feature gate `CBORServingAndStorage` à `0`) : le demander aujourd'hui donne `406 Not Acceptable`.
+
+## Les réponses d'une suppression
+
+Un `DELETE` ne répond pas toujours la même chose, et c'est un indice précieux :
+
+```bash
+$ curl -s -X DELETE localhost:8001/api/v1/namespaces/demo/configmaps/jetable | jq -c '{kind, status, details}'
+{"kind":"Status","status":"Success","details":{"name":"jetable","kind":"configmaps","uid":"47f120d2-4839-4838-a090-90d4689d7c10"}}
+$ curl -s -X DELETE localhost:8001/api/v1/namespaces/default/pods/web-697578869-bp94p | jq -c '{kind, deletionTimestamp: .metadata.deletionTimestamp, grace: .metadata.deletionGracePeriodSeconds, phase: .status.phase}'
+{"kind":"Pod","deletionTimestamp":"2026-12-12T10:43:15Z","grace":30,"phase":"Running"}
+```
+
+- Un `Status` `Success` : l'objet a **déjà disparu** d'etcd.
+- L'**objet lui-même**, avec un `deletionTimestamp` : la suppression est **commencée mais pas finie**. Pour un Pod, le kubelet a 30 secondes pour arrêter les conteneurs. Pour un objet qui porte des finalizers, ça peut durer indéfiniment (leçon 5).
+
+`kubectl delete` lit cette réponse pour décider s'il doit attendre (`--wait`, vrai par défaut).
+
+## Le catalogue des codes
+
+| Code | `reason` | Sens | Leçon |
+| --- | --- | --- | --- |
+| 400 | `BadRequest` | requête mal formée, champ inconnu en mode `Strict` | celle-ci |
+| 401 | `Unauthorized` | aucune identité valide | 7 |
+| 403 | `Forbidden` | autorisation ou admission refusée | partie 1 |
+| 404 | `NotFound` | objet absent (dans ce namespace) | |
+| 405 | `MethodNotAllowed` | méthode impossible sur cette adresse | celle-ci |
+| 406 | `NotAcceptable` | format demandé dans `Accept` non servi | celle-ci |
+| 409 | `AlreadyExists` ou `Conflict` | nom déjà pris, ou objet modifié entre-temps | 2 |
+| 410 | `Expired` | `resourceVersion` ou jeton `continue` trop ancien | 3 |
+| 415 | `UnsupportedMediaType` | `Content-Type` refusé (patch stratégique sur une CRD…) | celle-ci |
+| 422 | `Invalid` | objet invalide (validation, `test` JSON Patch échoué) | celle-ci |
+| 429 | `TooManyRequests` | API Priority and Fairness a refusé la requête | 6 |
+| 500 | `InternalError` | erreur interne, souvent un webhook qui plante | chapitre 21 |
+| 503 | `ServiceUnavailable` | API agrégée injoignable, API server qui démarre | celle-ci |
+| 504 | `Timeout` | délai dépassé (etcd lent, `resourceVersion` du futur) | 2 |
+
+## kubectl proxy : pratique et dangereux
+
+`kubectl proxy` ouvre un serveur HTTP local qui ajoute **ton** identité kubectl à chaque requête. Pratique pour explorer avec curl, sans jeton ni CA. Mais lis bien ce que ça implique :
+
+```bash
+$ curl -s -o /dev/null -w '%{http_code}\n' localhost:8001/api/v1/secrets
+200
+```
+
+N'importe quel programme qui tourne sur ta machine peut lire tous les Secrets du cluster avec tes droits d'administrateur, sans rien prouver. Par défaut, le proxy n'écoute que sur `127.0.0.1` et refuse les chemins `exec` et `attach` des Pods (`--reject-paths`). Ne le lance **jamais** avec `--address=0.0.0.0` et `--accept-hosts='.*'` : tu publierais un accès administrateur sans mot de passe sur le réseau.
+
+## Essaie
+
+Ouvre le [playground Kubernetes](/playgrounds/kubernetes-solo).
+
+<Etapes>
+<Etape title="Regarder la discovery passer">
+
+```bash
+$ kubectl get deploy -A --cache-dir=/tmp/vide -v=6 2>&1 | grep Response
+$ kubectl get deploy -A -v=6 2>&1 | grep Response
+```
+
+Compte les requêtes dans les deux cas. Puis lis la taille de la discovery agrégée avec `kubectl proxy` et curl, comme plus haut.
+</Etape>
+<Etape title="Préparer un client sans kubectl">
+Crée le namespace `demo`, le ServiceAccount `explorateur` et son RoleBinding `edit`. Récupère un jeton (`kubectl create token`) et la CA (`certificate-authority-data`). Vérifie avec `curl --cacert ca.crt -H "Authorization: Bearer $TOKEN" https://controlplane:6443/api/v1/namespaces/demo/configmaps`.
+</Etape>
+<Etape title="Les quatre PATCH">
+Crée une ConfigMap avec curl, puis applique-lui les quatre types de patch. Essaie un `strategic-merge-patch` sur une liste, et un `merge-patch` sur la même liste : compare.
+</Etape>
+<Etape title="Les formats">
+Demande la même collection en JSON, en Table, en `PartialObjectMetadataList` et en protobuf, et compare les tailles avec `wc -c`.
+</Etape>
+<Etape title="Provoquer les codes">
+Obtiens un 405, un 409, un 415 et un 422. Pour chacun, lis la `reason`.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="curl: (60) SSL certificate problem: unable to get local issuer certificate">
+curl ne connaît pas la CA du cluster. Passe-lui `--cacert ca.crt`. Ne prends pas l'habitude de `-k` : il accepte n'importe quel serveur, y compris un faux qui récupérerait ton jeton.
+</Encadre>
+
+<Encadre type="attention" title="415: Unsupported Media Type">
+Le `Content-Type` ne convient pas à la méthode : `application/json` sur un `PATCH`, ou `strategic-merge-patch+json` sur une ressource personnalisée. Choisis un des quatre types de patch, et pour une CRD, `merge-patch` ou `json-patch`.
+</Encadre>
+
+<Encadre type="attention" title="fieldManager: Required value: is required for apply patch">
+Un `PATCH` en `application/apply-patch+yaml` sans `?fieldManager=…` est refusé avec `422`. Le server-side apply doit savoir **qui** déclare ces champs.
+</Encadre>
+
+<Encadre type="attention" title="Un champ disparaît sans erreur">
+Un outil maison envoie un champ mal orthographié, sans `fieldValidation=Strict` : l'API server répond `201` avec un simple en-tête `Warning: 299 - "unknown field …"`, et le champ est perdu. Si tu écris un client, active `Strict`, ou au moins remonte les en-têtes `Warning` dans les journaux.
+</Encadre>
+
+<Encadre type="attention" title="the server is currently unable to handle the request (503)">
+Le groupe visé est servi par une API agrégée qui ne répond pas. `kubectl get apiservices` montre la ligne `False` et sa raison (`ServiceNotFound`, `MissingEndpoints`, `FailedDiscoveryCheck`).
+</Encadre>
+
+## À retenir
+
+- kubectl commence par la **discovery** : `/api` et `/apis` en une réponse agrégée (`apidiscovery.k8s.io/v2`), mise en cache sur disque et validée par **ETag**. Noms courts, catégories (`get all`), verbes et sous-ressources en viennent tous.
+- Les schémas sont en **OpenAPI v3**, un document par groupe/version, adressé par un `hash` et donc immuable. Ses extensions `x-kubernetes-list-type` (`map`, `atomic`, `set`) gouvernent la fusion des listes.
+- Cinq méthodes HTTP, huit verbes d'API : `list`, `watch` et `deletecollection` n'existent qu'en API.
+- Quatre `PATCH` : merge (RFC 7386), JSON Patch (avec `test` conditionnel), strategic merge (pas pour les CRD), apply (`fieldManager` obligatoire).
+- `dryRun=All` traverse tout sans écrire ; `fieldValidation=Strict` refuse les champs inconnus, `Warn` (le défaut) les perd en silence.
+- La réponse peut être une `Table` calculée par le serveur, des métadonnées seules, ou du protobuf, trois fois plus compact.
+- Toute erreur est un objet `Status` : teste la `reason`, pas le message. Un `DELETE` qui renvoie l'objet avec un `deletionTimestamp` n'est pas fini.
+- `kubectl proxy` prête ton identité à tout ce qui tourne sur ta machine : seulement sur `127.0.0.1`, seulement pour explorer.

@@ -1,0 +1,412 @@
+---
+title: "Server-side apply en profondeur : managedFields, gestionnaires de champs, conflits, --force-conflicts, listes associatives"
+description: "Lire managedFields à la main (f:, k:, v:, .), la différence entre une opération Apply et une Update qui vole des champs en silence, les conflits entre gestionnaires et les trois façons propres de les résoudre, la suppression d'un champ partagé, les listes map, set et atomic, la migration depuis l'apply côté client, et le piège du copropriétaire fantôme."
+duration: 20
+---
+
+Au chapitre 3, tu as vu le server-side apply comme une variante d'`apply` qui détecte les conflits (leçon [Comment marche apply](/parcours/kubernetes/manifestes/comment-marche-apply)). En production, c'est bien plus que ça : c'est le mécanisme qui permet à **plusieurs auteurs** de gérer **le même objet** sans se marcher dessus.
+
+Un Deployment réel est écrit par une équipe (via Argo CD ou Flux), redimensionné par un HPA, enrichi par un webhook qui injecte un conteneur, et parfois corrigé à la main pendant un incident. Avec l'apply classique, chacun écrase les autres ou se fait écraser, et personne ne sait qui a posé quoi. Le server-side apply tient un registre de **qui possède chaque champ**, et refuse qu'on prenne un champ à quelqu'un sans le dire. Cette leçon t'apprend à lire ce registre et à résoudre proprement chaque situation.
+
+## Lire managedFields à la main
+
+Une équipe plateforme applique un Deployment avec son propre nom de gestionnaire (`--field-manager`) :
+
+```yaml title="base.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: demo
+  labels:
+    app: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+        - name: api
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+          env:
+            - name: MODE
+              value: prod
+```
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-plateforme -f base.yaml
+deployment.apps/api serverside-applied
+$ kubectl -n demo get deploy api -o yaml --show-managed-fields
+…
+  managedFields:
+  - apiVersion: apps/v1
+    fieldsType: FieldsV1
+    fieldsV1:
+      f:metadata:
+        f:labels:
+          f:app: {}
+      f:spec:
+        f:replicas: {}
+        f:selector: {}
+        f:template:
+          f:metadata:
+            f:labels:
+              f:app: {}
+          f:spec:
+            f:containers:
+              k:{"name":"api"}:
+                .: {}
+                f:env:
+                  k:{"name":"MODE"}:
+                    .: {}
+                    f:name: {}
+                    f:value: {}
+                f:image: {}
+                f:name: {}
+                f:ports:
+                  k:{"containerPort":80,"protocol":"TCP"}:
+                    .: {}
+                    f:containerPort: {}
+    manager: equipe-plateforme
+    operation: Apply
+    time: "2026-12-12T10:30:24Z"
+  - apiVersion: apps/v1
+    fieldsType: FieldsV1
+    fieldsV1:
+      f:metadata:
+        f:annotations:
+          .: {}
+          f:deployment.kubernetes.io/revision: {}
+      f:status:
+        f:availableReplicas: {}
+        f:conditions:
+          .: {}
+          k:{"type":"Available"}:
+            …
+        f:observedGeneration: {}
+        …
+    manager: kube-controller-manager
+    operation: Update
+    subresource: status
+    time: "2026-12-12T10:30:24Z"
+…
+```
+
+Chaque entrée est un **gestionnaire** (`manager`), une **opération** (`Apply` ou `Update`), la version d'API dans laquelle les champs sont exprimés, l'heure de la dernière écriture, et éventuellement une **sous-ressource** (`status`, `scale`). Le contenu de `fieldsV1` est un arbre dont les clés ont un préfixe :
+
+| Préfixe | Sens | Exemple |
+| --- | --- | --- |
+| `f:` | un champ, par son nom | `f:replicas` |
+| `k:` | un élément d'une liste **map**, par sa clé (en JSON) | `k:{"name":"api"}` |
+| `v:` | un élément d'une liste **set**, par sa valeur | `v:"cursus.io/archivage"` dans `f:finalizers` |
+| `i:` | un élément de liste par sa position (listes sans clé, rare) | `i:0` |
+| `.` | l'élément **lui-même** (son existence), pas seulement ses sous-champs | `.: {}` sous `k:{"name":"api"}` |
+
+Trois détails de ce relevé, qui reviendront :
+
+- `k:{"containerPort":80,"protocol":"TCP"}` : la clé du port contient `protocol`, que le fichier ne précise pas. La valeur par défaut (`TCP`) fait partie de l'**identité** de l'élément, mais le gestionnaire ne possède pas `f:protocol` : il ne l'a pas déclaré.
+- `f:selector: {}` sans détail : un sélecteur est un dictionnaire **atomique** (`x-kubernetes-map-type: atomic` dans l'OpenAPI), possédé d'un bloc.
+- le contrôleur de Deployments possède le `status` **et** l'annotation `deployment.kubernetes.io/revision`. Il écrit avec `operation: Update`, comme presque tous les contrôleurs intégrés.
+
+D'où viennent les noms ? Pour un apply, du paramètre `fieldManager` (`kubectl` par défaut, ou `--field-manager`). Pour tout le reste, de ce que le client envoie, sinon du début de son `User-Agent` : `kubectl-client-side-apply`, `kubectl-label`, `kubectl-patch`, `curl` (leçon 1)…
+
+## Apply et Update : deux contrats différents
+
+| | `operation: Apply` | `operation: Update` |
+| --- | --- | --- |
+| Requête | `PATCH` en `application/apply-patch+yaml` | `PUT`, ou tout autre `PATCH` |
+| Ce que le client envoie | **tous** les champs qu'il veut gérer, rien d'autre | des modifications |
+| Ce qu'il possède après | exactement les champs de sa dernière configuration | les champs qu'il vient de **changer**, en plus des précédents |
+| Si un champ appartient à un autre | **conflit**, 409, sauf `force` | il le **prend**, sans prévenir |
+| Champ retiré de sa configuration | supprimé (s'il n'a pas d'autre propriétaire) | sans objet |
+
+La ligne en gras est la plus importante : une **Update vole les champs en silence**. Redimensionne le Deployment avec `kubectl scale`, puis regarde les propriétaires de `spec` :
+
+```bash
+$ kubectl -n demo scale deploy api --replicas=5
+$ kubectl -n demo get deploy api -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, operation, subresource, spec: (.fieldsV1["f:spec"] // {} | keys)}'
+{"manager":"equipe-plateforme","operation":"Apply","subresource":null,"spec":["f:selector","f:template"]}
+{"manager":"kubectl","operation":"Update","subresource":"scale","spec":["f:replicas"]}
+{"manager":"kube-controller-manager","operation":"Update","subresource":"status","spec":[]}
+```
+
+`f:replicas` a quitté `equipe-plateforme` pour `kubectl`, via la sous-ressource `scale`. Personne n'a été prévenu. Mais la prochaine fois que l'équipe plateforme appliquera son fichier, qui contient toujours `replicas: 2`, le serveur le verra :
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-plateforme -f base.yaml
+error: Apply failed with 1 conflict: conflict with "kubectl" with subresource "scale" using apps/v1: .spec.replicas
+Please review the fields above--they currently have other managers. Here
+are the ways you can resolve this warning:
+…
+```
+
+C'est exactement la situation d'un HPA (qui écrit lui aussi par la sous-ressource `scale`) face à un outil GitOps qui déclare `replicas`. Sur le fil, l'API répond un `409` dont les `causes` listent chaque champ :
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PATCH -H 'Content-Type: application/apply-patch+yaml' "$API/apis/apps/v1/namespaces/demo/deployments/api?fieldManager=equipe-plateforme" --data-binary @base.yaml
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "Apply failed with 1 conflict: conflict with \"kubectl\" with subresource \"scale\" using apps/v1: .spec.replicas",
+  "reason": "Conflict",
+  "details": {
+    "causes": [
+      {
+        "reason": "FieldManagerConflict",
+        "message": "conflict with \"kubectl\" with subresource \"scale\" using apps/v1",
+        "field": ".spec.replicas"
+      }
+    ]
+  },
+  "code": 409
+}
+```
+
+Même code `409` et même `reason` `Conflict` que la concurrence optimiste de la leçon 2, mais pour une raison toute différente : ici, ta copie n'est pas périmée, c'est le **champ** qui a un autre propriétaire. La cause `FieldManagerConflict` les distingue.
+
+## Deux gestionnaires sur le même conteneur
+
+Une équipe sécurité veut imposer `allowPrivilegeEscalation: false` sur le conteneur `api`. Elle écrit **sa** configuration, partielle, qui ne déclare que ce qui la concerne. Mais elle a recopié l'image d'un vieux modèle :
+
+```yaml title="securite.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: demo
+spec:
+  selector:
+    matchLabels:
+      app: api
+  template:
+    metadata:
+      labels:
+        app: api
+    spec:
+      containers:
+        - name: api
+          image: nginx:1.27-alpine
+          securityContext:
+            allowPrivilegeEscalation: false
+```
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-securite -f securite.yaml
+error: Apply failed with 1 conflict: conflict with "equipe-plateforme": .spec.template.spec.containers[name="api"].image
+```
+
+Le chemin du champ en conflit utilise la clé de la liste : `containers[name="api"]`. Avec la **même** valeur que la plateforme (`nginx:1.27`), il n'y a plus de conflit : les deux équipes deviennent **copropriétaires** de l'image.
+
+```bash
+$ sed -i 's/1.27-alpine/1.27/' securite.yaml
+$ kubectl apply --server-side --field-manager=equipe-securite -f securite.yaml
+deployment.apps/api serverside-applied
+$ kubectl -n demo get deploy api -o json --show-managed-fields | jq -c '.metadata.managedFields[] | select(.operation=="Apply") | {manager, c: .fieldsV1["f:spec"]["f:template"]["f:spec"]["f:containers"]}'
+{"manager":"equipe-plateforme","c":{"k:{\"name\":\"api\"}":{".":{},"f:env":{"k:{\"name\":\"MODE\"}":{".":{},"f:name":{},"f:value":{}}},"f:image":{},"f:name":{},"f:ports":{"k:{\"containerPort\":80,\"protocol\":\"TCP\"}":{".":{},"f:containerPort":{}}}}}}
+{"manager":"equipe-securite","c":{"k:{\"name\":\"api\"}":{".":{},"f:image":{},"f:name":{},"f:securityContext":{"f:allowPrivilegeEscalation":{}}}}}
+```
+
+La copropriété a un prix. Quand la plateforme veut passer en `nginx:1.28`, c'est **elle** qui reçoit le conflit :
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-plateforme -f base-128.yaml
+error: Apply failed with 1 conflict: conflict with "equipe-securite": .spec.template.spec.containers[name="api"].image
+```
+
+La sécurité n'avait aucune raison de posséder l'image. Elle retire la ligne `image:` de son fichier et applique de nouveau : elle **libère** le champ. La plateforme, seule propriétaire, peut alors changer l'image :
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-securite -f securite-sans-image.yaml
+deployment.apps/api serverside-applied
+$ kubectl apply --server-side --field-manager=equipe-plateforme -f base-128.yaml
+deployment.apps/api serverside-applied
+$ kubectl -n demo get deploy api -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+nginx:1.28
+```
+
+Remarque que la libération n'a **pas supprimé** l'image : un champ retiré de ta configuration n'est supprimé que si **personne d'autre** ne le possède. La règle complète :
+
+| Le champ retiré de ta configuration… | Résultat |
+| --- | --- |
+| n'a pas d'autre propriétaire | il est **supprimé** de l'objet (ou remis à sa valeur par défaut) |
+| a un autre propriétaire | il reste, tu n'en es simplement plus propriétaire |
+
+Démonstration de la première ligne : la plateforme retire la variable `MODE` de son fichier, et elle disparaît de l'objet.
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-plateforme -f base-sans-env.yaml
+deployment.apps/api serverside-applied
+$ kubectl -n demo get deploy api -o jsonpath='{.spec.template.spec.containers[0].env}{"\n"}'
+
+```
+
+## Résoudre un conflit proprement
+
+Le message d'erreur propose trois issues. Elles correspondent à trois situations différentes, et choisir la mauvaise crée des bugs durables.
+
+| Situation | Bonne réponse | Commande |
+| --- | --- | --- |
+| Tu es **l'autorité** sur ce champ, l'autre gestionnaire n'aurait pas dû y toucher (correction manuelle oubliée) | **forcer** : tu deviens seul propriétaire, l'autre perd le champ | `--force-conflicts` (API : `force=true`) |
+| Le champ **appartient** légitimement à l'autre (le HPA et `replicas`, un webhook et le conteneur qu'il injecte) | **retirer** le champ de ta configuration | éditer ton fichier |
+| Vous devez tous les deux **garantir** cette valeur | **copropriété** : déclarer la même valeur | aligner les fichiers |
+
+Le cas `replicas` mérite qu'on s'y arrête, car le forcer est une erreur classique. Si l'outil GitOps force `replicas: 2` alors que le HPA a décidé 5, le Deployment retombe à 2 Pods en plein pic de charge, puis le HPA le remonte, puis l'outil le rebaisse à sa prochaine synchronisation. Les deux se battent indéfiniment. La bonne réponse est de **retirer `replicas` du manifeste** dès qu'un HPA gère le Deployment.
+
+<Encadre type="danger" title="Retirer replicas au mauvais moment">
+L'ordre compte. Si ton gestionnaire est le **seul** propriétaire de `replicas` quand tu le retires de ton fichier, le champ est supprimé, et l'API remet sa valeur par défaut : **1 réplica**. Un Deployment de 30 Pods tombe à 1. Il faut donc que le HPA (ou un autre gestionnaire) possède déjà `replicas` avant que tu ne le retires. C'est le cas dès que le HPA a écrit une fois ; sinon, la documentation de Kubernetes décrit une étape de passation : appliquer un manifeste ne contenant que `replicas` avec un gestionnaire intermédiaire, puis le retirer de ton fichier.
+</Encadre>
+
+Forcer, en ligne de commande ou en HTTP :
+
+```bash
+$ curl -s -o /dev/null -w 'HTTP %{http_code}\n' --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PATCH -H 'Content-Type: application/apply-patch+yaml' "$API/apis/apps/v1/namespaces/demo/deployments/api?fieldManager=equipe-plateforme&force=true" --data-binary @base-sans-env.yaml
+HTTP 200
+$ kubectl -n demo get deploy api -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, spec: (.fieldsV1["f:spec"] // {} | keys)}'
+{"manager":"equipe-securite","spec":["f:selector","f:template"]}
+{"manager":"equipe-plateforme","spec":["f:replicas","f:selector","f:template"]}
+{"manager":"kube-controller-manager","spec":[]}
+```
+
+L'entrée `kubectl` (sous-ressource `scale`) a disparu : elle ne possédait plus rien.
+
+Pour voir les conflits **avant** de les provoquer : `kubectl apply --server-side --dry-run=server` les signale sans rien écrire, et `kubectl diff --server-side` montre la différence que produirait l'apply.
+
+## Les listes : map, set, atomic
+
+La granularité de la propriété dépend du type de chaque liste, publié dans l'OpenAPI (leçon 1) :
+
+| `x-kubernetes-list-type` | Exemples | Propriété |
+| --- | --- | --- |
+| `map` (avec `x-kubernetes-list-map-keys`) | `containers` (clé `name`), `env` (`name`), `ports` (`containerPort` + `protocol`), `conditions` (`type`) | **par élément** : chaque gestionnaire possède ses éléments, voire certains champs d'un élément |
+| `set` | `finalizers` | par valeur |
+| `atomic` | `args`, `command` | **toute la liste** d'un bloc |
+
+Concrètement : la sécurité peut ajouter une variable `AUDIT=on` à côté de celles de la plateforme, sans conflit, car `env` est une liste `map`. Mais si elle déclare aussi des `args`, elle devient propriétaire de **toute** la liste, et le moindre argument ajouté par un autre provoque un conflit :
+
+```bash
+$ kubectl apply --server-side --field-manager=equipe-securite -f securite-env-args.yaml
+deployment.apps/api serverside-applied
+$ kubectl apply --server-side --field-manager=equipe-perf -f args-perf.yaml
+error: Apply failed with 1 conflict: conflict with "equipe-securite": .spec.template.spec.containers[name="api"].args
+```
+
+Même logique pour les dictionnaires : `labels` est granulaire (chaque clé a son propriétaire), un `selector` est atomique. Quand tu écriras tes propres CRD (chapitre 19), ces marqueurs se déclarent dans le schéma, et un mauvais choix rendra ton type pénible à gérer à plusieurs.
+
+## Migrer depuis l'apply côté client
+
+Un objet créé par `kubectl apply` classique a un gestionnaire `kubectl-client-side-apply` (opération `Update`) et l'annotation `last-applied-configuration`. Le premier `apply --server-side` le **migre** : kubectl transfère la propriété des champs de l'ancien gestionnaire au nouveau.
+
+```bash
+$ kubectl create cm legacy --from-literal=a=1 --dry-run=client -o yaml | kubectl apply -f -
+configmap/legacy created
+$ kubectl get cm legacy -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, operation}'
+{"manager":"kubectl-client-side-apply","operation":"Update"}
+$ kubectl create cm legacy --from-literal=a=1 --dry-run=client -o yaml | kubectl apply --server-side -f -
+configmap/legacy serverside-applied
+$ kubectl get cm legacy -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, operation, f: .fieldsV1}'
+{"manager":"kubectl","operation":"Apply","f":{"f:data":{"f:a":{}}}}
+{"manager":"kubectl-last-applied","operation":"Apply","f":{"f:metadata":{"f:annotations":{"f:kubectl.kubernetes.io/last-applied-configuration":{}}}}}
+```
+
+Avec le gestionnaire par défaut, kubectl garde aussi l'annotation à jour (gestionnaire `kubectl-last-applied`), pour qu'un retour à l'apply classique reste possible.
+
+## Le piège du copropriétaire fantôme
+
+Voici le problème le plus déroutant du server-side apply, et il est fréquent. Une ConfigMap a été créée à la main pendant un incident (`kubectl create`), puis reprise par l'équipe dans son dépôt, en server-side apply. Plus tard, l'équipe retire la clé `c` de son fichier… et la clé reste.
+
+```bash
+$ kubectl -n demo create cm reglages4 --from-literal=a=1 --from-literal=b=2 --from-literal=c=3
+$ kubectl apply --server-side --field-manager=equipe-dev -f reglages4.yaml          # a, b, c
+$ kubectl apply --server-side --field-manager=equipe-dev -f reglages4-sans-c.yaml   # a, b
+configmap/reglages4 serverside-applied
+$ kubectl -n demo get cm reglages4 -o jsonpath='{.data}{"\n"}'
+{"a":"1","b":"2","c":"3"}
+$ kubectl -n demo get cm reglages4 -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, operation, f: .fieldsV1}'
+{"manager":"equipe-dev","operation":"Apply","f":{"f:data":{"f:a":{},"f:b":{}}}}
+{"manager":"kubectl-create","operation":"Update","f":{"f:data":{".":{},"f:a":{},"f:b":{},"f:c":{}}}}
+```
+
+`kubectl-create` possède toujours `c`, depuis la création. Pour le serveur, quelqu'un d'autre garantit encore cette clé, il ne la supprime donc pas. Ce copropriétaire ne se manifestera jamais : il n'y a plus de `kubectl create` qui tourne.
+
+La sortie propre, en trois temps :
+
+1. retirer l'entrée périmée de `managedFields` (oui, le champ se modifie par un patch, avec l'index de l'entrée) ;
+2. appliquer **avec** `c`, pour en devenir seul propriétaire ;
+3. appliquer **sans** `c` : cette fois, le champ est supprimé.
+
+```bash
+$ IDX=$(kubectl -n demo get cm reglages4 -o json --show-managed-fields | jq '.metadata.managedFields | map(.manager) | index("kubectl-create")')
+$ kubectl -n demo patch cm reglages4 --type=json -p "[{\"op\":\"remove\",\"path\":\"/metadata/managedFields/$IDX\"}]"
+configmap/reglages4 patched
+$ kubectl apply --server-side --field-manager=equipe-dev -f reglages4.yaml
+$ kubectl apply --server-side --field-manager=equipe-dev -f reglages4-sans-c.yaml
+$ kubectl -n demo get cm reglages4 -o jsonpath='{.data}{"\n"}'
+{"a":"1","b":"2"}
+```
+
+L'étape 2 est indispensable : après l'étape 1, `c` n'a **plus aucun** propriétaire, et un apply qui ne le mentionne pas n'y touche pas (on ne supprime que ce qu'on cesse de posséder).
+
+## Ce que ça change en production
+
+- **Flux** applique en server-side apply par défaut (gestionnaire `kustomize-controller`) ; **Argo CD** le propose avec l'option de synchronisation `ServerSideApply=true`. Leurs diffs et leurs « dérives » se lisent dans `managedFields`.
+- Un objet qui « revient tout seul » à une ancienne valeur : cherche le gestionnaire qui possède le champ et l'heure (`time`) de sa dernière écriture. C'est presque toujours un apply qui réaffirme sa configuration.
+- `managedFields` pèse : sur un gros objet avec beaucoup de gestionnaires, il peut représenter une part importante de la taille stockée dans etcd. kubectl le cache par défaut ; ajoute `--show-managed-fields` pour le voir.
+
+## Essaie
+
+Dans le [playground Kubernetes](/playgrounds/kubernetes-solo), crée le namespace `demo` et les fichiers de la leçon (ou fais le [lab des conflits](/parcours/kubernetes/api-en-profondeur/lab-ssa-conflits), qui reprend ces situations).
+
+<Etapes>
+<Etape title="Lire l'arbre">
+Applique `base.yaml` avec `--field-manager=equipe-plateforme` et retrouve, dans `managedFields`, la clé du port et celle du conteneur.
+</Etape>
+<Etape title="Se faire voler un champ">
+`kubectl scale`, puis réapplique `base.yaml`. Lis le conflit, puis résous-le en retirant `replicas` du fichier : le Deployment garde-t-il 5 réplicas ?
+</Etape>
+<Etape title="Copropriété">
+Applique un fichier partiel avec `--field-manager=equipe-securite` qui reprend la même image. Puis change l'image côté plateforme : qui bloque ?
+</Etape>
+<Etape title="Liste atomique">
+Fais déclarer des `args` à deux gestionnaires différents, et compare avec deux variables `env`.
+</Etape>
+<Etape title="Le copropriétaire fantôme">
+Reproduis le piège de la ConfigMap créée par `kubectl create`, puis sors-en par les trois étapes.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title='Apply failed with 1 conflict: conflict with "…": .spec.…'>
+Un autre gestionnaire possède ce champ avec une autre valeur. Demande-toi **qui** doit le posséder : toi (force), lui (retire le champ de ton fichier), ou vous deux (même valeur). Ne force pas par réflexe.
+</Encadre>
+
+<Encadre type="attention" title='conflict with "…" with subresource "scale" … : .spec.replicas'>
+Quelqu'un (un HPA, un humain avec `kubectl scale`) a redimensionné l'objet par la sous-ressource `scale`. Si un HPA gère ce Deployment, retire `replicas` de ton manifeste, une fois que le HPA en est propriétaire.
+</Encadre>
+
+<Encadre type="attention" title="Un champ retiré du fichier reste sur l'objet">
+Un autre gestionnaire le possède encore : regarde `managedFields`. Si c'est un gestionnaire `Update` disparu (`kubectl-create`, `kubectl-edit`, un vieux script), retire son entrée, reprends le champ, puis supprime-le.
+</Encadre>
+
+<Encadre type="attention" title="Le Deployment est retombé à 1 réplica">
+Tu as retiré `replicas` d'un manifeste dont tu étais seul propriétaire : le champ a été supprimé, la valeur par défaut s'applique. Remets `replicas`, et organise d'abord la passation au HPA.
+</Encadre>
+
+## À retenir
+
+- `managedFields` : une entrée par **gestionnaire** et par opération. `f:` un champ, `k:` un élément de liste `map` par sa clé, `v:` un élément de `set`, `.` l'élément lui-même.
+- **Apply** déclare un ensemble complet de champs, et peut être en **conflit**. **Update** (`PUT`, patch classique, `scale`, `edit`) **prend** les champs qu'il change, sans prévenir personne.
+- Un conflit est un `409` avec des `causes` `FieldManagerConflict`. Trois réponses : **forcer** si tu es l'autorité, **retirer** le champ s'il appartient à l'autre, **même valeur** pour une copropriété.
+- Un champ retiré de ta configuration est **supprimé** seulement si personne d'autre ne le possède. Attention à `replicas` : sans autre propriétaire, il retombe à 1.
+- Listes `map` : propriété par élément ; `atomic` (`args`, `command`) : la liste entière ; `set` : par valeur. Les sélecteurs sont atomiques.
+- Le premier `apply --server-side` migre un objet géré par l'apply classique.
+- Un gestionnaire `Update` disparu peut rester **copropriétaire** et empêcher une suppression : retire son entrée de `managedFields`, reprends le champ, puis retire-le.

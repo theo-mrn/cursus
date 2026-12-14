@@ -1,0 +1,317 @@
+---
+title: "API Priority and Fairness : files, niveaux de priorité, 429, protéger l'apiserver"
+description: "Comment l'API server partage ses 600 places de traitement entre le kubelet, les contrôleurs et tes outils : FlowSchema, PriorityLevelConfiguration, parts nominales et emprunts, files équitables et shuffle sharding. Un niveau de priorité volontairement minuscule, inondé jusqu'au 429, puis mis en file d'attente. Les en-têtes X-Kubernetes-PF-*, les métriques et les points de debug."
+duration: 15
+---
+
+L'API server ne peut traiter qu'un nombre limité de requêtes à la fois. Au-delà, il manque de mémoire ou de CPU, et ralentit pour tout le monde. Or tout le monde, ce n'est pas pareil :
+
+- un **kubelet** qui ne peut plus renouveler son bail (*lease*) est déclaré `NotReady` en moins d'une minute, et ses Pods finissent évincés ;
+- un **contrôleur** qui ne peut plus renouveler son verrou d'élection (*leader election*) s'arrête ;
+- un **script** qui liste tous les Pods en boucle peut attendre.
+
+L'incident type : un opérateur bogué relance une liste complète de tous les Secrets à chaque erreur, une DaemonSet de 2 000 agents redémarre en même temps, et l'API server sature. Les kubelets ratent leurs renouvellements, des nœuds passent `NotReady`, des Pods sont évincés et recréés ailleurs, ce qui génère encore plus de requêtes. Une panne en cascade, déclenchée par un client qui n'avait rien d'important à faire.
+
+**API Priority and Fairness** (APF, « priorité et équité ») empêche ce scénario : les requêtes sont classées, chaque classe reçoit une part garantie, et à l'intérieur d'une classe, aucun client ne peut accaparer la part des autres. C'est stable depuis Kubernetes 1.29 (groupe `flowcontrol.apiserver.k8s.io/v1`) et actif par défaut.
+
+## Le budget : 600 places
+
+Avant APF, il n'y avait que deux limites globales : `--max-requests-inflight` (400 lectures simultanées par défaut) et `--max-mutating-requests-inflight` (200 écritures). Au-delà, `429` pour n'importe qui, kubelet compris.
+
+Avec APF, ces deux nombres sont **additionnés** : 600 **places** (*seats*), la capacité de traitement simultané de l'API server. Elles sont réparties entre des **niveaux de priorité** :
+
+```bash
+$ kubectl get prioritylevelconfigurations
+NAME              TYPE      NOMINALCONCURRENCYSHARES   QUEUES   HANDSIZE   QUEUELENGTHLIMIT   AGE
+catch-all         Limited   5                          <none>   <none>     <none>             7m11s
+exempt            Exempt    <none>                     <none>   <none>     <none>             7m11s
+global-default    Limited   20                         128      6          50                 7m11s
+leader-election   Limited   10                         16       4          50                 7m11s
+node-high         Limited   40                         64       6          50                 7m11s
+system            Limited   30                         64       6          50                 7m11s
+workload-high     Limited   40                         128      6          50                 7m11s
+workload-low      Limited   100                        128      6          50                 7m11s
+```
+
+Chaque niveau `Limited` a des **parts** (`nominalConcurrencyShares`). Sa limite nominale est sa fraction du total des parts, arrondie au-dessus :
+
+```text
+limite(niveau) = ⌈ 600 × parts(niveau) / somme des parts ⌉
+somme des parts = 5 + 20 + 10 + 40 + 30 + 40 + 100 = 245
+workload-low   = ⌈ 600 × 100 / 245 ⌉ = ⌈ 244,9 ⌉ = 245
+workload-high  = ⌈ 600 × 40 / 245 ⌉  = ⌈ 97,96 ⌉ = 98
+catch-all      = ⌈ 600 × 5 / 245 ⌉   = ⌈ 12,2 ⌉  = 13
+```
+
+L'API server publie ces chiffres dans ses métriques :
+
+```bash
+$ kubectl get --raw /metrics | grep '^apiserver_flowcontrol_nominal_limit_seats'
+apiserver_flowcontrol_nominal_limit_seats{priority_level="catch-all"} 13
+apiserver_flowcontrol_nominal_limit_seats{priority_level="exempt"} 0
+apiserver_flowcontrol_nominal_limit_seats{priority_level="global-default"} 49
+apiserver_flowcontrol_nominal_limit_seats{priority_level="leader-election"} 25
+apiserver_flowcontrol_nominal_limit_seats{priority_level="node-high"} 98
+apiserver_flowcontrol_nominal_limit_seats{priority_level="system"} 74
+apiserver_flowcontrol_nominal_limit_seats{priority_level="workload-high"} 98
+apiserver_flowcontrol_nominal_limit_seats{priority_level="workload-low"} 245
+```
+
+Le niveau `exempt` n'a pas de limite : ses requêtes ne sont **jamais** retenues. Ses places ne comptent pas dans le budget.
+
+### Prêter et emprunter
+
+Une part garantie inutilisée serait du gaspillage. Chaque niveau peut donc **prêter** une partie de ses places (`lendablePercent`) et en **emprunter** aux autres (`borrowingLimitPercent`). La limite **courante** bouge en fonction de la charge :
+
+```bash
+$ kubectl get --raw /metrics | grep '^apiserver_flowcontrol_current_limit_seats'
+apiserver_flowcontrol_current_limit_seats{priority_level="catch-all"} 30
+apiserver_flowcontrol_current_limit_seats{priority_level="global-default"} 56
+apiserver_flowcontrol_current_limit_seats{priority_level="leader-election"} 58
+apiserver_flowcontrol_current_limit_seats{priority_level="node-high"} 170
+apiserver_flowcontrol_current_limit_seats{priority_level="system"} 117
+apiserver_flowcontrol_current_limit_seats{priority_level="workload-high"} 114
+apiserver_flowcontrol_current_limit_seats{priority_level="workload-low"} 56
+…
+```
+
+Sur ce cluster au repos, `workload-low` (qui prête 90 % de ses places) n'en garde que 56 sur 245, et `node-high` en a emprunté jusqu'à 170. Si la charge des ServiceAccounts monte, `workload-low` récupère ses places : la garantie nominale reste la référence.
+
+## Qui va où : les FlowSchemas
+
+Une **FlowSchema** dit quelles requêtes vont dans quel niveau. L'API server les essaie par `matchingPrecedence` croissante, et la première qui correspond gagne :
+
+```bash
+$ kubectl get flowschemas
+NAME                           PRIORITYLEVEL     MATCHINGPRECEDENCE   DISTINGUISHERMETHOD   AGE     MISSINGPL
+exempt                         exempt            1                    <none>                7m11s   False
+probes                         exempt            2                    <none>                7m11s   False
+system-leader-election         leader-election   100                  ByUser                7m11s   False
+system-node-high               node-high         400                  ByUser                7m11s   False
+system-nodes                   system            500                  ByUser                7m11s   False
+kube-controller-manager        workload-high     800                  ByNamespace           7m11s   False
+kube-scheduler                 workload-high     800                  ByNamespace           7m11s   False
+kube-system-service-accounts   workload-high     900                  ByNamespace           7m11s   False
+service-accounts               workload-low      9000                 ByUser                7m11s   False
+global-default                 global-default    9900                 ByUser                7m11s   False
+catch-all                      catch-all         10000                ByUser                7m11s   False
+```
+
+L'ordre raconte la politique de Kubernetes : les sondes de santé et le groupe `system:masters` ne sont jamais freinés ; l'élection de leader et les baux des nœuds passent avant tout ; puis les nœuds, le control plane, les ServiceAccounts de `kube-system` ; tes ServiceAccounts sont dans `workload-low` ; les humains et le reste dans `global-default`.
+
+Une règle complète, celle des ServiceAccounts :
+
+```bash
+$ kubectl get flowschema service-accounts -o yaml | sed -n '/^spec:/,/^status/p'
+spec:
+  distinguisherMethod:
+    type: ByUser
+  matchingPrecedence: 9000
+  priorityLevelConfiguration:
+    name: workload-low
+  rules:
+  - nonResourceRules:
+    - nonResourceURLs: ['*']
+      verbs: ['*']
+    resourceRules:
+    - apiGroups: ['*']
+      clusterScope: true
+      namespaces: ['*']
+      resources: ['*']
+      verbs: ['*']
+    subjects:
+    - group:
+        name: system:serviceaccounts
+      kind: Group
+```
+
+(Listes remises sur une ligne.) Les `subjects` (utilisateurs, groupes, ServiceAccounts) et les règles de ressources ressemblent à RBAC. Le `distinguisherMethod` définit les **flux** (*flows*) à l'intérieur du niveau : `ByUser` fait de chaque utilisateur un flux distinct, `ByNamespace` regroupe par namespace.
+
+### Lire la décision dans les en-têtes
+
+Chaque réponse de l'API porte deux en-têtes : l'`uid` de la FlowSchema retenue et celui du niveau de priorité. Tu les as vus passer en `-v=8` dans la leçon 1. Avec le jeton du ServiceAccount `explorateur` :
+
+```bash
+$ curl -s -D - -o /dev/null --cacert ca.crt -H "Authorization: Bearer $TOKEN" $API/api/v1/namespaces/demo/configmaps | grep -i x-kubernetes-pf
+x-kubernetes-pf-flowschema-uid: ecea5eb1-a73c-46fc-81ef-077b91041dfc
+x-kubernetes-pf-prioritylevel-uid: fc4c3402-3e02-4ecc-a863-d2f95a4dbc06
+$ kubectl get flowschema -o custom-columns=NAME:.metadata.name,UID:.metadata.uid | grep ecea5eb1
+service-accounts               ecea5eb1-a73c-46fc-81ef-077b91041dfc
+```
+
+Et ton kubectl d'administrateur ? Ses requêtes de la leçon 1 portaient la FlowSchema `eb34c048…` :
+
+```bash
+$ kubectl get flowschema -o custom-columns=NAME:.metadata.name,UID:.metadata.uid | grep eb34c048
+global-default                 eb34c048-6bf6-4c22-8bb6-c174574e3a86
+```
+
+Pas `exempt` : depuis Kubernetes 1.29, kubeadm donne à l'administrateur le groupe `kubeadm:cluster-admins` et non plus `system:masters`. L'administrateur a tous les droits RBAC, mais ses requêtes sont **régulées** comme les autres. C'est voulu : un script d'administrateur emballé ne peut plus faire tomber le cluster.
+
+## Dans un niveau : files équitables et shuffle sharding
+
+Quand un niveau a utilisé toutes ses places, une nouvelle requête a deux destins possibles, selon `limitResponse` :
+
+- `Reject` : refusée tout de suite, `429` ;
+- `Queue` : mise en **file d'attente**, avec un délai maximal ; refusée si la file est pleine ou le délai dépassé.
+
+Les files sont **équitables** : un niveau a plusieurs files (`queues`, 128 pour `workload-low`), et les places libérées sont servies à tour de rôle entre les files, pas dans l'ordre d'arrivée global. Un flux qui envoie 1 000 requêtes n'obtient pas plus de tours que celui qui en envoie une.
+
+Pour qu'un flux bruyant ne remplisse pas toutes les files, chaque flux n'a droit qu'à une **main** de quelques files (`handSize`, 6 pour `workload-low`), tirée par hachage de son identité : c'est le **shuffle sharding**. Deux flux ont très peu de chances d'avoir exactement la même main. Le flux bruyant remplit ses 6 files (au plus `queueLengthLimit` = 50 requêtes chacune) et reçoit des `429`, tandis qu'un flux calme trouve presque toujours une file libre dans sa propre main.
+
+Une requête n'occupe pas toujours une seule place. L'API server **estime** son coût : une `LIST` qui va renvoyer beaucoup d'objets occupe plusieurs places, une écriture qui va déclencher beaucoup de notifications de watch aussi. Un watch n'occupe de place que pendant son démarrage.
+
+<Schema src="/schemas/kubernetes/apf-et-limites.png" alt="Le chemin d'une requête dans API Priority and Fairness. La requête d'un ServiceAccount est classée par les FlowSchemas, essayées par ordre de précédence : service-accounts, précédence 9000, l'envoie dans le niveau workload-low. Son identité définit un flux, qui a droit à une main de quelques files parmi 128 (shuffle sharding). Les places du niveau (245 nominales sur 600) sont servies à tour de rôle entre les files. Quand la file du flux est pleine, la requête reçoit 429 avec Retry-After." />
+
+## Expérience : un niveau minuscule, jusqu'au 429
+
+Créons un niveau de priorité volontairement étranglé, avec une seule part, sans prêt ni emprunt, et qui refuse au lieu de mettre en file. Une FlowSchema y envoie toutes les requêtes du ServiceAccount `explorateur`, avec une précédence de 1000 (avant `service-accounts`, à 9000) :
+
+```yaml title="bac-a-sable.yaml"
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata:
+  name: bac-a-sable
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: 1
+    lendablePercent: 0
+    borrowingLimitPercent: 0
+    limitResponse:
+      type: Reject
+---
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata:
+  name: explorateur
+spec:
+  priorityLevelConfiguration:
+    name: bac-a-sable
+  matchingPrecedence: 1000
+  distinguisherMethod:
+    type: ByUser
+  rules:
+    - subjects:
+        - kind: ServiceAccount
+          serviceAccount:
+            name: explorateur
+            namespace: demo
+      resourceRules:
+        - verbs: ["*"]
+          apiGroups: ["*"]
+          resources: ["*"]
+          namespaces: ["*"]
+```
+
+```bash
+$ kubectl apply -f bac-a-sable.yaml
+$ kubectl get --raw /metrics | grep 'limit_seats{priority_level="bac-a-sable"'
+apiserver_flowcontrol_current_limit_seats{priority_level="bac-a-sable"} 3
+apiserver_flowcontrol_lower_limit_seats{priority_level="bac-a-sable"} 3
+apiserver_flowcontrol_nominal_limit_seats{priority_level="bac-a-sable"} 3
+apiserver_flowcontrol_upper_limit_seats{priority_level="bac-a-sable"} 3
+```
+
+⌈ 600 × 1 / 246 ⌉ = 3 places, figées. Envoyons 80 requêtes en même temps, avec un petit script `une.sh` qui fait le `curl` et range en-têtes et corps dans des fichiers :
+
+```bash
+$ seq 1 80 | xargs -P 80 -I{} ./une.sh {}
+$ grep -h '^HTTP' r/h* | sort | uniq -c
+  68 HTTP/2 200
+  12 HTTP/2 429
+$ cat r/h21 r/b21
+HTTP/2 429
+audit-id: fa0148d1-fde6-41e9-a234-6024b96b91cf
+cache-control: no-cache, private
+content-type: text/plain; charset=utf-8
+retry-after: 1
+x-content-type-options: nosniff
+x-kubernetes-pf-flowschema-uid: e32ce9a9-7153-4a88-9c84-91d3f9589445
+x-kubernetes-pf-prioritylevel-uid: 821fcaa1-e6a7-40d2-9417-5c578a129a30
+content-length: 43
+date: Sat, 12 Dec 2026 10:36:09 GMT
+
+Too many requests, please try again later.
+```
+
+Note les détails : le corps n'est **pas** un objet `Status` JSON mais du texte brut, et l'en-tête `Retry-After: 1` dit au client quand réessayer. Côté serveur, tout est compté :
+
+```bash
+$ kubectl get --raw /metrics | grep '^apiserver_flowcontrol_rejected_requests_total'
+apiserver_flowcontrol_rejected_requests_total{flow_schema="explorateur",priority_level="bac-a-sable",reason="concurrency-limit"} 33
+$ kubectl get --raw /debug/api_priority_and_fairness/dump_priority_levels | grep -E 'PriorityLevelName|bac-a-sable'
+PriorityLevelName, ActiveQueues, IsIdle, IsQuiescing, WaitingRequests, ExecutingRequests, DispatchedRequests, RejectedRequests, TimedoutRequests, CancelledRequests
+bac-a-sable,       0,            true,   false,       0,               0,                 108,                33,               0,                0
+```
+
+(33 refus en tout, sur plusieurs rafales.) Remplaçons maintenant `Reject` par une mise en file :
+
+```bash
+$ kubectl patch prioritylevelconfiguration bac-a-sable --type=merge -p '{"spec":{"limited":{"limitResponse":{"type":"Queue","queuing":{"queues":8,"handSize":2,"queueLengthLimit":20}}}}}'
+$ seq 1 80 | xargs -P 80 -I{} ./une.sh {}
+$ grep -h '^HTTP' r2/h* | sort | uniq -c
+  80 HTTP/2 200
+```
+
+Les 80 passent : les requêtes en trop ont **attendu** leur tour au lieu d'être refusées. Les métriques `apiserver_flowcontrol_request_wait_duration_seconds` mesurent ces attentes. La file transforme un pic en latence ; le refus le transforme en erreurs. Pour un client qui sait réessayer, les deux se valent ; pour un humain, la file est plus confortable.
+
+## Côté client : 429 et limites locales
+
+client-go réessaie tout seul un `429` en respectant `Retry-After`, jusqu'à 10 fois. Un contrôleur freiné par APF ralentit donc sans planter, et tu ne vois rien dans ses journaux, sauf en verbosité élevée.
+
+Les clients ont **aussi** leur propre limite, avant même d'envoyer : client-go applique par défaut 5 requêtes par seconde avec des rafales de 10, sauf si le programme la règle (le controller-manager, le scheduler et kubectl ont leurs propres valeurs). Quand cette limite locale freine, client-go l'écrit dans ses journaux avec la mention `client-side throttling, not priority and fairness`. Cette phrase t'évite une fausse piste : le frein est **dans le client**, inutile de toucher aux FlowSchemas.
+
+## Protéger l'API server en production
+
+- **Isoler** un client bruyant connu (un opérateur, un outil de supervision) dans son propre niveau de priorité, avec une FlowSchema dédiée : s'il s'emballe, il ne consomme que sa part.
+- **Ne jamais** mettre un client dans `exempt` pour « régler » des 429 : c'est retirer la seule protection du cluster contre ce client.
+- Surveiller `apiserver_flowcontrol_rejected_requests_total` par FlowSchema, et `apiserver_flowcontrol_current_inqueue_requests`. Des refus dans `workload-low` signalent souvent un opérateur mal écrit (des `LIST` sans cache, leçon 3).
+- Les objets APF par défaut (ceux listés plus haut) sont **remis à leur valeur d'origine** par l'API server s'ils ont été modifiés, tant que leur annotation `apf.kubernetes.io/autoupdate-spec` vaut `true`. Préfère créer tes propres objets plutôt que de modifier ceux-là.
+- Les points de debug (`/debug/api_priority_and_fairness/dump_priority_levels`, `dump_queues`, `dump_requests`) demandent un droit RBAC sur ces adresses : prévois-le pour l'équipe d'astreinte.
+
+## Essaie
+
+Dans le [playground Kubernetes](/playgrounds/kubernetes-solo), avec le ServiceAccount `explorateur` et son jeton.
+
+<Etapes>
+<Etape title="Trouver sa FlowSchema">
+Envoie une requête avec le jeton et lis les en-têtes `X-Kubernetes-PF-*`. Retrouve les noms avec `kubectl get flowschema` et `kubectl get prioritylevelconfiguration` (colonnes `.metadata.uid`). Fais la même chose avec ton kubectl d'administrateur, en `-v=8`.
+</Etape>
+<Etape title="Recalculer les limites">
+Avec `kubectl get prioritylevelconfigurations`, recalcule la limite nominale de chaque niveau, et compare aux métriques `nominal_limit_seats`.
+</Etape>
+<Etape title="Provoquer des 429">
+Applique `bac-a-sable.yaml`, écris `une.sh`, et lance 80 requêtes en parallèle. Compte les 429, lis un `Retry-After`.
+</Etape>
+<Etape title="Passer en file">
+Patche le niveau en `Queue` et relance : plus de 429. Lis `dump_priority_levels` pendant une rafale.
+</Etape>
+<Etape title="Nettoyer">
+Supprime la FlowSchema et le niveau : les requêtes du ServiceAccount retournent dans `service-accounts`.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="Too many requests, please try again later.">
+`429` envoyé par APF, en texte brut, avec `Retry-After`. Lis les en-têtes `X-Kubernetes-PF-*` pour savoir quel niveau sature, puis la métrique `apiserver_flowcontrol_rejected_requests_total` pour savoir depuis quand.
+</Encadre>
+
+<Encadre type="attention" title="MISSINGPL à True">
+La FlowSchema désigne un niveau de priorité qui n'existe pas (faute de frappe, ordre de création) : elle est ignorée, et ses requêtes sont classées par la FlowSchema suivante qui leur correspond. Sa condition `Dangling` passe aussi à `True`.
+</Encadre>
+
+<Encadre type="attention" title="Des nœuds passent NotReady pendant une surcharge">
+Les baux des kubelets ne passent plus. Vérifie que personne n'a modifié les FlowSchemas `system-node-high` et `system-leader-election`, ni créé une FlowSchema de précédence plus faible qui capterait le groupe `system:nodes`.
+</Encadre>
+
+## À retenir
+
+- APF partage **600 places** (`--max-requests-inflight` + `--max-mutating-requests-inflight`) entre des **niveaux de priorité**, au prorata de leurs `nominalConcurrencyShares`, avec prêts et emprunts.
+- Les **FlowSchemas**, essayées par `matchingPrecedence` croissante, classent chaque requête ; `distinguisherMethod` découpe le niveau en **flux** (par utilisateur ou par namespace).
+- Dans un niveau : files **équitables** et **shuffle sharding**, pour qu'un flux bruyant n'étouffe pas les autres. `Reject` renvoie `429` tout de suite, `Queue` fait attendre.
+- Chaque réponse porte `X-Kubernetes-PF-FlowSchema-UID` et `X-Kubernetes-PF-PriorityLevel-UID`.
+- Le `429` d'APF est du texte brut avec `Retry-After` ; client-go réessaie seul. `client-side throttling, not priority and fairness` désigne la limite **locale** du client.
+- L'administrateur kubeadm (`kubeadm:cluster-admins`) est régulé dans `global-default`, pas exempté.
+- En production : isoler les clients bruyants dans leur propre niveau, ne jamais les exempter, surveiller les refus par FlowSchema.

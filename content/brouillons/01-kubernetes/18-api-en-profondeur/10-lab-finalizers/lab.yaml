@@ -1,0 +1,145 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+
+cluster:
+  workers: 0
+
+# boutique : Deployment catalogue (3 Pods busybox, grâce de 10 s) appliqué depuis ~/catalogue.yaml ;
+# uid des Pods et du ReplicaSet notés dans /etc/cursus-lab pour vérifier qu'ils survivent.
+# ancien-projet : une ConfigMap avec un finalizer que plus personne ne gère, et une APIService
+# en panne (son Service n'existe pas) : le namespace, supprimé, reste en Terminating.
+setup: |
+  cp /root/.kube/config /etc/cursus-admin.conf
+  mkdir -p /etc/cursus-lab
+  kubectl create namespace boutique >/dev/null
+  kubectl apply -f /root/catalogue.yaml >/dev/null
+  kubectl -n boutique rollout status deployment/catalogue --timeout=180s >/dev/null
+  kubectl -n boutique get pods -l app=catalogue -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}' | sort > /etc/cursus-lab/catalogue-pods
+  kubectl -n boutique get rs -l app=catalogue -o jsonpath='{.items[0].metadata.uid}' > /etc/cursus-lab/catalogue-rs
+  test "$(wc -l < /etc/cursus-lab/catalogue-pods)" -eq 3
+  kubectl create namespace ancien-projet >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: archive-clients
+    namespace: ancien-projet
+    finalizers: ["cursus.io/archivage"]
+  data: {destination: "s3://archives-cursus/clients"}
+  ---
+  apiVersion: apiregistration.k8s.io/v1
+  kind: APIService
+  metadata: {name: v1beta1.metriques.cursus.io}
+  spec:
+    group: metriques.cursus.io
+    version: v1beta1
+    service: {name: metriques-api, namespace: kube-system, port: 443}
+    insecureSkipTLSVerify: true
+    groupPriorityMinimum: 1000
+    versionPriority: 15
+  YAML
+  kubectl delete namespace ancien-projet --wait=false >/dev/null 2>&1
+  for i in $(seq 1 30); do
+    kubectl get ns ancien-projet -o json 2>/dev/null | jq -e '.status.conditions[]? | select(.type == "NamespaceDeletionDiscoveryFailure" and .status == "True")' >/dev/null && break
+    sleep 2
+  done
+
+tasks:
+  - type: input
+    title: "Le namespace ancien-projet est en Terminating. Parmi les causes qui le bloquent, l'une est un finalizer posé sur un objet qu'il contient. Quel est le nom de ce finalizer ?"
+    hint: "Piste : n'ouvre pas le namespace au hasard, lis ce qu'en dit le contrôleur de namespaces. Méthode : ses status.conditions, en ne gardant que celles dont le status vaut True. Commande : kubectl get ns ancien-projet -o json | jq -c '.status.conditions[] | select(.status==\"True\") | {type, message}'"
+    answer: "cursus.io/archivage"
+    solution: |
+      kubectl get ns ancien-projet -o json | jq -c '.status.conditions[] | select(.status=="True") | {type, message}'
+      # NamespaceDeletionDiscoveryFailure : … metriques.cursus.io/v1beta1: stale GroupVersion discovery …
+      # NamespaceContentRemaining : Some resources are remaining: configmaps. has 1 resource instances
+      # NamespaceFinalizersRemaining : Some content in the namespace has finalizers remaining: cursus.io/archivage in 1 resource instances
+
+  - title: "L'autre cause est une découverte d'API en échec : le contrôleur ne peut pas interroger un groupe, donc il ne peut pas affirmer que le namespace est vide. Répare-la : l'API agrégée en cause est un reste d'un composant désinstallé, son Service n'existe plus."
+    hint: "Piste : la condition NamespaceDeletionDiscoveryFailure nomme le groupe/version qui ne répond pas. Méthode : kubectl get apiservices montre qui sert ce groupe et pourquoi il est indisponible (AVAILABLE False, ServiceNotFound). Il n'y a plus rien à servir : l'APIService elle-même est le déchet. Contrôle : la condition NamespaceDeletionDiscoveryFailure repasse à False (le namespace reste bloqué, pour l'autre raison)."
+    solution: |
+      kubectl get ns ancien-projet -o json | jq -r '.status.conditions[] | select(.type=="NamespaceDeletionDiscoveryFailure") | .message'
+      kubectl get apiservices | grep -E 'NAME|False'
+      # v1beta1.metriques.cursus.io   kube-system/metriques-api   False (ServiceNotFound)
+      kubectl delete apiservice v1beta1.metriques.cursus.io
+      kubectl get ns ancien-projet -o json | jq -c '.status.conditions[] | {type, status}'
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      A=$($K get apiservice v1beta1.metriques.cursus.io -o jsonpath='{.status.conditions[?(@.type=="Available")].status}' 2>/dev/null || true)
+      test -z "$A" || test "$A" = True
+      if $K get ns ancien-projet >/dev/null 2>&1; then
+        test "$($K get ns ancien-projet -o jsonpath='{.status.conditions[?(@.type=="NamespaceDeletionDiscoveryFailure")].status}')" = False
+      fi
+
+  - title: "Termine le travail : le namespace ancien-projet doit disparaître pour de bon, sans passer par /finalize, et sans laisser d'objet derrière lui dans etcd. L'archivage que promettait le finalizer a déjà été fait par l'équipe précédente."
+    hint: "Piste : le finalizer est sur un objet du namespace, pas sur le namespace lui-même. Méthode : la condition NamespaceContentRemaining dit quel type d'objet reste ; trouve-le, puis retire son finalizer (le travail est déjà fait, personne ne le retirera à ta place). Commande : kubectl -n ancien-projet patch cm archive-clients --type=json -p '[{\"op\":\"remove\",\"path\":\"/metadata/finalizers\"}]'"
+    solution: |
+      kubectl -n ancien-projet get cm -o custom-columns=NOM:.metadata.name,SUPPRESSION:.metadata.deletionTimestamp,FINALIZERS:.metadata.finalizers
+      kubectl -n ancien-projet patch cm archive-clients --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]'
+      kubectl get ns ancien-projet          # quelques secondes plus tard : NotFound
+      kubectl get cm -A | grep archive-clients || echo "plus rien"
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      test -z "$($K get cm -A --no-headers | awk '$2 == "archive-clients"')"
+      test -z "$($K get ns ancien-projet --ignore-not-found -o name)"
+
+  - title: "Supprime le Deployment catalogue du namespace boutique sans arrêter ses Pods : ils doivent continuer à tourner (les mêmes, pas des remplaçants), avec leur ReplicaSet, qui n'appartient alors plus à personne."
+    hint: "Piste : c'est le client qui choisit, au moment du DELETE, ce qui arrive aux dépendants. Méthode : la politique de propagation orphan. Commande : kubectl -n boutique delete deploy catalogue --cascade=orphan, puis regarde les ownerReferences du ReplicaSet et les uid des Pods."
+    solution: |
+      kubectl -n boutique get pods -o custom-columns=NOM:.metadata.name,UID:.metadata.uid
+      kubectl -n boutique delete deploy catalogue --cascade=orphan
+      kubectl -n boutique get rs -o jsonpath='{.items[0].metadata.ownerReferences}'; echo    # vide
+      kubectl -n boutique get pods -o custom-columns=NOM:.metadata.name,UID:.metadata.uid    # mêmes uid
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      test -z "$($K -n boutique get deploy catalogue --ignore-not-found -o name)"
+      RS=$(cat /etc/cursus-lab/catalogue-rs)
+      $K -n boutique get rs -o json | jq -e --arg u "$RS" '.items[] | select(.metadata.uid == $u) | select((.metadata.ownerReferences // []) | length == 0)' >/dev/null
+      test "$($K -n boutique get pods -l app=catalogue --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}' | sort)" = "$(cat /etc/cursus-lab/catalogue-pods)"
+
+  - title: "Recrée catalogue à partir de ~/catalogue.yaml. Le nouveau Deployment doit reprendre le ReplicaSet orphelin et ses 3 Pods, sans en recréer ni en redémarrer aucun."
+    hint: "Piste : un contrôleur adopte les objets orphelins dont les labels correspondent à son sélecteur. Pour un Deployment, il faut en plus que le template soit le même, sinon il fabrique un nouveau ReplicaSet (et de nouveaux Pods). Méthode : applique le fichier sans le modifier, puis compare l'uid du propriétaire du ReplicaSet avec celui du nouveau Deployment."
+    solution: |
+      kubectl apply -f ~/catalogue.yaml
+      kubectl -n boutique get deploy catalogue -o jsonpath='{.metadata.uid}'; echo
+      kubectl -n boutique get rs -o jsonpath='{.items[0].metadata.ownerReferences[0].uid}'; echo    # le même uid
+      kubectl -n boutique get rs,pods     # un seul ReplicaSet, les Pods ont gardé leur âge
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      D=$($K -n boutique get deploy catalogue -o jsonpath='{.metadata.uid}')
+      test -n "$D"
+      RS=$(cat /etc/cursus-lab/catalogue-rs)
+      $K -n boutique get rs -o json | jq -e --arg u "$RS" --arg d "$D" '.items[] | select(.metadata.uid == $u) | .metadata.ownerReferences[] | select(.controller == true and .uid == $d)' >/dev/null
+      test "$($K -n boutique get rs -l app=catalogue --no-headers | wc -l)" -eq 1
+      test "$($K -n boutique get pods -l app=catalogue --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}' | sort)" = "$(cat /etc/cursus-lab/catalogue-pods)"
+
+  - title: "Le manifeste ~/parametres.yaml, exporté de l'ancien cluster, est accepté par kubectl apply… puis la ConfigMap disparaît toute seule. Corrige le fichier et applique-le pour que parametres reste en place dans boutique (au moins 10 secondes après sa création)."
+    hint: "Piste : personne ne la supprime à la main ; c'est le ramasse-miettes. Méthode : applique le fichier tel quel, puis regarde ses metadata : à quel objet dit-elle appartenir ? Cet objet existe-t-il dans ce cluster, avec cet uid ? Deux corrections propres : retirer ownerReferences, ou les faire pointer vers le vrai catalogue (son uid actuel)."
+    solution: |
+      kubectl apply -f ~/parametres.yaml; kubectl -n boutique get cm parametres     # présente…
+      kubectl -n boutique get cm parametres                                         # … puis NotFound
+      grep -A6 ownerReferences ~/parametres.yaml                                    # uid 3f9a51c2-… : celui de l'ancien cluster
+      kubectl -n boutique get deploy catalogue -o jsonpath='{.metadata.uid}'; echo  # un autre uid
+      # Correction : retirer le bloc ownerReferences (ou y mettre l'uid actuel de catalogue)
+      sed -i '/ownerReferences:/,/blockOwnerDeletion/d' ~/parametres.yaml
+      kubectl apply -f ~/parametres.yaml
+      kubectl -n boutique get cm parametres     # toujours là quelques secondes plus tard
+    solve: |
+      sed -i '/ownerReferences:/,/blockOwnerDeletion/d' /root/parametres.yaml
+      kubectl apply -f /root/parametres.yaml
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      J=$($K -n boutique get cm parametres -o json)
+      AGE=$(( $(date +%s) - $(date -d "$(echo "$J" | jq -r .metadata.creationTimestamp)" +%s) ))
+      test "$AGE" -ge 10
+      D=$($K -n boutique get deploy catalogue -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+      echo "$J" | jq -e --arg d "$D" '[(.metadata.ownerReferences // [])[] | select(.uid != $d)] | length == 0' >/dev/null
+
+  - type: input
+    title: "Lance la suppression de catalogue en mode foreground, sans attendre la fin, et lis aussitôt les metadata du Deployment (il existe encore pendant quelques secondes). Quel finalizer l'API y a-t-elle ajouté ?"
+    hint: "Piste : en foreground, le propriétaire reste visible tant que ses dépendants bloquants ne sont pas partis. Méthode : kubectl delete avec --cascade=foreground et --wait=false, puis kubectl get deploy catalogue -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}'. Les Pods ont 10 secondes de grâce : tu as le temps."
+    answer: "foregroundDeletion"
+    solution: |
+      kubectl -n boutique delete deploy catalogue --cascade=foreground --wait=false
+      kubectl -n boutique get deploy catalogue -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}'; echo
+      # 2026-… ["foregroundDeletion"] : le Deployment attend son ReplicaSet, qui attend ses Pods.
+      kubectl -n boutique get rs -o jsonpath='{.items[0].metadata.finalizers}'; echo     # ["foregroundDeletion"] lui aussi

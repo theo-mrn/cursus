@@ -1,0 +1,235 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+
+cluster:
+  workers: 0
+
+# atelier : ServiceAccount robot (configmaps, deployments en lecture, deployments/scale),
+# Deployment vitrine, et l'agent qui incrémente inventaire.version chaque seconde avec une
+# précondition sur la resourceVersion (il compte dans journal les écritures qu'on lui a écrasées).
+# archives : 12 rapports (13 ConfigMaps avec kube-root-ca.crt) que robot peut lister.
+# /etc/cursus-admin.conf : kubeconfig administrateur pour les vérifications.
+setup: |
+  cp /root/.kube/config /etc/cursus-admin.conf
+  kubectl create namespace atelier >/dev/null
+  kubectl create namespace archives >/dev/null
+  kubectl -n atelier create serviceaccount robot >/dev/null
+  for m in 01 02 03 04 05 06 07 08 09 10 11 12; do kubectl -n archives create configmap rapport-2025-$m --from-literal=mois=2025-$m >/dev/null; done
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata: {name: robot, namespace: atelier}
+  rules:
+    - apiGroups: [""]
+      resources: ["configmaps"]
+      verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    - apiGroups: ["apps"]
+      resources: ["deployments"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: ["apps"]
+      resources: ["deployments/scale"]
+      verbs: ["get", "patch", "update"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata: {name: robot, namespace: atelier}
+  roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: robot}
+  subjects: [{kind: ServiceAccount, name: robot, namespace: atelier}]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata: {name: lecteur-archives, namespace: archives}
+  rules:
+    - apiGroups: [""]
+      resources: ["configmaps"]
+      verbs: ["get", "list", "watch"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata: {name: robot-archives, namespace: archives}
+  roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: lecteur-archives}
+  subjects: [{kind: ServiceAccount, name: robot, namespace: atelier}]
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata: {name: agent, namespace: atelier}
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata: {name: agent, namespace: atelier}
+  rules:
+    - apiGroups: [""]
+      resources: ["configmaps"]
+      verbs: ["get", "patch"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata: {name: agent, namespace: atelier}
+  roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: agent}
+  subjects: [{kind: ServiceAccount, name: agent, namespace: atelier}]
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: {name: inventaire, namespace: atelier}
+  data: {version: "0"}
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: {name: journal, namespace: atelier}
+  data: {ecritures: "0", ecrasements: "0"}
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: agent, namespace: atelier}
+  spec:
+    replicas: 1
+    selector: {matchLabels: {app: agent}}
+    template:
+      metadata: {labels: {app: agent}}
+      spec:
+        serviceAccountName: agent
+        containers:
+          - name: agent
+            image: curlimages/curl:8.17.0
+            command:
+              - sh
+              - -c
+              - |
+                SA=/var/run/secrets/kubernetes.io/serviceaccount
+                API=https://kubernetes.default.svc/api/v1/namespaces/atelier/configmaps
+                k() { curl -s -A agent --cacert $SA/ca.crt -H "Authorization: Bearer $(cat $SA/token)" "$@"; }
+                ver() { echo "$1" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p'; }
+                N=$(ver "$(k $API/inventaire)"); N=${N:-0}; W=0; L=0
+                echo "$(date +%T) départ à la version $N"
+                while true; do
+                  J=$(k $API/inventaire)
+                  RV=$(echo "$J" | sed -n 's/.*"resourceVersion":"\([0-9]*\)".*/\1/p')
+                  V=$(ver "$J")
+                  if [ -n "$RV" ]; then
+                    if [ "$V" != "$N" ]; then L=$((L+1)); echo "$(date +%T) ECRASEMENT : version $V au lieu de $N"; N=${V:-0}; fi
+                    CODE=$(k -o /dev/null -w '%{http_code}' -X PATCH -H 'Content-Type: application/merge-patch+json' $API/inventaire -d "{\"metadata\":{\"resourceVersion\":\"$RV\"},\"data\":{\"version\":\"$((N+1))\"}}")
+                    if [ "$CODE" = 200 ]; then N=$((N+1)); W=$((W+1)); else echo "$(date +%T) HTTP $CODE, je relis et je réessaie"; fi
+                    k -o /dev/null -X PATCH -H 'Content-Type: application/merge-patch+json' $API/journal -d "{\"data\":{\"ecritures\":\"$W\",\"ecrasements\":\"$L\"}}"
+                  fi
+                  sleep 1
+                done
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: vitrine, namespace: atelier}
+  spec:
+    replicas: 1
+    selector: {matchLabels: {app: vitrine}}
+    template:
+      metadata: {labels: {app: vitrine}}
+      spec:
+        containers:
+          - name: web
+            image: nginx:1.27
+  YAML
+  kubectl -n atelier rollout status deployment/agent --timeout=180s >/dev/null
+  kubectl -n atelier rollout status deployment/vitrine --timeout=180s >/dev/null
+
+tasks:
+  - title: "Prépare les papiers du robot : son jeton, valable 2 heures, dans ~/robot.token, et le certificat de l'autorité du cluster dans ~/ca.crt. Avec ces deux fichiers, une requête curl vers l'API (sans -k) doit être authentifiée comme system:serviceaccount:atelier:robot."
+    hint: "Piste : le jeton se demande à l'API (TokenRequest) ; la CA est déjà dans ton kubeconfig. Méthode : kubectl create token avec --duration, puis kubectl config view --raw avec un jsonpath sur certificate-authority-data, décodé en base64. Pour vérifier qui tu es, crée un SelfSubjectReview : POST sur /apis/authentication.k8s.io/v1/selfsubjectreviews avec le corps {\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"SelfSubjectReview\"}."
+    solution: |
+      kubectl -n atelier create token robot --duration=2h > ~/robot.token
+      kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ~/ca.crt
+      # La durée est dans le jeton lui-même (exp - iat = 7200)
+      cut -d. -f2 ~/robot.token | tr '_-' '/+' | base64 -d 2>/dev/null | jq '{sub, exp, iat}'
+      curl -s --cacert ~/ca.crt -H "Authorization: Bearer $(cat ~/robot.token)" -H 'Content-Type: application/json' -X POST https://controlplane:6443/apis/authentication.k8s.io/v1/selfsubjectreviews -d '{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}' | jq .status.userInfo.username
+      # "system:serviceaccount:atelier:robot"
+    check: |
+      test -s /root/robot.token && test -s /root/ca.crt
+      U=$(curl -sf --cacert /root/ca.crt -H "Authorization: Bearer $(cat /root/robot.token)" -H 'Content-Type: application/json' -X POST https://controlplane:6443/apis/authentication.k8s.io/v1/selfsubjectreviews -d '{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}' | jq -r .status.userInfo.username)
+      test "$U" = "system:serviceaccount:atelier:robot"
+      P=$(cut -d. -f2 /root/robot.token | tr '_-' '/+')
+      while [ $(( ${#P} % 4 )) -ne 0 ]; do P="$P="; done
+      D=$(echo "$P" | base64 -d | jq '.exp - .iat')
+      test "$D" -ge 7000 && test "$D" -le 7300
+
+  - type: input
+    title: "Avec curl et le jeton du robot, lis les ConfigMaps du namespace archives par pages de 5. Que vaut metadata.remainingItemCount dans la réponse de la deuxième page ?"
+    hint: "Piste : la première page te donne un jeton metadata.continue. Méthode : ?limit=5, puis ?limit=5&continue=<jeton> (le jeton est déjà sûr pour une URL, ou passe-le avec curl -G --data-urlencode). Commande : curl -s --cacert ~/ca.crt -H \"Authorization: Bearer $(cat ~/robot.token)\" 'https://controlplane:6443/api/v1/namespaces/archives/configmaps?limit=5' | jq .metadata"
+    answer: "3"
+    solution: |
+      H="Authorization: Bearer $(cat ~/robot.token)"
+      URL=https://controlplane:6443/api/v1/namespaces/archives/configmaps
+      C=$(curl -s --cacert ~/ca.crt -H "$H" "$URL?limit=5" | jq -r .metadata.continue)
+      curl -s --cacert ~/ca.crt -H "$H" -G "$URL" --data-urlencode limit=5 --data-urlencode "continue=$C" | jq '.metadata, [.items[].metadata.name]'
+      # 13 ConfigMaps (12 rapports + kube-root-ca.crt) : 5 + 5 lus, il en reste 3.
+
+  - title: "Toujours avec curl et le jeton du robot, passe le Deployment vitrine à 3 réplicas, sans toucher au reste de sa spec : en écrivant sur sa sous-ressource scale."
+    hint: "Piste : le robot n'a pas le droit de modifier le Deployment lui-même, seulement deployments/scale. Méthode : un PATCH sur /apis/apps/v1/namespaces/atelier/deployments/vitrine/scale, en merge patch (Content-Type: application/merge-patch+json), avec le corps {\"spec\":{\"replicas\":3}}. Regarde ensuite managedFields : quel gestionnaire apparaît, et sur quelle sous-ressource ?"
+    solution: |
+      curl -s --cacert ~/ca.crt -H "Authorization: Bearer $(cat ~/robot.token)" -X PATCH -H 'Content-Type: application/merge-patch+json' https://controlplane:6443/apis/apps/v1/namespaces/atelier/deployments/vitrine/scale -d '{"spec":{"replicas":3}}' | jq '{kind, spec, status}'
+      kubectl -n atelier get deploy vitrine --show-managed-fields -o json | jq '.metadata.managedFields[] | {manager, operation, subresource}'
+      # { "manager": "curl", "operation": "Update", "subresource": "scale" } : le nom vient du User-Agent de curl.
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      J=$($K -n atelier get deploy vitrine --show-managed-fields -o json)
+      test "$(echo "$J" | jq .spec.replicas)" = 3
+      test "$(echo "$J" | jq '.status.readyReplicas // 0')" = 3
+      echo "$J" | jq -e '[.metadata.managedFields[] | select(.subresource == "scale" and (.manager | test("curl")))] | length > 0' >/dev/null
+      test "$(echo "$J" | jq -r '.spec.template.spec.containers[0].image')" = "nginx:1.27"
+
+  - title: "Enregistre dans ~/flux.jsonl un watch des ConfigMaps du namespace atelier, demandé par le robot, qui reçoit des bookmarks et que l'API ferme d'elle-même au bout de 20 secondes. Le fichier doit contenir les modifications d'inventaire faites par l'agent et au moins un événement BOOKMARK."
+    hint: "Piste : un watch est une liste avec ?watch=1 ; ce sont des paramètres de la requête qui demandent les bookmarks et fixent la durée. Méthode : allowWatchBookmarks=true et timeoutSeconds=20 ; pars d'une resourceVersion lue juste avant (sinon tu reçois d'abord un ADDED par objet existant). curl -N lit le flux sans tampon. Vérifie avec jq -c '{type, nom: .object.metadata.name, rv: .object.metadata.resourceVersion}' ~/flux.jsonl."
+    solution: |
+      H="Authorization: Bearer $(cat ~/robot.token)"
+      URL=https://controlplane:6443/api/v1/namespaces/atelier/configmaps
+      RV=$(curl -s --cacert ~/ca.crt -H "$H" "$URL?limit=1" | jq -r .metadata.resourceVersion)
+      curl -sN --cacert ~/ca.crt -H "$H" "$URL?watch=1&resourceVersion=$RV&allowWatchBookmarks=true&timeoutSeconds=20" > ~/flux.jsonl
+      jq -c '{type, nom: .object.metadata.name, rv: .object.metadata.resourceVersion}' ~/flux.jsonl | tail -n 4
+      # … {"type":"MODIFIED","nom":"inventaire",…} … {"type":"BOOKMARK","nom":null,"rv":"…"} : le bookmark arrive juste avant la fermeture.
+    check: |
+      test -s /root/flux.jsonl
+      jq -e . /root/flux.jsonl >/dev/null
+      test "$(jq -r 'select(.type == "MODIFIED") | .object.metadata.name' /root/flux.jsonl | grep -c '^inventaire$')" -ge 3
+      grep -qx BOOKMARK <<<"$(jq -r .type /root/flux.jsonl)"
+
+  - type: choice
+    title: "Récupère inventaire avec curl dans un fichier, attends 3 secondes, puis renvoie ce fichier tel quel par un PUT (resourceVersion comprise). Que répond l'API ?"
+    hint: "Essaie ! Pendant tes 3 secondes, l'agent a écrit trois fois. Que vaut maintenant la resourceVersion de l'objet, comparée à celle de ton fichier ?"
+    options:
+      - "409 Conflict : Operation cannot be fulfilled on configmaps \"inventaire\": the object has been modified; please apply your changes to the latest version and try again"
+      - "200 OK : le PUT remplace l'objet, la version de l'agent revient en arrière"
+      - "412 Precondition Failed : la resourceVersion ne correspond plus"
+      - "422 Unprocessable Entity : metadata.resourceVersion est en lecture seule"
+    answer: "409 Conflict : Operation cannot be fulfilled on configmaps \"inventaire\": the object has been modified; please apply your changes to the latest version and try again"
+    solution: |
+      H="Authorization: Bearer $(cat ~/robot.token)"
+      URL=https://controlplane:6443/api/v1/namespaces/atelier/configmaps/inventaire
+      curl -s --cacert ~/ca.crt -H "$H" $URL > ~/inventaire.json
+      sleep 3
+      curl -s --cacert ~/ca.crt -H "$H" -X PUT -H 'Content-Type: application/json' --data @$HOME/inventaire.json $URL | jq '{code, reason, message}'
+      # { "code": 409, "reason": "Conflict", "message": "Operation cannot be fulfilled on configmaps \"inventaire\": the object has been modified; …" }
+      # C'est ce refus qui protège l'agent. Sans resourceVersion dans le corps, le PUT passerait… et écraserait sa version.
+
+  - title: "Ajoute à inventaire la clé stock=42 par un PUT de l'objet complet, avec curl et le jeton du robot, pendant que l'agent continue d'écrire. Aucune écriture de l'agent ne doit être perdue : son journal doit toujours afficher ecrasements=0, et il doit continuer à incrémenter la version."
+    hint: "Piste : le PUT doit porter la resourceVersion que tu viens de lire, et un 409 n'est pas une erreur fatale mais un signal pour recommencer. Méthode : une boucle « lire, modifier avec jq, renvoyer », qui recommence tant que le code HTTP vaut 409. Si tu as déjà fait monter ecrasements, kubectl -n atelier rollout restart deploy/agent remet le journal à zéro. Contrôle : kubectl -n atelier get cm journal -o yaml et les managedFields d'inventaire."
+    solution: |
+      H="Authorization: Bearer $(cat ~/robot.token)"
+      URL=https://controlplane:6443/api/v1/namespaces/atelier/configmaps/inventaire
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        curl -s --cacert ~/ca.crt -H "$H" $URL | jq '.data.stock = "42"' > ~/inventaire.json
+        CODE=$(curl -s -o ~/put.json --write-out '%{http_code}' --cacert ~/ca.crt -H "$H" -X PUT -H 'Content-Type: application/json' --data @$HOME/inventaire.json $URL)
+        echo "essai $i : HTTP $CODE"
+        [ "$CODE" = 409 ] || break
+      done
+      jq '{rv: .metadata.resourceVersion, data}' ~/put.json
+      kubectl -n atelier get cm journal -o jsonpath='{.data}'; echo
+      kubectl -n atelier get cm inventaire --show-managed-fields -o json | jq '.metadata.managedFields[] | {manager, operation, champs: .fieldsV1."f:data"}'
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      J=$($K -n atelier get cm inventaire --show-managed-fields -o json)
+      test "$(echo "$J" | jq -r .data.stock)" = 42
+      echo "$J" | jq -e '[.metadata.managedFields[] | select((.manager | test("curl")) and .operation == "Update" and .fieldsV1."f:data"."f:stock" != null)] | length > 0' >/dev/null
+      test "$($K -n atelier get cm journal -o jsonpath='{.data.ecrasements}')" = 0
+      V1=$(echo "$J" | jq -r .data.version)
+      for i in $(seq 1 10); do
+        V2=$($K -n atelier get cm inventaire -o jsonpath='{.data.version}')
+        [ "$V2" -gt "$V1" ] && break
+        sleep 1
+      done
+      test "$V2" -gt "$V1"

@@ -1,0 +1,342 @@
+---
+title: "Authentification avancée : OIDC (configuration structurée), webhooks, impersonation (--as), auth whoami"
+description: "La chaîne des authentificateurs et ce qu'elle produit (utilisateur, groupes, extra), TokenReview, puis l'authentification OIDC par AuthenticationConfiguration : un émetteur minimal monté pour l'occasion, des règles CEL, le rechargement à chaud, l'accès anonyme limité. Enfin l'impersonation : les en-têtes Impersonate-*, le verbe impersonate et l'impersonation contrainte, en bêta en 1.36."
+duration: 18
+---
+
+Au chapitre 13, tu as authentifié des humains avec des **certificats clients** et des Pods avec des **jetons de ServiceAccount** (leçons [Utilisateurs et certificats](/parcours/kubernetes/securite/utilisateurs-et-certificats) et [ServiceAccounts](/parcours/kubernetes/securite/serviceaccounts)). Pour les humains d'une vraie entreprise, les certificats posent trois problèmes sérieux :
+
+- **pas de révocation** : un certificat volé reste valable jusqu'à son expiration, et l'API server ne sait pas le refuser ;
+- **les groupes sont figés dedans** : quelqu'un qui change d'équipe garde ses anciens groupes jusqu'au prochain certificat ;
+- **rien n'est relié** à l'annuaire de l'entreprise, ni à la double authentification, ni au départ d'un salarié.
+
+La réponse habituelle est **OIDC** : l'API server fait confiance aux jetons signés par le fournisseur d'identité de l'entreprise (Keycloak, Microsoft Entra ID, Okta, Google, Dex…). Cette leçon montre comment Kubernetes 1.36 configure cette confiance, puis deux outils voisins : les **webhooks** d'authentification et l'**impersonation** (agir au nom de quelqu'un d'autre).
+
+## La chaîne des authentificateurs
+
+L'API server a plusieurs **authentificateurs** : certificat client, jetons de ServiceAccount, jetons d'amorçage (*bootstrap tokens*), jetons JWT d'un fournisseur OIDC, webhook. Il les essaie, et le premier qui reconnaît la requête gagne. Le résultat est toujours le même petit objet : un **nom**, un **uid** éventuel, des **groupes**, et des **extra** (des attributs libres).
+
+L'API `TokenReview` montre ce résultat pour un jeton donné. C'est aussi ce que reçoit un webhook d'authentification (plus bas) :
+
+```bash
+$ kubectl create -o json -f - <<EOF | jq .status
+{"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":{"token":"$TOKEN"}}
+EOF
+{
+  "audiences": ["https://kubernetes.default.svc.cluster.local"],
+  "authenticated": true,
+  "user": {
+    "extra": { "authentication.kubernetes.io/credential-id": ["JTI=93f57772-a77d-4a17-b6ac-cec436543ece"] },
+    "groups": ["system:serviceaccounts", "system:serviceaccounts:demo", "system:authenticated"],
+    "uid": "9ab8e17b-b958-45f6-b3c9-553c447b8dbf",
+    "username": "system:serviceaccount:demo:explorateur"
+  }
+}
+```
+
+L'extra `credential-id` identifie **la preuve** utilisée : l'identifiant unique du jeton (`JTI`), ou l'empreinte d'un certificat (`X509SHA256=…`). Il est recopié dans les journaux d'audit. Quand un jeton fuite, c'est lui qui permet de retrouver toutes les requêtes faites avec **ce** jeton-là, et pas seulement avec cette identité.
+
+`kubectl auth whoami` pose la même question pour ta propre requête (objet `SelfSubjectReview`) :
+
+```bash
+$ kubectl auth whoami
+ATTRIBUTE                                           VALUE
+Username                                            kubernetes-admin
+Groups                                              [kubeadm:cluster-admins system:authenticated]
+Extra: authentication.kubernetes.io/credential-id   [X509SHA256=5fd3ce1b54b0d5cc402d9e6e641ed08d38b01b810b2a43dec348e551034d63d3]
+```
+
+### Le piège du --token
+
+Avec ton kubeconfig d'administrateur, essaie de te présenter avec le jeton du ServiceAccount :
+
+```bash
+$ kubectl --token=$TOKEN auth whoami
+ATTRIBUTE                                           VALUE
+Username                                            kubernetes-admin
+Groups                                              [kubeadm:cluster-admins system:authenticated]
+Extra: authentication.kubernetes.io/credential-id   [X509SHA256=5fd3ce1b54b0d5cc402d9e6e641ed08d38b01b810b2a43dec348e551034d63d3]
+```
+
+Toujours administrateur. kubectl a envoyé **les deux** preuves : le certificat client du kubeconfig (dans la connexion TLS) et le jeton (dans l'en-tête). L'authentificateur par certificat passe en premier et gagne. Tu crois tester les droits du ServiceAccount, tu testes ceux de l'administrateur. Pour un vrai test, utilise un kubeconfig qui ne contient **que** le jeton, ou curl, ou l'impersonation (fin de la leçon).
+
+## OIDC : ce que l'API server attend vraiment
+
+Le flux complet, côté humain : `kubectl` lance un **plugin** d'identification (`exec` dans le kubeconfig, par exemple kubelogin), qui ouvre le navigateur sur la page de connexion de l'entreprise. Après la connexion (et la double authentification), le fournisseur délivre un **id_token** : un jeton **JWT** signé, qui contient des *claims* (des affirmations) sur l'utilisateur. kubectl l'envoie à chaque requête dans `Authorization: Bearer`.
+
+Côté API server, il n'y a **aucun** échange avec le fournisseur au moment de la requête. Il lui faut seulement :
+
+1. le **document de découverte** du fournisseur (`/.well-known/openid-configuration`), qui donne son identifiant (`issuer`) et l'adresse de ses clés publiques ;
+2. ces **clés publiques** (le *JWKS*), pour vérifier la signature des jetons ;
+3. une configuration qui dit quels jetons accepter et comment en tirer un nom et des groupes.
+
+Il vérifie ensuite chaque jeton **localement** : signature, émetteur (`iss`), audience (`aud`), expiration (`exp`), puis tes règles.
+
+### Une démonstration honnête
+
+Installer Keycloak ou Dex dans un cluster de test est lourd et fragile. Mais comme l'API server ne parle au fournisseur que pour lire deux documents, on peut monter un **fournisseur minimal** : un nginx qui sert ces deux fichiers en HTTPS, et une clé RSA avec laquelle on signe nous-mêmes des jetons (avec `openssl`). Ce qui manque par rapport à un vrai fournisseur : la page de connexion et la gestion des comptes. Tout ce que voit l'API server, en revanche, est réel. Les sorties suivantes viennent de cet essai, sur un cluster kubeadm 1.36 de test.
+
+Le document de découverte, servi sur le control plane (port 8443) :
+
+```json title="openid-configuration"
+{"issuer":"https://oidc.cursus.example","jwks_uri":"https://127.0.0.1:8443/jwks.json","response_types_supported":["id_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}
+```
+
+Le contenu d'un jeton fabriqué pour Alice (la partie centrale du JWT, décodée) :
+
+```json
+{"iss":"https://oidc.cursus.example","aud":"kubernetes","sub":"alice-7f3a","email":"alice@cursus.example","email_verified":true,"groups":["dev","lecture"],"iat":1797072097,"exp":1797075697}
+```
+
+### AuthenticationConfiguration
+
+Historiquement, OIDC se configurait par des options de l'API server (`--oidc-issuer-url`, `--oidc-username-claim`…) : **un seul** fournisseur, des règles rudimentaires, et un redémarrage de l'API server à chaque changement. Depuis, Kubernetes a une configuration **structurée**, dans un fichier : `AuthenticationConfiguration`, du groupe `apiserver.config.k8s.io/v1`. La fonctionnalité `StructuredAuthenticationConfiguration` est stable en 1.36 (le cluster l'expose comme GA). Les deux méthodes sont exclusives : le fichier remplace les options `--oidc-*`.
+
+```yaml title="/etc/kubernetes/authn/config.yaml"
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+  - issuer:
+      url: https://oidc.cursus.example
+      discoveryURL: https://127.0.0.1:8443/.well-known/openid-configuration
+      audiences: ["kubernetes"]
+      certificateAuthority: |
+        -----BEGIN CERTIFICATE-----
+        …
+        -----END CERTIFICATE-----
+    claimValidationRules:
+      - expression: 'claims.email_verified == true'
+        message: "l'adresse e-mail doit être vérifiée"
+    claimMappings:
+      username:
+        expression: '"oidc:" + claims.email'
+      groups:
+        claim: groups
+        prefix: "oidc:"
+      uid:
+        expression: 'claims.sub'
+      extra:
+        - key: 'cursus.io/fournisseur'
+          valueExpression: 'claims.iss'
+    userValidationRules:
+      - expression: "!user.username.startsWith('system:')"
+        message: "le préfixe system: est réservé"
+anonymous:
+  enabled: true
+  conditions:
+    - path: /livez
+    - path: /readyz
+    - path: /healthz
+```
+
+Champ par champ :
+
+- `jwt` est une **liste** : plusieurs fournisseurs à la fois (l'annuaire des salariés et celui des prestataires, par exemple). Chacun doit avoir un `issuer.url` distinct.
+- `issuer.url` doit être **identique** au `iss` des jetons. `discoveryURL` permet d'aller chercher la découverte ailleurs (ici, sur une adresse locale), et `certificateAuthority` dit quelle CA a signé le certificat HTTPS du fournisseur.
+- `audiences` : le jeton doit être destiné à ce cluster. Sans ce contrôle, un jeton émis pour une autre application de l'entreprise ouvrirait aussi le cluster.
+- `claimValidationRules` : des règles en **CEL** (le langage d'expressions de Kubernetes, qu'on retrouvera au chapitre 21) sur les claims. Ici, refuser les e-mails non vérifiés.
+- `claimMappings` : comment fabriquer l'identité, soit par `claim` + `prefix`, soit par `expression` CEL. Le **préfixe** `oidc:` est essentiel : sans lui, un fournisseur mal configuré qui délivrerait un groupe `system:masters` ferait de son porteur un super-administrateur.
+- `userValidationRules` : une dernière vérification sur l'identité finale.
+- `anonymous` : on y revient plus bas.
+
+Sur un cluster kubeadm, on passe le fichier à l'API server en ajoutant `--authentication-config=/etc/kubernetes/authn/config.yaml` dans son manifeste statique (`/etc/kubernetes/manifests/kube-apiserver.yaml`), avec un `volumeMount` et un volume `hostPath` vers `/etc/kubernetes/authn`. Le kubelet relance l'API server.
+
+### Une erreur de CEL arrête l'API server
+
+La première version de ce fichier contenait `groups: expression: 'claims.groups.map(g, "oidc:" + g)'`. L'API server n'a jamais redémarré. Sur le nœud, avec `crictl` :
+
+```bash
+$ crictl logs $(crictl ps -a --name kube-apiserver -q | head -1) 2>&1 | tail -4
+E1212 10:39:58.670392       1 run.go:72] "command failed" err=<
+	invalid authentication configuration: jwt[0].claimMappings.groups.expression: Invalid value: "claims.groups.map(g, \"oidc:\" + g)": compilation failed: ERROR: <input>:1:7: expression of type 'any' cannot be range of a comprehension (must be list, map, or dynamic)
+	 | claims.groups.map(g, "oidc:" + g)
+	 | ......^
+ >
+```
+
+Les expressions CEL sont **compilées au démarrage**, et une erreur empêche l'API server de démarrer : `kubectl` ne répond plus. Ici, CEL ne sait pas que `claims.groups` est une liste (le type d'un claim est inconnu d'avance). La forme `claim` + `prefix` règle le problème. Garde une copie du manifeste avant toute modification, et teste ces fichiers sur un cluster jetable.
+
+### Le résultat
+
+Avec un kubeconfig qui ne contient que le jeton d'Alice :
+
+```bash
+$ kubectl --kubeconfig=alice.kubeconfig auth whoami
+ATTRIBUTE                      VALUE
+Username                       oidc:alice@cursus.example
+UID                            alice-7f3a
+Groups                         [oidc:dev oidc:lecture system:authenticated]
+Extra: cursus.io/fournisseur   [https://oidc.cursus.example]
+$ kubectl --kubeconfig=alice.kubeconfig get pods
+Error from server (Forbidden): pods is forbidden: User "oidc:alice@cursus.example" cannot list resource "pods" in API group "" in the namespace "default"
+```
+
+L'authentification marche : l'API server sait qui est Alice. Il ne sait pas encore ce qu'elle a le droit de faire : c'est le travail de RBAC, avec un RoleBinding vers le **groupe** `oidc:dev`. Les droits suivent alors l'annuaire : retirer Alice du groupe `dev` dans le fournisseur lui retire ses droits dès son prochain jeton.
+
+Deux jetons refusés, et ce que l'API server en dit dans ses journaux (le client, lui, ne reçoit qu'un `401 Unauthorized`, volontairement muet) :
+
+```text
+E1212 10:41:38.200571       1 authentication.go:75] "Unable to authenticate the request" err="[invalid bearer token, oidc: error evaluating claim validation expression: validation expression 'claims.email_verified == true' failed: l'adresse e-mail doit être vérifiée]"
+E1212 10:41:38.244183       1 authentication.go:75] "Unable to authenticate the request" err="[invalid bearer token, oidc: verify token: oidc: token is expired (Token Expiry: 2026-12-12 10:40:38 +0000 UTC)]"
+```
+
+### Le rechargement à chaud
+
+Le fichier est **surveillé** : une modification est prise en compte sans redémarrer l'API server. Changeons le préfixe des noms (`"sso:"` au lieu de `"oidc:"`) et répétons `whoami` toutes les 3 secondes :
+
+```text
+11:41:45  fichier modifié
+11:41:57  reload after ~15s: sso:alice@cursus.example
+```
+
+Les métriques de l'API server gardent la trace des rechargements :
+
+```bash
+$ kubectl get --raw /metrics | grep '^apiserver_authentication_config_controller_automatic_reloads_total'
+apiserver_authentication_config_controller_automatic_reloads_total{apiserver_id_hash="sha256:2e7b…",status="failure"} 1
+apiserver_authentication_config_controller_automatic_reloads_total{apiserver_id_hash="sha256:2e7b…",status="success"} 1
+```
+
+Un échec, puis un succès : le fichier a été lu une première fois pendant sa copie, incomplet. Un rechargement **raté** n'est pas grave : l'API server **garde l'ancienne configuration**. Contrairement au démarrage, une erreur à chaud ne coupe rien. Surveille cette métrique `status="failure"` : sinon, tu peux croire une modification appliquée alors qu'elle a été rejetée. `apiserver_authentication_jwt_authenticator_jwks_fetch_last_timestamp_seconds` indique de son côté la dernière lecture réussie des clés du fournisseur.
+
+### L'accès anonyme, limité
+
+Le bloc `anonymous` du fichier remplace l'option `--anonymous-auth` (les deux ne peuvent pas coexister). Avec `conditions`, l'accès anonyme n'existe **que** pour les adresses listées :
+
+```bash
+$ curl -s --cacert ca.crt $API/livez
+ok
+$ curl -s --cacert ca.crt $API/version | jq -c '{code, message}'
+{"code":401,"message":"Unauthorized"}
+```
+
+Sans ce bloc, une requête sans preuve devient `system:anonymous` (leçon [Qui parle à l'API](/parcours/kubernetes/securite/qui-parle-a-l-api)) et dépend de RBAC. Il suffit alors d'un RoleBinding malheureux vers `system:anonymous` ou `system:unauthenticated` pour ouvrir le cluster à Internet : c'est arrivé souvent. Avec `conditions`, même ce RoleBinding n'ouvrirait que `/livez`, `/readyz` et `/healthz`. La fonctionnalité (`AnonymousAuthConfigurableEndpoints`) est stable en 1.36.
+
+## Les webhooks d'authentification
+
+Quand les jetons ne sont pas des JWT (un système maison, un fournisseur cloud ancien), l'API server peut **déléguer** : avec `--authentication-token-webhook-config-file` (un fichier au format kubeconfig qui désigne le service), il envoie chaque jeton inconnu dans un `TokenReview` à ce service, qui répond `authenticated: true` et l'identité, comme dans la sortie du début de leçon. La réponse est mise en cache (`--authentication-token-webhook-cache-ttl`, 2 minutes par défaut).
+
+Le prix : **chaque** requête avec un jeton nouveau attend ce service, et s'il tombe, plus personne ne s'authentifie par ce moyen. Le kubelet utilise lui-même ce mécanisme en sens inverse : il valide les jetons qu'on lui présente en envoyant des `TokenReview` à l'API server. Cette leçon ne monte pas de webhook d'authentification : le principe est celui des webhooks d'admission, détaillés au chapitre 21.
+
+## L'impersonation : agir au nom de quelqu'un
+
+Un administrateur doit vérifier ce que voit un développeur ; un tableau de bord multi-équipes doit agir avec les droits de l'utilisateur connecté, pas avec les siens ; un outil de CI doit déployer « en tant que » l'équipe. C'est l'**impersonation** : une identité authentifiée demande à être traitée comme une autre.
+
+Sur le fil, ce sont des en-têtes : `Impersonate-User`, `Impersonate-Group` (répétable), `Impersonate-Uid`, `Impersonate-Extra-<clé>`. kubectl les envoie avec `--as`, `--as-group` et `--as-uid` :
+
+```bash
+$ kubectl get pods --as=alice --as-group=dev -v=8 2>&1 | grep -E 'Impersonate|Error from'
+	Impersonate-Group: dev
+	Impersonate-User: alice
+Error from server (Forbidden): pods is forbidden: User "alice" cannot list resource "pods" in API group "" in the namespace "default"
+$ kubectl auth whoami --as=system:serviceaccount:demo:explorateur
+ATTRIBUTE   VALUE
+Username    system:serviceaccount:demo:explorateur
+Groups      [system:serviceaccounts system:serviceaccounts:demo system:authenticated]
+```
+
+L'API server **authentifie d'abord le demandeur**, vérifie qu'il a le droit d'impersoner, puis remplace son identité : la suite (autorisation, admission, audit) voit Alice. Les journaux d'audit gardent les deux identités (`user` et `impersonatedUser`).
+
+C'est aussi la bonne réponse au piège du `--token` : `--as` teste réellement les droits d'une autre identité, sans fabriquer de preuve.
+
+### Le droit d'impersoner, version classique
+
+Historiquement, il faut le verbe RBAC `impersonate` sur les ressources `users`, `groups`, `serviceaccounts` (groupe core) et `uids`, `userextras` (groupe `authentication.k8s.io`), avec éventuellement des `resourceNames` :
+
+```bash
+$ kubectl create clusterrole imperso-carol --verb=impersonate --resource=users --resource-name=carol
+$ kubectl create clusterrolebinding explorateur-carol --clusterrole=imperso-carol --serviceaccount=demo:explorateur
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Impersonate-User: carol' $API/api/v1/namespaces/demo/configmaps/reglages | jq -r .kind
+ConfigMap
+```
+
+Le défaut de ce modèle : qui peut impersoner Carol peut faire **tout** ce que Carol peut faire. Et `impersonate` sur `groups` sans `resourceNames` permet de se déclarer membre de `system:masters` : c'est un droit d'administrateur complet, qui se cache souvent dans des ClusterRoles d'outils.
+
+### L'impersonation contrainte, en bêta en 1.36
+
+Kubernetes 1.36 active par défaut (bêta, feature gate `ConstrainedImpersonation`) un modèle plus fin, en **deux** autorisations :
+
+1. **qui** tu peux impersoner : le verbe `impersonate:user-info` sur `users` (groupe `authentication.k8s.io`), avec des `resourceNames` ;
+2. **ce que** tu peux faire en l'impersonant : le verbe `impersonate-on:user-info:<verbe>` sur les ressources visées.
+
+D'autres modes existent sur le même principe pour les ServiceAccounts et les nœuds ; seul le mode `user-info` est montré ici. Le relevé, pas à pas. D'abord, seulement le droit de faire `list` sur les ConfigMaps de `demo` en impersonant :
+
+```yaml
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["impersonate-on:user-info:list"]
+```
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Impersonate-User: alice' $API/api/v1/namespaces/demo/configmaps | jq -r .message
+users.authentication.k8s.io "alice" is forbidden: User "system:serviceaccount:demo:explorateur" cannot impersonate:user-info resource "users" in API group "authentication.k8s.io" at the cluster scope
+```
+
+Il manque le droit sur l'identité. Ajoutons-le, pour Alice seulement :
+
+```yaml
+rules:
+- apiGroups: ["authentication.k8s.io"]
+  resources: ["users"]
+  resourceNames: ["alice"]
+  verbs: ["impersonate:user-info"]
+```
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Impersonate-User: alice' $API/api/v1/namespaces/demo/configmaps | jq -c '{kind, n: (.items|length)}'
+{"kind":"ConfigMapList","n":3}
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Impersonate-User: alice' $API/api/v1/namespaces/demo/configmaps/reglages | jq -r .message
+configmaps "reglages" is forbidden: User "system:serviceaccount:demo:explorateur" cannot impersonate-on:user-info:get resource "configmaps" in API group "" in the namespace "demo"
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -H 'Impersonate-User: bob' $API/api/v1/namespaces/demo/configmaps | jq -r .message
+users.authentication.k8s.io "bob" is forbidden: User "system:serviceaccount:demo:explorateur" cannot impersonate:user-info resource "users" in API group "authentication.k8s.io" at the cluster scope
+```
+
+Le `list` en tant qu'Alice passe (Alice a ce droit par ailleurs, et l'impersonateur a le droit de le faire en son nom) ; un `get` en tant qu'Alice est refusé, même si Alice pourrait le faire ; Bob est hors de portée. Un tableau de bord en lecture seule peut ainsi agir au nom de ses utilisateurs sans jamais pouvoir écrire à leur place. Si les vérifications contraintes échouent, l'API server essaie encore l'ancien verbe `impersonate` : c'est ce qui a laissé passer la requête « Carol » plus haut. Les messages d'erreur, eux, citent les nouveaux verbes.
+
+## Essaie
+
+Dans le [playground Kubernetes](/playgrounds/kubernetes-solo), avec le ServiceAccount `explorateur` et son jeton.
+
+<Etapes>
+<Etape title="La chaîne en action">
+Compare `kubectl auth whoami`, `kubectl --token=$TOKEN auth whoami`, et un `SelfSubjectReview` envoyé avec curl et le jeton seul (`POST /apis/authentication.k8s.io/v1/selfsubjectreviews`). Lequel dit la vérité sur le jeton ?
+</Etape>
+<Etape title="TokenReview">
+Envoie le jeton dans un `TokenReview`. Puis un jeton modifié d'un caractère : `authenticated` devient `false`.
+</Etape>
+<Etape title="Impersoner">
+`kubectl auth can-i --list -n demo --as=system:serviceaccount:demo:explorateur`, puis la même chose avec `--as=alice --as-group=dev`. Regarde les en-têtes en `-v=8`.
+</Etape>
+<Etape title="Impersonation contrainte">
+Donne au ServiceAccount `impersonate:user-info` sur Alice et `impersonate-on:user-info:list` sur les ConfigMaps de `demo` (et un Role de lecture à Alice). Vérifie avec curl et `Impersonate-User` qu'il peut lister mais pas lire une ConfigMap en tant qu'Alice, et rien du tout en tant que Bob.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="L'API server ne redémarre plus après --authentication-config">
+`crictl logs` sur le conteneur `kube-apiserver` du control plane : `invalid authentication configuration: … compilation failed` (CEL), un `issuer.url` en double, ou un bloc `anonymous` en même temps que `--anonymous-auth`. Remets le manifeste sauvegardé, corrige, recommence.
+</Encadre>
+
+<Encadre type="attention" title="401 Unauthorized avec un jeton OIDC">
+Le client n'en saura pas plus. Lis les journaux de l'API server : `token is expired`, `validation expression … failed`, audience incorrecte, ou clés introuvables (`apiserver_authentication_jwt_authenticator_jwks_fetch_last_timestamp_seconds` avec `result="failure"`).
+</Encadre>
+
+<Encadre type="attention" title="Mes droits de test ne correspondent à rien">
+Tu as testé avec `--token` et un kubeconfig qui contient un certificat : c'est le certificat qui a parlé. Vérifie avec `kubectl auth whoami`, ou utilise `--as`.
+</Encadre>
+
+<Encadre type="attention" title='cannot impersonate:user-info resource "users"'>
+Il manque le droit sur l'identité (avec le bon `resourceNames`). `cannot impersonate-on:user-info:get resource …` : il manque le droit d'agir ainsi en son nom.
+</Encadre>
+
+## À retenir
+
+- Les authentificateurs sont essayés en chaîne, le premier qui reconnaît la requête gagne : un **certificat** client passe avant un jeton. Le résultat : nom, uid, groupes, extra (dont `credential-id`, la trace de la preuve dans l'audit).
+- `TokenReview` dit qui est un jeton ; `SelfSubjectReview` (`kubectl auth whoami`) dit qui tu es.
+- OIDC : l'API server ne parle au fournisseur que pour lire la **découverte** et les **clés** ; il vérifie chaque jeton localement (signature, `iss`, `aud`, `exp`).
+- **`AuthenticationConfiguration`** (`apiserver.config.k8s.io/v1`, stable en 1.36) : plusieurs fournisseurs, règles et correspondances en **CEL**, préfixes obligatoires en pratique, **rechargement à chaud**. Une erreur au démarrage arrête l'API server ; une erreur à chaud garde l'ancienne configuration.
+- Le bloc `anonymous` avec `conditions` limite l'accès anonyme aux adresses de santé.
+- Un webhook d'authentification reçoit des `TokenReview` : souple, mais sur le chemin de chaque nouvelle connexion.
+- L'impersonation passe par des en-têtes `Impersonate-*` (`--as`, `--as-group`). Le verbe `impersonate` donne tout ce que peut l'identité impersonée ; l'**impersonation contrainte** (bêta, activée en 1.36) sépare qui (`impersonate:user-info`) et quoi (`impersonate-on:user-info:<verbe>`).
