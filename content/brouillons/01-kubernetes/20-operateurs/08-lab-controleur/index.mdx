@@ -1,0 +1,76 @@
+---
+title: "Lab : terminer et réparer un contrôleur qui réconcilie une CRD"
+description: Un contrôleur Python sans dépendance gère des SiteStatiques (ConfigMap, Deployment, Service, annuaire). Il a sept défauts, du droit manquant à l'élection du leader. Les vérifications testent son comportement, pas ton code.
+duration: 40
+---
+
+Une équipe a commencé un contrôleur pour une CRD maison, **`SiteStatique`** (`web.cursus.dev/v1`). Il est écrit en Python, sans aucune dépendance, comme celui de la leçon [Un contrôleur à la main, en Python](/parcours/kubernetes/operateurs/controleur-a-la-main). La plomberie est juste ; la réconciliation, non.
+
+Un SiteStatique comme celui-ci :
+
+```yaml title="/root/site/accueil.yaml"
+apiVersion: web.cursus.dev/v1
+kind: SiteStatique
+metadata:
+  name: accueil
+spec:
+  html: "<h1>Bienvenue</h1>"
+  replicas: 1
+```
+
+doit produire, dans son namespace :
+
+| Enfant | Nom | Contenu |
+| --- | --- | --- |
+| ConfigMap | `accueil-html` | la clé `index.html` = `spec.html` |
+| Deployment | `accueil` | `spec.replicas` Pods `nginx:1.27`, qui servent la ConfigMap |
+| Service | `accueil` | port 80 vers ces Pods |
+
+et une entrée `default_accueil: accueil.default.svc` dans la ConfigMap **`annuaire`** du namespace `site-system`. Son status donne `observedGeneration`, `readyReplicas` et une condition `Available`.
+
+## Ce qui est en place
+
+| Où | Quoi |
+| --- | --- |
+| `/root/site/code/controleur.py` | le code du contrôleur, à corriger |
+| `/root/site/deployer.sh` | envoie **tout** le dossier `code/` dans la ConfigMap `site-code`, puis redémarre le contrôleur et attend qu'il soit prêt |
+| `/root/site/controleur.yaml` | son namespace `site-system`, son ServiceAccount, son ClusterRole, l'annuaire et son Deployment (image `python:3.15.3-slim`) |
+| `/root/site/crd.yaml` | la CRD (nom court : `site`) |
+| `/root/annonce/` | le contrôleur complet de la leçon (finalizer, élection du leader…), pour t'en inspirer |
+| namespace `verif` | les vérifications y créent des sites de test, les « sondes ». N'y touche pas. |
+
+Le code se lit de haut en bas : client REST, file de travail, `surveiller()` (list puis watch), puis l'état voulu (`configmap_voulue`, `deployment_voulu`, `service_voulu`), puis `assurer()`, `ecrire_status()` et `reconcilier()`, enfin `worker()` et `main()`.
+
+## La boucle de travail
+
+Chaque correction suit le même cycle :
+
+```bash
+$ vim /root/site/code/controleur.py
+$ bash /root/site/deployer.sh
+$ kubectl -n site-system logs deploy/site-controleur -f
+```
+
+(ou l'éditeur VS Code, à côté du terminal). Une erreur de syntaxe se voit tout de suite : le Pod part en `CrashLoopBackOff` et ses logs montrent la trace Python.
+
+| Pour… | Commande |
+| --- | --- |
+| les sites et leur état | `kubectl get site -A` |
+| les enfants d'un site | `kubectl get configmap,deployment,service -l web.cursus.dev/site=accueil` |
+| ses ownerReferences et finalizers | `kubectl get site accueil -o jsonpath='{.metadata.finalizers}'` |
+| voir s'il est réécrit | `kubectl get site accueil -o jsonpath='{.metadata.resourceVersion}'` (deux fois) |
+| suivre ses événements de watch | `kubectl get site -A -w --output-watch-events` |
+| les droits du contrôleur | `kubectl auth can-i --list --as=system:serviceaccount:site-system:site-controleur` |
+| l'annuaire | `kubectl -n site-system get configmap annuaire -o yaml` |
+| le leader | `kubectl -n site-system get lease` |
+
+<Encadre type="attention" title="Les vérifications testent un comportement">
+Chaque vérification crée, modifie ou supprime une sonde dans `verif`, puis mesure ce que fait ton contrôleur, avec un délai : 8 à 20 secondes selon la question. Un contrôleur arrêté, ou qui ne fait que corriger `accueil` à la main, ne passe pas. Pour la question 5, la vérification supprime le Service de `accueil` ; pour la 7, elle supprime le Pod leader.
+</Encadre>
+
+<Encadre type="astuce" title="Rappels de la leçon">
+- Une écriture qui ne change rien ne produit **aucun événement** ; une écriture qui change toujours quelque chose fait tourner la boucle sans fin.
+- **Server-side apply** (`appliquer()`, déjà dans le code) envoie l'état voulu complet : l'API crée, corrige ou ne fait rien.
+- Une **ownerReference** ne traverse pas les namespaces ; pour nettoyer ailleurs, un **finalizer**, posé avant d'écrire, retiré après avoir nettoyé.
+- Une erreur dans `reconcilier()` n'est pas fatale : la clé repasse avec un délai qui double (0,5 s, 1 s… jusqu'à 30 s).
+</Encadre>

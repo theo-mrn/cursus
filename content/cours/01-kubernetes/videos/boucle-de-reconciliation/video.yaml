@@ -1,0 +1,137 @@
+# Vidéo de l'étape operateurs/boucle-de-controle (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/boucle-de-reconciliation
+# Le contrôleur SiteStatique du chapitre (ConfigMap, Deployment, Service). Backoff par défaut de la
+# workqueue de client-go : 5 ms, doublé à chaque échec, plafonné à 1 000 s.
+kicker: "<b>kubernetes</b> · contrôleurs et opérateurs"
+
+scenes:
+  - title: Une boucle, pas un script
+    beats:
+      - text: "Un **SiteStatique** décrit un site : sa page, et **2** serveurs web."
+        focus: [obj]
+      - text: "Un **contrôleur** tourne en boucle pour que le cluster lui ressemble."
+        focus: [inf, wq, rec]
+      - text: "Il lit tout et écrit tout par l'**API server**."
+        focus: [api, rec]
+        show: [l-write]
+        flow: [{ path: l-write, at: 0.5, dur: 1.4, reverse: true }]
+
+  - title: "Observer : list, puis watch"
+    beats:
+      - text: "Au démarrage, un **list** : l'état complet, à un **resourceVersion** donné."
+        focus: [api, inf]
+        flow: [{ path: l-list, at: 0.4, dur: 0.7 }]
+        set: [{ id: cache, text: "cache @ rv 4012 :\n<b>sitestatique accueil</b>\n<b>sitestatique blog</b>\n<b>deployment accueil</b>  …", at: 1.0 }]
+      - text: "Chaque objet listé met sa **clé** dans la file : tout est réconcilié."
+        focus: [inf, wq]
+        show: [q1, q2]
+        flow: [{ path: l-enq, at: 0.3, dur: 0.5 }, { path: l-enq, at: 0.9, dur: 0.5 }]
+      - text: "Puis un **watch** depuis ce resourceVersion : les changements, en continu."
+        focus: [api, inf]
+        flow: [{ path: l-watch, at: 0.4, dur: 0.8 }, { path: l-watch, at: 1.6, dur: 0.8 }]
+      - text: "Tout est déjà conforme : la file se vide."
+        hide: [q1, q2]
+        focus: [wq, rec]
+
+  - title: Un événement ne porte qu'une clé
+    beats:
+      - text: "Quelqu'un passe **replicas** de 2 à **3**."
+        show: [tag-user]
+        set: [{ id: o-rep, text: "<span class='amber'>3</span>" }, { id: o-gen, text: "2" }]
+        focus: [obj, tag-user]
+      - text: "Un événement **MODIFIED** arrive par le watch. Le cache suit."
+        hide: [tag-user]
+        focus: [api, inf]
+        flow: [{ path: l-watch, at: 0.3, dur: 0.8 }]
+        set: [{ id: cache, text: "cache @ rv 4127 :\n<b>sitestatique accueil</b> <span class='amber'>replicas 3</span>\n<b>sitestatique blog</b>\n<b>deployment accueil</b>  …", at: 1.0 }]
+      - text: "Dans la file : juste la clé **default/accueil**."
+        show: [q1]
+        focus: [wq, q1]
+        flow: [{ path: l-enq, at: 0.3, dur: 0.5 }]
+      - text: "Deux autres modifications suivent : la clé est **déjà là**, elles fusionnent."
+        show: [tag-merge]
+        focus: [q1, tag-merge]
+        flow: [{ path: l-watch, at: 0.3, dur: 0.6 }, { path: l-watch, at: 1.2, dur: 0.6 }]
+
+  - title: "Réconcilier : lire, comparer, agir"
+    beats:
+      - text: "Un worker prend la clé et **relit l'objet** : l'état actuel, pas l'histoire."
+        hide: [q1, tag-merge]
+        cls: [{ id: st-1, add: on }]
+        focus: [rec, inf]
+        flow: [{ path: l-take, at: 0.3, dur: 0.5 }]
+      - text: "Il compare ce qui **devrait** exister à ce qui **existe**."
+        cls: [{ id: st-1, remove: on }, { id: st-2, add: on }]
+        show: [k-cm, k-dep, k-svc]
+        focus: [rec, k-cm, k-dep, k-svc]
+      - text: "La ConfigMap et le Service sont conformes : **aucune écriture**."
+        show: [tag-noop]
+        focus: [k-cm, k-svc, tag-noop]
+      - text: "2 réplicas au lieu de 3 : il corrige **cet écart**. Rejouée, la passe ne ferait rien : **idempotente**."
+        hide: [tag-noop]
+        show: [tag-diff]
+        cls: [{ id: st-2, remove: on }, { id: st-3, add: on }]
+        focus: [rec, k-dep, tag-diff]
+        flow: [{ path: l-write, at: 0.3, dur: 1.4 }]
+        set: [{ id: k-dep-st, text: "replicas <span class='amber'>3</span> · prêts 2", at: 1.8 }]
+
+  - title: Le status, et ce qui revient dans la file
+    beats:
+      - text: "Il écrit le **status** : ce qu'il a observé."
+        hide: [tag-diff]
+        cls: [{ id: st-3, remove: on }, { id: st-4, add: on }]
+        focus: [rec, obj]
+        flow: [{ path: l-write, at: 0.3, dur: 1.4 }]
+        set: [{ id: o-status, text: "observedGeneration: 2\n  readyReplicas: 2\n  Available: <span class='amber'>False</span>", at: 1.8 }]
+      - text: "Cette écriture produit un événement : la clé revient."
+        show: [q1]
+        focus: [inf, wq, q1]
+        flow: [{ path: l-watch, at: 0.2, dur: 0.6 }, { path: l-enq, at: 0.9, dur: 0.5 }]
+      - text: "Rien n'a changé : **aucune écriture**, la boucle s'arrête. Un horodatage réécrit la ferait tourner sans fin."
+        hide: [q1]
+        cls: [{ id: st-4, remove: on }]
+        focus: [rec]
+        flow: [{ path: l-take, at: 0.2, dur: 0.5 }]
+      - text: "Le 3e Pod est prêt. Le Deployment change : la clé de son **propriétaire** revient."
+        hide: [tag-diff]
+        show: [tag-owns, q1]
+        set: [{ id: k-dep-st, text: "replicas 3 · prêts <span class='ok'>3</span>" }]
+        focus: [k-dep, tag-owns, wq]
+        flow: [{ path: l-watch, at: 0.3, dur: 0.6 }, { path: l-enq, at: 1.0, dur: 0.5 }]
+      - text: "Le status passe à **Available True**."
+        hide: [q1, tag-owns]
+        focus: [rec, obj]
+        flow: [{ path: l-take, at: 0.2, dur: 0.5 }, { path: l-write, at: 0.8, dur: 1.4 }]
+        set: [{ id: o-status, text: "observedGeneration: 2\n  readyReplicas: 3\n  Available: <span class='ok'>True</span>", at: 2.2 }]
+
+  - title: Quand ça échoue
+    beats:
+      - text: "Une écriture échoue (**409**, API indisponible) : la clé repasse, avec un délai qui double."
+        show: [tag-err]
+        cls: [{ id: st-5, add: on }]
+        focus: [rec, tag-err]
+      - text: "Rien ne préviendra (une base externe) ? **RequeueAfter** : repasser plus tard."
+        hide: [tag-err]
+        show: [tag-after]
+        focus: [rec, tag-after]
+      - text: "Après un redémarrage, un **list** : rien n'est perdu."
+        hide: [tag-after]
+        cls: [{ id: st-5, remove: on }]
+        focus: [api, inf]
+        flow: [{ path: l-list, at: 0.4, dur: 0.7 }]
+
+  - title: À retenir
+    beats:
+      - text: "Observer avec un cache tenu à jour par list puis watch."
+        hide: [api, inf, wq, rec, obj, k-cm, k-dep, k-svc, l-list, l-watch, l-enq, l-take, l-write]
+        show: [rc-1]
+        focus: [rc-1]
+      - text: "Une file de clés : les événements fusionnent."
+        show: [rc-2]
+        focus: [rc-2]
+      - text: "Réconcilier l'état actuel, et n'écrire que l'écart."
+        show: [rc-3]
+        focus: [rc-3]
+      - text: "Le status, le backoff, RequeueAfter."
+        show: [rc-4]
+        focus: [rc-4]

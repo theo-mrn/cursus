@@ -1,0 +1,505 @@
+---
+title: "controller-runtime et kubebuilder : la structure d'un vrai opérateur en Go"
+description: Lire un opérateur Go généré par kubebuilder v4.16 et compilé avec controller-runtime v0.25 ; le Manager, le cache partagé, Reconcile ligne par ligne, CreateOrUpdate, Owns, RequeueAfter, les erreurs et leur backoff, les markers RBAC et CRD, et les pièges du cache.
+duration: 20
+---
+
+Notre contrôleur Python fait 360 lignes, et il lui manque encore beaucoup : il relit l'API à chaque réconciliation au lieu de garder un cache, il n'a qu'un seul worker, il n'expose aucune métrique, et chaque nouveau type d'enfant demande un thread de watch de plus. Personne n'écrit un opérateur de production comme ça.
+
+Dans l'écosystème Kubernetes, presque tous les opérateurs sont écrits en Go, sur trois étages :
+
+| Étage | Projet | Ce qu'il apporte |
+| --- | --- | --- |
+| bibliothèque de base | **client-go** (`k8s.io/client-go`), la même que kube-controller-manager | clients typés, **informers** et leur cache, **workqueue** avec limiteurs de débit, **leaderelection** |
+| cadre | **controller-runtime** (`sigs.k8s.io/controller-runtime`) | le **Manager** qui assemble tout ça, un client qui lit dans le cache, `Reconcile`, `For`/`Owns`/`Watches`, les métriques Prometheus |
+| générateur | **kubebuilder** (et **controller-gen**) | l'arborescence du projet, les types Go de la CRD, et la génération des manifestes (CRD, RBAC) à partir de commentaires appelés **markers** |
+
+L'Operator SDK de Red Hat n'est qu'une surcouche de kubebuilder pour Go. Comprendre ces trois étages, c'est pouvoir lire le code de CloudNativePG, de cert-manager, de Crossplane ou de Cluster API.
+
+Cette leçon est une **lecture de code commentée**. Tout ce qui suit a été généré par **kubebuilder v4.16.0** (publié le 10/09/2026), puis complété et **compilé** (`go build`, `go vet`) dans un conteneur `golang:1.27`. Le projet utilise **controller-runtime v0.25.0** (la dernière version corrective est la v0.25.3), **client-go v0.37** et **controller-gen v0.22.0**. Des bibliothèques en 0.37 parlent sans problème à un API server 1.36 : client-go est garanti à une version mineure d'écart.
+
+## Ce qu'on retrouve, et ce qui change
+
+Chaque morceau de notre contrôleur Python a son équivalent :
+
+| Notre contrôleur Python | controller-runtime |
+| --- | --- |
+| `surveiller()` : list puis watch, reprise sur 410 | un **informer** par type (`For`, `Owns`, `Watches`), partagé par tous les contrôleurs du processus |
+| relire l'objet par `GET` à chaque réconciliation | `r.Get(…)` lit dans le **cache** de l'informer : zéro requête à l'API |
+| `FileDeTravail` (clés dédupliquées, jamais traitées en parallèle) | la workqueue de client-go, avec une **file à priorités**, activée par défaut dans la v0.25 |
+| `reessayer()` : 0,5 s, 1 s, 2 s… plafonné à 60 s | limiteur par clé : 5 ms, 10 ms, 20 ms… plafonné à **1 000 s**, combiné à un seau global de **10 requêtes/s** (rafale de 100) |
+| `ajouter_plus_tard()` | `ctrl.Result{RequeueAfter: …}` |
+| un seul worker | `MaxConcurrentReconciles` (1 par défaut) |
+| `devenir_leader()` | `LeaderElection: true` dans les options du Manager |
+| rien | métriques `controller_runtime_reconcile_total`, `workqueue_depth`… et sondes `/healthz`, `/readyz` |
+
+Le principe ne change pas : un événement ne transporte qu'une **clé** (`namespace/nom`), et `Reconcile` repart toujours de l'état actuel. Ce qui change, c'est que tout le reste est écrit, testé et utilisé par des milliers de projets.
+
+## Générer le projet
+
+```bash
+$ kubebuilder init --domain cursus.dev --repo exemple.cursus.dev/site-operator
+INFO Writing kustomize manifests for you to edit...
+INFO Writing scaffold for you to edit...
+INFO Get controller runtime
+…
+$ kubebuilder create api --group web --version v1 --kind SiteStatique --resource --controller
+…
+"/out/site-operator/bin/controller-gen" object:headerFile="hack/boilerplate.go.txt",year=2026 paths="./..."
+Next: implement your new API and generate the manifests (e.g. CRs,CRDs) with:
+$ make manifests
+```
+
+Le groupe complet est `web.cursus.dev` (le `--group` plus le `--domain`). Les fichiers qui comptent, parmi une cinquantaine :
+
+```
+site-operator/
+├── PROJECT                              ce que kubebuilder a généré (pour les commandes suivantes)
+├── Makefile                             make manifests, make generate, make test, make docker-build…
+├── cmd/main.go                          le Manager : point d'entrée du binaire
+├── api/v1/
+│   ├── groupversion_info.go             le groupe web.cursus.dev/v1
+│   ├── sitestatique_types.go            Spec et Status en Go : la source de la CRD
+│   └── zz_generated.deepcopy.go         généré : ne pas modifier
+├── internal/controller/
+│   ├── sitestatique_controller.go       Reconcile et SetupWithManager : TON code
+│   └── suite_test.go                    tests avec envtest (un vrai apiserver + etcd, sans nœud)
+└── config/
+    ├── crd/bases/                       la CRD, générée par make manifests
+    ├── rbac/role.yaml                   le ClusterRole, généré depuis les markers
+    ├── rbac/leader_election_role.yaml   les droits sur les Leases
+    ├── manager/manager.yaml             le Deployment du contrôleur (lancé avec --leader-elect)
+    └── default/kustomization.yaml       l'assemblage Kustomize (chapitre 16)
+```
+
+La règle d'or : **les types Go sont la source de vérité**. La CRD, le RBAC et le code `DeepCopy` en sont dérivés par `make manifests generate`. On ne modifie jamais `config/crd/bases/` à la main.
+
+## Les types : la CRD écrite en Go
+
+Voici `api/v1/sitestatique_types.go`, une fois la spec remplie (le générateur met un champ `Foo` d'exemple à la place) :
+
+```go title="api/v1/sitestatique_types.go (extrait)"
+// SiteStatiqueSpec defines the desired state of SiteStatique
+type SiteStatiqueSpec struct {
+	// Contenu de la page index.html.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	HTML string `json:"html"`
+
+	// Nombre de serveurs web.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10
+	// +kubebuilder:default=1
+	// +optional
+	Replicas *int32 `json:"replicas,omitempty"`
+}
+
+// SiteStatiqueStatus defines the observed state of SiteStatique.
+type SiteStatiqueStatus struct {
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// +optional
+	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=site
+// +kubebuilder:printcolumn:name="Prêts",type=integer,JSONPath=`.status.readyReplicas`
+// +kubebuilder:printcolumn:name="Disponible",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
+
+// SiteStatique is the Schema for the sitestatiques API
+type SiteStatique struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// +required
+	Spec SiteStatiqueSpec `json:"spec"`
+
+	// +optional
+	Status SiteStatiqueStatus `json:"status,omitzero"`
+}
+```
+
+Les commentaires `// +kubebuilder:…` sont des **markers** : des annotations que **controller-gen** lit pour fabriquer le YAML. Chacun correspond à ce que tu as écrit à la main au chapitre 19 :
+
+| Marker | Devient dans la CRD |
+| --- | --- |
+| `+kubebuilder:validation:MinLength=1` | `minLength: 1` dans le schéma OpenAPI ([crd/validation-cel](/parcours/kubernetes/crd/validation-cel)) |
+| `+kubebuilder:default=1` | `default: 1` : l'API server remplit le champ |
+| `+optional` / `+required` | la liste `required` du schéma |
+| `+kubebuilder:subresource:status` | `subresources: {status: {}}` ([crd/sous-ressources-et-colonnes](/parcours/kubernetes/crd/sous-ressources-et-colonnes)) |
+| `+kubebuilder:printcolumn:…` | `additionalPrinterColumns` |
+| `+listType=map` + `+listMapKey=type` | `x-kubernetes-list-type: map` : les conditions sont une liste associative, fusionnable par server-side apply |
+| `+kubebuilder:validation:XValidation:rule="…"` | une règle CEL `x-kubernetes-validations` |
+
+Deux détails de Go qui ont des conséquences sur l'API :
+
+- `Replicas *int32` est un **pointeur**. Avec un `int32` simple, Go ne distingue pas « absent » de « zéro » : `replicas: 0` disparaîtrait à la sérialisation (`omitempty`) et le défaut `1` s'appliquerait. Un champ optionnel dont la valeur nulle a un sens est toujours un pointeur.
+- Le générateur utilise maintenant `omitzero` (Go 1.24+) pour `metadata` et `status` : un status vide n'est pas envoyé du tout.
+
+`make manifests` produit la CRD. Le début du fichier généré :
+
+```yaml title="config/crd/bases/web.cursus.dev_sitestatiques.yaml (extrait)"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: sitestatiques.web.cursus.dev
+spec:
+  group: web.cursus.dev
+  names:
+    kind: SiteStatique
+    listKind: SiteStatiqueList
+    plural: sitestatiques
+    shortNames:
+    - site
+    singular: sitestatique
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.readyReplicas
+      name: Prêts
+      type: integer
+…
+              replicas:
+                default: 1
+                description: Nombre de serveurs web.
+                format: int32
+                maximum: 10
+```
+
+Les commentaires Go deviennent les `description` du schéma, que `kubectl explain sitestatique.spec` affichera.
+
+## Le Manager : cmd/main.go
+
+Le **Manager** est l'objet central d'un binaire controller-runtime. Il possède le cache partagé, le client, le serveur de métriques, les sondes de santé, l'élection du leader, et il démarre tous les contrôleurs enregistrés. L'essentiel de `main.go`, tel que généré :
+
+```go title="cmd/main.go (extrait généré)"
+func init() {
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme)) // les types de Kubernetes (Pod, Deployment…)
+	utilruntime.Must(webv1.AddToScheme(scheme))          // nos types : web.cursus.dev/v1
+}
+…
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metricsServerOptions,
+		WebhookServer:          webhookServer,
+		HealthProbeBindAddress: probeAddr,
+		LeaderElection:         enableLeaderElection,
+		LeaderElectionID:       "2f5c19fa.cursus.dev",
+		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
+		// when the Manager ends. …
+		// LeaderElectionReleaseOnCancel: true,
+	})
+…
+	if err := (&controller.SiteStatiqueReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+…
+	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+```
+
+- Le **Scheme** est la table de correspondance entre types Go et `apiVersion`/`kind`. Oublier `webv1.AddToScheme` donne au démarrage : `no kind is registered for the type v1.SiteStatique in scheme`.
+- `ctrl.GetConfigOrDie()` trouve les identifiants comme kubectl : `--kubeconfig`, puis `$KUBECONFIG`, puis le jeton du ServiceAccount quand le binaire tourne dans un Pod. C'est exactement ce que notre Python faisait à la main.
+- `LeaderElectionID` est le **nom du Lease**. kubebuilder le préfixe d'un hachage pour qu'il soit unique dans le namespace. La durée du bail, le délai de renouvellement et la période d'essai valent **15 s, 10 s et 2 s** par défaut : les mêmes valeurs que dans notre Python, que nous avions copiées de client-go. La leçon [Leases et élection d'un leader](/parcours/kubernetes/operateurs/leader-election) les détaille.
+- `LeaderElectionReleaseOnCancel` est commenté : c'est notre fonction `ceder()`. Il raccourcit une bascule volontaire de 15 s à environ 2 s, à condition que le binaire s'arrête aussitôt après le Manager. Le manifeste généré `config/manager/manager.yaml` lance d'ailleurs le binaire avec `--leader-elect`.
+- `SetupSignalHandler()` transforme SIGTERM en annulation du contexte : les workers finissent leur réconciliation en cours, puis le processus s'arrête.
+
+## Reconcile, ligne par ligne
+
+Le générateur fournit une fonction vide avec trois markers RBAC. La voici remplie : le même travail que le contrôleur Python du lab, en Go.
+
+```go title="internal/controller/sitestatique_controller.go" {1-5,10-14,16-21,47-49,55-58,61-64}
+// +kubebuilder:rbac:groups=web.cursus.dev,resources=sitestatiques,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=web.cursus.dev,resources=sitestatiques/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=web.cursus.dev,resources=sitestatiques/finalizers,verbs=update
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=configmaps;services,verbs=get;list;watch;create;update;patch;delete
+
+func (r *SiteStatiqueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	// 1. Lire l'objet (depuis le cache de l'informer, pas depuis l'API).
+	var site webv1.SiteStatique
+	if err := r.Get(ctx, req.NamespacedName, &site); err != nil {
+		// Supprimé entre-temps : les enfants partiront avec le garbage collector.
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// 2. La ConfigMap : créer si absente, mettre à jour si différente, ne rien faire sinon.
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: site.Name + "-html", Namespace: site.Namespace}}
+	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
+		cm.Data = map[string]string{"index.html": site.Spec.HTML}
+		return controllerutil.SetControllerReference(&site, cm, r.Scheme)
+	})
+	if err != nil {
+		return ctrl.Result{}, err // erreur : nouvelle tentative avec backoff exponentiel
+	}
+	if op != controllerutil.OperationResultNone {
+		log.Info("ConfigMap réconciliée", "operation", op)
+	}
+
+	// 3. Le Deployment.
+	labels := map[string]string{"app.kubernetes.io/instance": site.Name}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: site.Name, Namespace: site.Namespace}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, dep, func() error {
+		dep.Spec.Replicas = site.Spec.Replicas
+		dep.Spec.Selector = &metav1.LabelSelector{MatchLabels: labels}
+		dep.Spec.Template.Labels = labels
+		dep.Spec.Template.Spec.Volumes = []corev1.Volume{{
+			Name: "html",
+			VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name},
+			}},
+		}}
+		dep.Spec.Template.Spec.Containers = []corev1.Container{{
+			Name:         "web",
+			Image:        "nginx:1.29",
+			Ports:        []corev1.ContainerPort{{ContainerPort: 80}},
+			VolumeMounts: []corev1.VolumeMount{{Name: "html", MountPath: "/usr/share/nginx/html"}},
+		}}
+		return controllerutil.SetControllerReference(&site, dep, r.Scheme)
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// 4. Le Service.
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: site.Name, Namespace: site.Namespace}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
+		svc.Spec.Selector = labels
+		svc.Spec.Ports = []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(80)}}
+		return controllerutil.SetControllerReference(&site, svc, r.Scheme)
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// 5. Le status : ce qu'on a observé, pas ce qu'on espère.
+	site.Status.ObservedGeneration = site.Generation
+	site.Status.ReadyReplicas = dep.Status.ReadyReplicas
+	disponible := metav1.Condition{
+		Type: "Available", Status: metav1.ConditionFalse, Reason: "PodsNotReady",
+		Message: "en attente des Pods", ObservedGeneration: site.Generation,
+	}
+	if site.Spec.Replicas != nil && dep.Status.ReadyReplicas == *site.Spec.Replicas {
+		disponible.Status, disponible.Reason, disponible.Message = metav1.ConditionTrue, "AllPodsReady", "tous les Pods sont prêts"
+	}
+	meta.SetStatusCondition(&site.Status.Conditions, disponible) // ne change lastTransitionTime que si Status change
+	if err := r.Status().Update(ctx, &site); err != nil {
+		return ctrl.Result{}, err // un 409 (l'objet a bougé) est une erreur comme une autre : on recommence
+	}
+
+	// 6. Pas encore prêt : repasser dans 10 s même si aucun événement n'arrive.
+	if disponible.Status != metav1.ConditionTrue {
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+	return ctrl.Result{}, nil
+}
+```
+
+Prenons-le bloc par bloc.
+
+**La signature.** `Reconcile` reçoit un `ctrl.Request`, c'est-à-dire un `NamespacedName` : une clé, pas un événement. Il ne sait pas si l'objet vient d'être créé, modifié ou supprimé, et il n'a pas à le savoir. C'est la [boucle déclenchée par niveau](/parcours/kubernetes/operateurs/boucle-de-controle) gravée dans l'API.
+
+**1. `r.Get` lit le cache.** Le client du Manager est un client **mixte** : les lectures (`Get`, `List`) passent par le cache des informers, les écritures vont à l'API. Une lecture coûte donc une recherche en mémoire. La contrepartie : le cache peut avoir **un peu de retard**. Juste après un `Create`, un `Get` peut encore répondre `NotFound`. C'est pour ça que tout repose sur la concurrence optimiste : une écriture fondée sur une lecture périmée échoue en 409, et la réconciliation recommence. `client.IgnoreNotFound(err)` traite l'objet disparu comme un succès : il n'y a rien à faire, et surtout rien à réessayer.
+
+**2. `CreateOrUpdate` est l'idempotence en une fonction.** Son code dans controller-runtime v0.25.0 fait exactement ce que la leçon [Une réconciliation correcte](/parcours/kubernetes/operateurs/reconcile-idempotent) recommande :
+
+```go title="sigs.k8s.io/controller-runtime/pkg/controller/controllerutil (v0.25.0, extrait)"
+	existing := obj.DeepCopyObject()
+	if f != nil {
+		if err := mutate(f, key, obj); err != nil {
+			return OperationResultNone, err
+		}
+	}
+
+	if equality.Semantic.DeepEqual(existing, obj) {
+		return OperationResultNone, nil
+	}
+
+	if err := c.Update(ctx, obj); err != nil {
+```
+
+Il lit l'objet (depuis le cache), applique ta fonction de mutation **sur la copie lue**, compare, et n'écrit que s'il y a une différence. Ta fonction ne doit donc toucher que les champs que tu possèdes : en mettant `dep.Spec.Replicas` et `dep.Spec.Template…`, on laisse intacts les champs que l'API server a remplis par défaut (`strategy`, `revisionHistoryLimit`, `terminationGracePeriodSeconds`…). Si on remplaçait tout `dep.Spec` par une structure neuve, la comparaison trouverait toujours une différence, et chaque réconciliation écrirait. Il existe une variante `CreateOrPatch` qui envoie un patch au lieu d'un `Update` complet, et le client sait aussi faire du server-side apply (`client.Apply`), qui règle ce problème de champs par défaut à la racine ([api-en-profondeur/server-side-apply-avance](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)).
+
+**`SetControllerReference`** pose une ownerReference avec `controller: true` et `blockOwnerDeletion: true`, en lisant le `apiVersion` et le `kind` du propriétaire dans le Scheme. Elle refuse de poser une seconde référence `controller` (`Object … is already owned by another … controller`) et refuse un propriétaire d'un autre namespace : les deux erreurs que notre Python gérait à la main.
+
+**5. Le status.** `meta.SetStatusCondition` ajoute ou remplace la condition du même `Type`, et ne change `lastTransitionTime` que si `Status` change : le piège de la boucle infinie est évité par la bibliothèque. `r.Status().Update` écrit la sous-ressource `/status` ; `r.Update` sur le même objet ignorerait le status (et inversement).
+
+**6. Le `Result`.** Trois façons de sortir :
+
+| Retour | Effet |
+| --- | --- |
+| `ctrl.Result{}, nil` | succès : la clé est oubliée (le compteur d'échecs remis à zéro) jusqu'au prochain événement |
+| `ctrl.Result{}, err` | échec : nouvelle tentative avec le **backoff exponentiel par clé** (5 ms, puis 10, 20, 40… jusqu'à 1 000 s), et l'erreur est journalisée et comptée dans `controller_runtime_reconcile_errors_total` |
+| `ctrl.Result{RequeueAfter: d}, nil` | succès, mais repasse dans `d` : pour **attendre quelque chose qui ne produira pas d'événement** (une ressource externe, une échéance) |
+| `ctrl.Result{}, reconcile.TerminalError(err)` | erreur définitive : journalisée, comptée, mais **pas réessayée** (une spec invalide, par exemple) |
+
+Le champ `Requeue: true`, très présent dans les tutoriels, est **déprécié** dans la v0.25 :
+
+```go title="sigs.k8s.io/controller-runtime/pkg/reconcile (v0.25.0)"
+	// This setting is deprecated as it causes confusion and there is
+	// no good reason to use it. When waiting for an external event to
+	// happen, either the duration until it is supposed to happen or an
+	// appropriate poll interval should be used, rather than an
+	// interval emitted by a ratelimiter whose purpose it is to control
+	// retry on error.
+	//
+	// Deprecated: Use `RequeueAfter` instead.
+	Requeue bool
+```
+
+Dans notre code, le bloc 6 est d'ailleurs presque superflu : grâce à `Owns(&appsv1.Deployment{})`, chaque changement du status du Deployment réveille déjà le SiteStatique. Un `RequeueAfter` sert de filet de sécurité, ou de seul mécanisme quand l'état attendu vit hors de Kubernetes (une base de données, une API de cloud).
+
+## SetupWithManager : de quoi le contrôleur dépend
+
+```go title="internal/controller/sitestatique_controller.go (suite)"
+func (r *SiteStatiqueReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&webv1.SiteStatique{}).
+		Owns(&corev1.ConfigMap{}).
+		Owns(&appsv1.Deployment{}).
+		Owns(&corev1.Service{}).
+		Named("sitestatique").
+		Complete(r)
+}
+```
+
+C'est la traduction de nos threads `surveiller()` :
+
+- **`For(&SiteStatique{})`** : un informer sur les SiteStatiques ; chaque événement met en file la clé de l'objet lui-même.
+- **`Owns(&Deployment{})`** : un informer sur les Deployments ; chaque événement met en file la clé du **propriétaire** désigné par l'ownerReference `controller: true` de kind SiteStatique. Le commentaire du code le dit : c'est l'équivalent de `Watches(…, handler.EnqueueRequestForOwner(…, OnlyControllerOwner()))`. Notre Python passait par une étiquette ; controller-runtime passe par l'ownerReference.
+- **`Watches(objet, handler.EnqueueRequestsFromMapFunc(f))`** : pour tout le reste, une fonction qui transforme un objet en liste de clés. Exemple classique : un Secret référencé par plusieurs objets, qui doit tous les réveiller quand il change.
+- **`WithEventFilter(predicate.GenerationChangedPredicate{})`** filtre les événements qui ne changent pas `metadata.generation`, donc les écritures du seul status. Utile pour couper une boucle, dangereux sur `Owns` : un Deployment dont seuls les Pods prêts changent ne modifie pas sa generation, et le contrôleur ne verrait plus rien.
+- **`WithOptions(controller.Options{MaxConcurrentReconciles: 4})`** : quatre workers au lieu d'un. La workqueue garantit toujours qu'une même clé n'est jamais traitée par deux workers à la fois.
+
+## Les markers RBAC et `make manifests`
+
+Les cinq lignes `+kubebuilder:rbac` en tête de `Reconcile` deviennent, après `make manifests`, ce `config/rbac/role.yaml` (relevé tel quel) :
+
+```yaml title="config/rbac/role.yaml (généré)"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+…
+- apiGroups:
+  - web.cursus.dev
+  resources:
+  - sitestatiques/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - web.cursus.dev
+  resources:
+  - sitestatiques/status
+  verbs:
+  - get
+  - patch
+  - update
+```
+
+Trois remarques de terrain :
+
+- **`list` et `watch` sont obligatoires même si tu ne fais que des `Get`.** Le premier `r.Get` sur un type démarre un informer pour ce type, et un informer commence par un `list`. Sans ce droit, le journal se remplit de `failed to list *v1.Secret: secrets is forbidden` et le `Get` attend la synchronisation du cache… jusqu'au délai d'expiration.
+- **`sitestatiques/finalizers` avec `update`** n'est vérifié que si l'API server active le plugin d'admission `OwnerReferencesPermissionEnforcement`, qui exige ce droit pour poser `blockOwnerDeletion: true`. kubeadm ne l'active pas, OpenShift si. Le générateur l'ajoute par sécurité.
+- Les droits sur les Leases sont à part, dans `leader_election_role.yaml` : un **Role** dans le namespace du contrôleur, pas un ClusterRole.
+
+## Les pièges du cache
+
+Le cache est la grande force de controller-runtime, et la source de ses pires incidents en production.
+
+**Il cache tout le type, dans tout le cluster.** `Owns(&corev1.ConfigMap{})` démarre un informer sur **toutes** les ConfigMaps de **tous** les namespaces, pas seulement celles du contrôleur. Sur un gros cluster, des dizaines de milliers de ConfigMaps et de Secrets tiennent en mémoire dans chaque opérateur ; un opérateur qui « fuit » à 2 Go est très souvent juste un cache trop large. Les remèdes, dans `ctrl.Options{Cache: cache.Options{…}}` :
+
+- `DefaultNamespaces` : ne regarder que certains namespaces ;
+- `ByObject` : un sélecteur d'étiquettes ou de champs par type (par exemple, seulement les ConfigMaps portant l'étiquette de l'opérateur) ;
+- `builder.OnlyMetadata` sur un `Owns` ou un `Watches` : ne garder que les métadonnées (`PartialObjectMetadata`), sans le contenu.
+
+**Il est en retard sur tes propres écritures.** Deux réconciliations rapprochées peuvent voir un état qui ne contient pas encore ce que la première a écrit. D'où l'importance de noms d'enfants **déterministes** (`site.Name + "-html"`) plutôt que `generateName` : avec un nom aléatoire, une lecture périmée créerait un second enfant ; avec un nom fixe, la seconde création échoue proprement en `AlreadyExists`.
+
+**Il ne voit que ce qu'il surveille.** Un `r.Get` sur un type sans `For`/`Owns`/`Watches` démarre silencieusement un nouvel informer pour ce type, dans tout le cluster, au premier appel. Pour une lecture ponctuelle, `mgr.GetAPIReader()` interroge l'API directement, sans cache.
+
+## Tester sans cluster : envtest
+
+Le fichier `suite_test.go` généré démarre **envtest** : un vrai `kube-apiserver` et un vrai `etcd`, téléchargés par `make setup-envtest`, sans kubelet ni controller-manager. Les tests créent un SiteStatique, puis vérifient que la ConfigMap, le Deployment et le Service apparaissent. Comme il n'y a pas de controller-manager, **aucun Pod n'est créé** et le garbage collector ne tourne pas : la suppression en cascade ne se teste pas dans envtest, il faut un vrai cluster (kind) pour les tests de bout en bout, que kubebuilder prépare dans `test/e2e/`.
+
+## Essaie : regarder un vrai opérateur controller-runtime au travail
+
+Pas de Go sur le poste des labs, mais un opérateur controller-runtime de production y tourne : **CloudNativePG**, dans le lab [Une base PostgreSQL pilotée par un opérateur](/parcours/kubernetes/operateurs/lab-operateur-postgres). Une fois son Cluster créé, lis ses métriques par le proxy de l'API server (son serveur de métriques écoute en HTTP sur le port 8080) :
+
+```bash
+$ P=$(kubectl -n cnpg-system get pod -l app.kubernetes.io/name=cloudnative-pg -o name | cut -d/ -f2)
+$ kubectl get --raw "/api/v1/namespaces/cnpg-system/pods/$P:8080/proxy/metrics" | grep -E '^controller_runtime_(reconcile_total|max_concurrent_reconciles|active_workers)\{controller="cluster"'
+controller_runtime_active_workers{controller="cluster"} 0
+controller_runtime_max_concurrent_reconciles{controller="cluster"} 10
+controller_runtime_reconcile_total{controller="cluster",result="error"} 0
+controller_runtime_reconcile_total{controller="cluster",result="requeue"} 0
+controller_runtime_reconcile_total{controller="cluster",result="requeue_after"} 95
+controller_runtime_reconcile_total{controller="cluster",result="success"} 2
+```
+
+Tu retrouves tout ce qui précède :
+
+- `max_concurrent_reconciles` : **10** workers pour le contrôleur `cluster`, parce que son Deployment le lance avec `--max-concurrent-reconciles=10` (le défaut de controller-runtime est 1) ;
+- `reconcile_total` par résultat : `success`, `error` (réessayé avec backoff), `requeue_after` (le contrôleur a demandé à repasser), `requeue` ;
+- 95 `requeue_after` pour 2 `success` en sept minutes : un contrôleur qui gère une base de données se réveille surtout **de lui-même**, parce que l'état d'un PostgreSQL (réplication, position dans le WAL) ne produit pas d'événements Kubernetes. `RequeueAfter` est son mécanisme principal, pas un filet de sécurité.
+
+Regarde aussi `workqueue_depth{name="cluster"}` (la file d'attente, normalement 0) et `workqueue_retries_total` (95 ici : chaque `RequeueAfter` est compté comme un nouvel essai). Puis cherche son Lease d'élection : `kubectl -n cnpg-system get lease` montre `db9c8771.cnpg.io`, le même format de nom que le `LeaderElectionID` généré par kubebuilder, détenu par `cnpg-controller-manager-…_<uuid>`.
+
+Si tu as Docker sur ta propre machine, tu peux aussi refaire la génération du projet, sans rien installer :
+
+```bash
+$ docker run --rm -it golang:1.27 bash
+```
+
+puis, dans le conteneur, télécharger `kubebuilder_linux_amd64` (ou `_arm64`) depuis la page des versions de kubebuilder (v4.16.0), le rendre exécutable, et lancer les deux commandes `kubebuilder init` et `kubebuilder create api` du début de la leçon, puis `make manifests` et `go build ./...`.
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Explication |
+| --- | --- |
+| `no kind is registered for the type v1.SiteStatique in scheme "pkg/runtime/scheme.go:…"` | `webv1.AddToScheme(scheme)` manque dans `main.go`, ou l'objet vient d'un autre Scheme. |
+| `failed to list *v1.Deployment: deployments.apps is forbidden: User "system:serviceaccount:…" cannot list resource "deployments"` | Un marker RBAC manque ou `make manifests` n'a pas été relancé. Le cache a besoin de `list` et `watch`. |
+| `Object default/accueil-html is already owned by another SiteStatique controller accueil` | `SetControllerReference` refuse une seconde référence `controller` : deux propriétaires se disputent le même enfant (souvent deux objets qui génèrent le même nom). |
+| `the object has been modified; please apply your changes to the latest version and try again` | Un 409 de concurrence optimiste, souvent sur `Status().Update` après une lecture périmée du cache. Normal en petite quantité : on renvoie l'erreur, le backoff réessaie. |
+| Le contrôleur réconcilie en boucle, `reconcile_total` grimpe sans arrêt | Une écriture change l'objet à chaque passage (un horodatage, une liste dans un ordre instable, un champ par défaut écrasé). Compare ce qui est écrit à chaque tour. |
+| Le contrôleur prend des gigaoctets de mémoire | Un `Owns`/`Watches` sur un type très nombreux (Secrets, ConfigMaps, Pods) sans restriction du cache. |
+| `Reconciler error … context deadline exceeded` au démarrage | Le cache ne se synchronise pas : droits `list`/`watch` manquants, ou CRD pas installée (`no matches for kind "SiteStatique"`). |
+
+## À retenir
+
+- **client-go** fournit informers, workqueue et élection ; **controller-runtime** les assemble dans un **Manager** ; **kubebuilder** génère le projet et **controller-gen** dérive la CRD et le RBAC des **markers**. Versions de cette leçon : kubebuilder v4.16.0, controller-runtime v0.25, controller-gen v0.22.0.
+- `Reconcile(ctx, req)` reçoit une **clé**, lit l'objet **dans le cache**, et ne sait rien de l'événement qui l'a réveillé.
+- `CreateOrUpdate` lit, applique ta mutation, compare et n'écrit qu'en cas de différence : ne mute que les champs que tu possèdes. `SetControllerReference` pose l'ownerReference `controller: true`.
+- Retourner une **erreur** déclenche un backoff exponentiel par clé (5 ms → 1 000 s) ; **`RequeueAfter`** sert à attendre ce qui ne produit pas d'événement ; `Requeue: true` est déprécié ; `TerminalError` ne réessaie pas.
+- **`For`** surveille l'objet, **`Owns`** remonte des enfants au propriétaire par l'ownerReference, **`Watches`** + une fonction couvre le reste.
+- Le cache est **global au type** et **légèrement en retard** : restreins-le (namespaces, sélecteurs, métadonnées seules), et compte sur la concurrence optimiste et des noms d'enfants déterministes.

@@ -1,0 +1,284 @@
+---
+title: "Anatomie d'un contrôleur : observer, comparer, agir"
+description: Ce qu'est vraiment un contrôleur, pourquoi il est déclenché par niveau et pas par événement, la chaîne informer, file de travail, réconciliation, et une expérience qui le prouve en arrêtant kube-controller-manager pendant qu'on modifie le cluster.
+duration: 18
+video: /videos/kubernetes/boucle-de-reconciliation.mp4
+---
+
+`kubectl scale deployment web --replicas=5` rend la main en quelques millisecondes. Pourtant, rien n'a été créé à ce moment-là. La commande a seulement écrit `spec.replicas: 5` dans l'objet Deployment, et l'API server l'a rangé dans etcd. Ce sont **d'autres programmes**, qui surveillent ces objets, qui fabriquent ensuite un ReplicaSet à jour puis des Pods ([chapitre 5](/parcours/kubernetes/deployments/replicasets)).
+
+Ces programmes sont des **contrôleurs**. Il n'y a pas, dans Kubernetes, de chef d'orchestre qui exécute des ordres : seulement des dizaines de boucles indépendantes, qui se coordonnent par les objets de l'API. Comprendre leur fonctionnement, c'est comprendre pourquoi Kubernetes se répare tout seul, pourquoi il est « éventuellement cohérent », et comment l'étendre avec tes propres contrôleurs. C'est l'objet de ce chapitre.
+
+## Une boucle en trois temps
+
+Un contrôleur répète sans fin la même chose :
+
+1. **Observer** : lire l'état voulu (la `spec` d'un objet) et l'état réel (le `status`, les objets qui en dépendent, parfois le monde extérieur) ;
+2. **Comparer** : calculer l'écart entre les deux ;
+3. **Agir** : faire ce qu'il faut pour réduire l'écart, puis **rapporter** ce qu'il a observé dans le `status`.
+
+Le contrôleur de ReplicaSet, par exemple, compare `spec.replicas` au nombre de Pods qui correspondent à son sélecteur et qui lui appartiennent. S'il en manque, il en crée ; s'il y en a trop, il en supprime ; puis il écrit `status.replicas`, `status.readyReplicas` et `status.observedGeneration`.
+
+Un thermostat fait exactement la même chose : une consigne (20 °C), une mesure (18 °C), une action (chauffer). L'analogie va plus loin qu'il n'y paraît. Un thermostat ne se demande pas **pourquoi** il fait 18 °C : quelqu'un a-t-il ouvert la fenêtre, ou la consigne vient-elle de passer de 18 à 20 ? Il ne voit que l'écart. C'est la propriété la plus importante d'un contrôleur Kubernetes.
+
+## Déclenché par niveau, pas par événement
+
+Le vocabulaire vient de l'électronique :
+
+- un circuit **déclenché par front** (*edge-triggered*) réagit à un **changement** : le signal passe de 0 à 1 ;
+- un circuit **déclenché par niveau** (*level-triggered*) réagit à un **état** : le signal vaut 1.
+
+Imagine un contrôleur de ReplicaSet déclenché par événement. Il recevrait « +2 réplicas », puis « un Pod supprimé », et appliquerait chaque différence l'une après l'autre. Il suffit qu'il en manque une (un redémarrage, une coupure réseau, un bug) pour que son compte soit faux pour toujours. Pire, il devrait rejouer les événements **dans l'ordre**, y compris ceux qui sont devenus inutiles.
+
+Les contrôleurs de Kubernetes ne fonctionnent pas comme ça. Un événement ne leur dit qu'une chose : « **regarde cet objet** ». À chaque passage, ils relisent l'état actuel complet et recalculent l'écart. Conséquences :
+
+- **un événement manqué n'a pas d'importance** : le suivant, ou le prochain redémarrage, fera tout regarder de nouveau ;
+- **dix événements rapprochés valent une seule réconciliation** : seul compte l'état au moment où le contrôleur regarde ;
+- **l'ordre n'a pas d'importance** : le résultat ne dépend que de l'état final ;
+- en contrepartie, **chaque réconciliation doit pouvoir être rejouée sans effet de bord** : elle doit être **idempotente**. C'est le sujet de la leçon [Une réconciliation correcte](/parcours/kubernetes/operateurs/reconcile-idempotent).
+
+<Schema src="/schemas/kubernetes/boucle-de-controle.png" alt="À gauche, un contrôleur déclenché par événement rejoue +7 (scale à 10), −5 (scale à 5) ; l'événement « 3 Pods supprimés » est perdu, il croit avoir 5 Pods alors qu'il y en a 0 et ne fait rien. À droite, un contrôleur déclenché par niveau compare le voulu (spec.replicas = 5) au réel (0 Pod vu) et crée 5 Pods, sans avoir besoin d'aucun événement." />
+
+Le mot qu'on emploie pour cette boucle est **réconciliation** (*reconcile*) : rapprocher l'état réel de l'état voulu.
+
+## La chaîne d'un contrôleur
+
+Tous les contrôleurs de Kubernetes, ceux de kube-controller-manager comme ceux des opérateurs, ont la même architecture, fournie par la bibliothèque client-go. La vidéo de cette leçon la montre en mouvement ; voici les pièces.
+
+### L'informer : un cache tenu à jour
+
+Interroger l'API à chaque décision serait ruineux : kube-controller-manager surveille des dizaines de types d'objets dans tous les namespaces. Il utilise des **informers**. Un informer fait un **list** (l'état complet, à un `resourceVersion` donné), puis un **watch** à partir de ce `resourceVersion` (les changements, au fil de l'eau), et tient à jour un **cache local** en mémoire. Les contrôleurs lisent ce cache, pas l'API. Les détails (bookmarks, listes paginées, 410 Gone, `WatchList`) sont dans la leçon [watch et informers](/parcours/kubernetes/api-en-profondeur/watch-et-informers) du chapitre 18. Retiens ici une seule chose : **le cache peut avoir un peu de retard** sur l'API.
+
+### La file de travail : des clés, pas des événements
+
+Quand l'informer reçoit un événement (`ADDED`, `MODIFIED`, `DELETED`), il ne le transmet pas tel quel. Il en extrait une **clé**, `namespace/nom`, et la met dans une **file de travail** (*workqueue*). Cette file a trois propriétés décisives :
+
+- **une clé n'y figure qu'une fois** : si trois modifications du même objet arrivent avant son traitement, il n'y aura qu'une réconciliation ;
+- **une clé n'est jamais traitée par deux workers en même temps** : si elle est modifiée pendant son traitement, elle sera remise en file une fois le traitement fini ;
+- **les nouvelles tentatives sont espacées** : après une erreur, la clé revient avec un délai qui double à chaque échec (5 ms, 10 ms, 20 ms… jusqu'à 1 000 s par défaut dans client-go).
+
+Un événement peut aussi produire la clé d'**un autre objet**. Quand un Pod change, c'est la clé de son ReplicaSet propriétaire (lue dans ses `ownerReferences`) qui part dans la file du contrôleur de ReplicaSet.
+
+### Les workers : réconcilier une clé
+
+Un ou plusieurs **workers** prennent les clés une par une et appellent la fonction de réconciliation. Elle relit l'objet dans le cache, compare, agit par l'API, écrit le status. Puis, selon le résultat : succès (on oublie la clé), erreur (nouvelle tentative avec backoff), ou « repasse dans 30 secondes » (pour attendre quelque chose qui ne produira pas d'événement).
+
+Kubernetes ne fait **rien d'autre**. Le scheduler est un contrôleur des Pods sans nœud ; le kubelet, un contrôleur des Pods de son nœud ; le garbage collector, un contrôleur des `ownerReferences`.
+
+## Regarder les contrôleurs de kube-controller-manager
+
+Sur un cluster kubeadm, kube-controller-manager est un Pod statique ([chapitre 15](/parcours/kubernetes/administration/anatomie-d-un-cluster)). Ses options disent quels contrôleurs il lance :
+
+```bash
+$ kubectl -n kube-system get pod kube-controller-manager-controlplane -o yaml | grep -E -- '--(controllers|leader-elect|use-service-account)'
+    - --controllers=*,bootstrapsigner,tokencleaner
+    - --leader-elect=true
+    - --use-service-account-credentials=true
+```
+
+- `--controllers=*,bootstrapsigner,tokencleaner` : tous les contrôleurs activés par défaut, plus deux que kubeadm ajoute (ils gèrent les jetons d'amorçage de `kubeadm join`) ;
+- `--use-service-account-credentials=true` : chaque contrôleur parle à l'API avec **son propre ServiceAccount** (`deployment-controller`, `replicaset-controller`…, que tu as vus dans `kube-system` au [chapitre 13](/parcours/kubernetes/securite/serviceaccounts)), donc avec ses propres droits RBAC ;
+- `--leader-elect=true` : un seul kube-controller-manager actif à la fois, même avec trois control planes. La leçon [Leases et élection d'un leader](/parcours/kubernetes/operateurs/leader-election) y revient.
+
+Chaque contrôleur a sa file de travail, et kube-controller-manager les expose en métriques Prometheus. Elles se lisent sur le port 10257 du control plane, avec un certificat autorisé (ici celui de l'administrateur, extrait de `/etc/kubernetes/admin.conf` dans `admin.crt` et `admin.key`), depuis le nœud :
+
+```bash
+$ curl -sk --cert admin.crt --key admin.key https://127.0.0.1:10257/metrics | grep -E '^workqueue_(adds_total|depth|retries_total)\{name="(replicaset|deployment)"'
+workqueue_adds_total{name="deployment"} 28
+workqueue_adds_total{name="replicaset"} 38
+workqueue_depth{name="deployment"} 0
+workqueue_depth{name="replicaset"} 0
+workqueue_retries_total{name="deployment"} 15
+workqueue_retries_total{name="replicaset"} 2
+$ curl -sk --cert admin.crt --key admin.key https://127.0.0.1:10257/metrics | grep -c '^workqueue_adds_total'
+54
+```
+
+**54 files de travail** sur un cluster qui vient de démarrer : une par contrôleur, parfois plusieurs. `workqueue_depth` à 0 veut dire que tout est à jour. Sur un gros cluster, une `depth` qui grimpe sans redescendre est le premier signe d'un contrôleur débordé. `workqueue_retries_total` compte les nouvelles tentatives : les 15 du contrôleur de Deployment viennent surtout de **conflits 409** au démarrage, quand plusieurs contrôleurs écrivent en même temps dans les mêmes objets. C'est normal, et c'est exactement ce que la concurrence optimiste ([api-en-profondeur/versions-et-concurrence](/parcours/kubernetes/api-en-profondeur/versions-et-concurrence)) est censée produire.
+
+## L'expérience : couper les contrôleurs
+
+Rien ne vaut une preuve. On va arrêter kube-controller-manager, modifier le cluster pendant qu'il est arrêté, puis le relancer.
+
+Un Deployment de 3 Pods pour commencer :
+
+```bash
+$ kubectl create deployment web --image=registry.k8s.io/pause:3.10 --replicas=3
+deployment.apps/web created
+$ kubectl get rs
+NAME             DESIRED   CURRENT   READY   AGE
+web-847f49cc4d   3         3         3       0s
+```
+
+Sur le nœud `controlplane`, on retire le manifeste du Pod statique : le kubelet arrête kube-controller-manager.
+
+```bash
+$ mv /etc/kubernetes/manifests/kube-controller-manager.yaml /root/
+```
+
+Puis, depuis le poste, trois modifications successives : 10 réplicas, puis 5, puis la suppression de tous les Pods.
+
+```bash
+$ kubectl scale deploy web --replicas=10
+deployment.apps/web scaled
+$ kubectl scale deploy web --replicas=5
+deployment.apps/web scaled
+$ kubectl delete pod -l app=web --wait=false
+pod "web-847f49cc4d-4v7fp" deleted from default namespace
+pod "web-847f49cc4d-sj4mp" deleted from default namespace
+…
+$ kubectl get deploy,rs -l app=web
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   3/5     3            3           6s
+
+NAME                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-847f49cc4d   3         3         3       6s
+$ kubectl get pods -l app=web
+No resources found in default namespace.
+```
+
+Regarde bien ces trois sorties :
+
+- l'API a accepté les trois modifications : elle n'a besoin d'aucun contrôleur pour enregistrer une spec ;
+- **personne n'a réagi** : le ReplicaSet demande toujours 3 Pods (le Deployment ne l'a pas mis à jour), et il n'y a plus aucun Pod ;
+- les **status mentent** : `READY 3/5`, `CURRENT 3`, `READY 3`. Un status n'est que ce qu'un contrôleur a écrit la dernière fois qu'il a regardé. Personne ne regarde, donc personne ne le corrige. Un `status` ne se croit qu'avec son `observedGeneration` et sa fraîcheur.
+
+On remet le manifeste en place :
+
+```bash
+$ mv /root/kube-controller-manager.yaml /etc/kubernetes/manifests/
+```
+
+Une vingtaine de secondes plus tard :
+
+```bash
+$ kubectl get deploy,rs -l app=web
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   5/5     5            5           39s
+
+NAME                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-847f49cc4d   5         5         5       39s
+$ kubectl get events --sort-by=.lastTimestamp | grep -E 'ScalingReplicaSet|SuccessfulCreate'
+39s   Normal   ScalingReplicaSet   deployment/web             Scaled up replica set web-847f49cc4d from 0 to 3
+39s   Normal   SuccessfulCreate    replicaset/web-847f49cc4d  Created pod: web-847f49cc4d-zsbvw
+…
+1s    Normal   ScalingReplicaSet   deployment/web             Scaled up replica set web-847f49cc4d from 3 to 5
+1s    Normal   SuccessfulCreate    replicaset/web-847f49cc4d  Created pod: web-847f49cc4d-2svfb
+1s    Normal   SuccessfulCreate    replicaset/web-847f49cc4d  Created pod: web-847f49cc4d-7ms45
+1s    Normal   SuccessfulCreate    replicaset/web-847f49cc4d  Created pod: web-847f49cc4d-zwfsm
+1s    Normal   SuccessfulCreate    replicaset/web-847f49cc4d  Created pod: web-847f49cc4d-4w9zm
+1s    Normal   SuccessfulCreate    replicaset/web-847f49cc4d  Created pod: web-847f49cc4d-hd6sc
+```
+
+**« from 3 to 5 »**, jamais « to 10 ». Le contrôleur de Deployment n'a jamais vu l'étape à 10 réplicas : au démarrage, son informer a fait un list, il a trouvé `replicas: 5` et a réconcilié cet état-là. Le contrôleur de ReplicaSet a trouvé 0 Pod pour 5 voulus et en a créé 5, en une seule passe. Trois modifications et des dizaines de suppressions de Pods se résument à deux réconciliations. C'est le déclenchement par niveau, en vrai.
+
+Pourquoi une vingtaine de secondes, et pas deux ? Le journal du nouveau kube-controller-manager répond :
+
+```bash
+$ kubectl -n kube-system logs kube-controller-manager-controlplane | grep -i lease | head -2
+I1212 10:49:23.545861       1 leaderelection.go:258] "Attempting to acquire leader lease..." lock="kube-system/kube-controller-manager"
+I1212 10:49:38.579534       1 leaderelection.go:272] "Successfully acquired lease" lock="kube-system/kube-controller-manager"
+```
+
+Il a attendu **15 secondes** avant de travailler, parce que l'ancien processus n'avait pas rendu son bail d'élection. On y reviendra dans la leçon sur les Leases.
+
+## Ce qui vient avec la cohérence à terme
+
+Un système de contrôleurs est **éventuellement cohérent** : entre une modification de la spec et l'état réel correspondant, il y a toujours un délai, et des états intermédiaires visibles. Quelques conséquences qui piègent même des équipes expérimentées :
+
+- **Le cache est en retard sur ses propres écritures.** Le contrôleur de ReplicaSet crée 5 Pods ; à la réconciliation suivante, son cache n'en contient peut-être encore que 2. S'il se fiait au cache, il en recréerait 3. Il tient donc des **attentes** (*expectations*) : « j'ai demandé 5 créations, je n'agis plus tant que je n'ai pas vu les 5 arriver dans le cache, ou qu'un délai de 5 minutes n'est pas écoulé ». Un contrôleur maison qui crée des objets à noms aléatoires (`generateName`) sans ce genre de garde-fou en crée régulièrement en double.
+- **Deux contrôleurs qui veulent la même chose se battent.** Si un HorizontalPodAutoscaler gère `spec.replicas` et qu'un `kubectl apply` (ou Argo CD) réécrit un nombre fixe, chacun « corrige » l'autre indéfiniment. Les conflits de propriété de champs du server-side apply ([api-en-profondeur/server-side-apply-avance](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)) sont faits pour rendre ces bagarres visibles.
+- **Un contrôleur arrêté ne casse rien… tout de suite.** Les Pods continuent de tourner. Mais plus aucun Pod n'est recréé, aucun rollout n'avance, aucun Endpoint n'est mis à jour, aucun nœud mort n'est évacué, le garbage collector ne nettoie plus. La panne est silencieuse et s'aggrave avec le temps.
+
+## Contrôleur, opérateur
+
+Le mot **opérateur** a été proposé par CoreOS en 2016 : un contrôleur qui encode le savoir-faire d'un administrateur humain pour une application précise (une base de données, un broker de messages, un gestionnaire de certificats). Techniquement, un opérateur, c'est :
+
+- une ou plusieurs **CRD** qui décrivent l'application dans les termes de son domaine (un `Cluster` PostgreSQL de 3 instances, pas 3 Pods et 3 volumes) ; c'est le [chapitre 19](/parcours/kubernetes/crd/pourquoi-etendre) ;
+- un **contrôleur** qui réconcilie ces objets en créant les objets Kubernetes de base, et en agissant directement sur l'application (promouvoir un réplica, lancer une sauvegarde).
+
+Rien de magique : un opérateur est un contrôleur comme ceux de kube-controller-manager, qui tourne dans un Pod, avec un ServiceAccount et des droits RBAC. La suite du chapitre en écrit un à la main, en Python, puis le rend correct, avant de lire un opérateur Go de production et d'en utiliser un vrai.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), refais l'expérience :
+
+<Etapes>
+<Etape title="Un Deployment, puis le controller-manager arrêté">
+
+```bash
+$ kubectl create deployment web --image=registry.k8s.io/pause:3.10 --replicas=3
+$ kubectl rollout status deploy/web
+```
+
+Dans l'onglet « ssh controlplane » :
+
+```bash
+$ mv /etc/kubernetes/manifests/kube-controller-manager.yaml /root/
+$ crictl ps --name kube-controller-manager
+```
+
+La seconde commande ne doit plus rien afficher (attends quelques secondes).
+</Etape>
+<Etape title="Modifier sans contrôleur">
+
+Depuis le terminal du poste :
+
+```bash
+$ kubectl scale deploy web --replicas=10
+$ kubectl scale deploy web --replicas=5
+$ kubectl delete pod -l app=web --wait=false
+$ kubectl get deploy,rs,pods -l app=web
+```
+
+Aucun Pod, et des status figés.
+</Etape>
+<Etape title="Relancer, et lire les événements">
+
+Sur le nœud :
+
+```bash
+$ mv /root/kube-controller-manager.yaml /etc/kubernetes/manifests/
+```
+
+Puis sur le poste, après une vingtaine de secondes :
+
+```bash
+$ kubectl get events --sort-by=.lastTimestamp | grep -E 'ScalingReplicaSet|SuccessfulCreate'
+```
+
+Tu dois lire « from 3 to 5 », et pas une seule fois « 10 ».
+</Etape>
+<Etape title="Les files de travail">
+
+Sur le nœud, prépare un certificat d'administrateur, puis lis les métriques :
+
+```bash
+$ grep client-certificate-data /etc/kubernetes/admin.conf | awk '{print $2}' | base64 -d > admin.crt
+$ grep client-key-data /etc/kubernetes/admin.conf | awk '{print $2}' | base64 -d > admin.key
+$ curl -sk --cert admin.crt --key admin.key https://127.0.0.1:10257/metrics | grep '^workqueue_depth'
+```
+
+Toutes les files doivent être à 0, ou presque.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Symptôme | Explication |
+| --- | --- |
+| Un Deployment modifié ne crée pas de nouveau ReplicaSet ; des Pods supprimés ne reviennent pas ; les status ne bougent plus | kube-controller-manager ne tourne pas, ou ne détient pas le Lease : `kubectl -n kube-system get pod -l component=kube-controller-manager`, puis ses logs. |
+| `Attempting to acquire leader lease...` en boucle dans ses logs | Un autre processus détient le bail et le renouvelle (un deuxième control plane), ou le processus n'arrive pas à écrire le Lease (droits, API server injoignable). |
+| `Operation cannot be fulfilled on replicasets.apps "web-…": the object has been modified; please apply your changes to the latest version and try again` dans les logs d'un contrôleur | Un conflit 409 : le contrôleur a écrit à partir d'une version périmée. Il réessaie tout seul ; en petite quantité, c'est normal. |
+| `workqueue_depth` d'un contrôleur qui grimpe sans redescendre | Le contrôleur ne suit plus : trop d'objets, une réconciliation trop lente (un appel externe), ou des erreurs en boucle. Regarde `workqueue_retries_total` et les logs. |
+| Un objet change sans arrêt, son `resourceVersion` grimpe | Deux contrôleurs (ou un contrôleur et un outil de déploiement) se disputent un champ, ou un contrôleur réécrit un status différent à chaque passe. |
+| Un status affiche « prêt » alors que rien ne tourne | Le contrôleur qui l'écrit est arrêté : le status est périmé. Compare `status.observedGeneration` à `metadata.generation`. |
+
+## À retenir
+
+- Un **contrôleur** est une boucle : **observer** l'état voulu et l'état réel, **comparer**, **agir** par l'API, **rapporter** dans le status. Kubernetes n'est fait que de ça.
+- Il est **déclenché par niveau** : un événement dit seulement « regarde cette clé ». Événements manqués, en double ou dans le désordre n'ont pas d'importance ; la réconciliation doit donc être **idempotente**.
+- La chaîne standard : **informer** (list puis watch, cache local) → **file de travail** (clés dédupliquées, jamais traitées en parallèle, backoff exponentiel) → **workers** qui réconcilient.
+- Arrêter kube-controller-manager fige le cluster sans rien casser tout de suite ; au redémarrage, un list suffit à tout rattraper (« from 3 to 5 », jamais « to 10 »).
+- Le système est **éventuellement cohérent** : caches en retard, status périmés, contrôleurs qui se battent pour un champ sont ses modes de défaillance typiques.
+- Un **opérateur** = des CRD + un contrôleur qui encode le savoir-faire d'un administrateur pour une application.
