@@ -1,0 +1,280 @@
+---
+title: "La mémoire : working set, cache de pages, OOM killer du noyau contre éviction du kubelet"
+description: "Ce que compte vraiment memory.current (mémoire anonyme, cache de fichiers, tmpfs, noyau), ce qu'est le working set que lisent kubectl top et le kubelet, quand le cache est récupéré et quand il ne l'est pas, ce qui se passe quand l'OOM killer frappe un cgroup, et les scores oom_score_adj relevés sur un nœud."
+duration: 20
+---
+
+« Le Pod consomme 950Mi sur une limit de 1Gi, il va mourir ! » Parfois oui, souvent non. À l'inverse, un Pod qui affiche 200Mi dans `kubectl top` peut être tué dans la seconde. La mémoire d'un conteneur n'est pas un nombre, c'est une somme de catégories que le noyau traite très différemment : certaines se récupèrent sans douleur, d'autres jamais. Les outils de Kubernetes n'en montrent qu'une combinaison, le **working set**, qui n'est ni ce que tu crois ni ce que le noyau utilise pour décider d'un OOM.
+
+Cette leçon ouvre `memory.stat`, provoque trois situations qui trompent les équipes en production (un gros cache qui ne tue pas, un tmpfs qui tue, un processus qui entraîne tout son conteneur), puis compare les deux mécanismes qui suppriment des conteneurs : l'**OOM killer** du noyau et l'**éviction** du kubelet.
+
+## Ce que contient memory.current
+
+`memory.current` est le total facturé au cgroup. Le détail est dans `memory.stat` :
+
+```bash
+$ kubectl exec web -- cat /sys/fs/cgroup/memory.current
+4956160
+$ kubectl exec web -- grep -E '^(anon|file|active_file|inactive_file|shmem|kernel|slab|sock) ' /sys/fs/cgroup/memory.stat
+anon 2932736
+file 4096
+kernel 888832
+sock 0
+shmem 0
+inactive_file 4096
+active_file 0
+slab 300016
+```
+
+Les lignes qui comptent :
+
+| Champ | Ce que c'est | Récupérable par le noyau ? |
+| --- | --- | --- |
+| `anon` | la mémoire **anonyme** : tas, piles, objets de l'appli (ce qu'on appelle souvent RSS) | non, sans swap |
+| `file` | le **cache de pages** : le contenu des fichiers lus ou écrits, gardé en mémoire | oui, s'il n'est pas modifié (sinon après écriture sur disque) |
+| `active_file` / `inactive_file` | le cache récemment utilisé / pas utilisé depuis un moment | oui, `inactive_file` en premier |
+| `shmem` | la mémoire partagée et les **tmpfs** (dont les `emptyDir` en `medium: Memory`) | non, sans swap |
+| `kernel` (dont `slab`, `sock`…) | les structures du noyau dues au cgroup : inodes, dentries, tampons réseau | en partie |
+
+Le cache de pages est la grande source de malentendus. Le noyau garde en mémoire tout fichier lu ou écrit, et il le **facture au cgroup** qui l'a touché le premier. Un conteneur qui écrit des logs dans un fichier, lit une base SQLite ou sert des fichiers statiques gonfle son `memory.current` sans rien allouer.
+
+## Le working set : ce que voient Kubernetes et toi
+
+Le kubelet (via cAdvisor) calcule pour chaque conteneur :
+
+> working set = memory.current − inactive_file
+
+C'est le nombre qu'affiche `kubectl top`, celui que lit metrics-server, que surveille le VPA, et que le kubelet utilise pour l'**éviction**. L'idée : le cache inactif peut être jeté à tout moment, il ne compte pas. Mais le cache **actif** (relu récemment) reste dans le working set, alors que le noyau sait aussi le récupérer. Le working set est donc une estimation **pessimiste** de ce dont l'appli a besoin.
+
+Et le RSS ? C'est la mémoire anonyme plus les fichiers mappés : ce qu'affiche `ps` ou `top` dans le conteneur. Ni le noyau ni Kubernetes ne s'en servent pour décider de quoi que ce soit.
+
+## Expérience 1 : un gros cache ne tue pas
+
+Un conteneur limité à 256Mi écrit un fichier de 400 Mio sur un `emptyDir` (sur disque) :
+
+```yaml title="cache.yaml"
+apiVersion: v1
+kind: Pod
+metadata: {name: cache}
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "dd if=/dev/zero of=/data/gros bs=1M count=400 && sync && echo ecrit && sleep infinity"]
+      resources:
+        requests: {memory: 64Mi}
+        limits: {memory: 256Mi}
+      volumeMounts: [{name: data, mountPath: /data}]
+  volumes: [{name: data, emptyDir: {}}]
+```
+
+400 Mio dans 256Mi : en toute logique, `OOMKilled`. En réalité :
+
+```bash
+$ kubectl get pod cache
+NAME    READY   STATUS    RESTARTS   AGE
+cache   1/1     Running   0          40s
+$ kubectl exec cache -- cat /sys/fs/cgroup/memory.current
+267796480
+$ kubectl exec cache -- grep -E '^(anon|file|active_file|inactive_file|shmem|kernel) ' /sys/fs/cgroup/memory.stat
+anon 3063808
+file 254816256
+kernel 7794688
+shmem 0
+inactive_file 254816256
+active_file 0
+$ kubectl exec cache -- cat /sys/fs/cgroup/memory.events
+low 0
+high 0
+max 153
+oom 0
+oom_kill 0
+oom_group_kill 0
+sock_throttled 0
+$ kubectl top pod cache
+NAME    CPU(cores)   MEMORY(bytes)
+cache   0m           7Mi
+```
+
+Le conteneur tourne, sans redémarrage. `memory.current` est à 267 796 480 octets, à 600 Kio de sa limit (268 435 456). Mais 254 Mio de ce total sont du **cache de fichier**, et tout ce cache est inactif (`inactive_file` = `file`) : le working set ne vaut que 267 796 480 − 254 816 256 ≈ 13 Mio, et `kubectl top`, qui le lit un peu plus tard, affiche **7Mi**. La mémoire anonyme, la seule que le conteneur ne pourrait pas rendre, fait 3 Mio.
+
+`memory.events` raconte la scène. Chaque fois que le cgroup a touché `memory.max`, le noyau a **récupéré du cache** au lieu de tuer (compteur `max`), et il n'a jamais eu besoin de l'OOM killer (`oom` et `oom_kill` à 0) :
+
+| Compteur de `memory.events` | Ce qu'il compte |
+| --- | --- |
+| `low`, `high` | dépassements de `memory.low` / `memory.high` (inutilisés sans MemoryQoS) |
+| `max` | fois où le cgroup a atteint `memory.max` et où le noyau a dû récupérer de la mémoire |
+| `oom` | fois où la récupération a échoué : OOM déclaré |
+| `oom_kill` | processus tués par l'OOM killer dans ce cgroup |
+| `oom_group_kill` | OOM qui ont tué le groupe entier (`memory.oom.group = 1`) |
+
+Retiens la conséquence pratique : **un working set proche de la limit n'est pas une alerte en soi**. Un conteneur qui lit beaucoup de fichiers vit en permanence contre sa limit, et c'est sain. L'alerte utile porte sur la mémoire **non récupérable** (`anon` + `shmem`), ou sur `memory.events` (`oom_kill` qui augmente).
+
+## Expérience 2 : un tmpfs tue
+
+Le même conteneur, mais l'`emptyDir` est maintenant en `medium: Memory` (un tmpfs) :
+
+```bash
+$ kubectl get pod tmpfs
+NAME    READY   STATUS      RESTARTS   AGE
+tmpfs   0/1     OOMKilled   0          40s
+$ kubectl describe pod tmpfs | grep -A5 'State:'
+    State:          Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+      Started:      Sat, 12 Dec 2026 12:14:41 +0100
+      Finished:     Sat, 12 Dec 2026 12:14:41 +0100
+```
+
+Les pages d'un tmpfs sont du `shmem` : le noyau ne peut ni les jeter (il n'y a pas d'autre copie) ni les écrire ailleurs (pas de swap). Arrivé à `memory.max`, il n'a plus que l'OOM killer. Démarré et tué dans la même seconde : `dd` remplit les 256 Mio du tmpfs en une fraction de seconde. Le Pod ne redémarre pas, parce que son `restartPolicy` est `Never` ; avec un Deployment, il entrerait en `CrashLoopBackOff`. Un `emptyDir` en mémoire doit **toujours** avoir un `sizeLimit` inférieur à la limit du conteneur, et cette taille doit être comptée dans la limit.
+
+## Expérience 3 : un processus entraîne tout le conteneur
+
+Un conteneur qui lance deux processus : un `sleep` discret en arrière-plan, et un Python qui alloue 10 Mio toutes les 50 ms, avec une limit de 128Mi.
+
+```yaml title="multi.yaml"
+apiVersion: v1
+kind: Pod
+metadata: {name: multi}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: app
+      image: python:3.15-alpine
+      command:
+        - sh
+        - -c
+        - |
+          sleep 3600 &
+          python -c "import time
+          b = []
+          for _ in range(100):
+              b.append(b'x' * (10 * 1024 * 1024)); time.sleep(0.05)"
+          echo "fin de python, code $?"
+          sleep 3600
+      resources:
+        requests: {memory: 64Mi}
+        limits: {memory: 128Mi}
+```
+
+```bash
+$ kubectl get pod multi
+NAME    READY   STATUS      RESTARTS   AGE
+multi   0/1     OOMKilled   0          40s
+$ kubectl get pod multi -o jsonpath='{.status.containerStatuses[0].state}'
+{"terminated":{"containerID":"containerd://4c2ed96d6e4d…","exitCode":137,"finishedAt":"2026-12-12T11:14:42Z","reason":"OOMKilled","startedAt":"2026-12-12T11:14:41Z"}}
+$ kubectl logs multi
+$
+```
+
+Sans `memory.oom.group`, le noyau aurait tué le seul Python (le plus gros), et le shell aurait affiché `fin de python, code 137` avant de continuer. Avec `memory.oom.group = 1` (le défaut du kubelet sur cgroups v2), il tue **tous** les processus du conteneur : le `sleep` et le shell aussi. Le conteneur termine en `OOMKilled`, d'un bloc. C'est voulu : un serveur dont on aurait tué un worker sur huit continuerait à tourner, à moitié cassé, sans que personne le sache.
+
+Pour revenir à l'ancien comportement (certains serveurs, comme PostgreSQL, savent gérer la mort d'un de leurs processus), le kubelet a l'option `singleProcessOOMKill: true` depuis la version 1.32. Sur nos nœuds, elle n'apparaît pas dans la configuration du kubelet (`configz`) : c'est le comportement par défaut, le groupe entier.
+
+### Ce que dit le noyau
+
+Sur le nœud, le journal du noyau garde la trace de chaque OOM :
+
+```bash
+$ dmesg | grep -E 'Killed process|going to be killed'
+[16442.946384] Memory cgroup out of memory: Killed process 36349 (dd) total-vm:5028kB, anon-rss:1140kB, file-rss:1468kB, shmem-rss:0kB, UID:0 pgtables:40kB oom_score_adj:992
+[16443.431190] Memory cgroup out of memory: Killed process 36387 (python) total-vm:144544kB, anon-rss:130040kB, file-rss:4636kB, shmem-rss:0kB, UID:0 pgtables:308kB oom_score_adj:992
+[16443.431258] Tasks in /…/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod2faa02db_….slice/cri-containerd-4c2ed96d6e4d….scope are going to be killed due to memory.oom.group set
+[16443.431275] Memory cgroup out of memory: Killed process 36327 (sh) total-vm:1716kB, anon-rss:68kB, file-rss:928kB, shmem-rss:0kB, UID:0 pgtables:44kB oom_score_adj:992
+[16443.431370] Memory cgroup out of memory: Killed process 36386 (sleep) total-vm:1696kB, anon-rss:48kB, file-rss:844kB, shmem-rss:0kB, UID:0 pgtables:48kB oom_score_adj:992
+```
+
+Deux détails parlants. Le `dd` du tmpfs n'a que 1 Mio de mémoire anonyme (`anon-rss:1140kB`) et pourtant son cgroup est plein : les pages d'un tmpfs ne sont comptées dans le RSS d'**aucun** processus. Et pour `multi`, le noyau annonce le groupe (`going to be killed due to memory.oom.group set`), puis tue `sh` et `sleep` dans la même milliseconde que Python.
+
+`Memory cgroup out of memory` : l'OOM est **local** au cgroup (le conteneur a atteint **sa** limit). Un OOM global, quand le nœud entier manque de mémoire, s'écrit `Out of memory: Killed process …` sans la mention `Memory cgroup`, et c'est alors l'`oom_score_adj` qui décide de la victime.
+
+## OOM global : oom_score_adj
+
+Quand le **nœud entier** est à court, le noyau choisit une victime parmi tous les processus : celle au plus haut score, à peu près « part de la mémoire du nœud qu'elle occupe, en millièmes » plus son `oom_score_adj`. Le kubelet règle ce dernier pour chaque conteneur d'après sa classe QoS (leçon [Les classes QoS](/parcours/kubernetes/scheduling/classes-qos)). Relevé sur un nœud, avec les composants système :
+
+```bash
+$ for p in $(pgrep -x kubelet) $(pgrep -x containerd) $(pgrep -x pause | head -1); do echo "$(cat /proc/$p/comm) $(cat /proc/$p/oom_score_adj)"; done
+kubelet -999
+containerd -999
+pause -998
+# puis le processus principal de chaque conteneur (son PID : crictl inspect <id> | jq .info.pid)
+garanti   Guaranteed                    -997
+web       Burstable, request 64Mi        992
+w-100m    Burstable, request 16Mi        998
+libre     BestEffort                    1000
+```
+
+| Processus | `oom_score_adj` | Règle (code du kubelet, `pkg/kubelet/qos/policy.go`) |
+| --- | --- | --- |
+| kubelet, containerd | -999 | protégés en dernier recours |
+| conteneur `pause` | -998 | valeur fixe du conteneur d'infrastructure du Pod : s'il meurt, tout le Pod tombe |
+| conteneur Guaranteed, ou Pod `system-node-critical` | -997 | |
+| conteneur Burstable | 1000 − 1000 × request mémoire / capacité du nœud, borné entre 3 et 999 | ici 1000 − 1000 × 65 536 Ki / 8 124 516 Ki = 1000 − 8 = **992** pour `web` (64Mi), 998 pour 16Mi (division entière) |
+| conteneur BestEffort | 1000 | tué en premier |
+
+Deux détails qui comptent :
+
+- La borne basse des Burstable est **3** (1000 + (−997)) dans le code actuel ; la documentation, plus ancienne, écrit encore 2. Une différence sans conséquence pratique, mais qui montre qu'il faut lire le code quand la précision compte.
+- Le score d'un Burstable dépend de la **capacité du nœud** : le même Pod n'a pas le même `oom_score_adj` sur un nœud de 8 Gio et sur un nœud de 256 Gio. Sur un gros nœud, presque tous les Burstable sont à 990 et plus : quasiment des BestEffort face à l'OOM global.
+
+## Le noyau contre le kubelet
+
+Deux mécanismes peuvent supprimer un conteneur pour manque de mémoire. Ils ne regardent pas les mêmes chiffres, ni au même moment :
+
+| | OOM killer (noyau) | Éviction (kubelet) |
+| --- | --- | --- |
+| Déclencheur | un cgroup atteint `memory.max` (conteneur, Pod, `kubepods.slice`) ou le nœud n'a plus rien | `memory.available` du nœud passe sous un seuil (`evictionHard`, `evictionSoft`) |
+| Chiffre utilisé | la mémoire **non récupérable** après récupération du cache | le **working set** des Pods et du nœud |
+| Délai | immédiat, dans l'allocation qui échoue | toutes les 10 s (`housekeeping`), ou plus vite avec les notifications memcg |
+| Victime | un processus (ou le conteneur entier avec `oom.group`), au plus haut score | un Pod entier, selon dépassement des requests, priorité, ampleur |
+| Signal | `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` | `Status: Failed, Reason: Evicted`, event `Evicted` |
+| Ensuite | le conteneur redémarre sur place (`restartPolicy`) | le Pod est fini ; son contrôleur en recrée un ailleurs |
+
+Le kubelet essaie d'agir **avant** le noyau : son seuil d'éviction est un coussin qui doit absorber les allocations pendant les secondes où il réagit. Si une appli alloue plus vite que ce coussin ne se vide (une montée de plusieurs centaines de Mio par seconde), le noyau frappe d'abord, avec un OOM **global** : la victime est alors choisie par `oom_score_adj`, sans regarder les requests, et le kubelet enregistre un event `SystemOOM` sur le nœud. La leçon suivante règle ce coussin.
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds**.
+
+<Etapes>
+<Etape title="Lire memory.stat">
+Lance un Pod `python:3.15-alpine` qui alloue 100 Mio puis dort. Lis `memory.current`, `memory.stat` (`anon`, `file`) et compare avec `kubectl top pod`.
+
+**À observer :** `anon` proche de 100 Mio ; le working set de `kubectl top` légèrement au-dessus (bibliothèques, cache).
+</Etape>
+<Etape title="Le cache qui ne tue pas">
+Applique `cache.yaml`. Suis `memory.current` et `memory.events`.
+
+**À observer :** `memory.current` collé à 256Mi, `max` qui augmente, `oom_kill 0`, et le conteneur toujours `Running`.
+</Etape>
+<Etape title="Le tmpfs qui tue">
+Le même Pod avec `emptyDir: {medium: Memory}`.
+
+**À observer :** `OOMKilled` dans la seconde, et la ligne `Memory cgroup out of memory` dans `dmesg` sur le nœud, avec un `anon-rss` minuscule pour `dd`.
+</Etape>
+<Etape title="Le groupe entier">
+Applique `multi.yaml`, puis lis les logs du conteneur.
+
+**À observer :** pas de ligne `fin de python` : le shell a été tué avec Python.
+</Etape>
+</Etapes>
+
+## Les erreurs et les pièges
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Working set à 95 % de la limit, aucun redémarrage | Probablement du cache de pages actif. Regarde `anon` et `file` dans `memory.stat`. |
+| `OOMKilled` alors que `kubectl top` affichait peu | Une allocation brutale entre deux mesures (15 s), ou un tmpfs, ou le plafond du **Pod** atteint par un autre conteneur. |
+| `OOMKilled` sur un conteneur sous sa limit | OOM du Pod ou de `kubepods.slice` (nœud plein) : regarde `dmesg` sur le nœud. |
+| Event `SystemOOM` sur le nœud | OOM global : le kubelet n'a pas évincé à temps. Seuil d'éviction trop bas ou allocation trop rapide. |
+| Une JVM `OOMKilled` avec `-Xmx` égal à la limit | Le tas n'est pas toute la mémoire : métaspace, piles des threads, tampons directs. Laisse 25 % de marge, ou utilise `-XX:MaxRAMPercentage`. |
+| Une appli Go qui monte jusqu'à la limit puis meurt | Le ramasse-miettes ne connaît pas la limit : règle `GOMEMLIMIT` un peu en dessous. |
+
+## À retenir
+
+- `memory.current` = mémoire anonyme + cache de pages + tmpfs + mémoire du noyau. Le détail est dans `memory.stat`.
+- Le **working set** (kubectl top, kubelet, VPA) = `memory.current − inactive_file`. Il compte le cache actif, que le noyau sait pourtant récupérer.
+- À `memory.max`, le noyau **récupère d'abord le cache** (`memory.events` : `max`). Il ne tue que si la mémoire non récupérable (`anon`, `shmem`) ne tient plus : `oom`, `oom_kill`.
+- Un `emptyDir` en mémoire est facturé au conteneur et n'est pas récupérable : toujours un `sizeLimit`.
+- `memory.oom.group = 1` : un OOM tue le conteneur entier (`singleProcessOOMKill` pour l'éviter).
+- L'OOM **global** choisit sa victime par `oom_score_adj` (-997 Guaranteed, 3 à 999 Burstable selon la request rapportée à la capacité du nœud, 1000 BestEffort). L'**éviction** du kubelet arrive avant, si son seuil laisse le temps de réagir.

@@ -1,0 +1,248 @@
+---
+title: "Redimensionner un Pod sans le redémarrer : in-place resize"
+description: "La sous-ressource resize en détail : ce que vérifie l'API server, puis le kubelet, comment il modifie les cgroups d'un conteneur qui tourne, les conditions PodResizePending (Infeasible, Deferred) et PodResizeInProgress, resizePolicy, les droits RBAC, et tout ce qui reste impossible en 1.36."
+duration: 15
+---
+
+Pendant des années, changer la mémoire d'un Pod voulait dire le **tuer** et en recréer un. Pour un service web derrière un Deployment, c'est un rolling update de plus. Pour une base de données avec 40 Gio de cache chaud, un serveur de jeu avec des joueurs connectés, un job de calcul de six heures à mi-parcours, ou une JVM qui met trois minutes à chauffer, c'est inacceptable. C'est aussi ce qui a longtemps rendu le Vertical Pod Autoscaler (leçon suivante) difficile à utiliser : chaque recommandation appliquée coûtait un redémarrage.
+
+Le **redimensionnement en place** (*in-place Pod resize*, KEP 1287) règle ce problème : on change le CPU et la mémoire d'un conteneur qui tourne, et le kubelet ajuste ses cgroups sans l'arrêter. Tu l'as utilisé une fois en partie 1 ([Requests et limits](/parcours/kubernetes/scheduling/requests-et-limits)). Cette leçon regarde ce qui se passe à chaque étage, et surtout tout ce qui peut mal tourner.
+
+## Où en est la fonction en 1.36
+
+```bash
+$ kubectl get --raw /metrics | grep kubernetes_feature_enabled | grep -E 'InPlace|PodLevelResources'
+kubernetes_feature_enabled{name="InPlacePodLevelResourcesVerticalScaling",stage="BETA"} 1
+kubernetes_feature_enabled{name="InPlacePodVerticalScaling",stage=""} 1
+kubernetes_feature_enabled{name="InPlacePodVerticalScalingExclusiveCPUs",stage="ALPHA"} 0
+kubernetes_feature_enabled{name="InPlacePodVerticalScalingExclusiveMemory",stage="ALPHA"} 0
+kubernetes_feature_enabled{name="InPlacePodVerticalScalingInitContainers",stage="BETA"} 1
+kubernetes_feature_enabled{name="PodLevelResources",stage="BETA"} 1
+```
+
+- `InPlacePodVerticalScaling` : **GA** depuis la 1.35 (alpha en 1.27, bêta et activé par défaut en 1.33). Le feature gate est verrouillé à `true`.
+- `InPlacePodLevelResourcesVerticalScaling` : **bêta** en 1.36, pour redimensionner les ressources déclarées au niveau du Pod (`spec.resources`, elles-mêmes bêta).
+- `InPlacePodVerticalScalingExclusiveCPUs` et `…ExclusiveMemory` : **alpha**, pour les Pods gérés par le CPU manager ou le Memory manager en politique `static` (désactivés : ces Pods ne peuvent pas être redimensionnés, leçon suivante).
+
+## La porte d'entrée : la sous-ressource resize
+
+`spec.containers[*].resources` est immuable par un `update` ou un `patch` normal. Seule la **sous-ressource** `resize` l'accepte, avec ses propres règles de validation et ses propres droits :
+
+```bash
+$ kubectl patch pod rs -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"250m"}}}]}}'
+The Pod "rs" is invalid: spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)
+…
+$ kubectl patch pod rs --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"250m"},"limits":{"cpu":"500m"}}}]}}'
+pod/rs patched
+$ kubectl auth can-i patch pods/resize
+yes
+```
+
+C'est un `PATCH` sur `/api/v1/namespaces/<ns>/pods/<nom>/resize`. Pour RBAC, c'est la ressource **`pods/resize`** : un compte qui a `patch` sur `pods` ne peut pas redimensionner sans elle, et inversement. C'est ce qui permet de donner à un outil (le VPA, un opérateur) le droit de redimensionner sans celui de modifier le reste du Pod.
+
+## Ce qui se passe ensuite, étape par étape
+
+<Etapes>
+<Etape title="L'API server valide">
+Il vérifie que seuls le CPU et la mémoire changent, que la **classe QoS** reste la même, et que les ressources ne sont pas retirées. Il compare aussi la demande à l'allocatable **total** du nœud du Pod : ce qui ne tiendrait même pas sur ce nœud vide est refusé tout de suite (`Forbidden`). Il ne regarde pas ce qu'occupent les autres Pods : ça, c'est le travail du kubelet. S'il accepte, il incrémente `metadata.generation`.
+</Etape>
+<Etape title="Le kubelet admet (ou pas)">
+Le kubelet voit que la `spec` désirée diffère des ressources **allouées** (`status.containerStatuses[].allocatedResources`). Il refait le calcul d'admission : la somme des requests allouées de ses Pods, plus cette nouvelle demande, tient-elle dans l'allocatable du nœud ? Si oui, il enregistre la nouvelle allocation dans un fichier de point de contrôle (pour la retrouver après un redémarrage) et pose la condition `PodResizeInProgress`. Sinon, il pose `PodResizePending`.
+</Etape>
+<Etape title="Le kubelet applique">
+Il modifie d'abord le cgroup du **Pod** (dans le bon ordre : on agrandit le Pod avant le conteneur, on réduit le conteneur avant le Pod), puis appelle `UpdateContainerResources` du CRI : containerd demande à runc de réécrire `cpu.weight`, `cpu.max`, `memory.max` du conteneur. Le processus ne voit rien, sinon des plafonds différents.
+</Etape>
+<Etape title="Le kubelet confirme">
+Il relit ce que le runtime a appliqué, le publie dans `status.containerStatuses[].resources`, retire la condition, et avance `status.observedGeneration`.
+</Etape>
+</Etapes>
+
+### L'expérience : un CPU qui change sous les pieds
+
+Un Pod Burstable `rs` (busybox) sur `node01`, avec 500m / 1 CPU et 128Mi / 256Mi, et une `resizePolicy` qui demande un redémarrage pour la mémoire seulement (on s'en servira plus bas). On divise son CPU par deux :
+
+```bash
+$ kubectl patch pod rs --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"250m"},"limits":{"cpu":"500m"}}}]}}'
+pod/rs patched
+$ kubectl get pod rs -o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.containerStatuses[0].resources}{"\n"}'
+2 2 {"limits":{"cpu":"500m","memory":"256Mi"},"requests":{"cpu":"250m","memory":"128Mi"}}
+$ kubectl exec rs -- cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.weight
+50000 100000
+35
+$ kubectl get pod rs
+NAME   READY   STATUS    RESTARTS   AGE
+rs     1/1     Running   0          4s
+$ kubectl describe pod rs | grep -A10 Events:
+Events:
+  Type    Reason           Age   From     Message
+  ----    ------           ----  ----     -------
+  Normal  Pulled           4s    kubelet  spec.containers{app}: Container image "busybox:1.37" already present on machine and can be accessed by the pod
+  Normal  Created          4s    kubelet  spec.containers{app}: Container created
+  Normal  Started          4s    kubelet  spec.containers{app}: Container started
+  Normal  ResizeStarted    3s    kubelet  Pod resize started: {"containers":[{"name":"app","resources":{"limits":{"cpu":"500m","memory":"256Mi"},"requests":{"cpu":"250m","memory":"128Mi"}}}],"generation":2}
+  Normal  ResizeCompleted  3s    kubelet  Pod resize completed: {"containers":[{"name":"app","resources":{"limits":{"cpu":"500m","memory":"256Mi"},"requests":{"cpu":"250m","memory":"128Mi"}}}],"generation":2}
+```
+
+Moins d'une seconde entre la demande et la fin : la condition `PodResizeInProgress` n'a même pas eu le temps d'apparaître dans le relevé. `cpu.max` est passé de `100000 100000` (1 CPU) à `50000 100000`, `cpu.weight` de 59 (500m) à 35 (250m), `RESTARTS` est resté à 0, et `observedGeneration` a rattrapé `generation` : c'est le signe, pour un outil, que le kubelet a traité la dernière version de la `spec`. Les events `ResizeStarted` et `ResizeCompleted` gardent la trace de chaque redimensionnement.
+
+### Refusé, différé, infaisable
+
+Demandons maintenant trop, puis presque trop :
+
+```bash
+$ kubectl patch pod rs --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"64"},"limits":{"cpu":"64"}}}]}}'
+Error from server (Forbidden): pods "rs" is forbidden: node didn't have enough allocatable resources: cpu, requested: 64000, allocatable: 10000
+$ kubectl get node node01 -o jsonpath='{.status.allocatable.cpu}{"\n"}'
+10
+$ kubectl patch pod rs --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"10"},"limits":{"cpu":"64"}}}]}}'
+pod/rs patched
+$ kubectl get pod rs -o jsonpath='{.status.conditions[?(@.type=="PodResizePending")]}'
+{"lastProbeTime":"2026-12-12T11:17:31Z","lastTransitionTime":"2026-12-12T11:17:31Z","message":"Node didn't have enough resource: cpu, requested: 10000, used: 2300, capacity: 10000","observedGeneration":3,"reason":"Deferred","status":"True","type":"PodResizePending"}
+$ kubectl get events --field-selector involvedObject.name=rs,reason=ResizeDeferred
+LAST SEEN   TYPE      REASON           OBJECT   MESSAGE
+13s         Warning   ResizeDeferred   pod/rs   Pod resize OutOfcpu: {"containers":[{"name":"app","resources":{"limits":{"cpu":"64","memory":"256Mi"},"requests":{"cpu":"10","memory":"128Mi"}}}],"generation":3,"error":"Node didn't have enough resource: cpu, requested: 10000, used: 2300, capacity: 10000"}
+```
+
+| Condition | Raison | Ce que ça veut dire |
+| --- | --- | --- |
+| (aucune : refus de l'API server) | `Forbidden: node didn't have enough allocatable resources` | la demande dépasse l'allocatable total du nœud. Rien n'est enregistré, le Pod garde sa `spec`. |
+| `PodResizePending` | `Infeasible` | le kubelet juge la demande impossible sur ce nœud quelle que soit la place libre : en 1.36, c'est le cas d'un Pod Guaranteed à CPU exclusifs sous CPU manager `static` (message `Resize is infeasible for Guaranteed Pods alongside CPU Manager policy "static"`, voir plus bas). Le kubelet n'essaiera plus, jusqu'à un nouveau resize. |
+| `PodResizePending` | `Deferred` | elle ne tient pas **maintenant**, mais tiendrait si d'autres Pods libéraient de la place. Le kubelet réessaie à chaque changement sur le nœud, par ordre de priorité, puis de classe QoS (Guaranteed d'abord), puis d'ancienneté. |
+| `PodResizeInProgress` | (aucune, ou `Error` avec un message) | accepté et alloué, en cours d'application. Normalement bref ; durable si l'application échoue ou attend (voir la mémoire, plus bas). |
+
+La demande de 64 CPU n'arrive donc jamais jusqu'au kubelet : l'API server, qui connaît l'allocatable du nœud (10 CPU), la refuse. Une request de 10 CPU, elle, passe l'API (elle tiendrait sur un nœud vide) ; c'est le kubelet qui fait le compte des Pods déjà là (`used: 2300`, en millicores) et répond `Deferred`. Le message dit `capacity` mais c'est bien l'allocatable du nœud qu'il compare.
+
+Un resize ne **déplace jamais** un Pod. S'il est refusé ou `Infeasible`, la seule issue est de revenir en arrière, ou de recréer le Pod ailleurs (c'est ce que fera le VPA en mode `InPlaceOrRecreate`).
+
+Pendant qu'un resize est en attente, le scheduler compte, pour ce Pod, le **maximum** de la request désirée, de la request allouée et de la request réellement appliquée : il ne place pas sur le nœud un Pod qui empêcherait un resize déjà accepté de se terminer.
+
+## La mémoire : le cas difficile
+
+Agrandir la mémoire est facile : `memory.max` monte, le processus peut allouer davantage. **Réduire** est une autre histoire : si le conteneur utilise déjà plus que la nouvelle limite, écrire `memory.max` plus bas déclencherait un OOM immédiat. Le kubelet vérifie donc l'usage avant de réduire, et s'il est trop haut, il **n'applique pas** : le Pod reste en `PodResizeInProgress`, indéfiniment, jusqu'à ce que l'usage baisse ou qu'on annule.
+
+Un Pod `rs2` (Python qui garde 100 Mio, limit de 200Mi, `resizePolicy` par défaut, donc sans redémarrage) à qui on demande de descendre à 50Mi :
+
+```bash
+$ kubectl get pod rs2 -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+{"limits":{"cpu":"500m","memory":"200Mi"},"requests":{"cpu":"100m","memory":"200Mi"}}
+$ kubectl patch pod rs2 --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"memory":"50Mi"},"limits":{"memory":"50Mi"}}}]}}'
+pod/rs2 patched
+$ kubectl get pod rs2 -o jsonpath='{.status.conditions[?(@.type=="PodResizeInProgress")]}'
+{"lastProbeTime":"2026-12-12T11:17:49Z","lastTransitionTime":"2026-12-12T11:17:49Z","observedGeneration":2,"status":"True","type":"PodResizeInProgress"}
+$ kubectl get events --field-selector involvedObject.name=rs2 | tail -2
+5s          Normal    ResizeStarted   pod/rs2   Pod resize started: {"containers":[{"name":"app","resources":{"limits":{"cpu":"500m","memory":"50Mi"},"requests":{"cpu":"100m","memory":"50Mi"}}}],"generation":2}
+5s          Warning   ResizeError     pod/rs2   Pod resize error: {"containers":[{"name":"app","resources":{"limits":{"cpu":"500m","memory":"50Mi"},"requests":{"cpu":"100m","memory":"50Mi"}}}],"generation":2,"error":"cannot decrease memory limits: attempting to set container \"app\" memory limit (52428800) below current usage (0)"}
+```
+
+Le kubelet a bien refusé d'écrire 50Mi dans `memory.max`, et l'a signalé par un event `ResizeError` ; le Pod reste en `PodResizeInProgress`. Note l'usage affiché dans le message, `(0)` : le conteneur occupait pourtant 100 Mio. Fie-toi au refus, pas au chiffre.
+
+C'est une protection « au mieux » : l'usage peut remonter entre la vérification et l'écriture. Et surtout, beaucoup d'applications **ne savent pas** profiter d'un changement de mémoire : une JVM a fixé la taille maximale de son tas au démarrage (`-Xmx`, ou `MaxRAMPercentage` calculé une fois), Go lit `GOMEMLIMIT` au démarrage. Pour elles, on déclare qu'un changement de mémoire impose un redémarrage du conteneur :
+
+```yaml
+    resizePolicy:
+      - resourceName: cpu
+        restartPolicy: NotRequired      # le défaut
+      - resourceName: memory
+        restartPolicy: RestartContainer
+```
+
+Le Pod `rs` a justement cette politique. On réduit sa mémoire (256Mi → 128Mi de limit) :
+
+```bash
+$ kubectl patch pod rs --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"memory":"64Mi"},"limits":{"memory":"128Mi"}}}]}}'
+pod/rs patched
+$ kubectl get pod rs
+NAME   READY   STATUS    RESTARTS     AGE
+rs     1/1     Running   1 (5s ago)   20s
+$ kubectl get pod rs -o jsonpath='{.status.containerStatuses[0].resources} {.status.containerStatuses[0].lastState}{"\n"}'
+{"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"250m","memory":"64Mi"}} {"terminated":{"containerID":"containerd://5962d587be23…","exitCode":137,"finishedAt":"2026-12-12T11:17:39Z","reason":"Error","startedAt":"2026-12-12T11:17:24Z"}}
+$ kubectl exec rs -- cat /sys/fs/cgroup/memory.max
+134217728
+$ kubectl get events --field-selector involvedObject.name=rs | grep -E 'Killing|generation":5'
+7s          Normal    ResizeStarted     pod/rs   Pod resize started: {"containers":[{"name":"app","resources":{"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"250m","memory":"64Mi"}}}],"generation":5}
+7s          Normal    Killing           pod/rs   Container app resize requires restart
+4s          Normal    ResizeCompleted   pod/rs   Pod resize completed: {"containers":[{"name":"app","resources":{"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"250m","memory":"64Mi"}}}],"generation":5}
+```
+
+Le **conteneur** redémarre (`RESTARTS` passe à 1), pas le Pod : même nom, même UID, même IP, même nœud, mêmes volumes. Si CPU et mémoire changent ensemble, c'est la politique la plus stricte qui s'applique. Un Pod en `restartPolicy: Never` ne peut pas déclarer `RestartContainer`.
+
+Côté CPU, la plupart des runtimes s'adaptent seuls : Go (depuis 1.25) relit périodiquement la limite pour ajuster `GOMAXPROCS`, la JVM recalcule `availableProcessors()` à la volée dans ses versions récentes.
+
+## Ce qui reste impossible
+
+```bash
+$ kubectl patch pod rs --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"500m","memory":"256Mi"},"limits":{"cpu":"500m","memory":"256Mi"}}}]}}'
+The Pod "rs" is invalid: spec: Invalid value: "Burstable": Pod QOS Class may not change as a result of resizing
+$ kubectl patch pod rs --subresource resize --type=json -p '[{"op":"remove","path":"/spec/containers/0/resources/limits/cpu"}]'
+The Pod "rs" is invalid: spec.containers[0].resources.limits: Forbidden: resource limits cannot be removed
+$ kubectl patch pod rs --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"ephemeral-storage":"1Gi"}}}]}}'
+The Pod "rs" is invalid: spec: Forbidden: only cpu and memory resources are mutable
+# sur un nœud en CPU manager static (leçon suivante), un Pod Guaranteed à 2 CPU exclusifs :
+$ kubectl patch pod exclusif --subresource resize -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"3"},"limits":{"cpu":"3"}}}]}}'
+pod/exclusif patched
+$ kubectl get pod exclusif -o jsonpath='{.status.conditions[?(@.type=="PodResizePending")]}'
+{"lastProbeTime":"2026-12-12T11:19:00Z","lastTransitionTime":"2026-12-12T11:19:00Z","message":"Resize is infeasible for Guaranteed Pods alongside CPU Manager policy \"static\"","observedGeneration":2,"reason":"Infeasible","status":"True","type":"PodResizePending"}
+```
+
+| Interdit | Pourquoi |
+| --- | --- |
+| Changer la classe QoS | Elle fixe l'emplacement du cgroup (`kubepods-burstable.slice`…) et l'`oom_score_adj`. Un Guaranteed doit garder requests = limits ; un Burstable ne doit pas les rendre égales partout ; un BestEffort ne peut pas recevoir de ressources. |
+| Retirer une request ou une limit | Pareil : la classe changerait, ou le plafond du Pod disparaîtrait. |
+| Une autre ressource que CPU et mémoire | `ephemeral-storage`, GPU, hugepages : non (seuls les `emptyDir` en mémoire ont une piste alpha). |
+| Les conteneurs éphémères | Ils n'ont pas de ressources. |
+| Les Pods à CPU ou mémoire exclusifs (`static`) | Le CPU manager et le Memory manager ne savent pas encore réallouer (alpha en 1.36). |
+| Les nœuds Windows | Non pris en charge. |
+| Changer la mémoire d'un Pod qui utilise le swap | Seulement avec `RestartContainer`. |
+
+## Et le Deployment ?
+
+Le resize modifie **un Pod**, pas son modèle. Le ReplicaSet ne remarque rien : il ne compare pas les ressources de ses Pods à son template. Mais le prochain événement qui recrée un Pod (un rolling update, un drain, une éviction, un nœud perdu) repartira du template, avec les **anciennes** valeurs.
+
+Le resize en place est donc un outil d'**urgence** (donner de l'air à un Pod en souffrance sans le tuer) et un mécanisme pour les **contrôleurs** (le VPA, des opérateurs de bases de données) qui maintiennent eux-mêmes la cohérence. Le geste durable reste de mettre à jour le template, en acceptant le rolling update qui suit.
+
+## Essaie
+
+Dans le playground, ou dans le [lab de ce chapitre](/parcours/kubernetes/performance/lab-vpa-et-resize).
+
+<Etapes>
+<Etape title="Redimensionner le CPU">
+Crée un Pod Burstable (request 100m, limit 200m). Sur son nœud, garde un œil sur le `cpu.max` du conteneur, puis passe la limit à 400m avec `--subresource resize`.
+
+**À observer :** `cpu.max` passe de `20000 100000` à `40000 100000`, `RESTARTS` reste à 0, et `metadata.generation` augmente.
+</Etape>
+<Etape title="Demander l'impossible">
+Demande une request de 64 CPU, puis une request égale à l'allocatable CPU du nœud.
+
+**À observer :** un refus `Forbidden` immédiat de l'API server pour 64 CPU ; pour l'allocatable, `PodResizePending` avec la raison `Deferred`, et le message du kubelet qui compte les requests déjà placées.
+</Etape>
+<Etape title="Changer de classe">
+Sur un Pod Guaranteed, baisse seulement la request de CPU.
+
+**À observer :** le refus immédiat de l'API server, qui cite la classe QoS.
+</Etape>
+<Etape title="Redémarrer pour la mémoire">
+Crée un Pod avec `resizePolicy` `RestartContainer` pour la mémoire, puis double sa limit de mémoire.
+
+**À observer :** `RESTARTS` à 1, même UID, même IP.
+</Etape>
+</Etapes>
+
+## Les erreurs et les pièges
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `pod updates may not change fields other than …` | `kubectl patch` sans `--subresource resize`. |
+| `cannot patch resource "pods/resize"` | Il manque le droit sur la sous-ressource `pods/resize` (RBAC). |
+| `Forbidden: node didn't have enough allocatable resources` | La demande dépasse l'allocatable total du nœud : elle ne tiendra jamais ici. |
+| `PodResizePending` / `Infeasible` | Pod à CPU exclusifs (CPU manager `static`). Reviens en arrière, ou recrée le Pod. |
+| `PodResizePending` / `Deferred` qui dure | Le nœud est plein de requests : libère de la place, ou recrée le Pod ailleurs. |
+| `PodResizeInProgress` qui ne se termine pas après une baisse de mémoire | L'usage dépasse la nouvelle limite : le kubelet attend. |
+| Les anciennes valeurs reviennent après un rolling update | Le template du Deployment n'a pas changé. |
+
+## À retenir
+
+- Le resize en place est **GA depuis la 1.35** : `kubectl patch pod … --subresource resize`, ressource RBAC `pods/resize`.
+- L'API server valide la forme (CPU et mémoire seulement, même classe QoS) et refuse ce qui dépasse l'allocatable du nœud (`Forbidden`) ; le **kubelet** décide si ça tient avec les autres Pods (`Deferred`, ou `Infeasible` sous CPU manager `static`) et applique aux cgroups du Pod puis du conteneur, sans redémarrage.
+- La vérité est dans `status.containerStatuses[].resources` (appliqué) et `allocatedResources` (alloué), comparés à la `spec` (désiré), avec les conditions `PodResizePending` et `PodResizeInProgress`.
+- Réduire la mémoire en dessous de l'usage reste en attente ; `resizePolicy: RestartContainer` redémarre le **conteneur** (pas le Pod) pour les runtimes qui fixent leur mémoire au démarrage.
+- Le resize ne touche pas au template : le prochain Pod recréé repart des anciennes valeurs.

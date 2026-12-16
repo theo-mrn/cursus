@@ -1,0 +1,263 @@
+---
+title: "CPU manager, Topology manager, hugepages : pour les charges sensibles à la latence"
+description: "La politique static du CPU manager (cœurs exclusifs, pool partagé, fichier d'état), activée pour de vrai sur un nœud et vérifiée dans cpuset.cpus, ses options, le Topology manager et ses politiques NUMA, le Memory manager, et les hugepages en aperçu."
+duration: 15
+---
+
+Pour un service web, un CPU « partagé » suffit : le noyau répartit le temps des cœurs entre les conteneurs au prorata de `cpu.weight`, déplace les threads d'un cœur à l'autre au gré de la charge, et tout le monde s'en sort. Pour certaines charges, ce partage coûte trop cher :
+
+- un moteur de trading, un commutateur réseau logiciel (DPDK), un codec audio ou vidéo en temps réel, une base de données en mémoire : ce qui compte, ce n'est pas le débit moyen mais la **latence au pire** (le p99,9) ;
+- chaque fois qu'un thread change de cœur, il perd ses caches L1 et L2 (quelques dizaines à centaines de microsecondes pour les reconstruire) ;
+- un voisin qui calcule sur le même cœur physique (l'autre *hyperthread*) partage les mêmes unités de calcul et le même cache ;
+- et sur une machine à plusieurs **nœuds NUMA** (*Non-Uniform Memory Access* : chaque processeur physique a sa propre mémoire, et lire la mémoire de l'autre processeur est plus lent), un thread qui tourne sur le processeur 0 en lisant de la mémoire attachée au processeur 1 paie un surcoût permanent.
+
+Le kubelet a trois composants pour ça, tous désactivés par défaut : le **CPU manager**, le **Memory manager** et le **Topology manager**.
+
+## Le CPU manager
+
+### none : le défaut
+
+Avec la politique `none`, tous les conteneurs peuvent tourner sur tous les cœurs du nœud ; le noyau les répartit selon `cpu.weight` et `cpu.max`. On le voit dans le contrôleur `cpuset` du cgroup :
+
+```bash
+$ cat /var/lib/kubelet/cpu_manager_state
+{"policyName":"none","defaultCpuSet":"","checksum":1353318690}
+$ cat /sys/fs/cgroup/kubepods.slice/cpuset.cpus.effective
+0-9
+```
+
+### static : des cœurs rien que pour soi
+
+Avec `cpuManagerPolicy: static`, le kubelet découpe les CPU du nœud en trois ensembles :
+
+- les **CPU réservés** au système (`reservedSystemCPUs`, ou la part CPU de `kubeReserved` + `systemReserved` arrondie à l'entier supérieur) : la politique `static` **exige** une réservation non nulle, sinon le kubelet refuse de démarrer ;
+- les **CPU exclusifs**, attribués un par un aux conteneurs qui y ont droit ;
+- le **pool partagé** : tout le reste, où tournent tous les autres conteneurs (et les CPU réservés, qui en font partie pour eux).
+
+Un conteneur obtient des CPU exclusifs si, et seulement si, son Pod est **Guaranteed** et sa request de CPU est un **nombre entier** (`2`, pas `1500m`). Les CPU qu'il reçoit sont **retirés du pool partagé** : plus aucun autre conteneur du nœud ne peut s'y exécuter. Ses threads ne seront donc ni dérangés par un voisin, ni migrés vers un cœur froid.
+
+### L'expérience : activer static sur un nœud
+
+Changer de politique n'est pas un simple redémarrage. Le kubelet mémorise les affectations dans un **fichier d'état**, `/var/lib/kubelet/cpu_manager_state`, et refuse de démarrer si la politique du fichier ne correspond pas à sa configuration :
+
+```text
+could not restore state from checkpoint: configured policy "static" differs from state checkpoint policy "none", please drain this node and delete the CPU manager checkpoint file "/var/lib/kubelet/cpu_manager_state" before restarting Kubelet
+```
+
+La procédure est donc : vider le nœud, arrêter le kubelet, supprimer le fichier d'état, changer la configuration, redémarrer. Sur `node02` :
+
+```bash
+$ cp /var/lib/kubelet/config.yaml /root/config.orig
+$ sed -i '/^cpuManagerPolicy:/d' /var/lib/kubelet/config.yaml
+$ printf 'cpuManagerPolicy: static\nreservedSystemCPUs: "0"\n' >> /var/lib/kubelet/config.yaml
+$ systemctl restart kubelet
+$ systemctl is-active kubelet
+activating
+$ journalctl -u kubelet --no-pager --since '-20s' | grep 'Failed to start ContainerManager'
+… kubelet.go:1821] "Failed to start ContainerManager" err="start cpu manager error: could not restore state from checkpoint: configured policy \"static\" differs from state checkpoint policy \"none\", please drain this node and delete the CPU manager checkpoint file \"/var/lib/kubelet/cpu_manager_state\" before restarting Kubelet"
+$ rm /var/lib/kubelet/cpu_manager_state
+$ systemctl restart kubelet
+$ systemctl is-active kubelet
+active
+$ cat /var/lib/kubelet/cpu_manager_state
+{"policyName":"static","defaultCpuSet":"0-9","checksum":785174014}
+$ kubectl get --raw /api/v1/nodes/node02/proxy/configz | jq -c '.kubeletconfig | {cpuManagerPolicy, reservedSystemCPUs, topologyManagerPolicy, memoryManagerPolicy}'
+{"cpuManagerPolicy":"static","reservedSystemCPUs":"0","topologyManagerPolicy":"none","memoryManagerPolicy":"None"}
+$ kubectl get node node02 -o jsonpath='{.status.capacity.cpu} {.status.allocatable.cpu}{"\n"}'
+10 9
+```
+
+Trois Pods Guaranteed : un à 2 CPU entiers, un à 500m, un à 1500m :
+
+```yaml title="exclusif.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: exclusif
+spec:
+  nodeName: node02
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "infinity"]
+      resources:
+        requests: {cpu: "2", memory: 64Mi}
+        limits: {cpu: "2", memory: 64Mi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: partage
+spec:
+  nodeName: node02
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "infinity"]
+      resources:
+        requests: {cpu: 500m, memory: 64Mi}
+        limits: {cpu: 500m, memory: 64Mi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fraction
+spec:
+  nodeName: node02
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sleep", "infinity"]
+      resources:
+        requests: {cpu: 1500m, memory: 64Mi}
+        limits: {cpu: 1500m, memory: 64Mi}
+```
+
+```bash
+$ for p in exclusif partage fraction; do echo "$p: cpuset=$(kubectl exec $p -- cat /sys/fs/cgroup/cpuset.cpus.effective) cpu.max=$(kubectl exec $p -- cat /sys/fs/cgroup/cpu.max) nproc=$(kubectl exec $p -- nproc)"; done
+exclusif: cpuset=1-2 cpu.max=max 100000 nproc=2
+partage: cpuset=0,3-9 cpu.max=50000 100000 nproc=8
+fraction: cpuset=0,3-9 cpu.max=150000 100000 nproc=8
+$ jq . /var/lib/kubelet/cpu_manager_state
+{
+  "policyName": "static",
+  "defaultCpuSet": "0,3-9",
+  "entries": {
+    "caee206e-21fb-4692-936e-d377025402fa": {
+      "app": "1-2"
+    }
+  },
+  "checksum": 2736713495
+}
+```
+
+Tout y est :
+
+- `exclusif` (Guaranteed, 2 CPU entiers) a reçu les CPU **1 et 2**, notés dans le fichier d'état sous l'UID de son Pod. Son `cpu.max` vaut `max` : le kubelet a retiré le quota CFS, puisque le conteneur ne peut de toute façon pas déborder de ses deux cœurs (comportement réglé par le feature gate `DisableCPUQuotaWithExclusiveCPUs`, actif par défaut). Et `nproc` répond 2 : les runtimes qui dimensionnent leurs pools sur le nombre de CPU visibles voient juste.
+- `partage` et `fraction` sont Guaranteed eux aussi, mais leurs requests ne sont pas entières (500m, 1500m) : ils restent dans le **pool partagé**, qui a perdu les CPU 1 et 2 (`0,3-9`). Ils gardent un quota CFS, donc le throttling.
+- Le CPU 0, réservé au système, fait toujours partie du pool partagé : la réservation interdit seulement de l'attribuer en exclusivité. Et l'allocatable du nœud est passé de 10 à 9 CPU.
+
+<Encadre type="attention" title="Exclusif… sur ce nœud">
+Les nœuds des labs (et de kind) sont des conteneurs qui partagent les CPU de la même machine. Le CPU manager de `node02` garantit qu'aucun autre conteneur **de node02** n'utilise ces cœurs, mais il ne sait rien des autres nœuds, qui voient les mêmes processeurs. Sur une vraie machine, l'exclusivité est réelle, au détail près des interruptions matérielles et des threads du noyau, que le kubelet ne déplace pas (on les isole avec des réglages de l'OS : `isolcpus`, `irqaffinity`, profils `tuned`).
+</Encadre>
+
+### Les options de la politique static
+
+`cpuManagerPolicyOptions` affine l'attribution. Celles qu'on rencontre en production :
+
+| Option | Maturité en 1.36 | Effet |
+| --- | --- | --- |
+| `full-pcpus-only` | GA | n'attribue que des **cœurs physiques entiers** (les deux hyperthreads), pour qu'aucun voisin ne partage les unités de calcul. Un Pod qui demande un nombre impair de CPU est refusé (`SMTAlignmentError`). |
+| `distribute-cpus-across-numa` | bêta | répartit les CPU d'un conteneur à parts égales entre nœuds NUMA quand il en faut plusieurs |
+| `strict-cpu-reservation` | GA | interdit aussi les CPU réservés aux Pods BestEffort et Burstable |
+| `prefer-align-cpus-by-uncorecache` | GA | regroupe les CPU d'un conteneur sur un même cache L3 (processeurs AMD à plusieurs CCX, notamment) |
+
+## Le Memory manager
+
+Pendant du CPU manager pour la mémoire : avec `memoryManagerPolicy: Static` (et une réservation par nœud NUMA, `reservedMemory`), les conteneurs des Pods Guaranteed reçoivent de la mémoire sur des nœuds NUMA précis (le kubelet écrit `cpuset.mems`). Sans lui, un conteneur à CPU exclusifs sur le processeur 0 peut allouer sa mémoire sur le processeur 1, et payer une latence d'accès plus élevée à chaque lecture.
+
+## Le Topology manager : aligner tout sur un même nœud NUMA
+
+Le CPU manager choisit des cœurs ; le device manager choisit des périphériques (une carte réseau SR-IOV, un GPU) ; le Memory manager choisit des zones de mémoire. Chacun dans son coin, ils peuvent produire une combinaison absurde : deux cœurs sur le processeur 0, la carte réseau branchée sur le processeur 1, la mémoire répartie sur les deux. Le **Topology manager** les coordonne. Avant d'admettre un Pod, il demande à chacun ses **indications de topologie** (*topology hints* : « je peux te servir sur le nœud NUMA 0, ou sur le 1, ou sur les deux »), calcule la meilleure combinaison, et applique sa **politique** :
+
+| `topologyManagerPolicy` | Comportement |
+| --- | --- |
+| `none` (défaut) | aucune coordination |
+| `best-effort` | cherche un alignement, admet le Pod même sans |
+| `restricted` | refuse le Pod si l'alignement préféré est impossible |
+| `single-numa-node` | refuse le Pod si tout ne tient pas sur **un seul** nœud NUMA |
+
+`topologyManagerScope` dit si l'alignement se calcule par conteneur (`container`, défaut) ou pour le Pod entier (`pod`).
+
+Le refus est un des rares cas où le **kubelet** rejette un Pod que le scheduler a placé : le scheduler ne connaît pas la topologie NUMA des nœuds, il ne voit que des totaux. Le Pod finit en `Failed`, avec la raison `TopologyAffinityError`, et son contrôleur en recrée un… qui peut retomber sur le même nœud. Sur un cluster qui utilise `single-numa-node`, on regroupe ces charges sur des nœuds dédiés (labels et taints, chapitre 9), et on surveille ces échecs.
+
+Sur une machine à un seul nœud NUMA (la plupart des petites VM, et les nœuds des labs), toutes ces politiques sont sans effet visible :
+
+```bash
+$ lscpu | grep -iE 'numa|socket|core|thread|^CPU\(s\)'
+CPU(s):                                  10
+Thread(s) per core:                      1
+Core(s) per cluster:                     10
+Socket(s):                               -
+$ ls /sys/devices/system/node/
+ls: cannot access '/sys/devices/system/node/': No such file or directory
+```
+
+## Les hugepages, en aperçu
+
+Le processeur traduit les adresses mémoire par **pages** de 4 Kio, et garde les traductions récentes dans un petit cache, le TLB. Une base de données qui balaie 64 Gio de mémoire déborde ce cache en permanence. Avec des pages de **2 Mio** (ou 1 Gio), il faut 512 fois moins d'entrées : moins de défauts de TLB, des accès plus réguliers. Oracle, PostgreSQL, DPDK, les JVM avec de gros tas en profitent.
+
+Kubernetes les traite comme une ressource à part, `hugepages-2Mi` ou `hugepages-1Gi` :
+
+- elles doivent être **préallouées** sur le nœud (au démarrage, `hugepagesz=2M hugepages=1024` dans la ligne de commande du noyau, ou `vm.nr_hugepages`) ; le kubelet les découvre au démarrage et les publie dans `capacity` et `allocatable` (en les retirant de la mémoire) ;
+- un conteneur les demande avec **request = limit** (pas de surengagement possible), et doit aussi demander du CPU ou de la mémoire ;
+- elles se montent par un volume `emptyDir: {medium: HugePages}` ;
+- le kubelet les plafonne dans le contrôleur `hugetlb` du cgroup (`hugetlb.2MB.max`).
+
+Sur un nœud qui n'en a pas préalloué :
+
+```bash
+$ grep -i huge /proc/meminfo
+AnonHugePages:   1409024 kB
+ShmemHugePages:        0 kB
+FileHugePages:     96256 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+$ kubectl get node node02 -o jsonpath='{.status.capacity}{"\n"}'
+{"cpu":"10","ephemeral-storage":"474064968Ki","hugepages-1Gi":"0","hugepages-2Mi":"0","hugepages-32Mi":"0","hugepages-64Ki":"0","memory":"8124516Ki","pods":"110"}
+$ kubectl describe pod hp | tail -2
+  Warning  FailedScheduling  4s (x2 over 5s)  default-scheduler  0/3 nodes are available: 1 Insufficient hugepages-2Mi, 2 node(s) had untolerated taint(s). no new claims to deallocate, preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
+```
+
+Le nœud publie bien les tailles de pages que son processeur connaît (ici un processeur ARM : 64 Kio, 2 Mio, 32 Mio, 1 Gio), mais à zéro : rien n'est préalloué. Le scheduler l'écrit en toutes lettres, `Insufficient hugepages-2Mi` ; les deux autres nœuds avaient, à ce moment-là, une taint qui les excluait d'office. Note aussi `AnonHugePages` : le noyau utilise de lui-même des grandes pages transparentes (THP) pour la mémoire anonyme, sans rien demander à Kubernetes.
+
+## Essaie
+
+Les manipulations du CPU manager se font sur un nœud du playground **Kubernetes · 3 nœuds** (onglet ssh), en suivant la procédure ci-dessus.
+
+<Etapes>
+<Etape title="Lire le pool partagé">
+Avec la politique `none`, lis `cpuset.cpus.effective` d'un conteneur quelconque.
+
+**À observer :** tous les CPU du nœud.
+</Etape>
+<Etape title="Passer node02 en static">
+Vide `node02`, arrête son kubelet, supprime `cpu_manager_state`, ajoute `cpuManagerPolicy: static` et `reservedSystemCPUs: "0"`, redémarre, rouvre le nœud.
+
+**À observer :** le fichier d'état recréé avec `"policyName":"static"`.
+</Etape>
+<Etape title="Des CPU exclusifs">
+Crée un Pod Guaranteed à 2 CPU sur `node02`, puis un Pod Guaranteed à `1500m`.
+
+**À observer :** le premier a deux CPU à lui dans `cpuset.cpus` et le fichier d'état ; le second reste sur le pool partagé, qui a rétréci.
+</Etape>
+<Etape title="Revenir en arrière">
+Même procédure, avec `cpuManagerPolicy: none`.
+
+**À observer :** sans supprimer le fichier d'état, le kubelet refuse de démarrer, avec le message cité plus haut.
+</Etape>
+</Etapes>
+
+## Les erreurs et les pièges
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Le kubelet ne démarre plus : `configured policy "static" differs from state checkpoint policy "none"` | Changement de politique sans supprimer `/var/lib/kubelet/cpu_manager_state`. |
+| Le kubelet ne démarre plus avec `static` et aucune réservation | La politique exige `reservedSystemCPUs` ou une part CPU dans `kubeReserved`/`systemReserved`. |
+| Un Pod Guaranteed sans CPU exclusifs | Request CPU non entière (`1500m`), ou un autre conteneur du Pod n'est pas Guaranteed. |
+| `SMTAlignmentError` | `full-pcpus-only` et un nombre de CPU qui n'est pas un multiple du nombre de threads par cœur. |
+| `TopologyAffinityError` | Le Topology manager (`restricted`, `single-numa-node`) n'a pas trouvé d'alignement. |
+| `Insufficient hugepages-2Mi` | Aucune hugepage préallouée sur les nœuds, ou pas assez. |
+| Le resize d'un Pod à CPU exclusifs est `Infeasible` | Pas pris en charge en 1.36 (alpha). |
+
+## À retenir
+
+- `cpuManagerPolicy: static` donne des **CPU exclusifs** aux conteneurs des Pods **Guaranteed** à request CPU **entière** ; ils sortent du pool partagé, et leur quota CFS est retiré (pas de throttling).
+- Changer de politique : vider le nœud, arrêter le kubelet, supprimer `/var/lib/kubelet/cpu_manager_state`, reconfigurer, redémarrer. Une réservation de CPU est obligatoire.
+- Le **Topology manager** aligne CPU, mémoire et périphériques sur un même nœud NUMA (`best-effort`, `restricted`, `single-numa-node`) ; un refus donne un Pod `Failed` (`TopologyAffinityError`), décidé par le kubelet après le scheduler.
+- Les **hugepages** sont une ressource préallouée (`hugepages-2Mi`), demandée avec request = limit et montée par `emptyDir: {medium: HugePages}`.
+- Ces réglages ont un sens sur des nœuds **dédiés** à ces charges ; sur des nœuds partagés, ils compliquent le placement pour peu de gain.

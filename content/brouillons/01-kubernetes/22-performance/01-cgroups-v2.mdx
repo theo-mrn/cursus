@@ -1,0 +1,313 @@
+---
+title: "Ce que font vraiment requests et limits : cgroups v2, cpu.weight, cpu.max, memory.max"
+description: "Descendre sur le nœud et suivre une request jusqu'au noyau : l'arbre kubepods.slice, qui écrit chaque fichier (kubelet ou runc), la formule exacte de cpu.weight (et pourquoi le Pod et le conteneur ne donnent pas le même chiffre), cpu.max, memory.max, memory.high et memory.oom.group."
+duration: 20
+---
+
+En partie 1, tu as lu `cpu.max` et `memory.max` **depuis l'intérieur** d'un conteneur ([Requests et limits](/parcours/kubernetes/scheduling/requests-et-limits), [Dépasser ses limites](/parcours/kubernetes/scheduling/depasser-ses-limites)). C'était la partie visible. Mais un conteneur ne voit que son propre cgroup : il ignore le Pod qui l'entoure, la classe QoS qui regroupe les Pods, et le plafond global que le kubelet pose au-dessus de tous. Or c'est là que se jouent les comportements qui surprennent en production : un conteneur tué alors qu'il est sous sa limit, un BestEffort qui n'obtient plus une miette de CPU, un poids CPU qui ne correspond à aucune formule de la documentation.
+
+Cette leçon descend sur le nœud et remonte l'arbre entier, fichier par fichier. À la fin, tu sauras retrouver le cgroup de n'importe quel Pod, dire qui a écrit chaque valeur, et la recalculer toi-même.
+
+## cgroups v2 en cinq minutes
+
+Un **cgroup** (*control group*) est un groupe de processus auquel le noyau applique des règles de partage et des plafonds. La version 2, la seule que Kubernetes 1.36 accepte par défaut (voir plus bas), a trois propriétés qui comptent ici :
+
+- **Une seule hiérarchie.** Tous les cgroups forment un arbre unique, monté sur `/sys/fs/cgroup`. Chaque dossier est un cgroup, chaque sous-dossier un cgroup enfant.
+- **Une interface en fichiers.** On lit et on règle un cgroup en lisant et en écrivant des fichiers de son dossier : `cpu.max`, `memory.max`, `cpu.stat`… Pas d'API, pas de démon : `cat` et `echo` suffisent.
+- **Des règles qui s'emboîtent.** Un plafond s'applique à tout le sous-arbre. Un enfant ne peut jamais dépasser son parent, quelle que soit sa propre valeur. Et les poids (`cpu.weight`) ne se comparent qu'entre **frères** : ils disent comment partager ce que le parent a obtenu.
+
+Les fonctions se répartissent en **contrôleurs** : `cpu`, `memory`, `io`, `pids`, `cpuset`, `hugetlb`… Un cgroup n'a les fichiers d'un contrôleur que si son parent l'a activé pour ses enfants (fichier `cgroup.subtree_control`).
+
+Sur un nœud, on vérifie la version en une commande :
+
+```bash
+$ stat -fc %T /sys/fs/cgroup
+cgroup2fs
+```
+
+`cgroup2fs` : cgroups v2. Sur un nœud encore en v1, la réponse serait `tmpfs`, avec un dossier par contrôleur.
+
+<Encadre type="attention" title="cgroups v1 : c'est fini">
+Kubernetes a mis la prise en charge de cgroups v1 en maintenance en 1.31, puis le kubelet a refusé par défaut de démarrer sur un nœud v1 (option `failCgroupV1`, à `true` par défaut). Sur les nœuds de ce cours, la configuration chargée par le kubelet le confirme : `"failCgroupV1": true` (on lit cette configuration par `configz` dans la leçon [Pression sur un nœud](/parcours/kubernetes/performance/pression-sur-les-noeuds)). Tout ce qui suit suppose un noyau récent (5.8 au minimum, 6.x en pratique) avec cgroups v2, ce qui est le cas de toutes les distributions actuelles.
+</Encadre>
+
+## L'arbre d'un nœud
+
+Le kubelet range tous les Pods sous un cgroup racine, **`kubepods.slice`**. Les noms en `.slice` et `.scope` viennent de **systemd** : sur un nœud kubeadm, le kubelet et containerd utilisent le pilote `systemd` (`cgroupDriver: systemd`, leçon [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud)), et c'est systemd qui crée réellement les dossiers, à leur demande.
+
+Ouvre un shell sur `node01` (onglet « ssh node01 » dans un lab, ou `kubectl debug node/node01 -it --image=busybox:1.37` puis `chroot /host`, leçon [kubectl debug](/parcours/kubernetes/depannage/debug)) :
+
+```bash
+$ cat /sys/fs/cgroup/cgroup.controllers
+cpuset cpu io memory hugetlb pids rdma
+$ ls -d /sys/fs/cgroup/*/
+/sys/fs/cgroup/init.scope/  /sys/fs/cgroup/kubelet.slice/  /sys/fs/cgroup/kubepods.slice/  /sys/fs/cgroup/system.slice/  …
+$ ls -d /sys/fs/cgroup/kubepods.slice/*/
+/sys/fs/cgroup/kubepods.slice/kubepods-besteffort.slice/
+/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/
+/sys/fs/cgroup/kubepods.slice/kubepods-pode20fbe54_f164_4536_8315_bf518256bc62.slice/
+```
+
+Trois étages, qui correspondent aux classes QoS de la leçon [Les classes QoS](/parcours/kubernetes/scheduling/classes-qos) :
+
+- les Pods **Guaranteed** sont directement sous `kubepods.slice` (`kubepods-pod<uid>.slice`) ;
+- les Pods **Burstable** sont sous `kubepods-burstable.slice` ;
+- les Pods **BestEffort** sont sous `kubepods-besteffort.slice`.
+
+Dans le dossier d'un Pod, un sous-dossier par conteneur, nommé `cri-containerd-<id>.scope`, **plus un pour le conteneur `pause`**, ce petit conteneur qui garde les namespaces du Pod (réseau, IPC) pendant que les autres redémarrent.
+
+### Retrouver le cgroup d'un Pod
+
+Le nom du dossier vient de l'**UID** du Pod, avec les tirets remplacés par des soulignés (systemd réserve le tiret à la hiérarchie : `kubepods-burstable-pod…` veut dire « dans `kubepods-burstable` »). On a deux façons de le retrouver.
+
+Depuis l'API, en calculant le chemin :
+
+```bash
+$ kubectl get pod web -o jsonpath='{.metadata.uid} {.status.qosClass}{"\n"}'
+59880f15-b25c-4581-86d7-001c3b569fb6 Burstable
+$ ls -d /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod59880f15_b25c_4581_86d7_001c3b569fb6.slice/*/
+…/cri-containerd-76e4406f30a12220e0e3b0d393ff8f17832b7d57caaa2d4ecf01375e75c84e18.scope/
+…/cri-containerd-c48710b6dee208f03c1d482108011b87b4c5614cde8c786bc5a711109ac4d583.scope/
+```
+
+Depuis le nœud, en partant du conteneur avec `crictl` (leçon [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud)) :
+
+```bash
+$ crictl ps --name web -q
+c48710b6dee208f03c1d482108011b87b4c5614cde8c786bc5a711109ac4d583
+$ crictl inspect c48710b6dee20 | jq -r .info.runtimeSpec.linux.cgroupsPath
+kubepods-burstable-pod59880f15_b25c_4581_86d7_001c3b569fb6.slice:cri-containerd:c48710b6dee208f03c1d482108011b87b4c5614cde8c786bc5a711109ac4d583
+```
+
+Le chemin `cgroupsPath` de containerd s'écrit `parent:préfixe:id` ; systemd en fait `<parent>/cri-containerd-<id>.scope`. Et depuis n'importe quel processus du conteneur, `/proc/<pid>/cgroup` donne le chemin complet.
+
+<Encadre type="info" title="Pourquoi le conteneur se croit à la racine">
+À l'intérieur, `cat /proc/self/cgroup` répond `0::/`. Le runtime crée le conteneur dans son propre **namespace de cgroup** : son cgroup lui apparaît comme la racine de l'arbre, et `/sys/fs/cgroup` y montre ses propres fichiers. C'est pratique (une appli lit sa limite au même endroit partout) et c'est une isolation : le conteneur ne voit ni le cgroup de son Pod, ni ceux de ses voisins.
+</Encadre>
+
+### Qui écrit quoi
+
+C'est le point que la documentation laisse dans l'ombre, et il explique plusieurs bizarreries de cette leçon. Deux programmes différents écrivent dans cet arbre :
+
+| Niveau | Créé et réglé par | À partir de |
+| --- | --- | --- |
+| `kubepods.slice` | le kubelet | la capacité du nœud et les réservations (leçon [Pression sur un nœud](/parcours/kubernetes/performance/pression-sur-les-noeuds)) |
+| `kubepods-burstable.slice`, `kubepods-besteffort.slice` | le kubelet (son *QoS container manager*) | la somme des requests des Pods de la classe |
+| `…-pod<uid>.slice` | le kubelet, avant de démarrer le Pod | la somme des ressources des conteneurs du Pod |
+| `cri-containerd-<id>.scope` | **runc**, appelé par containerd | les valeurs que le kubelet transmet par le CRI (`CreateContainer`, `UpdateContainerResources`) |
+
+Le kubelet ne touche jamais lui-même aux fichiers d'un conteneur : il envoie à containerd des **shares** CPU (l'ancienne unité de cgroups v1), un quota, une période et une limite mémoire, et c'est runc qui les convertit en fichiers v2. Deux bibliothèques, deux conversions… et parfois deux résultats.
+
+<Schema src="/schemas/kubernetes/cgroups-v2.png" alt="L'arbre des cgroups d'un nœud : kubepods.slice, puis les tranches burstable et besteffort, puis le cgroup du Pod, puis un cgroup par conteneur et un pour le conteneur pause. Le kubelet écrit les trois premiers niveaux, runc celui des conteneurs." />
+
+## Un Pod de démonstration
+
+On va suivre ce Pod Burstable d'un bout à l'autre :
+
+```yaml title="web.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: web
+      image: busybox:1.37
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: 250m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 128Mi
+```
+
+```bash
+$ cd /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod59880f15_b25c_4581_86d7_001c3b569fb6.slice
+$ for f in cpu.weight cpu.max memory.max memory.min memory.low memory.high memory.oom.group; do echo "Pod/$f: $(cat $f)"; done
+Pod/cpu.weight: 10
+Pod/cpu.max: 50000 100000
+Pod/memory.max: 134217728
+Pod/memory.min: 0
+Pod/memory.low: 0
+Pod/memory.high: max
+Pod/memory.oom.group: 0
+$ cd cri-containerd-c48710b6dee208f03c1d482108011b87b4c5614cde8c786bc5a711109ac4d583.scope
+$ for f in cpu.weight cpu.max memory.max memory.min memory.low memory.high memory.oom.group memory.swap.max; do echo "conteneur/$f: $(cat $f)"; done
+conteneur/cpu.weight: 35
+conteneur/cpu.max: 50000 100000
+conteneur/memory.max: 134217728
+conteneur/memory.min: 0
+conteneur/memory.low: 0
+conteneur/memory.high: max
+conteneur/memory.oom.group: 1
+conteneur/memory.swap.max: 0
+```
+
+Chaque ligne a une explication. On les prend une par une.
+
+## Le CPU : de la request à cpu.weight
+
+### Le chemin des millicores
+
+La request de CPU devient un **poids**, utilisé par l'ordonnanceur du noyau seulement quand les processeurs sont pleins (leçon [Dépasser ses limites](/parcours/kubernetes/scheduling/depasser-ses-limites)). La conversion passe par une unité intermédiaire héritée de cgroups v1, les **shares** :
+
+> shares = millicores × 1024 / 1000, avec un minimum de 2
+
+`250m` donne donc 256 shares. Reste à passer des shares (de 2 à 262 144) au poids v2 (`cpu.weight`, de 1 à 10 000). Et c'est là que le kubelet et runc divergent.
+
+**Le kubelet** (niveau Pod, et tranches QoS) utilise une conversion **linéaire**, qu'on lit dans son code (`pkg/kubelet/cm/cgroup_manager_linux.go`, fonction `getCPUWeight`) :
+
+> cpu.weight = 1 + (shares − 2) × 9999 / 262142  (division entière)
+
+Pour 256 shares : 1 + 254 × 9999 / 262142 = 1 + 9,69 → **10**.
+
+**runc** (niveau conteneur) utilise depuis sa version 1.3.2 une conversion **quadratique**, conçue pour que 1024 shares (1 CPU, la valeur « normale » de v1) donnent exactement 100, la valeur « normale » de v2 :
+
+> l = log₂(shares) ; cpu.weight = ⌈10^((l² + 125 l) / 612 − 7/34)⌉
+
+Pour 256 shares : l = 8, (64 + 1000) / 612 − 0,206 = 1,533 → 10^1,533 = 34,1 → **35**.
+
+D'où ce qu'on a lu sur le nœud : **10 au niveau du Pod, 35 au niveau du conteneur**, pour la même request. Vérifions sur une série de Pods qui ne diffèrent que par leur request de CPU :
+
+```bash
+# six Pods busybox sur node02, requests de 1m à 4 CPU ; pour chacun, cpu.weight du Pod puis du conteneur
+w-1m      Pod : 1     conteneur : 1
+w-100m    Pod : 4     conteneur : 17
+w-250m    Pod : 10    conteneur : 35
+w-1000m   Pod : 39    conteneur : 100
+w-2000m   Pod : 79    conteneur : 174
+w-4000m   Pod : 157   conteneur : 303
+```
+
+| request | shares | Pod (kubelet, linéaire) | conteneur (runc, quadratique) |
+| --- | --- | --- | --- |
+| 1m | 2 | 1 | 1 |
+| 100m | 102 | 4 | 17 |
+| 250m | 256 | 10 | 35 |
+| 1 | 1024 | 39 | 100 |
+| 2 | 2048 | 79 | 174 |
+| 4 | 4096 | 157 | 303 |
+
+Les deux formules sont vérifiées, au chiffre près. Les nœuds tournent avec containerd 2.3.4 et runc 1.4.3 (`runc --version`). La conversion quadratique est arrivée avec runc 1.3.2 ; son journal des changements le dit en une ligne : « The conversion from cgroup v1 CPU shares to cgroup v2 CPU weight is improved to better fit default v1 and v2 values ».
+
+<Encadre type="info" title="Est-ce grave ?">
+Moins qu'il n'y paraît, parce que les poids ne se comparent qu'entre frères. Les conteneurs d'un même Pod sont tous convertis par runc : leur partage interne est cohérent. Les Pods d'une même classe QoS sont tous convertis par le kubelet : leur partage aussi. L'écart compte surtout quand des cgroups convertis différemment sont frères, par exemple le conteneur `pause` (request nulle) et un conteneur applicatif. Mais il rend toute lecture « à la main » trompeuse : avant de conclure qu'un Pod a « un poids de 35 », demande-toi à quel étage tu lis. Le sujet est connu de la communauté (sig-node), et la conversion du kubelet pourrait être alignée dans une prochaine version : vérifie toujours sur tes nœuds.
+</Encadre>
+
+### Les tranches QoS
+
+Le poids d'un Pod n'est comparé qu'à celui de ses frères. Et le poids de `kubepods-burstable.slice` est comparé à celui de `kubepods-besteffort.slice` et des Pods Guaranteed :
+
+```bash
+$ cat /sys/fs/cgroup/kubepods.slice/cpu.weight
+391
+$ cat /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/cpu.weight
+55
+$ cat /sys/fs/cgroup/kubepods.slice/kubepods-besteffort.slice/cpu.weight
+1
+```
+
+- `kubepods-besteffort.slice` a un poids de **1**, le minimum : les BestEffort n'ont aucune request, le kubelet leur donne 2 shares en tout. Quand le nœud sature, **tous** les BestEffort réunis se partagent une part infime.
+- `kubepods-burstable.slice` porte la **somme des requests** de tous les Pods Burstable (55 ici : `web` et les Pods système du nœud), recalculée par le kubelet à chaque création ou suppression de Pod.
+- `kubepods.slice` porte le CPU **allocatable** du nœud (10 CPU ici : 10 240 shares, donc 1 + 10 238 × 9999 / 262142 = 391) ; il partage avec `system.slice` (les démons du système) et ce qui tourne hors de Kubernetes.
+
+Le partage est donc hiérarchique : un Pod Burstable obtient sa part de la part de `kubepods-burstable.slice`, qui obtient sa part de la part de `kubepods.slice`. Et comme les poids sont dérivés des requests à chaque étage, le résultat final reste proche de « chacun au prorata de sa request ».
+
+## Le CPU : de la limit à cpu.max
+
+`cpu.max` contient deux nombres : le **quota** et la **période**, en microsecondes. `max` à la place du quota veut dire « pas de plafond ».
+
+> quota = limit (en CPU) × période ; période = 100 000 µs par défaut
+
+Pour `500m` : 0,5 × 100 000 = **50 000**. C'est ce qu'on lit à la fois dans le cgroup du conteneur (runc) et dans celui du Pod (kubelet). Au niveau du Pod, le kubelet additionne les limits de tous les conteneurs, **à condition que chacun en ait une** : s'il en manque une seule, le Pod n'a pas de plafond (`max`), puisque ce conteneur-là pourrait consommer sans limite.
+
+<Encadre type="info" title="La période est réglable">
+`cpuCFSQuotaPeriod` dans la configuration du kubelet change la période de 100 ms (le feature gate `CustomCPUCFSQuotaPeriod` est GA en 1.36). Une période plus courte (10 ms, par exemple) réduit la durée maximale d'une pause forcée, au prix d'un peu plus de travail pour le noyau. C'est une piste pour les applis très sensibles au throttling, qu'on étudie en détail dans la leçon suivante.
+</Encadre>
+
+## La mémoire : memory.max, et ce qui manque
+
+### La limit devient memory.max
+
+Sans surprise, `limits.memory: 128Mi` donne `memory.max` = 134 217 728 octets dans le cgroup du conteneur, et la même valeur (la somme des limits) dans celui du Pod. Comme pour le CPU, il suffit d'un conteneur sans limit pour que le Pod n'en ait pas.
+
+Le plafond du Pod n'est pas qu'une formalité : un Pod dont les conteneurs ont chacun 128Mi mais qui monte aussi un `emptyDir` en mémoire (un tmpfs, facturé au cgroup qui écrit) peut se heurter au plafond de **son Pod** alors qu'aucun conteneur n'a atteint le sien.
+
+### La request mémoire n'écrit rien
+
+Regarde à nouveau la sortie : `memory.min` à 0, `memory.low` à 0, `memory.high` à `max`. La request de mémoire **n'arrive pas jusqu'au noyau**. Elle sert au scheduler, à l'`oom_score_adj` et à l'ordre d'éviction du kubelet (leçons suivantes), mais aucun mécanisme du noyau ne la protège.
+
+C'est précisément ce que propose la fonction **MemoryQoS** : écrire la request dans `memory.min` (mémoire que le noyau ne reprendra jamais à ce cgroup) et poser un `memory.high` (un seuil sous la limit, à partir duquel le noyau **ralentit** le conteneur en récupérant agressivement sa mémoire, au lieu d'attendre l'OOM). Sur le papier, c'est l'équivalent mémoire du throttling CPU. En pratique, sa maturité se vérifie sur le cluster :
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node01/proxy/metrics | grep 'name="MemoryQoS"'
+kubernetes_feature_enabled{name="MemoryQoS",stage="ALPHA"} 0
+```
+
+Toujours **alpha**, désactivée par défaut, depuis la version 1.22. Le blocage est connu : un `memory.high` trop proche de la limit peut faire ramper une appli (le noyau la bloque dans la récupération de mémoire) sans jamais la tuer, un mode de défaillance pire qu'un OOMKilled franc. Sur un cluster de production, ne compte pas dessus.
+
+### memory.oom.group : tuer tout le conteneur
+
+Le fichier `memory.oom.group` vaut **1** dans le cgroup du conteneur. Quand l'OOM killer se déclenche dans ce cgroup, il tue **tous** ses processus d'un coup, au lieu de choisir le plus gros. C'est le comportement par défaut du kubelet sur cgroups v2 depuis la version 1.28 : un conteneur dont on aurait tué un seul processus (un worker, par exemple) resterait dans un état incohérent. Le kubelet garde une porte de sortie : l'option `singleProcessOOMKill` (ajoutée en 1.32) rétablit l'ancien comportement, un seul processus tué. Elle n'apparaît pas dans la configuration de nos nœuds : elle n'est pas posée, et vaut donc `false` sur cgroups v2. La leçon [La mémoire](/parcours/kubernetes/performance/memoire-et-oom) le montre en action.
+
+## Le plafond au-dessus de tous
+
+`kubepods.slice` porte aussi un `memory.max` :
+
+```bash
+$ cat /sys/fs/cgroup/kubepods.slice/memory.max
+8319504384
+$ grep MemTotal /proc/meminfo
+MemTotal:        8124516 kB
+```
+
+8 124 516 Ki × 1024 = 8 319 504 384 octets : sur ce nœud sans réservation, le plafond est exactement la mémoire de la machine. C'est le plafond de **tous les Pods réunis**. Le kubelet le calcule à partir de la capacité du nœud moins les réservations ; la leçon [Pression sur un nœud](/parcours/kubernetes/performance/pression-sur-les-noeuds) le détaille. Retiens ici sa conséquence : quand la somme des Pods l'atteint, le **noyau** déclenche un OOM dans `kubepods.slice`, et tue le processus au plus mauvais score parmi **tous** les Pods du nœud, peut-être un conteneur qui était sagement sous sa propre limit.
+
+## Essaie
+
+Dans le playground **Kubernetes · 3 nœuds** (ou le lab du chapitre).
+
+<Etapes>
+<Etape title="Trouver le cgroup d'un Pod">
+Crée `web.yaml`, note son UID et son nœud. Ouvre un shell sur ce nœud et descends dans `/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<uid>.slice/`.
+
+**À observer :** deux dossiers `cri-containerd-*.scope` : celui de `web` et celui de `pause`. Compare le `cpu.weight` du Pod, de `web` et de `pause`.
+</Etape>
+<Etape title="Vérifier les formules">
+Crée trois Pods qui ne diffèrent que par leur request de CPU (`100m`, `1`, `2`). Calcule les poids attendus avec les deux formules, puis lis-les sur le nœud.
+
+**À observer :** 4, 39 et 79 au niveau Pod ; 17, 100 et 174 au niveau conteneur.
+</Etape>
+<Etape title="Faire bouger kubepods-burstable.slice">
+Lis `cpu.weight` de `kubepods-burstable.slice`, crée un Pod Burstable qui demande `2` CPU, relis-le.
+
+**À observer :** le poids de la tranche augmente : le kubelet l'a recalculé avec la nouvelle somme des requests.
+</Etape>
+<Etape title="Un conteneur sans limit">
+Ajoute à `web` un second conteneur sans aucune limit. Relis `cpu.max` et `memory.max` au niveau du Pod.
+
+**À observer :** `max` pour les deux : un seul conteneur sans plafond suffit à retirer celui du Pod.
+</Etape>
+</Etapes>
+
+## Les erreurs et les pièges
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `cpu.weight` du Pod ≠ celui du conteneur | Normal en 1.36 : le kubelet (linéaire) et runc (quadratique) convertissent les shares différemment. |
+| `cpu.max` vaut `max` au niveau du Pod alors que le conteneur a une limit | Un autre conteneur du Pod (sidecar, init restartable) n'a pas de limit. |
+| Pas de dossier `kubepods-burstable-pod<uid>.slice` | Mauvaise classe QoS (un Guaranteed est sous `kubepods.slice` directement), ou tirets non remplacés par `_`. |
+| `memory.min` à 0 malgré une request | Normal : sans MemoryQoS (alpha), la request mémoire ne descend pas au noyau. |
+| Le kubelet refuse de démarrer, message sur cgroup v1 | Le nœud est encore en cgroups v1 : migre l'OS (ou, en dernier recours, `failCgroupV1: false`). |
+| Un conteneur `OOMKilled` sous sa propre limit | Le plafond atteint était celui du Pod (tmpfs, sidecar) ou de `kubepods.slice` (le nœud entier). |
+
+## À retenir
+
+- Chaque Pod vit sous `kubepods.slice`, dans une tranche par classe QoS (sauf les Guaranteed), avec un cgroup par conteneur **plus un pour `pause`**. Le dossier du Pod se déduit de son UID, tirets remplacés par `_`.
+- Le **kubelet** écrit les cgroups du nœud, des classes et des Pods ; **runc** écrit ceux des conteneurs, à partir de ce que le kubelet transmet par le CRI.
+- **request CPU → shares (× 1,024) → cpu.weight**, avec deux conversions en 1.36 : linéaire pour le kubelet (250m → 10), quadratique pour runc (250m → 35). Les poids ne se comparent qu'entre frères.
+- **limit CPU → cpu.max** = limit × 100 000 µs ; **limit mémoire → memory.max**. Au niveau du Pod, c'est la somme, et un seul conteneur sans limit supprime le plafond du Pod.
+- La **request mémoire ne descend pas au noyau** : `memory.min` et `memory.high` restent vides tant que MemoryQoS (alpha depuis 1.22) n'est pas activé.
+- `memory.oom.group = 1` : un OOM tue le conteneur entier. Et `kubepods.slice/memory.max` plafonne la somme de tous les Pods du nœud.
