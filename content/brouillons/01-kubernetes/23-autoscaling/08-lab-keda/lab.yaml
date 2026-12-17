@@ -1,0 +1,300 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/
+# (produire.sh : dépose des travaux dans une liste Redis ; encodage.yaml : ScaledJob à compléter).
+#
+# Préparation (versions figées) :
+# - KEDA 2.21.1 (manifeste officiel, appliqué en server-side : ses CRD dépassent la limite de
+#   last-applied-configuration) : keda-operator, keda-metrics-apiserver, keda-admission.
+# - redis:8.12.2-alpine avec mot de passe (Secret redis, clé password).
+# - worker : 1 réplica, retire un travail de la liste « travaux » (BLPOP) et le traite en 6 s.
+# - ScaledObject worker SANS authentification : Redis le refuse (question 1, réparé à la question 2).
+#
+# ⟪à relever⟫ : durée du setup, mémoire du cluster (docker stats --no-stream), message exact de l'erreur
+# du ScaledObject (question 1), délai du passage à 0 après la réparation (question 2), tailles successives
+# des SuccessfulRescale (question 4), nommage des Jobs du ScaledJob (question 7).
+
+cluster:
+  workers: 1
+
+setup: |
+  curl -sSfL -o /tmp/keda-2.21.1.yaml https://github.com/kedacore/keda/releases/download/v2.21.1/keda-2.21.1.yaml
+  kubectl apply --server-side -f /tmp/keda-2.21.1.yaml >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: redis
+  stringData:
+    password: s3cr3t-file
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: redis
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: redis
+    template:
+      metadata:
+        labels:
+          app: redis
+      spec:
+        containers:
+          - name: redis
+            image: redis:8.12.2-alpine
+            command: ["sh", "-c", "exec redis-server --save '' --appendonly no --requirepass \"$REDIS_PASSWORD\""]
+            env:
+              - name: REDIS_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: redis
+                    key: password
+            ports:
+              - containerPort: 6379
+            resources:
+              requests:
+                cpu: 50m
+                memory: 32Mi
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: redis
+  spec:
+    selector:
+      app: redis
+    ports:
+      - port: 6379
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: worker
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: worker
+    template:
+      metadata:
+        labels:
+          app: worker
+      spec:
+        terminationGracePeriodSeconds: 5
+        containers:
+          - name: worker
+            image: redis:8.12.2-alpine
+            env:
+              - name: REDIS_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: redis
+                    key: password
+            command:
+              - sh
+              - -c
+              - |
+                while true; do
+                  job=$(redis-cli -h redis --no-auth-warning -a "$REDIS_PASSWORD" BLPOP travaux 5 | tail -n 1)
+                  if [ -n "$job" ]; then echo "$(date +%T) traite $job"; sleep 6; fi
+                done
+            resources:
+              requests:
+                cpu: 10m
+                memory: 16Mi
+  YAML
+  cat > /tmp/scaledobject.yaml <<'YAML'
+  apiVersion: keda.sh/v1alpha1
+  kind: ScaledObject
+  metadata:
+    name: worker
+  spec:
+    scaleTargetRef:
+      name: worker
+    pollingInterval: 5
+    cooldownPeriod: 30
+    minReplicaCount: 0
+    maxReplicaCount: 8
+    triggers:
+      - type: redis
+        metadata:
+          address: redis.default.svc:6379
+          listName: travaux
+          listLength: "5"
+  YAML
+  kubectl -n keda rollout status deployment/keda-operator --timeout=180s >/dev/null
+  kubectl -n keda rollout status deployment/keda-metrics-apiserver --timeout=120s >/dev/null
+  kubectl -n keda rollout status deployment/keda-admission --timeout=120s >/dev/null
+  kubectl wait --for=condition=Available apiservice/v1beta1.external.metrics.k8s.io --timeout=120s >/dev/null
+  kubectl rollout status deployment/redis --timeout=120s >/dev/null
+  kubectl rollout status deployment/worker --timeout=60s >/dev/null
+  # le webhook d'admission peut refuser les premières secondes (certificat en cours de création)
+  for i in $(seq 1 40); do kubectl apply -f /tmp/scaledobject.yaml >/dev/null 2>&1 && break; sleep 3; done
+  kubectl get scaledobject worker >/dev/null
+
+tasks:
+  - type: choice
+    title: "Le ScaledObject worker existe, mais il n'est pas prêt (READY à False) et le worker reste à 1 Pod alors que la liste est vide. Pourquoi ?"
+    hint: "Piste : kubectl get scaledobject worker, puis kubectl describe scaledobject worker (conditions et events). Méthode : si le message ne suffit pas, l'opérateur en dit plus : kubectl -n keda logs deploy/keda-operator | grep -i redis. Compare avec la commande de démarrage de Redis : kubectl get deploy redis -o yaml | grep -A2 command."
+    options:
+      - "Redis exige un mot de passe, et le ScaledObject n'en fournit aucun"
+      - "La liste « travaux » n'existe pas encore dans Redis"
+      - "KEDA refuse de gérer un Deployment qui a déjà 1 réplica"
+      - "Le serveur de métriques de KEDA n'est pas enregistré dans l'API"
+    answer: "Redis exige un mot de passe, et le ScaledObject n'en fournit aucun"
+    solution: |
+      kubectl get scaledobject worker
+      kubectl describe scaledobject worker
+      kubectl -n keda logs deploy/keda-operator | grep -i redis | tail -n 3
+      # ⟪à relever : condition Ready False et event KEDAScalerFailed, avec « NOAUTH Authentication required »⟫
+      # Une liste absente n'est pas une erreur pour Redis : LLEN renvoie 0, et KEDA conclut « inactif ».
+
+  - title: "Donne au ScaledObject worker le mot de passe de Redis sans l'écrire en clair : crée une TriggerAuthentication « redis-auth » qui lit la clé password du Secret redis, et fais-la utiliser par le déclencheur. Valide quand le ScaledObject est prêt et que worker est descendu à 0 Pod."
+    hint: "Piste : le déclencheur redis accepte un paramètre password, qu'une TriggerAuthentication peut fournir. Méthode : TriggerAuthentication avec spec.secretTargetRef (parameter: password, name: redis, key: password), puis authenticationRef: {name: redis-auth} dans spec.triggers[0] du ScaledObject. Commande : kubectl apply -f, puis kubectl get scaledobject worker et kubectl get deploy worker -w (la liste est vide : KEDA ramène worker à 0)."
+    solution: |
+      cat > ~/redis-auth.yaml <<'YAML'
+      apiVersion: keda.sh/v1alpha1
+      kind: TriggerAuthentication
+      metadata:
+        name: redis-auth
+      spec:
+        secretTargetRef:
+          - parameter: password
+            name: redis
+            key: password
+      YAML
+      kubectl apply -f ~/redis-auth.yaml
+      kubectl patch scaledobject worker --type=json -p '[{"op":"add","path":"/spec/triggers/0/authenticationRef","value":{"name":"redis-auth"}}]'
+      kubectl get scaledobject worker
+      kubectl get deploy worker -w
+    solve: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: keda.sh/v1alpha1
+      kind: TriggerAuthentication
+      metadata:
+        name: redis-auth
+      spec:
+        secretTargetRef:
+          - parameter: password
+            name: redis
+            key: password
+      YAML
+      kubectl patch scaledobject worker --type=json -p '[{"op":"add","path":"/spec/triggers/0/authenticationRef","value":{"name":"redis-auth"}}]'
+    check: |
+      test "$(kubectl get triggerauthentication redis-auth -o jsonpath='{.spec.secretTargetRef[0].parameter} {.spec.secretTargetRef[0].name} {.spec.secretTargetRef[0].key}')" = "password redis password"
+      test "$(kubectl get scaledobject worker -o jsonpath='{.spec.triggers[0].authenticationRef.name}')" = "redis-auth"
+      test "$(kubectl get scaledobject worker -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = "True"
+      test "$(kubectl get deploy worker -o jsonpath='{.spec.replicas}')" = "0"
+
+  - type: input
+    title: "KEDA a créé un HPA pour le ScaledObject worker. Quel est le nom de la métrique externe que ce HPA lit ?"
+    hint: "Piste : kubectl get hpa : son nom commence par keda-hpa-. Méthode : la métrique est dans spec.metrics, de type External. Commande : kubectl get hpa keda-hpa-worker -o jsonpath='{.spec.metrics[0].external.metric.name}'."
+    solution: |
+      kubectl get hpa
+      kubectl get hpa keda-hpa-worker -o jsonpath='{.spec.metrics[0].external.metric.name}'; echo
+      # s<n° du déclencheur>-<type>-<liste> : s0-redis-travaux
+      kubectl get --raw "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/s0-redis-travaux?labelSelector=scaledobject.keda.sh%2Fname%3Dworker" | jq .
+    answer_cmd: |
+      kubectl get hpa keda-hpa-worker -o jsonpath='{.spec.metrics[0].external.metric.name}'
+
+  - title: "Dépose 40 travaux dans la liste (sh ~/produire.sh 40) et regarde les workers arriver puis repartir. Valide quand le HPA de KEDA a porté worker à au moins 4 Pods."
+    hint: "Piste : deux acteurs se relaient, l'opérateur de KEDA (0 → 1) et le HPA keda-hpa-worker (1 → N). Méthode : surveille dans un terminal kubectl get deploy worker -w, dans un autre kubectl get hpa keda-hpa-worker -w. Commande : sh ~/produire.sh 40. Les montées du HPA laissent des events SuccessfulRescale : kubectl describe hpa keda-hpa-worker."
+    solution: |
+      sh ~/produire.sh 40
+      kubectl get deploy worker -w
+      # dans un autre terminal :
+      kubectl get hpa keda-hpa-worker -w
+      kubectl describe hpa keda-hpa-worker | tail -n 6
+      # ⟪à relever : 0 → 1 (opérateur, en moins de 5 s), puis 1 → 5 (+4 au plus par 15 s), puis 5 → 8⟫
+      # La liste vidée, le HPA redescend à 1 (après sa fenêtre de stabilisation),
+      # puis l'opérateur passe à 0 une fois cooldownPeriod (30 s) écoulé sans travaux.
+    solve: |
+      sh /root/produire.sh 40
+    check: |
+      kubectl get events --field-selector involvedObject.kind=HorizontalPodAutoscaler,involvedObject.name=keda-hpa-worker,reason=SuccessfulRescale -o json \
+        | jq -e '[.items[].message | capture("New size: (?<n>[0-9]+)") | .n | tonumber] | max >= 4' >/dev/null
+
+  - type: choice
+    title: "La liste contient 33 travaux, listLength vaut 5 et maxReplicaCount 8. Combien de Pods worker le HPA de KEDA demande-t-il (sans compter ses limites de vitesse) ?"
+    hint: "La métrique externe est de type AverageValue : le HPA divise la valeur totale par la cible, et arrondit au-dessus. Puis il applique minReplicaCount et maxReplicaCount."
+    options: ["6", "7", "8", "33"]
+    answer: "7"
+    solution: |
+      # AverageValue sur une métrique External : ceil(33 / 5) = ceil(6,6) = 7, sous le plafond de 8.
+      # Le nombre de Pods actuel n'entre pas dans le calcul.
+
+  - title: "Redis part en maintenance : mets le traitement en pause, worker à 0 Pod, même si des travaux arrivent, avec une annotation de KEDA (sans supprimer le ScaledObject). Puis dépose 20 travaux : ils doivent rester dans la liste."
+    hint: "Piste : KEDA a deux annotations de pause, l'une fige le nombre de Pods actuel, l'autre impose un nombre. Méthode : autoscaling.keda.sh/paused-replicas: \"0\" sur le ScaledObject. Commande : kubectl annotate scaledobject worker autoscaling.keda.sh/paused-replicas=0, puis sh ~/produire.sh 20, puis kubectl get deploy worker et la longueur de la liste (affichée par produire.sh)."
+    solution: |
+      kubectl annotate scaledobject worker autoscaling.keda.sh/paused-replicas=0
+      kubectl get scaledobject worker
+      kubectl describe scaledobject worker | grep -A3 -i paused
+      sh ~/produire.sh 20
+      kubectl get deploy worker
+      kubectl exec deploy/redis -- sh -c 'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" LLEN travaux'
+      # ⟪à relever : colonne PAUSED et condition Paused du ScaledObject ; le HPA keda-hpa-worker est-il supprimé ?⟫
+      # Pour reprendre : kubectl annotate scaledobject worker autoscaling.keda.sh/paused-replicas-
+    solve: |
+      kubectl annotate --overwrite scaledobject worker autoscaling.keda.sh/paused-replicas=0
+      sleep 10
+      sh /root/produire.sh 20
+    check: |
+      test "$(kubectl get scaledobject worker -o jsonpath='{.metadata.annotations.autoscaling\.keda\.sh/paused-replicas}')" = "0"
+      test "$(kubectl get deploy worker -o jsonpath='{.spec.replicas}')" = "0"
+      n=$(kubectl exec deploy/redis -- sh -c 'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" LLEN travaux')
+      test "$n" -ge 10
+
+  - title: "L'encodage vidéo est long : on veut un Job par vidéo, jamais interrompu. Complète ~/encodage.yaml : un ScaledJob « encodage » déclenché par la liste « videos » du même Redis, un Job par vidéo, avec la TriggerAuthentication redis-auth. Crée-le, dépose 6 vidéos (sh ~/produire.sh 6 videos), et valide quand des Jobs encodage-… ont été créés."
+    hint: "Piste : le déclencheur a la même forme que celui du ScaledObject worker (kubectl get scaledobject worker -o yaml). Méthode : triggers avec type: redis, metadata (address redis.default.svc:6379, listName videos, listLength \"1\" pour un Job par vidéo) et authenticationRef. Commande : kubectl apply -f ~/encodage.yaml, sh ~/produire.sh 6 videos, puis kubectl get jobs -w."
+    solution: |
+      # dans ~/encodage.yaml, remplacer la fin par :
+      #   triggers:
+      #     - type: redis
+      #       metadata:
+      #         address: redis.default.svc:6379
+      #         listName: videos
+      #         listLength: "1"
+      #       authenticationRef:
+      #         name: redis-auth
+      kubectl apply -f ~/encodage.yaml
+      sh ~/produire.sh 6 videos
+      kubectl get jobs -w
+      # ⟪à relever : 5 Jobs (maxReplicaCount) puis un 6e quand un Job se termine ; pas de HPA créé⟫
+      kubectl get hpa
+    solve: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: keda.sh/v1alpha1
+      kind: ScaledJob
+      metadata:
+        name: encodage
+      spec:
+        jobTargetRef:
+          backoffLimit: 2
+          template:
+            spec:
+              restartPolicy: Never
+              containers:
+                - name: encodeur
+                  image: redis:8.12.2-alpine
+                  env:
+                    - name: REDIS_PASSWORD
+                      valueFrom:
+                        secretKeyRef: {name: redis, key: password}
+                  command: ["sh", "-c", "v=$(redis-cli -h redis --no-auth-warning -a \"$REDIS_PASSWORD\" LPOP videos); echo encodage de $v; sleep 10"]
+        pollingInterval: 5
+        maxReplicaCount: 5
+        successfulJobsHistoryLimit: 10
+        triggers:
+          - type: redis
+            metadata:
+              address: redis.default.svc:6379
+              listName: videos
+              listLength: "1"
+            authenticationRef:
+              name: redis-auth
+      YAML
+      sh /root/produire.sh 6 videos
+    check: |
+      kubectl get scaledjob encodage -o json | jq -e '.spec.triggers[0].type == "redis" and .spec.triggers[0].metadata.listName == "videos" and .spec.triggers[0].authenticationRef.name == "redis-auth"' >/dev/null
+      kubectl get jobs -o json | jq -e '[.items[] | select(.metadata.name | startswith("encodage-"))] | length >= 1' >/dev/null

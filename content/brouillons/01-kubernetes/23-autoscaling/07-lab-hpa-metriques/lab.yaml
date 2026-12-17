@@ -1,0 +1,548 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation (versions figées) :
+# - Prometheus v3.17.0 (namespace monitoring) : un seul job qui découvre les Pods annotés
+#   prometheus.io/scrape=true, scrape toutes les 5 s, étiquettes namespace et pod ajoutées.
+# - Prometheus Adapter v0.12.0 (dernière publication, mai 2024) : APIService v1beta1 et v1beta2 de
+#   custom.metrics.k8s.io, relist toutes les 30 s. Sa configuration ne contient QUE la règle de
+#   http_requests_total (→ http_requests_per_second) : la règle de http_requests_in_flight manque (question 1).
+# - api : httpd busybox ; /cgi-bin/travail dort 2 s ; /cgi-bin/metrics publie http_requests_in_flight
+#   (processus CGI « travail » en cours, comptés avec ps) et http_requests_total.
+# - client : 10 boucles wget en parallèle vers api, à 0 réplica au départ.
+# Pas de metrics-server : le lab n'utilise que custom.metrics.k8s.io.
+#
+# ⟪à relever⟫ : durée du setup, mémoire (docker stats --no-stream) du cluster, et délais réels
+# (question 1 : métrique visible après le redémarrage ; question 4 : 1 → 5 Pods ; question 6 : retour à 1).
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: monitoring
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: prometheus
+    namespace: monitoring
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: prometheus-decouverte
+  rules:
+    - apiGroups: [""]
+      resources: [pods]
+      verbs: [get, list, watch]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: prometheus-decouverte
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: prometheus-decouverte
+  subjects:
+    - kind: ServiceAccount
+      name: prometheus
+      namespace: monitoring
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: prometheus
+    namespace: monitoring
+  data:
+    prometheus.yml: |
+      global:
+        scrape_interval: 5s
+      scrape_configs:
+        - job_name: pods
+          kubernetes_sd_configs:
+            - role: pod
+          relabel_configs:
+            - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+              action: keep
+              regex: "true"
+            - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+              regex: (.+)
+              target_label: __metrics_path__
+            - source_labels: [__meta_kubernetes_namespace]
+              target_label: namespace
+            - source_labels: [__meta_kubernetes_pod_name]
+              target_label: pod
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: prometheus
+    namespace: monitoring
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: prometheus
+    template:
+      metadata:
+        labels:
+          app: prometheus
+      spec:
+        serviceAccountName: prometheus
+        containers:
+          - name: prometheus
+            image: prom/prometheus:v3.17.0
+            args:
+              - --config.file=/etc/prometheus/prometheus.yml
+              - --storage.tsdb.path=/prometheus
+              - --storage.tsdb.retention.time=2h
+            ports:
+              - containerPort: 9090
+            resources:
+              requests:
+                cpu: 100m
+                memory: 128Mi
+              limits:
+                memory: 512Mi
+            volumeMounts:
+              - name: config
+                mountPath: /etc/prometheus
+              - name: data
+                mountPath: /prometheus
+        volumes:
+          - name: config
+            configMap:
+              name: prometheus
+          - name: data
+            emptyDir: {}
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: prometheus
+    namespace: monitoring
+  spec:
+    selector:
+      app: prometheus
+    ports:
+      - port: 9090
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: prometheus-adapter
+    namespace: monitoring
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: prometheus-adapter
+  rules:
+    - apiGroups: [""]
+      resources: [nodes, namespaces, pods, services]
+      verbs: [get, list, watch]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: prometheus-adapter
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: prometheus-adapter
+  subjects:
+    - kind: ServiceAccount
+      name: prometheus-adapter
+      namespace: monitoring
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: prometheus-adapter:system:auth-delegator
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: system:auth-delegator
+  subjects:
+    - kind: ServiceAccount
+      name: prometheus-adapter
+      namespace: monitoring
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: RoleBinding
+  metadata:
+    name: prometheus-adapter-auth-reader
+    namespace: kube-system
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: extension-apiserver-authentication-reader
+  subjects:
+    - kind: ServiceAccount
+      name: prometheus-adapter
+      namespace: monitoring
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: adapter-config
+    namespace: monitoring
+  data:
+    config.yaml: |
+      rules:
+        - seriesQuery: 'http_requests_total{namespace!="",pod!=""}'
+          resources:
+            overrides:
+              namespace: {resource: namespace}
+              pod: {resource: pod}
+          name:
+            matches: "^(.*)_total$"
+            as: "${1}_per_second"
+          metricsQuery: 'sum(rate(<<.Series>>{<<.LabelMatchers>>}[1m])) by (<<.GroupBy>>)'
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: prometheus-adapter
+    namespace: monitoring
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: prometheus-adapter
+    template:
+      metadata:
+        labels:
+          app: prometheus-adapter
+      spec:
+        serviceAccountName: prometheus-adapter
+        containers:
+          - name: prometheus-adapter
+            image: registry.k8s.io/prometheus-adapter/prometheus-adapter:v0.12.0
+            args:
+              - --prometheus-url=http://prometheus.monitoring.svc:9090/
+              - --config=/etc/adapter/config.yaml
+              - --metrics-relist-interval=30s
+              - --secure-port=6443
+              - --cert-dir=/tmp/cert
+            ports:
+              - containerPort: 6443
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+              limits:
+                memory: 256Mi
+            volumeMounts:
+              - name: config
+                mountPath: /etc/adapter
+              - name: tmp
+                mountPath: /tmp
+        volumes:
+          - name: config
+            configMap:
+              name: adapter-config
+          - name: tmp
+            emptyDir: {}
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: prometheus-adapter
+    namespace: monitoring
+  spec:
+    selector:
+      app: prometheus-adapter
+    ports:
+      - port: 443
+        targetPort: 6443
+  ---
+  apiVersion: apiregistration.k8s.io/v1
+  kind: APIService
+  metadata:
+    name: v1beta2.custom.metrics.k8s.io
+  spec:
+    group: custom.metrics.k8s.io
+    version: v1beta2
+    groupPriorityMinimum: 100
+    versionPriority: 200
+    insecureSkipTLSVerify: true
+    service:
+      name: prometheus-adapter
+      namespace: monitoring
+  ---
+  apiVersion: apiregistration.k8s.io/v1
+  kind: APIService
+  metadata:
+    name: v1beta1.custom.metrics.k8s.io
+  spec:
+    group: custom.metrics.k8s.io
+    version: v1beta1
+    groupPriorityMinimum: 100
+    versionPriority: 100
+    insecureSkipTLSVerify: true
+    service:
+      name: prometheus-adapter
+      namespace: monitoring
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: api-cgi
+    namespace: default
+  data:
+    travail: |
+      #!/bin/sh
+      echo x >> /tmp/requetes
+      echo "Content-Type: text/plain"
+      echo ""
+      sleep 2
+      echo "traité par $(hostname)"
+    metrics: |
+      #!/bin/sh
+      enc=$(ps | grep -c '[t]ravail')
+      tot=$(cat /tmp/requetes 2>/dev/null | wc -l)
+      echo "Content-Type: text/plain; version=0.0.4"
+      echo ""
+      echo "# HELP http_requests_in_flight Requetes en cours de traitement."
+      echo "# TYPE http_requests_in_flight gauge"
+      echo "http_requests_in_flight $((enc))"
+      echo "# HELP http_requests_total Requetes recues depuis le demarrage."
+      echo "# TYPE http_requests_total counter"
+      echo "http_requests_total $((tot))"
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: api
+    namespace: default
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: api
+    template:
+      metadata:
+        labels:
+          app: api
+        annotations:
+          prometheus.io/scrape: "true"
+          prometheus.io/path: /cgi-bin/metrics
+      spec:
+        containers:
+          - name: api
+            image: busybox:1.37
+            command: ["httpd", "-f", "-p", "80", "-h", "/www"]
+            ports:
+              - containerPort: 80
+            resources:
+              requests:
+                cpu: 50m
+                memory: 16Mi
+              limits:
+                memory: 64Mi
+            volumeMounts:
+              - name: cgi
+                mountPath: /www/cgi-bin
+        volumes:
+          - name: cgi
+            configMap:
+              name: api-cgi
+              defaultMode: 0755
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: api
+    namespace: default
+  spec:
+    selector:
+      app: api
+    ports:
+      - port: 80
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: client
+    namespace: default
+  spec:
+    replicas: 0
+    selector:
+      matchLabels:
+        app: client
+    template:
+      metadata:
+        labels:
+          app: client
+      spec:
+        containers:
+          - name: client
+            image: busybox:1.37
+            env:
+              - name: PARALLELE
+                value: "10"
+            command:
+              - sh
+              - -c
+              - |
+                for i in $(seq 1 $PARALLELE); do
+                  (while true; do wget -q -O /dev/null http://api/cgi-bin/travail; done) &
+                done
+                wait
+  YAML
+  kubectl -n monitoring rollout status deployment/prometheus --timeout=180s >/dev/null
+  kubectl -n monitoring rollout status deployment/prometheus-adapter --timeout=120s >/dev/null
+  kubectl rollout status deployment/api --timeout=60s >/dev/null
+  kubectl wait --for=condition=Available apiservice/v1beta2.custom.metrics.k8s.io --timeout=90s >/dev/null
+
+tasks:
+  - title: "L'appli api publie http_requests_in_flight, et Prometheus la collecte, mais l'API custom.metrics.k8s.io ne la connaît pas. Fais-la apparaître : la valeur de chaque Pod de api doit être lisible sous /apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/http_requests_in_flight."
+    hint: "Piste : remonte la chaîne. Prometheus a-t-il la série ? (kubectl -n monitoring exec deploy/prometheus -- wget -qO- 'http://localhost:9090/api/v1/query?query=http_requests_in_flight'). Que publie l'adaptateur ? (kubectl get --raw /apis/custom.metrics.k8s.io/v1beta2 | jq -r '.resources[].name'). Méthode : il manque une règle dans la ConfigMap adapter-config (namespace monitoring). Inspire-toi de la règle existante : même seriesQuery et mêmes resources, mais une jauge se publie telle quelle, sans name ni rate(). Commande : après la modification, kubectl -n monitoring rollout restart deployment/prometheus-adapter (la configuration n'est lue qu'au démarrage), puis attends la découverte (30 s ici)."
+    solution: |
+      kubectl get --raw /apis/custom.metrics.k8s.io/v1beta2 | jq -r '.resources[].name'
+      # seulement pods/http_requests_per_second et namespaces/http_requests_per_second
+      kubectl -n monitoring edit configmap adapter-config
+      # ajouter, dans rules :
+      #   - seriesQuery: 'http_requests_in_flight{namespace!="",pod!=""}'
+      #     resources:
+      #       overrides:
+      #         namespace: {resource: namespace}
+      #         pod: {resource: pod}
+      #     metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
+      kubectl -n monitoring rollout restart deployment/prometheus-adapter
+      kubectl -n monitoring rollout status deployment/prometheus-adapter
+      kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/http_requests_in_flight" | jq '.items[] | {pod: .describedObject.name, value}'
+    solve: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: adapter-config
+        namespace: monitoring
+      data:
+        config.yaml: |
+          rules:
+            - seriesQuery: 'http_requests_in_flight{namespace!="",pod!=""}'
+              resources:
+                overrides:
+                  namespace: {resource: namespace}
+                  pod: {resource: pod}
+              metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
+            - seriesQuery: 'http_requests_total{namespace!="",pod!=""}'
+              resources:
+                overrides:
+                  namespace: {resource: namespace}
+                  pod: {resource: pod}
+              name:
+                matches: "^(.*)_total$"
+                as: "${1}_per_second"
+              metricsQuery: 'sum(rate(<<.Series>>{<<.LabelMatchers>>}[1m])) by (<<.GroupBy>>)'
+      YAML
+      kubectl -n monitoring rollout restart deployment/prometheus-adapter
+      kubectl -n monitoring rollout status deployment/prometheus-adapter --timeout=80s
+    check: |
+      kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/http_requests_in_flight?labelSelector=app%3Dapi" \
+        | jq -e '[.items[] | select(.describedObject.kind == "Pod" and (.describedObject.name | startswith("api-")))] | length >= 1' >/dev/null
+
+  - type: choice
+    title: "Sous une charge, l'API renvoie pour un Pod de api : \"value\": \"2500m\". Que signifie cette valeur ?"
+    hint: "Les valeurs des API de métriques sont des quantités Kubernetes, comme les requests de CPU."
+    options:
+      - "2,5 requêtes en cours dans ce Pod"
+      - "2 500 requêtes en cours dans ce Pod"
+      - "2 500 millisecondes de latence"
+      - "2,5 requêtes par seconde"
+    answer: "2,5 requêtes en cours dans ce Pod"
+    solution: |
+      # 2500m est une quantité : 2500 millièmes, soit 2,5.
+      # Le HPA compare des quantités : avec averageValue "2", le ratio vaut 2,5 / 2 = 1,25.
+
+  - title: "Crée un HorizontalPodAutoscaler « api » (autoscaling/v2) pour le Deployment api : entre 1 et 6 Pods, sur la métrique de type Pods http_requests_in_flight, avec une cible de 2 requêtes en cours par Pod en moyenne. Il doit réussir à lire la métrique."
+    hint: "Piste : kubectl autoscale ne sait faire que le CPU et la mémoire, il faut un manifeste. Méthode : spec.metrics avec type: Pods, pods.metric.name et pods.target (type AverageValue, averageValue \"2\"). Commande : kubectl apply -f, puis kubectl describe hpa api : la condition ScalingActive doit être True (ValidMetricFound)."
+    solution: |
+      cat > /root/hpa-api.yaml <<'YAML'
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: api
+      spec:
+        scaleTargetRef:
+          apiVersion: apps/v1
+          kind: Deployment
+          name: api
+        minReplicas: 1
+        maxReplicas: 6
+        metrics:
+          - type: Pods
+            pods:
+              metric:
+                name: http_requests_in_flight
+              target:
+                type: AverageValue
+                averageValue: "2"
+      YAML
+      kubectl apply -f /root/hpa-api.yaml
+      kubectl describe hpa api        # ScalingActive True ValidMetricFound
+    check: |
+      test "$(kubectl get hpa api -o jsonpath='{.spec.scaleTargetRef.kind}/{.spec.scaleTargetRef.name}')" = "Deployment/api"
+      test "$(kubectl get hpa api -o jsonpath='{.spec.minReplicas}/{.spec.maxReplicas}')" = "1/6"
+      test "$(kubectl get hpa api -o jsonpath='{.spec.metrics[0].type}/{.spec.metrics[0].pods.metric.name}/{.spec.metrics[0].pods.target.type}/{.spec.metrics[0].pods.target.averageValue}')" = "Pods/http_requests_in_flight/AverageValue/2"
+      test "$(kubectl get hpa api -o jsonpath='{.status.conditions[?(@.type=="ScalingActive")].status}')" = "True"
+
+  - title: "Lance la charge : passe le Deployment client à 1 réplica (10 requêtes en parallèle, en boucle). Valide quand le HPA a fait grossir api à au moins 4 Pods."
+    hint: "kubectl scale deployment client --replicas=1, puis suis le HPA avec kubectl get hpa api -w (Ctrl+C pour arrêter). Compte 30 s à une minute : scrape (5 s), passage du HPA (15 s), démarrage des Pods."
+    solution: |
+      kubectl scale deployment client --replicas=1
+      kubectl get hpa api -w
+      # TARGETS 0/2 → 10/2 → 2/2 ; REPLICAS 1 → 5
+      kubectl describe hpa api | sed -n '/^Events/,$p'
+    solve: |
+      kubectl scale deployment client --replicas=1
+    check: |
+      test "$(kubectl get deployment client -o jsonpath='{.spec.replicas}')" -ge 1
+      test "$(kubectl get hpa api -o jsonpath='{.status.currentReplicas}')" -ge 4
+
+  - type: input
+    title: "Avec cette charge (10 requêtes en cours en permanence, réparties entre les Pods), et sans plafond, à combien de Pods le HPA se stabilise-t-il ? Réponds par un nombre."
+    hint: "Pour une métrique de type Pods en AverageValue : ceil(moyenne / cible × Pods). Écris-le avec la somme : la moyenne, c'est la somme divisée par le nombre de Pods. Vérifie ensuite avec kubectl get hpa api."
+    answer: "5"
+    solution: |
+      # ceil(somme / Pods / cible × Pods) = ceil(10 / 2) = 5.
+      # À 5 Pods, chacun a environ 2 requêtes en cours : ratio ≈ 1, dans la tolérance [0,9 ; 1,1].
+      kubectl get hpa api
+
+  - title: "Règle le comportement du HPA api : à la montée, au plus 2 Pods toutes les 30 secondes (et rien d'autre) ; à la descente, une fenêtre de stabilisation de 30 secondes. Puis arrête la charge (client à 0) : valide quand api est redescendu à 2 Pods ou moins."
+    hint: "Piste : tout se passe dans spec.behavior (scaleUp et scaleDown). Méthode : scaleUp.policies est une liste qui remplace les policies par défaut ; scaleDown.stabilizationWindowSeconds règle la fenêtre. Commande : kubectl edit hpa api (ou kubectl patch --type=merge), puis kubectl scale deployment client --replicas=0 et kubectl get hpa api -w. Compte environ une minute."
+    solution: |
+      kubectl patch hpa api --type=merge -p '{"spec":{"behavior":{"scaleUp":{"policies":[{"type":"Pods","value":2,"periodSeconds":30}]},"scaleDown":{"stabilizationWindowSeconds":30}}}}'
+      kubectl get hpa api -o jsonpath='{.spec.behavior}' | jq .
+      # scaleUp : stabilizationWindowSeconds 0 et selectPolicy Max ajoutés par l'API server, une seule policy
+      kubectl scale deployment client --replicas=0
+      kubectl get hpa api -w
+    solve: |
+      kubectl patch hpa api --type=merge -p '{"spec":{"behavior":{"scaleUp":{"policies":[{"type":"Pods","value":2,"periodSeconds":30}]},"scaleDown":{"stabilizationWindowSeconds":30}}}}'
+      kubectl scale deployment client --replicas=0
+    check: |
+      test "$(kubectl get hpa api -o jsonpath='{.spec.behavior.scaleDown.stabilizationWindowSeconds}')" = "30"
+      test "$(kubectl get hpa api -o jsonpath='{range .spec.behavior.scaleUp.policies[*]}{.type}/{.value}/{.periodSeconds} {end}')" = "Pods/2/30 "
+      test "$(kubectl get deployment client -o jsonpath='{.spec.replicas}')" = "0"
+      test "$(kubectl get hpa api -o jsonpath='{.status.currentReplicas}')" -le 2
+
+  - title: "Ajoute au HPA api une deuxième métrique, de type Pods : http_requests_per_second (déjà publiée par l'adaptateur), avec une cible de 3 requêtes par seconde par Pod en moyenne. Les deux métriques doivent être lues."
+    hint: "Piste : spec.metrics est une liste ; le HPA calcule une proposition par métrique et garde la plus grande. Méthode : ajoute un deuxième élément sur le modèle du premier. Commande : kubectl patch hpa api --type=json avec une opération add sur /spec/metrics/-, puis kubectl describe hpa api : les deux métriques doivent afficher une valeur, pas <unknown>."
+    solution: |
+      kubectl patch hpa api --type=json -p '[{"op":"add","path":"/spec/metrics/-","value":{"type":"Pods","pods":{"metric":{"name":"http_requests_per_second"},"target":{"type":"AverageValue","averageValue":"3"}}}}]'
+      kubectl describe hpa api | sed -n '/^Metrics/,/^Min/p'
+      # "http_requests_in_flight" on pods: 0 / 2
+      # "http_requests_per_second" on pods: 0 / 3
+    solve: |
+      kubectl patch hpa api --type=json -p '[{"op":"add","path":"/spec/metrics/-","value":{"type":"Pods","pods":{"metric":{"name":"http_requests_per_second"},"target":{"type":"AverageValue","averageValue":"3"}}}}]'
+    check: |
+      test "$(kubectl get hpa api -o jsonpath='{range .spec.metrics[*]}{.pods.metric.name}={.pods.target.averageValue} {end}')" = "http_requests_in_flight=2 http_requests_per_second=3 "
+      test "$(kubectl get hpa api -o jsonpath='{range .status.currentMetrics[*]}{.pods.metric.name} {end}')" = "http_requests_in_flight http_requests_per_second "
+      test "$(kubectl get hpa api -o jsonpath='{.status.conditions[?(@.type=="ScalingActive")].status}')" = "True"

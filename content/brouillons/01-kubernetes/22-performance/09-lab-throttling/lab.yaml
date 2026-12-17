@@ -1,0 +1,270 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation :
+# - metrics-server v0.9.1 (manifeste officiel, version figée), avec --kubelet-insecure-tls : il marche d'emblée.
+# - namespace shop, avec une LimitRange « defauts » qui ajoute une limit de CPU de 500m (et 256Mi de mémoire)
+#   à tout conteneur qui n'en déclare pas. C'est la cause cachée : le Deployment api ne déclare que des requests.
+# - api : un serveur HTTP Python (python:3.15-alpine). Chaque requête répartit 150 ms de calcul sur 6 processus
+#   (25 ms chacun, mesurés en temps CPU) : sans plafond, la réponse prend ~25 ms ; avec 500m (50 ms de quota par
+#   période de 100 ms), les 6 processus épuisent le quota en ~8 ms, et la réponse s'étale sur 3 périodes (~210 ms).
+# - client : une requête par seconde vers api, la durée de chaque réponse dans ses logs. En moyenne, api consomme
+#   donc ~150m, bien moins que sa limit de 500m : kubectl top ne montre rien d'anormal.
+#
+# Relevés sur un cluster de lab : (voir le compte rendu du chapitre)
+
+cluster:
+  workers: 1
+
+setup: |
+  curl -sSfL -o /tmp/metrics-server.yaml https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+  kubectl apply -f /tmp/metrics-server.yaml >/dev/null
+  kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
+  kubectl create namespace shop >/dev/null
+  until kubectl -n shop get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<'EOF2'
+  apiVersion: v1
+  kind: LimitRange
+  metadata:
+    name: defauts
+    namespace: shop
+  spec:
+    limits:
+      - type: Container
+        default:
+          cpu: 500m
+          memory: 256Mi
+        defaultRequest:
+          cpu: 100m
+          memory: 64Mi
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: api-code
+    namespace: shop
+  data:
+    api.py: |
+      import os, time
+      from http.server import BaseHTTPRequestHandler, HTTPServer
+      from multiprocessing import Pool
+
+      WORKERS = int(os.environ.get("WORKERS", "6"))
+      BURN_MS = float(os.environ.get("BURN_MS", "25"))
+
+      def burn(ms):
+          # calcule pendant « ms » millisecondes de temps CPU (le temps passé en pause ne compte pas)
+          t0 = time.process_time()
+          while time.process_time() - t0 < ms / 1000:
+              pass
+
+      class Handler(BaseHTTPRequestHandler):
+          def do_GET(self):
+              t0 = time.monotonic()
+              pool.map(burn, [BURN_MS] * WORKERS)
+              body = f"{(time.monotonic() - t0) * 1000:.0f} ms\n".encode()
+              self.send_response(200)
+              self.send_header("Content-Length", str(len(body)))
+              self.end_headers()
+              self.wfile.write(body)
+          def log_message(self, *args):
+              pass
+
+      if __name__ == "__main__":
+          pool = Pool(WORKERS)
+          HTTPServer(("", 8080), Handler).serve_forever()
+    client.py: |
+      import time, urllib.request
+      while True:
+          t0 = time.monotonic()
+          try:
+              urllib.request.urlopen("http://api/", timeout=5).read()
+              print(f"réponse en {(time.monotonic() - t0) * 1000:.0f} ms", flush=True)
+          except Exception as e:
+              print(f"erreur : {e}", flush=True)
+          time.sleep(1)
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: api
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: api
+    template:
+      metadata:
+        labels:
+          app: api
+      spec:
+        containers:
+          - name: api
+            image: python:3.15-alpine
+            command: ["python", "/app/api.py"]
+            env:
+              - name: WORKERS
+                value: "6"
+              - name: BURN_MS
+                value: "25"
+            ports:
+              - containerPort: 8080
+            resources:
+              requests:
+                cpu: 200m
+                memory: 128Mi
+            volumeMounts:
+              - name: code
+                mountPath: /app
+        volumes:
+          - name: code
+            configMap:
+              name: api-code
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: api
+    namespace: shop
+  spec:
+    selector:
+      app: api
+    ports:
+      - port: 80
+        targetPort: 8080
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: client
+    namespace: shop
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: client
+    template:
+      metadata:
+        labels:
+          app: client
+      spec:
+        containers:
+          - name: client
+            image: python:3.15-alpine
+            command: ["python", "/app/client.py"]
+            resources:
+              requests:
+                cpu: 50m
+                memory: 32Mi
+              limits:
+                cpu: 500m
+                memory: 64Mi
+            volumeMounts:
+              - name: code
+                mountPath: /app
+        volumes:
+          - name: code
+            configMap:
+              name: api-code
+  EOF2
+  kubectl -n shop rollout status deployment/api --timeout=180s >/dev/null
+  kubectl -n shop rollout status deployment/client --timeout=120s >/dev/null
+  kubectl -n kube-system rollout status deployment/metrics-server --timeout=120s >/dev/null
+
+tasks:
+  - type: choice
+    title: "Le client se plaint : ses requêtes vers api prennent environ 200 ms (kubectl logs -n shop deploy/client). Regarde la consommation de CPU du Pod api. Que montre-t-elle ?"
+    hint: "kubectl top pod -n shop, à comparer avec les ressources déclarées du Pod (kubectl get pod -n shop -l app=api -o jsonpath='{.items[0].spec.containers[0].resources}')."
+    options:
+      - "Une consommation bien inférieure à la limit : rien d'anormal en apparence"
+      - "Une consommation collée à la limit en permanence"
+      - "Aucune valeur : metrics-server ne marche pas"
+      - "Une consommation supérieure à la limit"
+    answer: "Une consommation bien inférieure à la limit : rien d'anormal en apparence"
+    solution: |
+      kubectl logs -n shop deploy/client --tail=5     # réponse en ~210 ms
+      kubectl top pod -n shop                         # api : ~150m en moyenne
+      kubectl get pod -n shop -l app=api -o jsonpath='{.items[0].spec.containers[0].resources}'
+      # limits cpu 500m : la moyenne sur 15 s est loin du plafond
+
+  - type: input
+    title: "Lis le plafond de CPU que le noyau applique au conteneur api. Quelle est la valeur exacte du fichier cpu.max de son cgroup ?"
+    hint: "Dans le conteneur, son propre cgroup est monté sur /sys/fs/cgroup : kubectl exec -n shop deploy/api -- cat /sys/fs/cgroup/cpu.max. Le format est « quota période », en microsecondes."
+    answer: "50000 100000"
+    solution: |
+      kubectl exec -n shop deploy/api -- cat /sys/fs/cgroup/cpu.max
+      # 50000 100000 : 50 ms de CPU par période de 100 ms, soit 500m
+
+  - type: choice
+    title: "Le Deployment api ne déclare que des requests. D'où vient sa limit de CPU de 500m ?"
+    hint: "Compare le template du Deployment (kubectl get deploy -n shop api -o yaml) avec le Pod créé. Qui modifie un Pod à sa création, dans un namespace ? kubectl get limitrange -n shop."
+    options:
+      - "De la LimitRange defauts du namespace, qui l'ajoute à la création du Pod"
+      - "Du kubelet, qui plafonne tout Pod Burstable à 500m"
+      - "De la classe QoS Burstable, dont c'est la valeur par défaut"
+      - "De metrics-server"
+    answer: "De la LimitRange defauts du namespace, qui l'ajoute à la création du Pod"
+    solution: |
+      kubectl get deploy -n shop api -o jsonpath='{.spec.template.spec.containers[0].resources}'   # requests seulement
+      kubectl describe limitrange -n shop defauts       # Default Limit cpu 500m
+      kubectl get pod -n shop -l app=api -o yaml | grep -A2 'limit-range\|limits:'
+
+  - type: choice
+    title: "Mesure le bridage pendant une dizaine de secondes : quelle part des périodes actives du conteneur api ont été bridées (écart de nr_throttled divisé par écart de nr_periods) ?"
+    hint: "cpu.stat, dans le cgroup du conteneur : kubectl exec -n shop deploy/api -- cat /sys/fs/cgroup/cpu.stat. Relève nr_periods et nr_throttled, attends 10 s, relève-les à nouveau, et fais le rapport des écarts."
+    options:
+      - "Moins de 5 %"
+      - "Entre 5 et 30 %"
+      - "Plus de 50 %"
+    answer: "Plus de 50 %"
+    solution: |
+      kubectl exec -n shop deploy/api -- cat /sys/fs/cgroup/cpu.stat; sleep 10; kubectl exec -n shop deploy/api -- cat /sys/fs/cgroup/cpu.stat
+      # nr_periods +30, nr_throttled +20 : deux périodes sur trois finissent bridées.
+      # Chaque requête vide le quota de 50 ms en ~8 ms (6 processus), puis attend la période suivante.
+
+  - title: "Fais retomber la latence : les réponses de api doivent prendre moins de 100 ms, sans aucun bridage, et le Pod doit garder sa request de CPU de 200m. La correction doit survivre à un redéploiement."
+    hint: "Une requête demande 150 ms de CPU, réparties sur 6 processus, en moins de 25 ms de temps réel. Quelle limit le permet ? Attention : si tu retires simplement la limit du Deployment, la LimitRange la remettra. Deux voies : corriger la LimitRange puis recréer le Pod, ou une limit explicite dans le Deployment, avec une vraie marge (le temps système compte aussi)."
+    solution: |
+      # Voie 1 : plus de plafond du tout. On retire la limit par défaut de la LimitRange, puis on recrée le Pod.
+      kubectl -n shop patch limitrange defauts --type=json -p '[{"op":"remove","path":"/spec/limits/0/default/cpu"}]'
+      kubectl -n shop rollout restart deployment api
+      kubectl -n shop rollout status deployment api
+      kubectl logs -n shop deploy/client --tail=3       # réponse en ~30 ms
+      # Voie 2 : une limit explicite dans le Deployment, avec de la marge. 150 ms de calcul par requête :
+      # 2 CPU (200 ms de quota par période) ne suffisent pas toujours (temps système de Python), 4 CPU oui.
+      #   kubectl set resources deployment api -n shop --limits=cpu=4
+    solve: |
+      kubectl -n shop patch limitrange defauts --type=json -p '[{"op":"remove","path":"/spec/limits/0/default/cpu"}]'
+      kubectl -n shop rollout restart deployment api
+      kubectl -n shop rollout status deployment api --timeout=80s
+    check: |
+      kubectl -n shop rollout status deployment api --timeout=5s >/dev/null
+      test "$(kubectl -n shop get pod -l app=api --field-selector=status.phase=Running -o jsonpath='{.items[*].spec.containers[0].resources.requests.cpu}')" = "200m"
+      before=$(kubectl -n shop exec deploy/api -- sh -c 'grep nr_throttled /sys/fs/cgroup/cpu.stat' | cut -d' ' -f2)
+      med=$(kubectl -n shop exec deploy/client -- python -c '
+      import time, urllib.request
+      d = []
+      for _ in range(5):
+          t0 = time.monotonic(); urllib.request.urlopen("http://api/", timeout=5).read(); d.append((time.monotonic() - t0) * 1000)
+      print(int(sorted(d)[2]))')
+      after=$(kubectl -n shop exec deploy/api -- sh -c 'grep nr_throttled /sys/fs/cgroup/cpu.stat' | cut -d' ' -f2)
+      echo "médiane ${med} ms, nr_throttled +$((after - before))"
+      test "$med" -lt 100
+      test "$after" = "$before"
+
+  - type: input
+    title: "Dans l'onglet ssh node01, trouve le cgroup du Pod api (le niveau du Pod, pas celui du conteneur) et lis son cpu.weight. Quelle valeur y trouves-tu ?"
+    hint: "Les Pods Burstable sont sous /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/, dans un dossier qui porte l'UID du Pod (les tirets deviennent des _). L'UID : kubectl get pod -n shop -l app=api -o jsonpath='{.items[0].metadata.uid}'. Compare avec la formule de la leçon sur les cgroups : le kubelet n'utilise pas la même conversion que runc."
+    answer_cmd: |
+      m=$(kubectl -n shop get pod -l app=api --field-selector=status.phase=Running -o jsonpath='{.items[0].spec.containers[0].resources.requests.cpu}')
+      case "$m" in *m) m=${m%m} ;; *) m=$((m * 1000)) ;; esac
+      s=$((m * 1024 / 1000)); [ "$s" -lt 2 ] && s=2
+      echo $((1 + (s - 2) * 9999 / 262142))
+    solve: |
+      kubectl get pod -n shop -l app=api -o jsonpath='{.items[0].metadata.uid}' | tr - _
+    solution: |
+      kubectl get pod -n shop -l app=api -o jsonpath='{.items[0].metadata.uid}' | tr - _
+      # Dans l'onglet ssh node01, avec cet UID :
+      cat /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<uid>.slice/cpu.weight
+      # 8 : 200m → 204 shares → 1 + (204 − 2) × 9999 / 262142 (calcul entier du kubelet).
+      # Le cgroup du conteneur, en dessous, affiche 29 : runc utilise une autre conversion.

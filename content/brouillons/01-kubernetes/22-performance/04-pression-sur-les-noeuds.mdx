@@ -1,0 +1,284 @@
+---
+title: "Pression sur un nœud : allocatable, réservations, seuils d'éviction, configuration du kubelet"
+description: "Le calcul exact de l'allocatable, ce que le kubelet applique vraiment au noyau (kubepods.slice), modifier la KubeletConfiguration d'un nœud et le vérifier par configz, puis une vraie éviction pour pression mémoire, avec ses conditions, sa taint, son ordre et ses messages."
+duration: 18
+---
+
+Un nœud de 16 Gio n'offre jamais 16 Gio aux Pods. Le système d'exploitation, le kubelet, containerd, journald, sshd, le noyau lui-même ont besoin de mémoire et de CPU. Si les Pods peuvent tout prendre, le premier pic de charge fait tomber le kubelet ou containerd, et le nœud passe `NotReady` avec tous ses Pods. C'est l'un des incidents les plus coûteux en production : une saturation d'un seul nœud qui se propage, Pod expulsé après Pod expulsé, aux nœuds voisins.
+
+Le kubelet a deux défenses : **réserver** une part du nœud que les Pods ne verront jamais, et **expulser** des Pods avant que la mémoire ne manque vraiment. Tu as vu l'éviction de l'extérieur dans [Dépasser ses limites](/parcours/kubernetes/scheduling/depasser-ses-limites). Cette leçon la règle, la provoque pour de vrai sur un nœud, et lit chaque trace qu'elle laisse.
+
+## Capacity et allocatable
+
+Chaque nœud publie deux jeux de chiffres :
+
+```bash
+$ kubectl describe node node02 | sed -n '/^Capacity/,/^System Info/p'
+Capacity:
+  cpu:                10
+  ephemeral-storage:  474064968Ki
+  hugepages-1Gi:      0
+  hugepages-2Mi:      0
+  hugepages-32Mi:     0
+  hugepages-64Ki:     0
+  memory:             8124516Ki
+  pods:               110
+Allocatable:
+  cpu:                10
+  ephemeral-storage:  474064968Ki
+  hugepages-1Gi:      0
+  hugepages-2Mi:      0
+  hugepages-32Mi:     0
+  hugepages-64Ki:     0
+  memory:             8124516Ki
+  pods:               110
+System Info:
+```
+
+- **capacity** : ce que la machine possède. Pour la mémoire, c'est `MemTotal` de `/proc/meminfo` (moins ce que le noyau garde au démarrage, pas la RAM physique) ; pour le CPU, le nombre de processeurs logiques.
+- **allocatable** : ce qui reste pour les Pods. C'est **le seul** chiffre que le scheduler regarde (leçon [Comment le scheduler décide](/parcours/kubernetes/scheduling/scheduler)).
+
+Sur ce nœud de lab, les deux sont identiques, au Ki près. On verra pourquoi un peu plus bas : ses kubelets n'ont même pas de seuil d'éviction sur la mémoire.
+
+Le kubelet le calcule ainsi :
+
+> allocatable = capacity − kubeReserved − systemReserved − seuil d'éviction dur
+
+| Réglage de la `KubeletConfiguration` | Pour qui | Défaut |
+| --- | --- | --- |
+| `kubeReserved` | le kubelet, le runtime de conteneurs | rien |
+| `systemReserved` | l'OS : systemd, journald, sshd, le noyau | rien |
+| `evictionHard` | le coussin qui déclenche l'éviction | `memory.available<100Mi`, et des seuils de disque |
+| `reservedSystemCPUs` | une liste explicite de CPU pour le système (remplace la part CPU des deux premiers) | rien |
+
+Sans réglage, un nœud kubeadm n'a **aucune réservation** : seuls les 100Mi du seuil d'éviction séparent capacity et allocatable. C'est raisonnable pour un lab, risqué en production. Les fournisseurs cloud règlent des réservations qui croissent avec la taille du nœud ; à titre d'exemple, GKE réserve 25 % des 4 premiers Gio de mémoire, 20 % des 4 suivants, 10 % des 8 suivants, et ainsi de suite, plus 100Mi pour l'éviction.
+
+<Schema src="/schemas/kubernetes/pression-sur-les-noeuds.png" alt="Une barre représente la mémoire d'un nœud de 16Gi : l'allocatable de 14348Mi pour les Pods, puis le seuil d'éviction de 500Mi, systemReserved 512Mi et kubeReserved 1Gi. Le plafond du cgroup kubepods.slice, 14848Mi, couvre l'allocatable et le seuil d'éviction." />
+
+### Ce que le noyau applique
+
+L'allocatable sert au scheduler. Mais le kubelet le fait aussi respecter par le noyau, via le `memory.max` de `kubepods.slice` (option `enforceNodeAllocatable: ["pods"]`, le défaut). Et là, une subtilité : le plafond du noyau **n'enlève pas** le seuil d'éviction.
+
+> kubepods.slice/memory.max = capacity − kubeReserved − systemReserved
+
+Raisonnement : si les Pods dépassent l'allocatable, ils entament le coussin d'éviction, et c'est au **kubelet** d'agir en expulsant. Le noyau n'intervient qu'au-delà, quand le coussin est entièrement consommé. On le vérifie dans l'expérience plus bas.
+
+`enforceNodeAllocatable` accepte aussi `system-reserved` et `kube-reserved`, qui plafonnent les cgroups des démons système (à désigner avec `systemReservedCgroup` et `kubeReservedCgroup`). C'est rarement fait : un `systemd` ou un `containerd` tué par son propre plafond est bien pire qu'un Pod expulsé.
+
+## Modifier la configuration d'un kubelet
+
+La configuration vit dans `/var/lib/kubelet/config.yaml` (leçon [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud)). On la modifie, on redémarre le kubelet, et on **vérifie** ce qu'il a vraiment chargé. Le kubelet sert sa configuration effective sur `/configz`, accessible à travers l'API server :
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node02/proxy/configz | jq -c '.kubeletconfig | {systemReserved, kubeReserved, evictionHard, evictionPressureTransitionPeriod, enforceNodeAllocatable, mergeDefaultEvictionSettings}'
+{"systemReserved":null,"kubeReserved":null,"evictionHard":{"imagefs.available":"0%","nodefs.available":"0%","nodefs.inodesFree":"0%"},"evictionPressureTransitionPeriod":"5m0s","enforceNodeAllocatable":["pods"],"mergeDefaultEvictionSettings":false}
+$ cat /sys/fs/cgroup/kubepods.slice/memory.max
+8319504384
+```
+
+Sur `node02` (onglet « ssh node02 »), on ajoute des réservations :
+
+```bash
+$ cp /var/lib/kubelet/config.yaml /root/config.orig
+$ cat >> /var/lib/kubelet/config.yaml <<'FIN'
+systemReserved:
+  memory: 512Mi
+kubeReserved:
+  memory: 1Gi
+FIN
+$ systemctl restart kubelet
+```
+
+Les Pods qui tournent ne sont **pas** redémarrés par un redémarrage du kubelet : il les retrouve en interrogeant containerd. Le kubelet a lu sa nouvelle configuration :
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node02/proxy/configz | jq -c '.kubeletconfig | {systemReserved, kubeReserved, evictionHard}'
+{"systemReserved":{"memory":"512Mi"},"kubeReserved":{"memory":"1Gi"},"evictionHard":{"imagefs.available":"0%","nodefs.available":"0%","nodefs.inodesFree":"0%"}}
+$ kubectl get node node02 -o jsonpath='{.status.capacity.memory} {.status.allocatable.memory}{"\n"}'
+8124516Ki 6551652Ki
+$ cat /sys/fs/cgroup/kubepods.slice/memory.max
+6708891648
+```
+
+L'allocatable a baissé de 8 124 516 − 6 551 652 = 1 572 864 Ki, soit exactement 1536Mi (512Mi + 1Gi). Et `kubepods.slice/memory.max` est passé de 8 319 504 384 à 6 708 891 648 octets : 1 610 612 736 octets de moins, les mêmes 1536Mi. Le kubelet l'a annoncé par un event sur le nœud, `NodeAllocatableEnforced` : « Updated Node Allocatable limit across pods ».
+
+<Encadre type="danger" title="Une modification locale ne survit pas à kubeadm">
+Sur un cluster kubeadm, la configuration « officielle » des kubelets est la ConfigMap **`kubelet-config`** de `kube-system`. `kubeadm join` et `kubeadm upgrade node` **réécrivent** `/var/lib/kubelet/config.yaml` à partir d'elle : ta modification locale disparaît à la prochaine mise à jour (leçon [Mises à jour](/parcours/kubernetes/administration/mises-a-jour)). Pour un réglage durable, on modifie la ConfigMap, ou on dépose un fichier dans un dossier de *drop-in* (`--config-dir`, par exemple `/etc/kubernetes/kubelet.conf.d/`), que le kubelet fusionne par-dessus `config.yaml` et que kubeadm ne touche pas. Vérifie avant de compter dessus : sur les nœuds de ce cours, le kubelet est lancé sans cette option (`ps -o args= -C kubelet` ne montre que `--config=/var/lib/kubelet/config.yaml`, les deux kubeconfig et quelques options du nœud), et le dossier `/etc/kubernetes/kubelet.conf.d` n'existe pas.
+</Encadre>
+
+Si le fichier est invalide, le kubelet refuse de démarrer, et le nœud passe `NotReady` au bout d'une quarantaine de secondes : garde toujours une copie avant de modifier, et suis `journalctl -u kubelet -f` pendant le redémarrage.
+
+## Les seuils d'éviction
+
+### Les signaux
+
+Le kubelet surveille des **signaux** et les compare à des **seuils** :
+
+| Signal | Calcul | Condition du nœud |
+| --- | --- | --- |
+| `memory.available` | capacity − working set du nœud | `MemoryPressure` |
+| `allocatableMemory.available` | allocatable − working set des Pods ; signal interne, que le kubelet ajoute de lui-même avec le seuil de `memory.available` (quand `enforceNodeAllocatable` contient `pods`) | `MemoryPressure` |
+| `nodefs.available`, `nodefs.inodesFree` | le disque de `/var/lib/kubelet` | `DiskPressure` |
+| `imagefs.available`, `imagefs.inodesFree` | le disque des images | `DiskPressure` |
+| `pid.available` | PID restants | `PIDPressure` |
+
+`memory.available` utilise le working set (leçon précédente) : le cache actif du nœud compte comme utilisé. Le kubelet l'évalue toutes les **10 secondes** (`housekeeping-interval`), et peut aussi être réveillé par le noyau dès qu'un seuil est franchi (`kernelMemcgNotification: true`, désactivé par défaut).
+
+### Dur, doux, et les délais
+
+- **`evictionHard`** : dès que le seuil est franchi, le kubelet expulse, **sans délai de grâce** (les conteneurs reçoivent un `SIGKILL`, pas de `preStop`).
+- **`evictionSoft`** + **`evictionSoftGracePeriod`** : le seuil doit rester franchi pendant toute la durée de grâce ; l'expulsion respecte alors un délai d'arrêt, plafonné par **`evictionMaxPodGracePeriod`**.
+- **`evictionMinimumReclaim`** : une fois l'éviction lancée, continuer jusqu'à libérer ce supplément, pour éviter d'expulser un Pod toutes les 10 secondes.
+- **`evictionPressureTransitionPeriod`** (5 minutes par défaut) : combien de temps la condition reste à `True` **après** que le signal est repassé au-dessus du seuil. Pendant ce temps, la taint `node.kubernetes.io/memory-pressure:NoSchedule` reste posée, et les Pods de remplacement ne peuvent pas revenir sur ce nœud.
+
+Un réglage de production typique combine les deux : un seuil doux confortable avec une grâce d'une à deux minutes (on laisse passer un pic, on arrête proprement), et un seuil dur plus bas, filet de sécurité contre les montées brutales.
+
+<Encadre type="attention" title="Remplacer, pas compléter">
+`evictionHard` **remplace** la liste par défaut : dès que tu écris un seul signal, les autres ne valent plus leur défaut mais **zéro** (pas de seuil). Écrire seulement `memory.available: "500Mi"` supprime donc les seuils de disque. Deux parades : écrire la liste complète, ou mettre `mergeDefaultEvictionSettings: true`, qui recomplète les signaux absents avec leur défaut. On le vérifie sur `node02`, en remplaçant les trois seuils de disque par un seul seuil mémoire de 300Mi :
+
+```bash
+$ sed -i -e '/^evictionHard:/,/^[a-zA-Z]/{/^  /d}' -e 's#^evictionHard:#evictionHard:\n  memory.available: 300Mi#' /var/lib/kubelet/config.yaml
+$ systemctl restart kubelet
+$ kubectl get --raw /api/v1/nodes/node02/proxy/configz | jq -c '.kubeletconfig | {evictionHard, mergeDefaultEvictionSettings}'
+{"evictionHard":{"memory.available":"300Mi"},"mergeDefaultEvictionSettings":false}
+$ kubectl get node node02 -o jsonpath='{.status.capacity.memory} {.status.allocatable.memory}{"\n"}'
+8124516Ki 6244452Ki
+$ cat /sys/fs/cgroup/kubepods.slice/memory.max
+6708891648
+```
+
+Les seuils de disque ont disparu de la configuration effective. Au passage, la règle de la section précédente se confirme : l'allocatable perd 307 200 Ki (300Mi), mais `kubepods.slice/memory.max` ne bouge pas. C'est ce piège qui explique la configuration des nœuds de lab de ce cours : leurs seuils de disque sont écrits à `0%`, et comme la liste ne contient pas `memory.available`, **ils n'ont aucun seuil mémoire** : sans modification, leur kubelet n'expulse jamais pour la mémoire.
+</Encadre>
+
+## L'expérience : une vraie éviction
+
+Les nœuds des labs partagent la mémoire de leur machine hôte (plusieurs Gio). Pour reproduire un petit nœud saturé sans saturer la machine, on fait l'inverse : on place le seuil juste sous la mémoire disponible actuelle. Le kubelet se croit alors à 300 Mio de la catastrophe. On raccourcit aussi `evictionPressureTransitionPeriod` à 30 s, pour ne pas attendre 5 minutes à chaque cycle.
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node02/proxy/stats/summary | jq '.node.memory.availableBytes / 1048576 | floor'
+6864
+$ cp /var/lib/kubelet/config.yaml /root/config.orig2
+$ sed -i -e 's#^evictionHard:#evictionHard:\n  memory.available: 6564Mi#' -e '/^evictionPressureTransitionPeriod:/d' /var/lib/kubelet/config.yaml
+$ echo 'evictionPressureTransitionPeriod: 30s' >> /var/lib/kubelet/config.yaml
+$ systemctl restart kubelet
+$ kubectl get node node02 -o jsonpath='{.status.capacity.memory} {.status.allocatable.memory}{"\n"}'
+8124516Ki 1402980Ki
+```
+
+Trois Deployments dans le namespace `prod`, tous sur `node02`. Le seuil a été mesuré une fois `web` et `cache` lancés ; `rapport` arrive ensuite :
+
+| Deployment | Consomme | Request mémoire | Dépasse sa request de |
+| --- | --- | --- | --- |
+| `web` (2 Pods) | 250 Mio chacun | 32Mi | 218 Mio chacun |
+| `cache` | 150 Mio | aucune (BestEffort) | 150 Mio |
+| `rapport` | monte à 400 Mio, par 50 Mio toutes les 2 s | 450Mi | rien |
+
+`rapport` fait franchir le seuil de 100 Mio : il suffit d'expulser un seul Pod pour repasser au-dessus.
+
+```bash
+$ kubectl apply -f rapport.yaml
+# relevé toutes les 4 s : mémoire disponible du nœud, condition MemoryPressure, taints, état des Pods de prod
+t+0s   avail=6866Mi MP=False | cache-rc2pb:Running rapport-rtnn2:ContainerCreating web-8g9r7:Running web-v6s8q:Running
+t+8s   avail=6655Mi MP=False | cache-rc2pb:Running rapport-rtnn2:Running web-8g9r7:Running web-v6s8q:Running
+t+21s  avail=6708Mi MP=True taints=node.kubernetes.io/memory-pressure | cache-rc2pb:Running rapport-rtnn2:Running web-8g9r7:Error web-rcqdl:Pending web-v6s8q:Running
+t+42s  avail=6709Mi MP=True taints=node.kubernetes.io/memory-pressure | cache-rc2pb:Running rapport-rtnn2:Running web-8g9r7:Error web-rcqdl:Pending web-v6s8q:Running
+t+59s  avail=6706Mi MP=True taints=node.kubernetes.io/memory-pressure | cache-rc2pb:Running rapport-rtnn2:Running web-8g9r7:Error web-rcqdl:ContainerCreating web-v6s8q:Running
+t+63s  avail=6444Mi MP=False | cache-rc2pb:Running rapport-rtnn2:Running web-8g9r7:Error web-9llgb:ContainerCreating web-rcqdl:Running web-v6s8q:Error
+t+67s  avail=6442Mi MP=False | cache-rc2pb:Error … rapport-rtnn2:Running web-8g9r7:Error web-9llgb:Running web-rcqdl:Running web-v6s8q:Error
+```
+
+Lis la scène dans l'ordre :
+
+1. **t+21s** : `rapport` a fini de grossir, `memory.available` est passé sous 6564Mi. Le kubelet pose la condition `MemoryPressure` et la taint `node.kubernetes.io/memory-pressure:NoSchedule`, et il expulse **un** Pod : `web-8g9r7`. `kubectl get pods` l'affiche en `Error` ; c'est dans `.status.reason` qu'on lit `Evicted`.
+2. Le Deployment recrée aussitôt `web-rcqdl`, qui reste **Pending** : la taint lui ferme le nœud.
+3. La mémoire disponible est repassée au-dessus du seuil (6708Mi), mais la condition reste `True` pendant `evictionPressureTransitionPeriod`, ici 30 s.
+4. **t+59s** : la taint tombe, `web-rcqdl` démarre et réalloue ses 250 Mio. Le seuil est de nouveau franchi, et cette fois le kubelet expulse **`web-v6s8q`**, puis **`cache`**.
+
+Le nœud est entré dans une boucle : chaque Pod expulsé revient dès que la pression retombe, et la recrée. Rien ne s'arrêtera tant que la somme des Pods ne tiendra pas sous le seuil.
+
+### Les traces
+
+```bash
+$ kubectl describe pod -n prod cache-657d55d6f7-2gnzc | grep -E '^(Status|Reason|Message):'
+Status:           Failed
+Reason:           Evicted
+Message:          The node was low on resource: memory. Threshold quantity: 6564Mi, available: 6587516Ki. Container cache was using 157628Ki, request is 0, has larger consumption of memory.
+$ kubectl get pod -n prod cache-657d55d6f7-2gnzc -o jsonpath='{.status.conditions[?(@.type=="DisruptionTarget")]}'
+{"lastProbeTime":null,"lastTransitionTime":"2026-12-12T11:21:24Z","message":"The node was low on resource: memory. Threshold quantity: 6564Mi, available: 6587516Ki. Container cache was using 157628Ki, request is 0, has larger consumption of memory. ","observedGeneration":1,"reason":"TerminationByKubelet","status":"True","type":"DisruptionTarget"}
+$ kubectl describe node node02 | grep -A2 -E '^Taints|MemoryPressure'
+Taints:             node.kubernetes.io/memory-pressure:NoSchedule
+  MemoryPressure   True    Sat, 12 Dec 2026 12:21:25 +0100   Sat, 12 Dec 2026 12:21:25 +0100   KubeletHasInsufficientMemory   kubelet has insufficient memory available
+$ kubectl get events --field-selector involvedObject.kind=Node,involvedObject.name=node02
+LAST SEEN   TYPE      REASON                      OBJECT        MESSAGE
+11s         Warning   EvictionThresholdMet        node/node02   Attempting to reclaim memory
+8s          Normal    NodeHasInsufficientMemory   node/node02   Node node02 status is now: NodeHasInsufficientMemory
+$ kubectl get events -n prod --field-selector reason=Evicted | tail -3
+9s          Warning   Evicted             pod/cache-657d55d6f7-xfk9x      The node had condition: [MemoryPressure].
+9s          Warning   Evicted             pod/cache-657d55d6f7-9h8n4      The node had condition: [MemoryPressure].
+8s          Warning   Evicted             pod/cache-657d55d6f7-v6xqm      The node had condition: [MemoryPressure].
+```
+
+Le message dit tout : la ressource, le seuil, ce qui restait, le conteneur, sa consommation et sa request. Le message est celui de l'éviction de `cache` ; celles de `web` ont la même forme. Le kubelet n'a pas choisi le plus gros consommateur (`rapport`, 400 Mio) : il a choisi parmi les Pods qui **dépassent leur request**, et parmi eux celui qui dépasse le plus. C'est l'ordre de la leçon [Dépasser ses limites](/parcours/kubernetes/scheduling/depasser-ses-limites), appliqué à la lettre : la meilleure protection d'un Pod critique n'est pas une limit, c'est **une request qui couvre sa consommation**, puis une PriorityClass plus haute que ses voisins.
+
+Les trois dernières lignes montrent un second mécanisme, plus discret. Le message n'est pas le même : « The node had condition: [MemoryPressure] ». Ces Pods `cache` n'ont jamais démarré. Le scheduler les a placés sur `node02` dans la fraction de seconde où la taint n'était pas encore posée, et le kubelet les a refusés à l'**admission** : sous `MemoryPressure`, il n'accepte plus aucun Pod **BestEffort**. Le refus porte la raison `Evicted`, et le ReplicaSet en recrée un aussitôt. En une minute, l'expérience a laissé 28 Pods `cache` en `Failed` dans le namespace. Un Pod BestEffort derrière un Deployment, sur un nœud en pression, c'est une avalanche d'objets morts.
+
+### Et après correction
+
+On protège `web` comme le recommande la règle : une request qui couvre sa consommation (300Mi) et une PriorityClass `critique` (valeur 100000) :
+
+```bash
+$ kubectl create priorityclass critique --value=100000 --description="services exposés aux clients"
+priorityclass.scheduling.k8s.io/critique created
+$ kubectl -n prod patch deployment web -p '{"spec":{"template":{"spec":{"priorityClassName":"critique","containers":[{"name":"web","resources":{"requests":{"memory":"300Mi"}}}]}}}}'
+deployment.apps/web patched
+$ kubectl -n prod get pods --field-selector=status.phase!=Failed
+NAME                       READY   STATUS    RESTARTS   AGE
+cache-657d55d6f7-pcfdt     1/1     Running   0          …
+rapport-6f559d484b-9sq4n   0/1     Pending   0          …
+web-78bf64474-f7lhx        1/1     Running   0          …
+web-78bf64474-n95dj        1/1     Running   0          …
+```
+
+Pendant le déploiement des nouveaux Pods `web`, c'est **`rapport`** (priorité 0) qui a été arrêté : plus aucun Pod ne dépassait sa request, et la priorité départage. Son remplaçant est resté `Pending` pendant toute la suite du relevé, alors que le nœud n'avait plus ni pression ni taint : une fois les 600Mi de `web` réservés, ses 450Mi ne tiennent plus dans les 1370Mi d'allocatable. C'est le bon résultat. Le traitement par lots attendra, ou ira sur un autre nœud, et le service client tient.
+
+## Essaie
+
+Le [lab de ce chapitre](/parcours/kubernetes/performance/lab-pression-noeud) part exactement de cette situation : un nœud qui expulse ses Pods en boucle. Dans le playground, tu peux refaire les étapes de configuration :
+
+<Etapes>
+<Etape title="Lire la configuration effective">
+`kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq '.kubeletconfig | {kubeReserved, systemReserved, evictionHard, enforceNodeAllocatable}'`.
+
+**À observer :** pas de réservation, et des seuils de disque à `0%`.
+</Etape>
+<Etape title="Réserver">
+Sur `node01`, ajoute `systemReserved: {memory: 256Mi}` et `kubeReserved: {memory: 256Mi}` à `/var/lib/kubelet/config.yaml`, redémarre le kubelet.
+
+**À observer :** l'allocatable de `node01` baisse de 512Mi ; `memory.max` de `kubepods.slice` aussi, du même montant.
+</Etape>
+<Etape title="Ajouter un seuil mémoire">
+Ajoute `memory.available: "300Mi"` à `evictionHard`, redémarre, relis l'allocatable.
+
+**À observer :** 300Mi de moins dans l'allocatable, mais pas dans `kubepods.slice/memory.max`.
+</Etape>
+</Etapes>
+
+## Les erreurs et les pièges
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Le nœud passe `NotReady` après une modification du kubelet | Fichier invalide : `journalctl -u kubelet -n 20`, cherche `failed to load kubelet config`. |
+| La modification disparaît après `kubeadm upgrade node` | Elle était dans `config.yaml` : mets-la dans la ConfigMap `kubelet-config` ou un drop-in. |
+| `MemoryPressure True` et des Pods `Pending` avec `untolerated taint {node.kubernetes.io/memory-pressure}` | Le nœud est en pression, ou l'était il y a moins de `evictionPressureTransitionPeriod`. |
+| Des Pods critiques expulsés avant le vrai consommateur | Ils dépassent leur request : relève-la au niveau de leur consommation, et donne-leur une priorité. |
+| Event `SystemOOM` au lieu d'évictions | Le seuil d'éviction est trop bas pour la vitesse des allocations : relève-le, ou active `kernelMemcgNotification`. |
+| Des dizaines de Pods `Failed`, raison `Evicted`, message « The node had condition: [MemoryPressure] » | Des Pods BestEffort refusés à l'admission par un nœud en pression, recréés en boucle par leur ReplicaSet : donne-leur une request. |
+| Des évictions en boucle, toutes les 10 s | Pas de `evictionMinimumReclaim`, et des Pods recréés qui refont le plein : mesure, puis réserve correctement ou ajoute des nœuds. |
+
+## À retenir
+
+- **allocatable = capacity − kubeReserved − systemReserved − seuil d'éviction dur** : c'est tout ce que voit le scheduler. Sans réglage, seul le seuil d'éviction est retiré.
+- Le noyau plafonne `kubepods.slice` à **capacity − kubeReserved − systemReserved** : le seuil d'éviction reste un coussin que le kubelet doit défendre lui-même.
+- La configuration se change dans `/var/lib/kubelet/config.yaml` (puis `systemctl restart kubelet`) et se vérifie sur `/configz`. Sur kubeadm, le réglage durable va dans la ConfigMap `kubelet-config` ou un drop-in.
+- `evictionHard` expulse sans grâce ; `evictionSoft` attend `evictionSoftGracePeriod`. La condition et sa taint durent `evictionPressureTransitionPeriod` (5 min) après la fin de la pression.
+- Le kubelet expulse d'abord les Pods qui **dépassent leur request**, puis par priorité, puis par ampleur du dépassement : un Pod critique se protège par une request juste et une priorité, pas par une limit.

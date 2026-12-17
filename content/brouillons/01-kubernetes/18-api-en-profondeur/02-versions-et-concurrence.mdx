@@ -1,0 +1,291 @@
+---
+title: "resourceVersion, concurrence optimiste, conflits 409, generation et observedGeneration"
+description: "Comment l'API empêche deux clients de s'écraser l'un l'autre sans verrou : la resourceVersion et le 409 Conflict, les mises à jour inconditionnelles qui perdent des écritures, les préconditions (patch, JSON Patch test, uid), puis generation et observedGeneration pour savoir si un statut est à jour, et les lectures cohérentes ou périmées selon resourceVersion."
+duration: 18
+---
+
+Deux programmes veulent modifier la même ConfigMap. Chacun la lit, change une clé dans sa copie, puis renvoie l'objet complet. Le second écrase le premier, qui ne s'en rend jamais compte. C'est la **mise à jour perdue** (*lost update*), le bug le plus classique des systèmes concurrents.
+
+Dans un cluster, ce n'est pas un cas d'école : le HPA ajuste `replicas` pendant qu'un humain fait un `kubectl edit`, trois contrôleurs écrivent dans le `status` du même Pod, un opérateur et Argo CD se disputent un Deployment. Il n'y a pourtant **aucun verrou** dans l'API : personne ne peut « réserver » un objet. Cette leçon montre le mécanisme qui rend tout cela sûr, et les deux façons de le contourner sans le savoir.
+
+## resourceVersion : la version d'un objet
+
+Chaque objet porte un champ `metadata.resourceVersion`, que l'API server change à **chaque** écriture :
+
+```bash
+$ kubectl get --raw /api/v1/namespaces/demo/configmaps/reglages | jq -c '.metadata | {resourceVersion, generation}'
+{"resourceVersion":"648","generation":null}
+```
+
+Sous le capot, c'est la **révision etcd** de la dernière écriture de cette clé. etcd tient un compteur unique pour tout le cluster, qui avance d'un cran à chaque écriture, quel que soit l'objet. D'où deux conséquences :
+
+- deux objets n'ont jamais la même `resourceVersion` pour deux écritures différentes ;
+- une **liste** porte elle aussi une `resourceVersion` : celle du cluster au moment de la lecture.
+
+```bash
+$ kubectl get --raw /api/v1/namespaces/demo/configmaps | jq -c '{listRV: .metadata.resourceVersion, items: [.items[] | {n: .metadata.name, rv: .metadata.resourceVersion}]}'
+{"listRV":"692","items":[{"n":"kube-root-ca.crt","rv":"623"},{"n":"reglages","rv":"692"}]}
+```
+
+La liste a été lue « à la version 692 du cluster ». Ce point servira dans la leçon suivante, pour reprendre un watch exactement là où une liste s'est arrêtée.
+
+<Encadre type="attention" title="Une chaîne opaque, pas un nombre">
+La documentation de l'API impose de traiter `resourceVersion` comme une **chaîne opaque** : un client peut la comparer avec `==` et la renvoyer telle quelle, rien d'autre. Ne fonde pas de logique sur « plus grand que » : un autre stockage qu'etcd, ou un futur format, casserait ton code. L'API server, lui, rejette ce qui n'est pas un entier : `invalid resource version: resourceVersion: Invalid value: "abc"`.
+</Encadre>
+
+## La concurrence optimiste : le 409 Conflict
+
+Le principe s'appelle **concurrence optimiste** : on ne verrouille rien, on suppose que personne d'autre n'écrit, et on **vérifie au moment d'écrire**. Concrètement, un `PUT` qui contient une `resourceVersion` n'est accepté que si elle est **encore** celle de l'objet stocké. etcd fait cette comparaison de façon atomique (une transaction « si la révision vaut X, alors écris »).
+
+Rejouons la mise à jour perdue avec curl et le jeton du ServiceAccount `explorateur` de la leçon précédente. Deux clients, A et B, lisent la même version 648 :
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" $API/api/v1/namespaces/demo/configmaps/reglages > v648.json
+```
+
+A écrit le premier : accepté, la version passe à 691.
+
+```bash
+$ jq '.data.couleur="jaune"' v648.json | curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PUT -H 'Content-Type: application/json' $API/api/v1/namespaces/demo/configmaps/reglages -d @- | jq -c '{rv: .metadata.resourceVersion, data}'
+{"rv":"691","data":{"couleur":"jaune"}}
+```
+
+B écrit à son tour, avec sa copie de la version 648 :
+
+```bash
+$ jq '.data.couleur="violet"' v648.json | curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PUT -H 'Content-Type: application/json' $API/api/v1/namespaces/demo/configmaps/reglages -d @-
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "Operation cannot be fulfilled on configmaps \"reglages\": the object has been modified; please apply your changes to the latest version and try again",
+  "reason": "Conflict",
+  "details": { "name": "reglages", "kind": "configmaps" },
+  "code": 409
+}
+```
+
+`409 Conflict` : « l'objet a été modifié ; applique tes changements à la dernière version et réessaie ». B n'a rien écrasé. Il doit **relire** l'objet (version 691, couleur jaune), refaire sa modification dessus, et renvoyer. C'est la boucle **lire, modifier, écrire, recommencer si 409**.
+
+Note que `409` sert à deux choses très différentes, que seule la `reason` distingue : `AlreadyExists` (un `POST` sur un nom déjà pris, leçon précédente) et `Conflict` (une version périmée).
+
+### kubectl replace tombe dans le même piège
+
+`kubectl get -o yaml` écrit la `resourceVersion` dans le fichier. Si quelqu'un modifie l'objet avant ton `kubectl replace`, tu obtiens le même refus :
+
+```bash
+$ kubectl -n demo get cm reglages -o yaml > stale.yaml
+$ kubectl -n demo patch cm reglages -p '{"data":{"couleur":"orange"}}'
+$ sed -i 's/couleur: .*/couleur: gris/' stale.yaml
+$ kubectl replace -f stale.yaml
+Error from server (Conflict): error when replacing "stale.yaml": Operation cannot be fulfilled on configmaps "reglages": the object has been modified; please apply your changes to the latest version and try again
+```
+
+C'est une **bonne** nouvelle : la modification `orange` du collègue n'a pas été perdue.
+
+## Le contournement silencieux : la mise à jour inconditionnelle
+
+Et si le `PUT` ne contient **pas** de `resourceVersion` ? Pour la plupart des types intégrés, l'API server l'accepte, sans aucune vérification :
+
+```bash
+$ jq '.data.couleur="violet" | del(.metadata.resourceVersion)' v648.json | curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PUT -H 'Content-Type: application/json' $API/api/v1/namespaces/demo/configmaps/reglages -d @- | jq -c '{rv: .metadata.resourceVersion, data}'
+{"rv":"692","data":{"couleur":"violet"}}
+```
+
+C'est la **mise à jour inconditionnelle** : le `jaune` de A est écrasé par une copie vieille de deux versions. Testé en 1.36 sur des ConfigMaps, des Pods et des Deployments : les trois l'acceptent. Un script qui fait `kubectl get -o json | jq 'del(.metadata.resourceVersion) | …' | kubectl replace -f -` (on le voit souvent, « pour éviter les conflits ») ne les évite pas : il les **cache**, en perdant des écritures.
+
+## Les préconditions
+
+### Sur un PATCH
+
+Un `PATCH` sans `resourceVersion` ne renvoie pas l'objet entier : il ne touche que les champs qu'il cite, appliqués sur la version **actuelle**. Deux patchs sur des clés différentes ne se gênent donc pas, et c'est pourquoi `kubectl patch`, `label` ou `scale` ne donnent presque jamais de 409.
+
+Mais si tu as **décidé** de ta modification d'après une valeur lue, tu peux exiger que l'objet n'ait pas bougé en mettant la `resourceVersion` dans le patch :
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X PATCH -H 'Content-Type: application/merge-patch+json' $API/api/v1/namespaces/demo/configmaps/reglages -d '{"metadata":{"resourceVersion":"648"},"data":{"couleur":"noir"}}' | jq -c '{code, reason}'
+{"code":409,"reason":"Conflict"}
+```
+
+Plus fin encore, l'opération `test` du JSON Patch (leçon précédente) vérifie **une valeur** plutôt que toute la version : le patch ne passe que si `couleur` vaut encore ce que tu as lu, même si d'autres clés ont changé entre-temps.
+
+### Sur un DELETE
+
+Un `DELETE` accepte des préconditions dans son corps (`DeleteOptions`) :
+
+```bash
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X DELETE -H 'Content-Type: application/json' $API/api/v1/namespaces/demo/configmaps/reglages -d '{"preconditions":{"resourceVersion":"648"}}' | jq -r .message
+Operation cannot be fulfilled on ConfigMap "reglages": the ResourceVersion in the precondition (648) does not match the ResourceVersion in record (692). The object might have been modified
+$ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" -X DELETE -H 'Content-Type: application/json' $API/api/v1/namespaces/demo/configmaps/reglages -d '{"preconditions":{"uid":"00000000-0000-0000-0000-000000000000"}}' | jq -r .message
+Operation cannot be fulfilled on ConfigMap "reglages": the UID in the precondition (00000000-0000-0000-0000-000000000000) does not match the UID in record (9c0b8cde-27de-41bb-8ab4-59950fd017ba). The object might have been deleted and then recreated
+```
+
+La précondition sur l'**`uid`** est la plus importante en pratique. Un contrôleur qui a décidé de supprimer « le Pod `web-1` » ne doit pas supprimer un **autre** Pod `web-1`, recréé entre-temps sous le même nom. Le garbage collector (leçon 5) envoie ses suppressions avec cette précondition, pour cette raison.
+
+### Récapitulatif
+
+| Requête | Vérification | Risque |
+| --- | --- | --- |
+| `PUT` avec `resourceVersion` | version identique | aucun, 409 si conflit |
+| `PUT` sans `resourceVersion` | aucune | **mise à jour perdue** |
+| `PATCH` simple | aucune, appliqué sur la version actuelle | faible : seuls les champs cités changent |
+| `PATCH` avec `resourceVersion` | version identique | aucun |
+| JSON Patch avec `test` | valeur identique | aucun, 422 si la valeur a changé |
+| `DELETE` avec `preconditions.uid` | même objet (pas un homonyme) | aucun |
+| server-side apply | propriété des champs (leçon 4) | conflit 409 si un autre gestionnaire possède le champ |
+
+## Comment les vrais clients gèrent le 409
+
+Recevoir des 409 est **normal**. Le controller-manager lui-même en reçoit. Ses métriques (lues sur un cluster de test après une vingtaine de minutes d'activité) :
+
+```bash
+$ curl -sk --cert admin.crt --key admin.key https://127.0.0.1:10257/metrics | grep '^rest_client_requests_total'
+rest_client_requests_total{code="200",host="172.21.0.4:6443",method="GET"} 384
+rest_client_requests_total{code="200",host="172.21.0.4:6443",method="PUT"} 257
+rest_client_requests_total{code="409",host="172.21.0.4:6443",method="PUT"} 8
+…
+```
+
+(Commande lancée sur le nœud du control plane, avec le certificat de l'administrateur extrait de `/etc/kubernetes/admin.conf` : le controller-manager écoute sur le port 10257 et délègue l'authentification à l'API server.)
+
+Huit `PUT` refusés pour 257 acceptés, sans aucune erreur visible : un contrôleur qui reçoit un 409 **remet simplement l'objet dans sa file** et le traitera de nouveau un peu plus tard, à partir d'une version fraîche. Un programme écrit avec client-go (la bibliothèque Go officielle) utilise sinon `retry.RetryOnConflict`, qui rejoue la boucle lire-modifier-écrire jusqu'à cinq fois, à 10 ms d'intervalle (`retry.DefaultRetry`). En shell, la boucle s'écrit :
+
+```bash
+$ until kubectl get cm reglages -n demo -o json | jq '.data.couleur="vert"' | kubectl replace -f - ; do sleep 1; done
+```
+
+Le point essentiel : **relire à chaque tour**. Une boucle qui renvoie la même copie périmée échouera indéfiniment.
+
+## generation et observedGeneration : le statut est-il à jour ?
+
+La `resourceVersion` change à chaque écriture, y compris quand le contrôleur met à jour le `status`. Elle ne permet donc pas de répondre à la question que tout le monde se pose après un `apply` : **le contrôleur a-t-il vu ma modification ?**
+
+Pour ça, il y a deux autres compteurs :
+
+- `metadata.generation` : augmenté par l'API server à chaque changement de l'**état désiré** (le `spec`), jamais pour le `status` ;
+- `status.observedGeneration` : écrit par le **contrôleur**, c'est la dernière `generation` qu'il a traitée.
+
+Tant que `observedGeneration` est inférieur à `generation`, le `status` décrit un état **antérieur** à ta demande. Il ne faut pas le croire. Observons un Deployment :
+
+```bash
+$ kubectl get deploy web -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
+1 1
+$ kubectl label deploy web equipe=front
+$ kubectl get deploy web -o jsonpath='gen après label : {.metadata.generation}{"\n"}'
+gen après label : 1
+$ kubectl annotate deploy web note=test
+$ kubectl get deploy web -o jsonpath='gen après annotation : {.metadata.generation}{"\n"}'
+gen après annotation : 2
+$ kubectl scale deploy web --replicas=3
+$ kubectl get deploy web -o jsonpath='gen après scale : {.metadata.generation} {.status.observedGeneration}{"\n"}'
+gen après scale : 3 3
+$ kubectl set image deploy/web nginx=nginx:1.28
+$ kubectl get deploy web -o jsonpath='gen après set image : {.metadata.generation} {.status.observedGeneration}{"\n"}'
+gen après set image : 4 4
+```
+
+Un label ne change pas la `generation`, ce qui est logique. Mais regarde l'annotation : elle **l'augmente** pour un Deployment. C'est une exception historique, liée à une ancienne annotation de retour arrière que le contrôleur devait voir passer. Pour un Pod ou une ConfigMap, une annotation ne touche pas à la `generation`. Retiens surtout que la règle exacte dépend du type : vérifie-la avant de bâtir un outil dessus.
+
+C'est exactement ce qu'attend `kubectl rollout status` : tant que `observedGeneration` n'a pas rattrapé `generation`, il affiche `Waiting for deployment spec update to be observed...` et ne regarde même pas les réplicas.
+
+### Les Pods aussi, depuis peu
+
+Les Pods ont longtemps fait exception : ni `generation` ni `observedGeneration`. C'est fini : la fonctionnalité `PodObservedGenerationTracking` est stable en 1.36 (le cluster l'expose dans ses feature gates avec un stade vide, celui des fonctionnalités GA). Le kubelet indique ainsi quelle version du `spec` il a appliquée, ce qui compte depuis que certains champs d'un Pod en cours d'exécution sont modifiables (l'image, les ressources) :
+
+```bash
+$ kubectl run gen --image=nginx:1.27
+$ kubectl get pod gen -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
+1 1
+$ kubectl patch pod gen -p '{"spec":{"containers":[{"name":"gen","image":"nginx:1.28"}]}}'
+$ kubectl get pod gen -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
+2 1
+$ kubectl get pod gen -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
+2 2
+```
+
+Juste après le patch : `2 1`, le kubelet n'a pas encore traité la nouvelle image. Trois secondes plus tard : `2 2`. Les **conditions** au format standard (`metav1.Condition`, dans les CRD récentes notamment) ont aussi leur propre `observedGeneration` : une condition `Ready=True` avec une `observedGeneration` en retard ne dit rien de la version actuelle.
+
+## Lire à quelle version ? Les paramètres resourceVersion d'une lecture
+
+Sur une **lecture**, `resourceVersion` ne sert plus de serrure : il dit **à quel point la réponse doit être fraîche**. L'API server garde en mémoire un **cache de watch** (*watch cache*) de chaque type, alimenté en continu par etcd. Selon ce que tu demandes, il répond depuis ce cache ou va chercher dans etcd.
+
+| Paramètres d'une liste | Garantie | Coût |
+| --- | --- | --- |
+| aucun `resourceVersion` | **la plus récente** (lecture cohérente) | faible en 1.36 : servie par le cache, une fois vérifié qu'il est à jour (`ConsistentListFromCache`, stable) |
+| `resourceVersion=0` | **n'importe quelle** version, la première disponible | le plus faible, mais **peut être périmée** |
+| `resourceVersion=X&resourceVersionMatch=NotOlderThan` | au moins aussi récente que X | faible |
+| `resourceVersion=X&resourceVersionMatch=Exact` | exactement l'état du cluster à la version X | lecture dans le passé, dans la limite de l'historique |
+
+Les quatre, sur le même cluster :
+
+```bash
+$ kubectl get --raw "/api/v1/namespaces/demo/configmaps?resourceVersion=0" | jq -c '{rv: .metadata.resourceVersion, n: (.items|length)}'
+{"rv":"852","n":2}
+$ RV=$(kubectl get --raw /api/v1/namespaces/demo/configmaps | jq -r .metadata.resourceVersion)
+$ kubectl get --raw "/api/v1/namespaces/demo/configmaps?resourceVersion=$((RV-5))&resourceVersionMatch=Exact" | jq -c '{rv: .metadata.resourceVersion, items: [.items[].metadata.name]}'
+{"rv":"971","items":["kube-root-ca.crt","reglages"]}
+$ kubectl get --raw "/api/v1/namespaces/demo/configmaps?resourceVersion=999999&resourceVersionMatch=NotOlderThan"
+Error from server (Timeout): Timeout: Too large resource version: 999999, current: 975
+$ kubectl get --raw "/api/v1/namespaces/demo/configmaps?resourceVersion=1040&resourceVersionMatch=Exact"
+Error from server (Expired): The resourceVersion for the provided list is too old.
+```
+
+Les deux erreurs sont instructives :
+
+- **Une version du futur** : l'API server attend environ trois secondes que son cache l'atteigne, puis abandonne avec `504 Timeout`. En production, ce message apparaît quand un client passe d'un API server à un autre, **en retard** sur le premier (après une coupure réseau, par exemple) : il demande une version que ce serveur n'a pas encore vue.
+- **Une version trop ancienne** : etcd ne garde pas l'historique indéfiniment. L'API server lui demande de **compacter** (oublier les anciennes révisions) toutes les cinq minutes (`--etcd-compaction-interval`, 5 min par défaut). Au-delà, `410 Expired`. La leçon suivante y revient, car c'est le quotidien des watch.
+
+<Encadre type="danger" title="resourceVersion=0 après une panne">
+`resourceVersion=0` est le choix le plus rapide, et c'est pourquoi les vieux clients l'utilisaient pour leur première liste. Mais il accepte **n'importe quelle** version : un API server isolé d'etcd pendant quelques minutes peut servir un état périmé. Un contrôleur qui démarre sur cet état peut prendre de mauvaises décisions (recréer des Pods déjà supprimés, par exemple). Depuis que les lectures cohérentes sont servies par le cache (`ConsistentListFromCache`, stable), il n'y a plus de raison de demander `0` : laisse `resourceVersion` vide.
+</Encadre>
+
+## Essaie
+
+Dans le [playground Kubernetes](/playgrounds/kubernetes-solo), prépare le jeton et la CA du ServiceAccount `explorateur` comme dans la leçon précédente.
+
+<Etapes>
+<Etape title="Provoquer un 409">
+Lis une ConfigMap dans un fichier, modifie-la avec `kubectl patch`, puis renvoie ta copie avec `curl -X PUT`. Lis la `reason`.
+</Etape>
+<Etape title="Perdre une écriture">
+Recommence, mais supprime `metadata.resourceVersion` de ta copie avant le `PUT`. Vérifie que la modification du `kubectl patch` a disparu.
+</Etape>
+<Etape title="Écrire la boucle correcte">
+Écris une boucle shell qui relit, modifie et renvoie jusqu'au succès. Lance en parallèle, dans un autre terminal, une boucle qui modifie une autre clé toutes les secondes : aucune des deux ne doit perdre d'écriture.
+</Etape>
+<Etape title="Suivre generation">
+Crée un Deployment, puis observe `generation` et `observedGeneration` après un label, une annotation, un `scale`, un `set image`. Fais la même chose sur un Pod.
+</Etape>
+<Etape title="Lire dans le passé">
+Note la `resourceVersion` d'une liste, crée deux ConfigMaps, puis relis la liste avec `resourceVersionMatch=Exact` à la version notée : les deux nouvelles n'y sont pas.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="the object has been modified; please apply your changes to the latest version and try again">
+`409 Conflict` : ta copie est périmée. Relis l'objet, refais ta modification sur la version fraîche, renvoie. Dans un contrôleur, remets l'objet dans la file de travail. Ne supprime **pas** la `resourceVersion` pour faire taire l'erreur.
+</Encadre>
+
+<Encadre type="attention" title="Un champ modifié revient à son ancienne valeur">
+Symptôme typique d'une mise à jour inconditionnelle : un outil fait un `PUT` sans `resourceVersion` à partir d'une copie ancienne (souvent un cache), et écrase ce qui a été fait entre-temps. Cherche dans `managedFields` (leçon 4) quel gestionnaire a écrit le champ en dernier, et à quelle heure (`time`).
+</Encadre>
+
+<Encadre type="attention" title="Timeout: Too large resource version">
+Le client demande une version que **cet** API server n'a pas encore vue. Fréquent juste après un basculement entre API servers derrière un équilibreur. Le client doit refaire sa liste sans `resourceVersion`.
+</Encadre>
+
+<Encadre type="attention" title="Waiting for deployment spec update to be observed...">
+`kubectl rollout status` attend que `status.observedGeneration` rattrape `metadata.generation`. Si le message dure, le contrôleur de Deployment ne traite plus rien : regarde le controller-manager (leçon [Dépanner le control plane](/parcours/kubernetes/depannage/depanner-le-control-plane)).
+</Encadre>
+
+## À retenir
+
+- `resourceVersion` change à **chaque** écriture ; c'est la révision etcd, à traiter comme une chaîne opaque. Une liste porte celle du cluster au moment de la lecture.
+- Un `PUT` avec `resourceVersion` n'est accepté que si l'objet n'a pas bougé : sinon `409 Conflict`, et on **relit puis réessaie**.
+- Un `PUT` **sans** `resourceVersion` est accepté sans vérification : c'est la mise à jour perdue, silencieuse.
+- Préconditions : `resourceVersion` dans un patch, `test` dans un JSON Patch, `preconditions.uid` sur un `DELETE` pour ne pas supprimer un homonyme recréé.
+- Les 409 sont normaux : le controller-manager en reçoit et remet simplement l'objet en file.
+- `generation` suit le `spec` (et, pour un Deployment, les annotations) ; `observedGeneration` dit ce que le contrôleur ou le kubelet a déjà traité. Tant qu'il est en retard, le `status` ne parle pas de ta dernière modification. Les Pods l'ont aussi en 1.36.
+- En lecture : sans `resourceVersion`, la donnée la plus récente ; `0`, n'importe laquelle (peut-être périmée) ; `Exact`, le passé jusqu'à la dernière compaction (toutes les 5 min).

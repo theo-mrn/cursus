@@ -1,0 +1,132 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+
+cluster:
+  workers: 0
+
+# paiement : Deployment api appliqué en SSA par equipe-dev (2 réplicas), puis redimensionné à 4
+# par la sous-ressource scale sous le nom autoscaler (qui prend replicas, comme un HPA).
+# ConfigMap api-config : créée par kubectl create (DEBUG, NIVEAU), puis reprise en SSA par
+# equipe-dev avec un fichier sans DEBUG : kubectl-create reste copropriétaire de DEBUG.
+setup: |
+  cp /root/.kube/config /etc/cursus-admin.conf
+  kubectl create namespace paiement >/dev/null
+  kubectl apply --server-side --field-manager=equipe-dev -f /root/api.yaml >/dev/null
+  kubectl -n paiement patch deploy api --subresource=scale --type=merge -p '{"spec":{"replicas":4}}' --field-manager=autoscaler >/dev/null
+  kubectl -n paiement create configmap api-config --from-literal=DEBUG=true --from-literal=NIVEAU=info >/dev/null
+  kubectl apply --server-side --field-manager=equipe-dev -f /root/api-config.yaml >/dev/null
+  kubectl -n paiement rollout status deployment/api --timeout=180s >/dev/null
+
+tasks:
+  - type: input
+    title: "Qui possède aujourd'hui le champ spec.replicas du Deployment api ? Donne le nom du gestionnaire."
+    hint: "Piste : kubectl cache managedFields par défaut. Méthode : --show-managed-fields, puis cherche l'entrée dont fieldsV1 contient f:spec → f:replicas. Commande : kubectl -n paiement get deploy api -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, operation, subresource, spec: (.fieldsV1.\"f:spec\" // {} | keys)}'"
+    answer: "autoscaler"
+    solution: |
+      kubectl -n paiement get deploy api -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, operation, subresource, spec: (.fieldsV1."f:spec" // {} | keys)}'
+      # {"manager":"equipe-dev","operation":"Apply","spec":["f:selector","f:template"]}
+      # {"manager":"autoscaler","operation":"Update","subresource":"scale","spec":["f:replicas"]}
+      # L'Update par la sous-ressource scale a pris replicas à equipe-dev, sans conflit.
+
+  - title: "L'équipe dev passe à nginx:1.28. Fais-le avec son fichier et son nom de gestionnaire (equipe-dev), sans toucher au nombre de réplicas que l'autoscaler a choisi : il doit rester à 4, et rester à l'autoscaler."
+    hint: "Piste : modifie l'image dans ~/api.yaml et essaie d'abord avec --dry-run=server : que dit le serveur ? Méthode : le champ en conflit appartient légitimement à l'autoscaler, ce n'est pas à equipe-dev de le déclarer. Retire-le du fichier : comme l'autoscaler le possède, le retirer ne le supprime pas. --force-conflicts, ici, ferait retomber le Deployment à 2."
+    solution: |
+      sed -i 's/nginx:1.27/nginx:1.28/' ~/api.yaml
+      kubectl apply --server-side --field-manager=equipe-dev -f ~/api.yaml --dry-run=server
+      # error: Apply failed with 1 conflict: conflict with "autoscaler" with subresource "scale" using apps/v1: .spec.replicas
+      sed -i '/^  replicas:/d' ~/api.yaml
+      kubectl apply --server-side --field-manager=equipe-dev -f ~/api.yaml
+      kubectl -n paiement rollout status deploy/api
+      kubectl -n paiement get deploy api -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].image}'; echo   # 4 nginx:1.28
+    solve: |
+      sed -i 's/nginx:1.27/nginx:1.28/' /root/api.yaml
+      sed -i '/^  replicas:/d' /root/api.yaml
+      kubectl apply --server-side --field-manager=equipe-dev -f /root/api.yaml
+      kubectl -n paiement rollout status deploy/api --timeout=120s
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      J=$($K -n paiement get deploy api -o json --show-managed-fields)
+      test "$(echo "$J" | jq -r '.spec.template.spec.containers[] | select(.name == "web") | .image')" = "nginx:1.28"
+      test "$(echo "$J" | jq .spec.replicas)" = 4
+      test "$(echo "$J" | jq '.status.updatedReplicas // 0')" = 4
+      test "$(echo "$J" | jq '.status.readyReplicas // 0')" = 4
+      test "$(echo "$J" | jq -c '[.metadata.managedFields[] | select(.fieldsV1."f:spec"."f:replicas" != null) | .manager]')" = '["autoscaler"]'
+      echo "$J" | jq -e '.metadata.managedFields[] | select(.manager == "equipe-dev" and .operation == "Apply") | .fieldsV1."f:spec"."f:template"."f:spec"."f:containers"."k:{\"name\":\"web\"}"."f:image"' >/dev/null
+
+  - title: "Applique maintenant le durcissement de l'équipe sécurité (~/securite.yaml, gestionnaire securite) : le securityContext et la variable AUDIT doivent arriver dans le Deployment, sans que l'image ne change ni que l'équipe sécurité ne devienne propriétaire de l'image."
+    hint: "Piste : ce fichier a été copié il y a trois mois. Essaie-le en --dry-run=server et lis le chemin du champ en conflit. Méthode : ce champ ne regarde pas l'équipe sécurité. Retire-le de son fichier : dans une liste de conteneurs (une liste map, clé name), name suffit à désigner l'élément. Les deux variables MODE et AUDIT cohabiteront : env est aussi une liste map, clé name."
+    solution: |
+      kubectl apply --server-side --field-manager=securite -f ~/securite.yaml --dry-run=server
+      # error: Apply failed with 1 conflict: conflict with "equipe-dev" using apps/v1: .spec.template.spec.containers[name="web"].image
+      sed -i '/image: nginx:1.27/d' ~/securite.yaml
+      kubectl apply --server-side --field-manager=securite -f ~/securite.yaml
+      kubectl -n paiement rollout status deploy/api
+      kubectl -n paiement get deploy api -o jsonpath='{.spec.template.spec.containers[0].env}'; echo   # MODE et AUDIT
+    solve: |
+      sed -i '/image: nginx:1.27/d' /root/securite.yaml
+      kubectl apply --server-side --field-manager=securite -f /root/securite.yaml
+      kubectl -n paiement rollout status deploy/api --timeout=120s
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      J=$($K -n paiement get deploy api -o json --show-managed-fields)
+      C=$(echo "$J" | jq '.spec.template.spec.containers[] | select(.name == "web")')
+      test "$(echo "$C" | jq -r .image)" = "nginx:1.28"
+      test "$(echo "$C" | jq -r .securityContext.allowPrivilegeEscalation)" = false
+      test "$(echo "$C" | jq -r '.env[] | select(.name == "AUDIT") | .value')" = on
+      test "$(echo "$C" | jq -r '.env[] | select(.name == "MODE") | .value')" = prod
+      echo "$J" | jq -e '.metadata.managedFields[] | select(.manager == "securite" and .operation == "Apply") | .fieldsV1."f:spec"."f:template"."f:spec"."f:containers"."k:{\"name\":\"web\"}"."f:securityContext"' >/dev/null
+      test "$(echo "$J" | jq '[.metadata.managedFields[] | select(.manager == "securite") | .fieldsV1."f:spec"."f:template"."f:spec"."f:containers"."k:{\"name\":\"web\"}"."f:image" // empty] | length')" = 0
+      test "$(echo "$J" | jq '.status.updatedReplicas // 0')" = 4
+      test "$(echo "$J" | jq '.status.readyReplicas // 0')" = 4
+
+  - title: "La clé DEBUG a été retirée de ~/api-config.yaml après un incident, mais elle est toujours dans la ConfigMap api-config. Fais-la disparaître, de façon que equipe-dev soit ensuite le seul gestionnaire des données (data) de cette ConfigMap."
+    hint: "Piste : un champ retiré d'un apply n'est supprimé que si personne d'autre ne le possède. Méthode : regarde les entrées de managedFields de la ConfigMap : un gestionnaire Update qui ne reviendra jamais y possède DEBUG. La sortie propre se fait en trois temps : retirer son entrée de managedFields (patch JSON, par son index), appliquer avec DEBUG pour en devenir seul propriétaire, puis appliquer le fichier sans DEBUG."
+    solution: |
+      kubectl -n paiement get cm api-config -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, operation, data: .fieldsV1."f:data"}'
+      # {"manager":"kubectl-create","operation":"Update","data":{".":{},"f:DEBUG":{},"f:NIVEAU":{}}}
+      IDX=$(kubectl -n paiement get cm api-config -o json --show-managed-fields | jq '.metadata.managedFields | map(.manager) | index("kubectl-create")')
+      kubectl -n paiement patch cm api-config --type=json -p "[{\"op\":\"remove\",\"path\":\"/metadata/managedFields/$IDX\"}]"
+      sed 's/^data:/data:\n  DEBUG: "true"/' ~/api-config.yaml | kubectl apply --server-side --field-manager=equipe-dev -f -
+      kubectl apply --server-side --field-manager=equipe-dev -f ~/api-config.yaml
+      kubectl -n paiement get cm api-config -o jsonpath='{.data}'; echo     # {"DEVISE":"EUR","NIVEAU":"info"}
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      J=$($K -n paiement get cm api-config -o json --show-managed-fields)
+      test "$(echo "$J" | jq '.data | has("DEBUG")')" = false
+      test "$(echo "$J" | jq -r .data.NIVEAU)" = info
+      test "$(echo "$J" | jq -c '[.metadata.managedFields[] | select(.fieldsV1."f:data" != null) | .manager]')" = '["equipe-dev"]'
+
+  - type: choice
+    title: "Retour à la question 2 : si l'équipe dev avait gardé replicas: 2 dans son fichier et ajouté --force-conflicts, que se serait-il passé ?"
+    hint: "Forcer, c'est écrire ta valeur ET prendre le champ à son propriétaire. Et l'autoscaler, lui, va-t-il s'arrêter ?"
+    options:
+      - "Le Deployment retombe à 2 réplicas, equipe-dev devient seul propriétaire de replicas ; l'autoscaler le réécrira à sa prochaine décision, et les deux se battront à chaque apply"
+      - "L'apply échoue quand même : un champ écrit par la sous-ressource scale ne peut pas être forcé"
+      - "Le Deployment reste à 4 : --force-conflicts transfère la propriété du champ, pas sa valeur"
+      - "equipe-dev et autoscaler deviennent copropriétaires de replicas, qui garde la valeur 4"
+    answer: "Le Deployment retombe à 2 réplicas, equipe-dev devient seul propriétaire de replicas ; l'autoscaler le réécrira à sa prochaine décision, et les deux se battront à chaque apply"
+    solution: |
+      # On peut le vérifier sans rien casser :
+      sed 's/^spec:/spec:\n  replicas: 2/' ~/api.yaml | kubectl apply --server-side --field-manager=equipe-dev --force-conflicts --dry-run=server -f - -o jsonpath='{.spec.replicas}'; echo   # 2
+      # C'est le scénario « GitOps contre HPA » : la valeur forcée gagne, jusqu'à la prochaine décision de l'autoscaler.
+
+  - title: "L'autoscaler vient d'être démantelé : l'équipe dev reprend légitimement le nombre de réplicas, fixé désormais à 3 dans son fichier. Fais en sorte que replicas vaille 3 et que equipe-dev en soit le seul propriétaire, sans perdre l'image 1.28 ni le durcissement de l'équipe sécurité."
+    hint: "Piste : remets replicas dans ~/api.yaml (avec 3) et essaie en --dry-run=server : le conflit avec autoscaler revient. Méthode : cette fois, prendre le champ est exactement l'intention, et son ancien propriétaire n'écrira plus jamais : c'est le cas légitime de --force-conflicts. Les champs de l'équipe sécurité ne bougent pas : un apply ne retire que les champs que son gestionnaire possédait."
+    solution: |
+      sed -i 's/^spec:/spec:\n  replicas: 3/' ~/api.yaml
+      kubectl apply --server-side --field-manager=equipe-dev -f ~/api.yaml --dry-run=server     # conflit avec "autoscaler"
+      kubectl apply --server-side --field-manager=equipe-dev -f ~/api.yaml --force-conflicts
+      kubectl -n paiement get deploy api -o json --show-managed-fields | jq -c '.metadata.managedFields[] | {manager, operation, subresource, spec: (.fieldsV1."f:spec" // {} | keys)}'
+      # L'entrée autoscaler a disparu : elle ne possédait plus rien.
+    solve: |
+      sed -i 's/^spec:/spec:\n  replicas: 3/' /root/api.yaml
+      kubectl apply --server-side --field-manager=equipe-dev -f /root/api.yaml --force-conflicts
+    check: |
+      K="kubectl --kubeconfig=/etc/cursus-admin.conf"
+      J=$($K -n paiement get deploy api -o json --show-managed-fields)
+      test "$(echo "$J" | jq .spec.replicas)" = 3
+      test "$(echo "$J" | jq '.status.readyReplicas // 0')" = 3
+      test "$(echo "$J" | jq -c '[.metadata.managedFields[] | select(.fieldsV1."f:spec"."f:replicas" != null) | .manager]')" = '["equipe-dev"]'
+      C=$(echo "$J" | jq '.spec.template.spec.containers[] | select(.name == "web")')
+      test "$(echo "$C" | jq -r .image)" = "nginx:1.28"
+      test "$(echo "$C" | jq -r .securityContext.allowPrivilegeEscalation)" = false
+      test "$(echo "$C" | jq -r '.env[] | select(.name == "AUDIT") | .value')" = on

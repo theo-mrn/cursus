@@ -1,0 +1,498 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Le contrôleur SiteStatique (fichiers/site/code/controleur.py, Python sans dépendance) tourne dans
+# site-system, son code monté depuis la ConfigMap site-code. Bugs volontaires, un par question :
+#   1. RBAC : le ClusterRole n'a aucun droit sur apps/deployments (403, nouvel essai avec backoff).
+#   2. Boucle infinie : le status contient derniereSynchro (microsecondes) et lastTransitionTime = maintenant.
+#   3. assurer() ne fait que créer : une modification de la spec n'est jamais appliquée.
+#   4. Le Service n'a pas d'ownerReference : il survit à la suppression du site.
+#   5. Seuls les SiteStatiques sont surveillés : le status ne suit pas les Pods, un enfant supprimé n'est pas recréé.
+#   6. L'entrée de l'annuaire (autre namespace) n'est jamais retirée : il faut un finalizer.
+#   7. Pas d'élection de leader : deux réplicas travailleraient en même temps.
+# Les checks testent le comportement avec des « sondes » (des SiteStatiques du namespace verif, replicas 0
+# quand les Pods ne comptent pas). Chaque solve remplace une fonction du code (perl, entre deux « def »),
+# puis relance deployer.sh. Relevés : un redéploiement prend ~6 s (image python déjà sur le nœud).
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl apply -f /root/site/crd.yaml >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/sitestatiques.web.cursus.dev --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  kubectl create namespace site-system >/dev/null
+  kubectl -n site-system create configmap site-code --from-file=/root/site/code/ >/dev/null
+  kubectl apply -f /root/site/controleur.yaml >/dev/null
+  kubectl create namespace verif >/dev/null
+  # Images sur le nœud avant de commencer : nginx (les sites) et python (le contrôleur).
+  kubectl run prechargement --image=nginx:1.27 --restart=Never >/dev/null
+  kubectl -n site-system rollout status deployment/site-controleur --timeout=180s >/dev/null
+  kubectl wait --for=condition=Ready pod/prechargement --timeout=180s >/dev/null
+  kubectl delete pod prechargement --wait=false >/dev/null
+  kubectl apply -f /root/site/accueil.yaml >/dev/null
+
+tasks:
+  - title: "Le SiteStatique « accueil » n'a produit qu'une ConfigMap. Trouve pourquoi et répare, sans toucher au code : son Deployment et son Service doivent apparaître."
+    hint: |
+      Piste : le contrôleur raconte tout dans ses logs (kubectl -n site-system logs deploy/site-controleur).
+      Méthode : le message d'erreur dit QUI n'a pas le droit de faire QUOI. Compare avec le ClusterRole site-controleur (fichier /root/site/controleur.yaml).
+      Commande : kubectl auth can-i create deployments --as=system:serviceaccount:site-system:site-controleur
+    solution: |
+      kubectl -n site-system logs deploy/site-controleur --tail=3
+      # default/accueil : échec (403 Forbidden : deployments.apps is forbidden: User
+      # "system:serviceaccount:site-system:site-controleur" cannot get resource "deployments" …), nouvel essai dans 30 s
+      kubectl patch clusterrole site-controleur --type=json -p '[{"op":"add","path":"/rules/-","value":{"apiGroups":["apps"],"resources":["deployments"],"verbs":["get","list","watch","create","update","patch","delete"]}}]'
+      # Pas besoin de redémarrer le contrôleur : sa prochaine tentative (backoff, 30 s au plus) réussira.
+      kubectl get deployment,service accueil      # relance-la jusqu'à voir les deux objets
+    solve: |
+      kubectl patch clusterrole site-controleur --type=json -p '[{"op":"add","path":"/rules/-","value":{"apiGroups":["apps"],"resources":["deployments"],"verbs":["get","list","watch","create","update","patch","delete"]}}]'
+    check: |
+      kubectl get deployment accueil >/dev/null 2>&1
+      kubectl get service accueil >/dev/null 2>&1
+      test "$(kubectl get deployment accueil -o jsonpath='{.metadata.ownerReferences[0].kind}')" = "SiteStatique"
+
+  - title: "Maintenant, le contrôleur ne s'arrête plus : il réécrit sans fin le status de chaque site. Corrige-le : au repos, plus aucune écriture, et le status reste juste."
+    hint: |
+      Piste : regarde le resourceVersion de accueil deux fois de suite (kubectl get site accueil -o jsonpath='{.metadata.resourceVersion}'), puis les logs.
+      Méthode : chaque écriture du status produit un événement, donc une nouvelle réconciliation. Une écriture qui ne change rien n'en produit pas. Qu'est-ce qui change à chaque passage dans ecrire_status() ?
+      Commande : modifie ecrire_status() dans /root/site/code/controleur.py (comparer avant d'écrire, garder lastTransitionTime si le statut n'a pas changé, ne plus écrire d'horodatage à chaque passe), puis bash /root/site/deployer.sh
+    solution: |
+      # Le status contient derniereSynchro (à la microseconde) et lastTransitionTime = maintenant :
+      # il est différent à chaque passe, donc chaque passe écrit, ce qui relance une passe.
+      # Correction de ecrire_status() :
+      def ecrire_status(site, deployment):
+          voulus = site["spec"].get("replicas", 1)
+          prets = deployment.get("status", {}).get("readyReplicas", 0)
+          dispo = "True" if prets == voulus else "False"
+          ancien = site.get("status", {})
+          avant = next((c for c in ancien.get("conditions", []) if c["type"] == "Available"), None)
+          status = {
+              "observedGeneration": site["metadata"]["generation"],
+              "readyReplicas": prets,
+              "conditions": [{"type": "Available", "status": dispo,
+                              "reason": "PodsPrets" if dispo == "True" else "PodsEnAttente",
+                              "message": f"{prets}/{voulus} Pods prêts",
+                              "lastTransitionTime": avant["lastTransitionTime"] if avant and avant["status"] == dispo else maintenant()}],
+          }
+          if {k: v for k, v in ancien.items() if k != "derniereSynchro"} == status:
+              return  # rien de neuf : pas d'écriture, donc pas d'événement
+          m = site["metadata"]
+          patch_fusion(f"/apis/web.cursus.dev/v1/namespaces/{m['namespace']}/sitestatiques/{m['name']}/status",
+                       {"status": {**status, "derniereSynchro": None}})   # null : merge patch supprime le champ
+      # puis :
+      bash /root/site/deployer.sh
+    solve: |
+      cat > /tmp/f.py <<'PY'
+      def ecrire_status(site, deployment):
+          voulus = site["spec"].get("replicas", 1)
+          prets = deployment.get("status", {}).get("readyReplicas", 0)
+          dispo = "True" if prets == voulus else "False"
+          ancien = site.get("status", {})
+          avant = next((c for c in ancien.get("conditions", []) if c["type"] == "Available"), None)
+          status = {
+              "observedGeneration": site["metadata"]["generation"],
+              "readyReplicas": prets,
+              "conditions": [{"type": "Available", "status": dispo,
+                              "reason": "PodsPrets" if dispo == "True" else "PodsEnAttente",
+                              "message": f"{prets}/{voulus} Pods prêts",
+                              "lastTransitionTime": avant["lastTransitionTime"] if avant and avant["status"] == dispo else maintenant()}],
+          }
+          if {k: v for k, v in ancien.items() if k != "derniereSynchro"} == status:
+              return
+          m = site["metadata"]
+          patch_fusion(f"/apis/web.cursus.dev/v1/namespaces/{m['namespace']}/sitestatiques/{m['name']}/status",
+                       {"status": {**status, "derniereSynchro": None}})
+          log(f"status de {m['namespace']}/{m['name']} écrit : {prets}/{voulus} prêts")
+
+
+      PY
+      perl -0pi -e 'BEGIN{local $/; open F, "<", "/tmp/f.py"; $n = <F>} s/^def ecrire_status\(.*?(?=^def )/$n/ms' /root/site/code/controleur.py
+      bash /root/site/deployer.sh
+    check: |
+      v="boucle-$RANDOM$RANDOM"
+      kubectl -n verif apply -f - >/dev/null <<EOF
+      apiVersion: web.cursus.dev/v1
+      kind: SiteStatique
+      metadata:
+        name: sonde-boucle
+      spec:
+        html: "<p>$v</p>"
+        replicas: 0
+      EOF
+      g=$(kubectl -n verif get site sonde-boucle -o jsonpath='{.metadata.generation}')
+      for i in $(seq 12); do test "$(kubectl -n verif get site sonde-boucle -o jsonpath='{.status.observedGeneration}')" = "$g" && break; sleep 1; done
+      test "$(kubectl -n verif get site sonde-boucle -o jsonpath='{.status.observedGeneration}')" = "$g"
+      a=$(kubectl -n verif get site sonde-boucle -o jsonpath='{.metadata.resourceVersion}')
+      b=$(kubectl get site accueil -o jsonpath='{.metadata.resourceVersion}')
+      sleep 6
+      test "$(kubectl -n verif get site sonde-boucle -o jsonpath='{.metadata.resourceVersion}')" = "$a"
+      test "$(kubectl get site accueil -o jsonpath='{.metadata.resourceVersion}')" = "$b"
+
+  - title: "Change la page de « accueil » et passe-le à 2 réplicas : rien ne bouge. Corrige le contrôleur pour qu'une modification de spec.html ou de spec.replicas soit appliquée, sans réécrire ce qui est déjà juste."
+    hint: |
+      Piste : assurer() crée l'objet s'il manque… et sinon ?
+      Méthode : deux façons correctes. Soit lire, comparer les champs que tu possèdes, et n'écrire (PUT avec le resourceVersion lu) que s'ils diffèrent. Soit server-side apply : la fonction appliquer() est déjà dans le code, et l'API n'écrit rien si rien ne change.
+      Commande : remplace le corps de assurer() par un appel à appliquer(f"{collection(voulu)}/{voulu['metadata']['name']}", voulu), puis bash /root/site/deployer.sh
+    solution: |
+      def assurer(voulu):
+          """Fait exister l'objet voulu ET le corrige s'il a dérivé (server-side apply).
+          Si rien ne change, l'API n'écrit rien : le resourceVersion reste le même."""
+          return appliquer(f"{collection(voulu)}/{voulu['metadata']['name']}", voulu)
+      # puis :
+      bash /root/site/deployer.sh
+      kubectl patch site accueil --type=merge -p '{"spec":{"html":"<h1>Nouvelle page</h1>","replicas":2}}'
+      kubectl get configmap accueil-html -o jsonpath='{.data.index\.html}'; kubectl get deployment accueil
+    solve: |
+      cat > /tmp/f.py <<'PY'
+      def assurer(voulu):
+          """Fait exister l'objet voulu ET le corrige s'il a dérivé (server-side apply)."""
+          return appliquer(f"{collection(voulu)}/{voulu['metadata']['name']}", voulu)
+
+
+      PY
+      perl -0pi -e 'BEGIN{local $/; open F, "<", "/tmp/f.py"; $n = <F>} s/^def assurer\(.*?(?=^def )/$n/ms' /root/site/code/controleur.py
+      bash /root/site/deployer.sh
+    check: |
+      sonde() { kubectl -n verif apply -f - >/dev/null <<EOF
+      apiVersion: web.cursus.dev/v1
+      kind: SiteStatique
+      metadata:
+        name: sonde-maj
+      spec:
+        html: "<p>$1</p>"
+        replicas: $2
+      EOF
+      }
+      attendre() { for i in $(seq 8); do test "$(kubectl -n verif get configmap sonde-maj-html -o jsonpath='{.data.index\.html}' 2>/dev/null)" = "<p>$1</p>" && test "$(kubectl -n verif get deployment sonde-maj -o jsonpath='{.spec.replicas}' 2>/dev/null)" = "$2" && return 0; sleep 1; done; return 1; }
+      if ! kubectl -n verif get site sonde-maj >/dev/null 2>&1; then sonde debut 0; attendre debut 0; fi
+      r=$(( 1 - $(kubectl -n verif get site sonde-maj -o jsonpath='{.spec.replicas}') ))
+      v="maj-$RANDOM$RANDOM"
+      sonde "$v" "$r"
+      attendre "$v" "$r"
+      a=$(kubectl -n verif get configmap sonde-maj-html -o jsonpath='{.metadata.resourceVersion}')
+      d=$(kubectl -n verif get deployment sonde-maj -o jsonpath='{.metadata.generation}')
+      sleep 4
+      test "$(kubectl -n verif get configmap sonde-maj-html -o jsonpath='{.metadata.resourceVersion}')" = "$a"
+      test "$(kubectl -n verif get deployment sonde-maj -o jsonpath='{.metadata.generation}')" = "$d"
+
+  - title: "Supprimer un SiteStatique doit supprimer sa ConfigMap, son Deployment et son Service. Ce n'est pas le cas : corrige le contrôleur, et fais en sorte que le Service existant de « accueil » soit lui aussi rattaché à son site."
+    hint: |
+      Piste : supprime un site de test et regarde ce qui reste (kubectl get configmap,deployment,service). Compare les metadata des trois enfants de accueil.
+      Méthode : le garbage collector de kube-controller-manager supprime les objets dont le propriétaire (ownerReferences) a disparu. Il faut une ownerReference controller: true vers le site, avec son uid.
+      Commande : ajoute "ownerReferences": [proprietaire(site)] aux metadata de service_voulu(), puis bash /root/site/deployer.sh. Avec server-side apply (question 3), le Service existant de accueil reçoit aussi la référence.
+    solution: |
+      def service_voulu(site):
+          nom, ns = site["metadata"]["name"], site["metadata"]["namespace"]
+          return {"apiVersion": "v1", "kind": "Service",
+                  "metadata": {"name": nom, "namespace": ns, "labels": {ETIQUETTE: nom},
+                               "ownerReferences": [proprietaire(site)]},
+                  "spec": {"selector": {ETIQUETTE: nom}, "ports": [{"port": 80, "targetPort": 80}]}}
+      # puis :
+      bash /root/site/deployer.sh
+      kubectl get service accueil -o jsonpath='{.metadata.ownerReferences}'
+    solve: |
+      cat > /tmp/f.py <<'PY'
+      def service_voulu(site):
+          nom, ns = site["metadata"]["name"], site["metadata"]["namespace"]
+          return {"apiVersion": "v1", "kind": "Service",
+                  "metadata": {"name": nom, "namespace": ns, "labels": {ETIQUETTE: nom},
+                               "ownerReferences": [proprietaire(site)]},
+                  "spec": {"selector": {ETIQUETTE: nom}, "ports": [{"port": 80, "targetPort": 80}]}}
+
+
+      PY
+      perl -0pi -e 'BEGIN{local $/; open F, "<", "/tmp/f.py"; $n = <F>} s/^def service_voulu\(.*?(?=^# -)/$n/ms' /root/site/code/controleur.py
+      bash /root/site/deployer.sh
+    check: |
+      test "$(kubectl get service accueil -o jsonpath='{.metadata.ownerReferences[?(@.controller==true)].uid}')" = "$(kubectl get site accueil -o jsonpath='{.metadata.uid}')"
+      kubectl -n verif delete site sonde-gc --ignore-not-found --wait=false >/dev/null
+      for i in $(seq 8); do kubectl -n verif get site sonde-gc >/dev/null 2>&1 || break; sleep 1; done
+      kubectl -n verif apply -f - >/dev/null <<'EOF'
+      apiVersion: web.cursus.dev/v1
+      kind: SiteStatique
+      metadata:
+        name: sonde-gc
+      spec:
+        html: "<p>gc</p>"
+        replicas: 0
+      EOF
+      for i in $(seq 8); do kubectl -n verif get configmap sonde-gc-html >/dev/null 2>&1 && kubectl -n verif get deployment sonde-gc >/dev/null 2>&1 && kubectl -n verif get service sonde-gc >/dev/null 2>&1 && break; sleep 1; done
+      kubectl -n verif get service sonde-gc >/dev/null 2>&1
+      kubectl -n verif delete site sonde-gc --wait=false >/dev/null
+      reste() { kubectl -n verif get configmap/sonde-gc-html deployment/sonde-gc service/sonde-gc --ignore-not-found -o name 2>/dev/null; }
+      for i in $(seq 12); do test -z "$(reste)" && break; sleep 1; done
+      test -z "$(reste)"
+
+  - title: "Le contrôleur ne surveille que les SiteStatiques. Fais-le réagir à ses enfants : le status doit suivre les Pods prêts (en moins de 20 s), et un Service, un Deployment ou une ConfigMap supprimé par erreur doit être recréé aussitôt."
+    hint: |
+      Piste : passe accueil à 3 réplicas et regarde son status (kubectl get site accueil) : il reste figé. Supprime son Service : il ne revient pas.
+      Méthode : comme un informer, surveiller() fait list puis watch sur n'importe quel chemin. Les enfants portent l'étiquette web.cursus.dev/site=<nom du site>, et cle_du_parent() transforme un enfant en clé de son site. (Autre solution correcte, plus coûteuse : repasser régulièrement avec un délai.)
+      Commande : dans main(), démarre un thread surveiller() par type d'enfant : /apis/apps/v1/deployments, /api/v1/services et /api/v1/configmaps, avec le paramètre labelSelector=web.cursus.dev/site et cle_du_parent. Puis bash /root/site/deployer.sh
+    solution: |
+      def main():
+          signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+          log(f"{MOI} démarre")
+          file = FileDeTravail()
+          threading.Thread(target=surveiller, daemon=True, args=(SITES, "", cle_du_site, file)).start()
+          # Les enfants : un changement (Pods prêts, suppression…) réveille leur SiteStatique.
+          for chemin in ("/apis/apps/v1/deployments", "/api/v1/services", "/api/v1/configmaps"):
+              threading.Thread(target=surveiller, daemon=True,
+                               args=(chemin, f"labelSelector={ETIQUETTE}", cle_du_parent, file)).start()
+          worker(file)
+      # puis :
+      bash /root/site/deployer.sh
+      # Le ClusterRole doit permettre list et watch sur ces trois types (c'est le cas après la question 1).
+    solve: |
+      cat > /tmp/f.py <<'PY'
+      def main():
+          signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+          log(f"{MOI} démarre")
+          file = FileDeTravail()
+          threading.Thread(target=surveiller, daemon=True, args=(SITES, "", cle_du_site, file)).start()
+          for chemin in ("/apis/apps/v1/deployments", "/api/v1/services", "/api/v1/configmaps"):
+              threading.Thread(target=surveiller, daemon=True,
+                               args=(chemin, f"labelSelector={ETIQUETTE}", cle_du_parent, file)).start()
+          worker(file)
+
+
+      PY
+      perl -0pi -e 'BEGIN{local $/; open F, "<", "/tmp/f.py"; $n = <F>} s/^def main\(.*?(?=^if __name__)/$n/ms' /root/site/code/controleur.py
+      bash /root/site/deployer.sh
+    check: |
+      u=$(kubectl get service accueil -o jsonpath='{.metadata.uid}')
+      kubectl delete service accueil --wait=false >/dev/null
+      for i in $(seq 10); do n=$(kubectl get service accueil -o jsonpath='{.metadata.uid}' 2>/dev/null || true); test -n "$n" && test "$n" != "$u" && break; sleep 1; done
+      test -n "$n"
+      test "$n" != "$u"
+      if ! kubectl -n verif get site sonde-statut >/dev/null 2>&1; then
+      kubectl -n verif apply -f - >/dev/null <<'EOF'
+      apiVersion: web.cursus.dev/v1
+      kind: SiteStatique
+      metadata:
+        name: sonde-statut
+      spec:
+        html: "<p>statut</p>"
+        replicas: 1
+      EOF
+      fi
+      r=$(( 3 - $(kubectl -n verif get site sonde-statut -o jsonpath='{.spec.replicas}') ))
+      kubectl -n verif patch site sonde-statut --type=merge -p "{\"spec\":{\"replicas\":$r}}" >/dev/null
+      ok() { test "$(kubectl -n verif get site sonde-statut -o jsonpath='{.status.readyReplicas}/{.status.conditions[?(@.type=="Available")].status}')" = "$r/True"; }
+      for i in $(seq 18); do ok && break; sleep 1; done
+      ok
+
+  - title: "Chaque site est inscrit dans la ConfigMap « annuaire » de site-system. Supprimer un site doit retirer son entrée de l'annuaire, et le site ne doit pas rester coincé en Terminating."
+    hint: |
+      Piste : supprime un site de test, puis regarde kubectl -n site-system get configmap annuaire -o yaml : l'entrée est toujours là.
+      Méthode : une ownerReference ne peut pas traverser les namespaces, et ne supprime pas une clé de ConfigMap. Il faut un finalizer : le poser avant d'écrire dans l'annuaire ; quand deletionTimestamp apparaît, retirer l'entrée, PUIS retirer le finalizer (merge patch avec le resourceVersion lu).
+      Commande : dans reconcilier(), après la lecture du site, gère deletionTimestamp et pose le finalizer web.cursus.dev/annuaire s'il manque. Puis bash /root/site/deployer.sh
+    solution: |
+      FINALIZER = "web.cursus.dev/annuaire"
+
+      def reconcilier(cle):
+          ns, nom = cle.split("/")
+          chemin = f"/apis/web.cursus.dev/v1/namespaces/{ns}/sitestatiques/{nom}"
+          try:
+              site = api("GET", chemin)
+          except ErreurApi as e:
+              if e.code == 404:
+                  return
+              raise
+          m = site["metadata"]
+          finalizers = m.get("finalizers", [])
+          entree = f"{ns}_{nom}"
+          # Suppression demandée : retirer l'entrée de l'annuaire, PUIS libérer l'objet.
+          if m.get("deletionTimestamp"):
+              if FINALIZER in finalizers:
+                  patch_fusion(ANNUAIRE, {"data": {entree: None}})
+                  patch_fusion(chemin, {"metadata": {"finalizers": [f for f in finalizers if f != FINALIZER],
+                                                     "resourceVersion": m["resourceVersion"]}})
+              return
+          # Le finalizer est posé AVANT d'écrire dans l'annuaire.
+          if FINALIZER not in finalizers:
+              site = patch_fusion(chemin, {"metadata": {"finalizers": finalizers + [FINALIZER],
+                                                        "resourceVersion": m["resourceVersion"]}})
+          assurer(configmap_voulue(site))
+          deployment = assurer(deployment_voulu(site))
+          assurer(service_voulu(site))
+          annuaire = api("GET", ANNUAIRE)
+          if annuaire.get("data", {}).get(entree) != f"{nom}.{ns}.svc":
+              patch_fusion(ANNUAIRE, {"data": {entree: f"{nom}.{ns}.svc"}})
+          ecrire_status(site, deployment)
+      # puis :
+      bash /root/site/deployer.sh
+    solve: |
+      cat > /tmp/f.py <<'PY'
+      FINALIZER = "web.cursus.dev/annuaire"
+
+
+      def reconcilier(cle):
+          ns, nom = cle.split("/")
+          chemin = f"/apis/web.cursus.dev/v1/namespaces/{ns}/sitestatiques/{nom}"
+          try:
+              site = api("GET", chemin)
+          except ErreurApi as e:
+              if e.code == 404:
+                  return
+              raise
+          m = site["metadata"]
+          finalizers = m.get("finalizers", [])
+          entree = f"{ns}_{nom}"
+          if m.get("deletionTimestamp"):
+              if FINALIZER in finalizers:
+                  patch_fusion(ANNUAIRE, {"data": {entree: None}})
+                  patch_fusion(chemin, {"metadata": {"finalizers": [f for f in finalizers if f != FINALIZER],
+                                                     "resourceVersion": m["resourceVersion"]}})
+                  log(f"{cle} : retiré de l'annuaire, finalizer retiré")
+              return
+          if FINALIZER not in finalizers:
+              site = patch_fusion(chemin, {"metadata": {"finalizers": finalizers + [FINALIZER],
+                                                        "resourceVersion": m["resourceVersion"]}})
+          assurer(configmap_voulue(site))
+          deployment = assurer(deployment_voulu(site))
+          assurer(service_voulu(site))
+          annuaire = api("GET", ANNUAIRE)
+          if annuaire.get("data", {}).get(entree) != f"{nom}.{ns}.svc":
+              patch_fusion(ANNUAIRE, {"data": {entree: f"{nom}.{ns}.svc"}})
+          ecrire_status(site, deployment)
+
+
+      PY
+      perl -0pi -e 'BEGIN{local $/; open F, "<", "/tmp/f.py"; $n = <F>} s/^def reconcilier\(.*?(?=^def worker)/$n/ms' /root/site/code/controleur.py
+      bash /root/site/deployer.sh
+    check: |
+      cle() { kubectl -n site-system get configmap annuaire -o jsonpath='{.data.verif_sonde-fin}' 2>/dev/null; }
+      if ! kubectl -n verif get site sonde-fin >/dev/null 2>&1; then
+      # une entrée laissée par un essai précédent fausserait le test : on part d'un annuaire propre
+      test -z "$(cle)" || kubectl -n site-system patch configmap annuaire --type=json -p '[{"op":"remove","path":"/data/verif_sonde-fin"}]' >/dev/null
+      kubectl -n verif apply -f - >/dev/null <<'EOF'
+      apiVersion: web.cursus.dev/v1
+      kind: SiteStatique
+      metadata:
+        name: sonde-fin
+      spec:
+        html: "<p>fin</p>"
+        replicas: 0
+      EOF
+      fi
+      for i in $(seq 8); do test -n "$(cle)" && break; sleep 1; done
+      test -n "$(cle)"
+      kubectl -n verif delete site sonde-fin --wait=false >/dev/null
+      for i in $(seq 12); do ! kubectl -n verif get site sonde-fin >/dev/null 2>&1 && test -z "$(cle)" && break; sleep 1; done
+      ! kubectl -n verif get site sonde-fin >/dev/null 2>&1
+      test -z "$(cle)"
+
+  - title: "Fais tourner 2 réplicas du contrôleur sans qu'ils travaillent en même temps : élection d'un leader avec le Lease « site-controleur » du namespace site-system. Si le leader meurt, l'autre doit prendre la main en moins de 20 s."
+    hint: |
+      Piste : le contrôleur de la leçon (/root/annonce/controleur.py) contient une élection complète : essayer_bail() et devenir_leader().
+      Méthode : avant de démarrer les watchs, chaque réplica tente de prendre le Lease (création, ou PUT avec le resourceVersion lu : un 409 veut dire qu'un autre a gagné). Le leader renouvelle toutes les 2 s et quitte le processus s'il n'y arrive plus pendant 10 s ; les autres attendent que le bail ait 15 s sans renouvellement. Le ServiceAccount a besoin de droits sur les leases (get, create, update) dans site-system.
+      Commande : un Role + RoleBinding pour coordination.k8s.io/leases, l'élection copiée et adaptée (nom du Lease : site-controleur, identité : le nom du Pod suivi d'un identifiant du processus, comme MOI dans la leçon), appelée au début de main(). Puis bash /root/site/deployer.sh et kubectl -n site-system scale deployment site-controleur --replicas=2
+    solution: |
+      # 1. Les droits :
+      kubectl -n site-system create role site-election --verb=get,create,update --resource=leases.coordination.k8s.io
+      kubectl -n site-system create rolebinding site-election --role=site-election --serviceaccount=site-system:site-controleur
+      # 2. L'élection : copier essayer_bail() et devenir_leader() de /root/annonce/controleur.py, avec
+      #    BAIL = f"/apis/coordination.k8s.io/v1/namespaces/{MON_NS}/leases/site-controleur"
+      #    (ou en faire un module /root/site/code/election.py : deployer.sh envoie tout le dossier code/).
+      #    Puis, au début de main() : devenir_leader()
+      # 3. Déployer, puis 2 réplicas :
+      bash /root/site/deployer.sh
+      kubectl -n site-system scale deployment site-controleur --replicas=2
+      kubectl -n site-system get lease site-controleur -o jsonpath='{.spec.holderIdentity}'
+      kubectl -n site-system logs -l app=site-controleur --prefix | grep -E 'leader|candidat'
+    solve: |
+      kubectl -n site-system create role site-election --verb=get,create,update --resource=leases.coordination.k8s.io
+      kubectl -n site-system create rolebinding site-election --role=site-election --serviceaccount=site-system:site-controleur
+      cat > /root/site/code/election.py <<'PY'
+      """Élection d'un leader avec un Lease (coordination.k8s.io/v1), comme client-go."""
+      import os, signal, threading, time, uuid
+      from datetime import datetime, timezone
+
+      DUREE, DELAI_RENOUVELLEMENT, PERIODE = 15, 10, 2
+
+
+      def heure():
+          return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+      def devenir_leader(api, ErreurApi, ns, nom, moi, log=print):
+          chemin = f"/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{nom}"
+          moi = f"{moi}_{uuid.uuid4().hex[:8]}"  # nom du Pod + identifiant du processus
+          vu = [None, 0.0]
+
+          def essayer():
+              try:
+                  bail = api("GET", chemin)
+              except ErreurApi as e:
+                  if e.code != 404:
+                      raise
+                  api("POST", chemin.rsplit("/", 1)[0], {"metadata": {"name": nom}, "spec": {
+                      "holderIdentity": moi, "leaseDurationSeconds": DUREE,
+                      "acquireTime": heure(), "renewTime": heure(), "leaseTransitions": 0}})
+                  return True
+              spec = bail["spec"]
+              detenteur = spec.get("holderIdentity") or ""
+              if (detenteur, spec.get("renewTime")) != vu[0]:
+                  vu[0], vu[1] = (detenteur, spec.get("renewTime")), time.monotonic()
+              if detenteur not in ("", moi) and time.monotonic() - vu[1] < spec.get("leaseDurationSeconds", DUREE):
+                  return False
+              if detenteur != moi:
+                  spec["leaseTransitions"] = spec.get("leaseTransitions", 0) + 1
+                  spec["acquireTime"] = heure()
+              spec.update(holderIdentity=moi, renewTime=heure(), leaseDurationSeconds=DUREE)
+              api("PUT", chemin, bail)
+              return True
+
+          log(f"{moi} : candidat au Lease {ns}/{nom}")
+          while True:
+              try:
+                  if essayer():
+                      break
+              except Exception as e:  # noqa: BLE001
+                  log("élection :", e)
+              time.sleep(PERIODE)
+          log(f"{moi} : je suis le leader")
+
+          def renouveler():
+              dernier = time.monotonic()
+              while True:
+                  time.sleep(PERIODE)
+                  try:
+                      if essayer():
+                          dernier = time.monotonic()
+                  except Exception as e:  # noqa: BLE001
+                      log("renouvellement :", e)
+                  if time.monotonic() - dernier > DELAI_RENOUVELLEMENT:
+                      log(f"{moi} : bail perdu, arrêt")
+                      os._exit(1)
+
+          threading.Thread(target=renouveler, daemon=True).start()
+
+          def ceder(*_):
+              try:
+                  bail = api("GET", chemin)
+                  if bail["spec"].get("holderIdentity") == moi:
+                      bail["spec"]["holderIdentity"] = ""
+                      api("PUT", chemin, bail)
+              finally:
+                  os._exit(0)
+
+          signal.signal(signal.SIGTERM, ceder)
+      PY
+      perl -0pi -e 's/^    log\(f"\{MOI\} démarre"\)\n/    log(f"{MOI} démarre")\n    from election import devenir_leader\n    devenir_leader(api, ErreurApi, MON_NS, "site-controleur", MOI, log)\n/m' /root/site/code/controleur.py
+      bash /root/site/deployer.sh
+      kubectl -n site-system scale deployment site-controleur --replicas=2
+      kubectl -n site-system rollout status deployment/site-controleur --timeout=60s
+    check: |
+      test "$(kubectl -n site-system get deployment site-controleur -o jsonpath='{.status.readyReplicas}')" -ge 2
+      # holderIdentity : le nom du Pod, éventuellement suivi de « _<identifiant du processus> »
+      h=$(kubectl -n site-system get lease site-controleur -o jsonpath='{.spec.holderIdentity}')
+      test -n "$h"
+      p=${h%%_*}
+      test "$(kubectl -n site-system get pod "$p" -o jsonpath='{.status.phase}')" = "Running"
+      test -z "$(kubectl -n site-system get pod "$p" -o jsonpath='{.metadata.deletionTimestamp}')"
+      kubectl -n site-system delete pod "$p" --wait=false >/dev/null
+      for i in $(seq 20); do n=$(kubectl -n site-system get lease site-controleur -o jsonpath='{.spec.holderIdentity}'); test -n "$n" && test "${n%%_*}" != "$p" && break; sleep 1; done
+      test -n "$n"
+      test "${n%%_*}" != "$p"
+      kubectl -n site-system get pod "${n%%_*}" >/dev/null

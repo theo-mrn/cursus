@@ -1,0 +1,272 @@
+---
+title: "Le throttling CPU en profondeur : période CFS, nr_throttled, faut-il des limites CPU ?"
+description: "Comment le noyau applique cpu.max (quota, période, tranches par cœur), pourquoi une appli multi-thread est throttlée alors que sa moyenne est basse, comment le mesurer (cpu.stat, métriques du kubelet, PSI), et le vrai débat sur les limites de CPU."
+duration: 20
+video: /videos/kubernetes/cpu-throttling.mp4
+---
+
+Le scénario est un classique des post-mortems. Une API répond en 30 ms en préproduction. En production, sa latence p99 grimpe à 300 ms, par vagues, sans erreur, sans redémarrage, sans event. Les tableaux de bord sont rassurants : le Pod consomme **150m** de CPU en moyenne, pour une limit de **500m**. L'équipe ajoute des réplicas, sans effet ; elle augmente la request, sans effet. Le coupable n'apparaît dans aucun de ces graphiques : c'est le **throttling**, que tu as vu en survol dans [Dépasser ses limites](/parcours/kubernetes/scheduling/depasser-ses-limites).
+
+Cette leçon le démonte : le mécanisme exact du noyau, une expérience qui reproduit ce scénario au chiffre près, les compteurs qui le trahissent, puis le débat qui divise la communauté : faut-il des limites de CPU ?
+
+## Le mécanisme : un budget par période
+
+### CFS bandwidth control
+
+L'ordonnanceur de Linux (CFS, *Completely Fair Scheduler*, remplacé par EEVDF depuis le noyau 6.6 pour le choix du prochain thread, mais le contrôle de bande passante porte toujours son nom) applique `cpu.max` ainsi :
+
+1. Le cgroup reçoit un **budget** (*quota*) de temps CPU au début de chaque **période** : 50 000 µs toutes les 100 000 µs pour une limit de 500m.
+2. Chaque fois qu'un thread du cgroup tourne, sur **n'importe quel cœur**, son temps est débité du budget. Pour éviter de verrouiller un compteur global à chaque tick, chaque cœur emprunte le budget par **tranches** de 5 ms (`/proc/sys/kernel/sched_cfs_bandwidth_slice_us`, 5 000 par défaut).
+3. Quand le budget est épuisé, **tous** les threads du cgroup sont retirés des files d'exécution : le cgroup est **throttlé** jusqu'à la fin de la période.
+4. À la période suivante, le budget est rechargé (sans report : le budget non utilisé est perdu), et les threads repartent.
+
+Le point décisif est le 2 : le budget est **un seul compteur pour tous les threads**. Un thread seul consomme au plus 100 ms de CPU par période de 100 ms. Six threads qui calculent en même temps consomment **six fois plus vite** : 50 ms de budget disparaissent en un peu plus de 8 ms de temps réel. Une limit de 500m ne veut donc pas dire « un demi-cœur » : elle veut dire « 50 ms de calcul par tranche de 100 ms, quel que soit le nombre de cœurs utilisés pour les dépenser ».
+
+La vidéo en haut de la leçon montre ce découpage période par période.
+
+### Pourquoi la moyenne ment
+
+`kubectl top`, metrics-server et la plupart des graphiques affichent une consommation **moyenne** sur 15 secondes ou plus. Une API qui reçoit une requête par seconde, chacune demandant 150 ms de calcul répartis sur 6 workers, consomme 150 ms de CPU par seconde : **150m** en moyenne. Loin des 500m de sa limit. Mais pendant les quelques millisecondes où les 6 workers calculent ensemble, elle consomme à un débit de 6 CPU, douze fois sa limit. Le throttling se produit **à l'échelle de la période** (100 ms), invisible à l'échelle de la seconde.
+
+## L'expérience : reproduire le scénario
+
+Une petite API en Python : à chaque requête, elle fait calculer 4 processus en parallèle (un *pool*, comme un serveur d'applis avec plusieurs workers), chacun pendant 50 ms de **temps CPU** (mesuré avec `time.process_time()`, qui ne compte pas le temps passé en pause). Elle renvoie la durée réelle de la requête.
+
+```python title="api.py"
+import os, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from multiprocessing import Pool
+
+WORKERS = int(os.environ.get("WORKERS", "4"))
+BURN_MS = float(os.environ.get("BURN_MS", "50"))
+
+def burn(ms):
+    # calcule pendant « ms » millisecondes de temps CPU
+    t0 = time.process_time()
+    while time.process_time() - t0 < ms / 1000:
+        pass
+    return ms
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        t0 = time.monotonic()
+        pool.map(burn, [BURN_MS] * WORKERS)
+        body = f"{(time.monotonic() - t0) * 1000:.0f} ms\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+
+if __name__ == "__main__":
+    pool = Pool(WORKERS)
+    HTTPServer(("", 8080), H).serve_forever()
+```
+
+Le Deployment `api` la lance avec une request de 200m et `limits.cpu: 800m` (80 ms de quota par période). Le travail par requête : 4 × 50 = 200 ms de CPU. Un Pod `client` l'appelle une fois par seconde avec un petit script, `mesure.py`, qui affiche la durée vue par le client et celle renvoyée par l'API. Le même Pod sans limit viendra avec les corrections.
+
+```bash
+$ kubectl exec deploy/api -- cat /sys/fs/cgroup/cpu.max
+80000 100000
+$ kubectl exec client -- python /app/mesure.py 10
+réponse en 216 ms (calcul côté serveur : 206 ms)
+réponse en 198 ms (calcul côté serveur : 196 ms)
+réponse en 200 ms (calcul côté serveur : 199 ms)
+réponse en 200 ms (calcul côté serveur : 198 ms)
+réponse en 199 ms (calcul côté serveur : 195 ms)
+réponse en 199 ms (calcul côté serveur : 196 ms)
+réponse en 199 ms (calcul côté serveur : 198 ms)
+réponse en 198 ms (calcul côté serveur : 196 ms)
+réponse en 210 ms (calcul côté serveur : 209 ms)
+réponse en 188 ms (calcul côté serveur : 186 ms)
+$ kubectl top pod -l app=api
+NAME                   CPU(cores)   MEMORY(bytes)
+api-7459bdd956-n4wvh   167m         54Mi
+```
+
+Environ **200 ms** par requête, de 188 à 216 ms, pour un travail que 4 processus en parallèle bouclent en 50 ms quand rien ne les freine (on le vérifie plus bas). Le calcul est simple : 200 ms de CPU à dépenser, 80 ms de budget par période, il faut entamer une troisième période. Pendant ce temps, `kubectl top` affiche **167m** (une requête par seconde, 200 ms de CPU chacune, plus le bruit de fond de Python) : à peine un cinquième de la limit. Aucun tableau de bord fondé sur la moyenne ne verra quoi que ce soit.
+
+### Les compteurs du noyau
+
+Le noyau a tout compté dans `cpu.stat`, au niveau du conteneur comme du Pod. Une lecture avant et après 10 requêtes :
+
+```bash
+$ kubectl exec deploy/api -- cat /sys/fs/cgroup/cpu.stat
+usage_usec 1026787
+user_usec 548021
+system_usec 478766
+nice_usec 0
+nr_periods 22
+nr_throttled 7
+throttled_usec 756223
+nr_bursts 0
+burst_usec 0
+$ kubectl exec client -- python /app/mesure.py 10 >/dev/null
+$ kubectl exec deploy/api -- cat /sys/fs/cgroup/cpu.stat
+usage_usec 3060875
+user_usec 1318733
+system_usec 1742142
+nice_usec 0
+nr_periods 64
+nr_throttled 27
+throttled_usec 4595511
+nr_bursts 0
+burst_usec 0
+```
+
+| Compteur | Ce qu'il compte |
+| --- | --- |
+| `nr_periods` | les périodes où le cgroup avait du travail (les périodes où il dort ne comptent pas) |
+| `nr_throttled` | les périodes où le budget a été épuisé avant la fin |
+| `throttled_usec` | le temps cumulé passé throttlé , **additionné sur tous les cœurs** où un thread attendait : il peut dépasser le temps réel (ici +3,84 s pour 10 requêtes de 200 ms, soit environ 96 ms d'attente pour chacun des 4 processus, à chaque requête) |
+| `nr_bursts`, `burst_usec` | le crédit de dépassement (`cpu.max.burst`), que Kubernetes ne règle pas : toujours 0 |
+
+Le bon indicateur n'est ni l'un ni l'autre, mais le **rapport** de leurs variations sur un intervalle : `Δnr_throttled / Δnr_periods`. Ici, Δnr_throttled = 27 − 7 = **20**, Δnr_periods = 64 − 22 = **42** : **48 %**, une période active sur deux s'est terminée en pause forcée. Chaque requête occupe environ 4 périodes, dont 2 finissent bridées. Au-delà de quelques pour cent, la latence en souffre ; au-delà de 25 %, c'est presque toujours la cause du problème.
+
+### Les mêmes compteurs, sans se connecter au nœud
+
+Le kubelet expose ces compteurs pour chaque conteneur, sur son point `/metrics/cadvisor` (c'est ce que Prometheus collecte, chapitre 26) :
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node01/proxy/metrics/cadvisor | grep '^container_cpu_cfs' | grep 'container="api"'
+container_cpu_cfs_periods_total{container="api",namespace="default",pod="api-7459bdd956-n4wvh",…} 47 1797074092351
+container_cpu_cfs_throttled_periods_total{container="api",namespace="default",pod="api-7459bdd956-n4wvh",…} 19 1797074092351
+container_cpu_cfs_throttled_seconds_total{container="api",namespace="default",pod="api-7459bdd956-n4wvh",…} 2.990195 1797074092351
+```
+
+La requête Prometheus de référence, celle des alertes `CPUThrottlingHigh` de kube-prometheus :
+
+```text
+sum by (namespace, pod, container) (rate(container_cpu_cfs_throttled_periods_total[5m]))
+  /
+sum by (namespace, pod, container) (rate(container_cpu_cfs_periods_total[5m]))
+```
+
+### PSI : la pression, vue par le noyau
+
+Depuis le noyau 4.20, chaque cgroup a aussi des fichiers de **PSI** (*Pressure Stall Information*) : `cpu.pressure`, `memory.pressure`, `io.pressure`. Ils disent quelle part du temps des tâches du cgroup ont été **bloquées** faute de ressource :
+
+```bash
+$ kubectl exec deploy/api -- cat /sys/fs/cgroup/cpu.pressure
+some avg10=8.26 avg60=2.47 avg300=0.56 total=1766281
+full avg10=8.26 avg60=2.47 avg300=0.56 total=1766170
+```
+
+`some avg10=…` : pendant les 10 dernières secondes, au moins une tâche du cgroup attendait le CPU pendant ce pourcentage du temps. Le throttling y apparaît directement. En 1.36, le kubelet expose ces valeurs pour chaque Pod et conteneur (feature gate `KubeletPSI`, **GA** en 1.36) dans son API `/stats/summary` et dans `/metrics/cadvisor` (`container_pressure_cpu_waiting_seconds_total`…) : c'est un signal plus direct que le rapport des périodes, parce qu'il mesure une durée d'attente et non un nombre de périodes.
+
+## Faut-il des limites de CPU ?
+
+C'est l'un des débats les plus vifs de la communauté Kubernetes. Des voix connues (des ingénieurs de Google, de Zalando, de Datadog…) répètent depuis des années « ne mettez pas de limit de CPU ». D'autres équipes, tout aussi sérieuses, les imposent partout. Les deux camps ont raison, dans des contextes différents. Voici les vrais arguments, sans slogan.
+
+### Ce qu'on gagne à retirer la limit
+
+- **Plus de throttling du tout.** Le conteneur prend le CPU libre du nœud quand il en a besoin. Les pics courts (démarrage d'une JVM, compilation JIT, rafale de requêtes) passent à pleine vitesse.
+- **La request suffit à protéger chacun.** Sans limit, ce qui garantit la part de chaque conteneur, c'est `cpu.weight` (leçon [cgroups v2](/parcours/kubernetes/performance/cgroups-v2)). Quand le nœud sature, le noyau partage au prorata des poids : un conteneur qui demande 1 CPU obtient au moins 1 CPU, quels que soient ses voisins. Le CPU est **compressible** : un voisin gourmand ralentit les autres jusqu'à leur part garantie, jamais en dessous.
+- **Moins de gaspillage.** Le CPU non utilisé d'un nœud profite à ceux qui en ont besoin, au lieu de rester inactif derrière des plafonds.
+
+### Ce qu'on perd
+
+- **La prévisibilité.** Sans limit, une appli testée sur un nœud calme (qui lui laisse 4 CPU) s'effondre en production sur un nœud plein (où elle n'a plus que sa request de 500m). « Ça marchait en préproduction » est le symptôme classique. Avec une limit égale à la request, la performance est la même partout, toujours médiocre ou toujours bonne.
+- **Une request fausse ne se voit plus.** Un service qui demande 100m et consomme 2 CPU en continu vit du CPU des autres. Tout va bien… jusqu'au jour où le nœud se remplit. La limit, elle, rend le sous-dimensionnement visible tout de suite.
+- **La classe Guaranteed.** Elle exige `requests = limits` pour le CPU **et** la mémoire. Sans limit de CPU, le Pod est Burstable : il perd l'`oom_score_adj` de -997 et, surtout, l'accès aux cœurs exclusifs du CPU manager (leçon [CPU manager](/parcours/kubernetes/performance/cpu-manager-et-topologie)).
+- **Les runtimes qui se dimensionnent sur le quota.** C'est le piège le plus subtil. Une JVM calcule son nombre de processeurs visibles (`availableProcessors()`, et donc la taille de ses pools de threads et de son ramasse-miettes) à partir de `cpu.max`. Go, depuis la version 1.25, règle `GOMAXPROCS` sur la limit de CPU du cgroup. **Sans limit**, ces deux runtimes voient tous les cœurs du nœud : une JVM sur un nœud de 64 cœurs lance des dizaines de threads de GC pour une request de 500m. Avec une limit, ils se calent dessus. Retirer la limit sans régler ces paramètres (`-XX:ActiveProcessorCount`, `GOMAXPROCS`) peut dégrader les performances au lieu de les améliorer.
+- **La facturation et la multi-tenance.** Quand chaque équipe paie ce qu'elle consomme, ou quand des clients se partagent un cluster, un plafond dur est parfois une exigence contractuelle.
+
+### Ce que font la plupart des équipes
+
+| Type de charge | Réglage courant | Pourquoi |
+| --- | --- | --- |
+| Services web, API, la majorité des applis | request = consommation habituelle (p95), **pas de limit de CPU** | pas de throttling, les pics passent, la request protège |
+| Applis sensibles à la latence (trading, temps réel, télécom) | Guaranteed, CPU **entiers**, CPU manager `static` | des cœurs dédiés, ni throttling ni voisin bruyant |
+| Batchs, tâches de fond, environnements partagés | limit de CPU, éventuellement plus haute que la request | les empêcher de monopoliser un nœud |
+| Multi-tenant, facturation au plafond | limit = request (Guaranteed) | prévisible et facturable |
+
+Et quand une limit reste, deux règles évitent l'essentiel des dégâts : la limit doit couvrir le **parallélisme réel** de l'appli (6 workers qui calculent en même temps ont besoin de 6 CPU de quota pendant le pic, même brièvement), et le parallélisme de l'appli doit être **réglé sur la limit** (taille des pools, `GOMAXPROCS`, `ActiveProcessorCount`).
+
+Dans tous les cas, la **request n'est jamais en option** : c'est elle qui place le Pod et qui garantit sa part.
+
+## Corriger : trois leviers
+
+Une fois le throttling mesuré, il y a trois façons d'en sortir. Les voici sur l'expérience :
+
+```bash
+$ kubectl patch deployment api --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/resources/limits/cpu"}]'
+deployment.apps/api patched
+$ kubectl exec deploy/api -- cat /sys/fs/cgroup/cpu.max
+max 100000
+$ kubectl exec client -- python /app/mesure.py 6
+réponse en 59 ms (calcul côté serveur : 51 ms)
+réponse en 57 ms (calcul côté serveur : 51 ms)
+réponse en 52 ms (calcul côté serveur : 51 ms)
+réponse en 53 ms (calcul côté serveur : 51 ms)
+réponse en 52 ms (calcul côté serveur : 51 ms)
+réponse en 54 ms (calcul côté serveur : 52 ms)
+$ kubectl exec deploy/api -- grep nr_ /sys/fs/cgroup/cpu.stat
+nr_periods 0
+nr_throttled 0
+nr_bursts 0
+$ kubectl set resources deployment api --limits=cpu=2
+deployment.apps/api resource requirements updated
+$ kubectl exec deploy/api -- cat /sys/fs/cgroup/cpu.max
+200000 100000
+$ kubectl exec client -- python /app/mesure.py 6
+réponse en 105 ms (calcul côté serveur : 98 ms)
+réponse en 97 ms (calcul côté serveur : 51 ms)
+réponse en 101 ms (calcul côté serveur : 98 ms)
+réponse en 99 ms (calcul côté serveur : 98 ms)
+réponse en 52 ms (calcul côté serveur : 51 ms)
+réponse en 67 ms (calcul côté serveur : 66 ms)
+```
+
+1. **Retirer la limit** : plus de quota (`max`), plus de throttling, 51 ms par requête. Les compteurs `nr_periods` et `nr_throttled` restent même à 0 : sans quota, le noyau ne compte plus les périodes. La request garde la part garantie.
+2. **Remonter la limit au niveau du parallélisme** : 4 workers qui calculent 50 ms chacun ont besoin de 200 ms de quota par période pour ne jamais s'arrêter, soit une limit de 2 CPU. La mesure montre que c'est **pile au bord** : avec le temps système de Python, une requête coûte un peu plus de 200 ms de CPU, et une sur deux repasse à 100 ms. Une limit se dimensionne avec de la marge (3 CPU ici). La moyenne reste vers 200m : la limit ne coûte rien tant qu'elle n'est pas atteinte (seule la request est réservée).
+3. **Réduire le parallélisme** : un seul worker ne peut pas consommer plus de 100 ms par période… mais il met alors 200 ms à faire le travail, comme sous throttling. Ce levier n'a de sens que si les threads en trop ne servaient à rien (un pool de 64 threads dimensionné pour un nœud de 64 cœurs, une JVM qui voit tous les cœurs du nœud).
+
+Et une fausse piste fréquente : **augmenter la request**. La request change `cpu.weight`, pas `cpu.max`. Elle n'a aucun effet sur le throttling.
+
+## Essaie
+
+Dans le playground, ou dans le [lab de ce chapitre](/parcours/kubernetes/performance/lab-throttling), qui reprend ce scénario avec 6 workers et une limit de 500m.
+
+<Etapes>
+<Etape title="Reproduire">
+Crée la ConfigMap `api-code` avec `api.py`, puis un Deployment `api` (image `python:3.15-alpine`, `WORKERS=4`, `BURN_MS=50`, request 200m, limit 800m) et son Service. Depuis un Pod client, envoie 10 requêtes espacées d'une seconde.
+
+**À observer :** des réponses autour de 200 ms, alors que `kubectl top` affiche moins de 200m.
+</Etape>
+<Etape title="Mesurer">
+Relève `cpu.stat` dans le conteneur avant et après 10 requêtes, et calcule `Δnr_throttled / Δnr_periods`. Fais la même mesure avec `/metrics/cadvisor`.
+
+**À observer :** environ la moitié des périodes actives throttlées.
+</Etape>
+<Etape title="Corriger de deux façons">
+Retire la limit (le `kubectl patch --type=json` de la section précédente), mesure. Puis mets une limit de 2 CPU, mesure, et enfin 3 CPU.
+
+**À observer :** environ 50 ms sans limit ; à 2 CPU, une partie des requêtes encore à 100 ms ; à 3 CPU, plus de throttling.
+</Etape>
+<Etape title="La fausse piste">
+Remets la limit à 800m et passe la request à 800m.
+
+**À observer :** toujours 200 ms : la request ne touche pas au quota.
+</Etape>
+</Etapes>
+
+## Les erreurs et les pièges
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Latence p99 élevée, CPU moyen bien sous la limit | Throttling par rafales : mesure `Δnr_throttled / Δnr_periods`. |
+| `nr_throttled` élevé mais latence correcte | Normal pour un batch : il est freiné, mais personne n'attend de réponse. |
+| La latence ne change pas après une hausse de la request | La request règle `cpu.weight`, pas `cpu.max`. C'est la limit qu'il faut toucher. |
+| Throttling après le retrait de la limit dans le Deployment | Une **LimitRange** du namespace remet une limit par défaut à la création du Pod : regarde l'annotation `kubernetes.io/limit-ranger` du Pod. |
+| Une JVM ou une appli Go ralentit après le retrait de la limit | Le runtime voit maintenant tous les cœurs du nœud et surdimensionne ses pools : règle `-XX:ActiveProcessorCount` ou `GOMAXPROCS`. |
+| `cpu.max` vaut `max` alors qu'une limit est déclarée | CPU exclusifs du CPU manager (`static`) : le quota est retiré pour ces conteneurs (leçon [CPU manager](/parcours/kubernetes/performance/cpu-manager-et-topologie)). |
+
+## À retenir
+
+- `cpu.max` est un **budget de temps CPU par période de 100 ms**, partagé par **tous** les threads du cgroup. N threads en parallèle le vident N fois plus vite.
+- Une appli multi-thread peut être **throttlée la majorité du temps** avec une consommation moyenne très inférieure à sa limit : la moyenne (kubectl top) lisse sur 15 s ce qui se joue en 100 ms.
+- La preuve est dans `cpu.stat` (`Δnr_throttled / Δnr_periods`), dans `/metrics/cadvisor` (`container_cpu_cfs_throttled_periods_total`) et dans `cpu.pressure` (PSI, exposé par le kubelet en 1.36).
+- La request ne touche pas au throttling. Les remèdes : retirer la limit, la dimensionner sur le **parallélisme** réel, ou réduire ce parallélisme.
+- « Pas de limit de CPU » est le bon défaut pour la plupart des services, à condition d'avoir des requests justes et des runtimes réglés ; les limits restent utiles pour la prévisibilité, Guaranteed, les batchs et la multi-tenance.

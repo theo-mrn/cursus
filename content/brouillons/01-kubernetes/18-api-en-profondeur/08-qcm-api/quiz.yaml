@@ -1,0 +1,109 @@
+# Questions du quiz. « answer » : le texte exact de la bonne option, ou une liste s'il y en a plusieurs.
+questions:
+  - question: "Un script fait kubectl get cm config -o json, supprime metadata.resourceVersion avec jq « pour éviter les erreurs 409 », modifie une clé, puis kubectl replace -f -. Un contrôleur écrit dans la même ConfigMap toutes les secondes. Que se passe-t-il ?"
+    options:
+      - "Le replace réussit toujours, et peut écraser en silence une écriture du contrôleur faite entre la lecture et l'écriture"
+      - "Le replace échoue avec 422, car resourceVersion est obligatoire dans un PUT"
+      - "L'API server recalcule la resourceVersion et fusionne les deux écritures"
+      - "Le replace réussit, et le contrôleur reçoit un 409 à sa prochaine écriture"
+    answer: "Le replace réussit toujours, et peut écraser en silence une écriture du contrôleur faite entre la lecture et l'écriture"
+    explanation: "Un PUT sans resourceVersion est une mise à jour inconditionnelle : acceptée sans vérification pour les ConfigMaps, les Pods, les Deployments. C'est exactement la mise à jour perdue que la concurrence optimiste devait empêcher. La bonne boucle relit l'objet à chaque tour et garde la resourceVersion : en cas de 409, on relit et on recommence."
+
+  - question: "Après un kubectl apply, ton pipeline lit .status.availableReplicas d'un Deployment et conclut que la nouvelle version est déployée. Le lendemain, il valide une version qui n'avait jamais démarré. Quel contrôle manquait ?"
+    options:
+      - "Vérifier que status.observedGeneration est au moins égal à metadata.generation avant de lire le reste du status"
+      - "Comparer la resourceVersion avant et après l'apply"
+      - "Attendre que metadata.generation soit égal à 1"
+      - "Lire le status avec resourceVersion=0 pour qu'il soit à jour"
+    answer: "Vérifier que status.observedGeneration est au moins égal à metadata.generation avant de lire le reste du status"
+    explanation: "Juste après l'apply, le status décrit encore l'ancienne version : le contrôleur ne l'a pas encore traitée. Tant que observedGeneration est inférieur à generation, le status ne parle pas de ta modification. C'est ce qu'attend kubectl rollout status (« Waiting for deployment spec update to be observed »). La resourceVersion change aussi pour les écritures du status : elle ne dit rien. resourceVersion=0 peut au contraire servir une donnée plus ancienne."
+
+  - question: "Un contrôleur maison ouvre un watch sur une CRD rarement modifiée, avec la resourceVersion de sa liste initiale, sans bookmarks. 45 minutes plus tard, son watch est coupé par l'API server et il le relance depuis la même version. Que reçoit-il ?"
+    options:
+      - "Un événement ERROR contenant un Status 410 Expired (too old resource version), dans une réponse HTTP 200 : il doit tout relister"
+      - "Une réponse HTTP 404, car la version n'existe plus"
+      - "Les événements manqués depuis 45 minutes, reconstruits depuis etcd"
+      - "Un watch normal : comme rien n'a changé, sa version est toujours valable"
+    answer: "Un événement ERROR contenant un Status 410 Expired (too old resource version), dans une réponse HTTP 200 : il doit tout relister"
+    explanation: "etcd est compacté toutes les 5 minutes, et le cache de watch ne garde qu'une fenêtre récente : une version vieille de 45 minutes est sortie de l'historique, même si rien n'a changé pour cette ressource. Le 410 arrive dans le flux, avec un code HTTP 200. Les bookmarks (allowWatchBookmarks=true) auraient fait avancer la version sans changement, et évité ce relist complet."
+
+  - question: "Ton script pagine les Pods avec limit=500 et un labelSelector. Il s'arrête dès que remainingItemCount vaut 0 ou qu'une page contient moins de 500 objets. Pourquoi rate-t-il des Pods ?"
+    options:
+      - "Avec un sélecteur, remainingItemCount est absent et une page peut être incomplète sans être la dernière : seule l'absence de continue marque la fin"
+      - "limit=500 est trop grand : l'API server tronque les pages à 100 objets"
+      - "Le jeton continue change de resourceVersion à chaque page, et des Pods sautent"
+      - "Le labelSelector n'est appliqué qu'à la première page"
+    answer: "Avec un sélecteur, remainingItemCount est absent et une page peut être incomplète sans être la dernière : seule l'absence de continue marque la fin"
+    explanation: "Avec un labelSelector ou un fieldSelector, l'API server ne peut pas compter les objets restants sans tout lire : remainingItemCount n'est pas renvoyé. Il peut aussi rendre une page de moins de limit objets alors qu'il en reste. Toutes les pages sont lues à la même version (celle du jeton) : la liste est cohérente. La fin, c'est l'absence de continue."
+
+  - question: "Dans un opérateur, la fonction de réconciliation appelle client.List() sur tous les Pods du cluster à chaque passage. Le cluster compte 40 000 Pods et l'opérateur traite 50 objets par seconde. Quel est le problème, et la correction ?"
+    options:
+      - "Chaque réconciliation fait une LIST complète à l'API server ; il faut lire dans le cache local d'un informer (lister), filtré au besoin par sélecteur"
+      - "Aucun : l'API server sert les listes depuis son cache de watch, c'est gratuit"
+      - "Il faut ajouter resourceVersion=0 aux listes pour qu'elles soient servies plus vite"
+      - "Il faut augmenter les parts de workload-low dans API Priority and Fairness"
+    answer: "Chaque réconciliation fait une LIST complète à l'API server ; il faut lire dans le cache local d'un informer (lister), filtré au besoin par sélecteur"
+    explanation: "50 LIST de 40 000 objets par seconde : l'API server doit encoder et envoyer des centaines de mégaoctets par seconde, même depuis son cache, et APF finira par refuser ces requêtes avec des 429. Un informer liste une fois, suit les changements par watch, et sert toutes les lectures depuis la mémoire de l'opérateur. Donner plus de place à ce client ne fait que déplacer la charge vers l'API server."
+
+  - question: "Argo CD synchronise un Deployment (server-side apply, replicas: 3 dans le dépôt). Un HPA le gère et l'a monté à 8. À la synchronisation suivante : Apply failed with 1 conflict: conflict with « kube-controller-manager » with subresource « scale »: .spec.replicas. Quelle est la bonne correction ?"
+    options:
+      - "Retirer replicas du manifeste dans le dépôt, puisque le HPA en est déjà propriétaire"
+      - "Activer --force-conflicts dans Argo CD pour que le dépôt fasse foi"
+      - "Mettre replicas: 8 dans le dépôt pour devenir copropriétaire"
+      - "Supprimer l'entrée kube-controller-manager de managedFields"
+    answer: "Retirer replicas du manifeste dans le dépôt, puisque le HPA en est déjà propriétaire"
+    explanation: "Le champ appartient légitimement au HPA. Forcer ramènerait le Deployment à 3 Pods en plein pic, puis le HPA remonterait, puis Argo CD rebaisserait : une bataille sans fin. Copier la valeur 8 ne tiendrait que jusqu'au prochain changement du HPA. Comme le HPA possède déjà replicas, le retirer du manifeste ne supprime pas le champ : il reste à 8, géré par le HPA."
+
+  - question: "L'équipe dev applique sa ConfigMap en server-side apply (gestionnaire equipe-dev). Elle a retiré la clé DEBUG de son fichier, mais après l'apply, DEBUG est toujours dans le cluster. managedFields montre une entrée kubectl-create (operation Update) qui possède f:DEBUG. Que s'est-il passé ?"
+    options:
+      - "La ConfigMap a été créée à la main avec kubectl create : ce gestionnaire est resté copropriétaire de DEBUG, et un champ n'est supprimé que si plus personne ne le possède"
+      - "Le server-side apply ne supprime jamais de clés : il faut un kubectl patch"
+      - "Le fichier contient encore DEBUG dans l'annotation last-applied-configuration"
+      - "L'API server attend la prochaine compaction d'etcd pour supprimer la clé"
+    answer: "La ConfigMap a été créée à la main avec kubectl create : ce gestionnaire est resté copropriétaire de DEBUG, et un champ n'est supprimé que si plus personne ne le possède"
+    explanation: "Quand equipe-dev cesse de déclarer DEBUG, elle perd sa propriété, mais kubectl-create la garde : pour le serveur, quelqu'un garantit encore cette clé. La sortie propre : retirer l'entrée kubectl-create de managedFields, réappliquer avec DEBUG pour en devenir seul propriétaire, puis réappliquer sans DEBUG."
+
+  - question: "Tu restaures dans un nouveau cluster des ConfigMaps exportées avec kubectl get -o yaml. kubectl apply répond « created » pour chacune, mais quelques secondes plus tard, une partie d'entre elles ont disparu, sans event de suppression de ta part. Pourquoi ?"
+    options:
+      - "Elles portaient des ownerReferences vers des uid qui n'existent pas dans le nouveau cluster : le garbage collector les a supprimées comme orphelines"
+      - "Le namespace a été recréé et a vidé son contenu"
+      - "La resourceVersion exportée était trop ancienne : l'API server a annulé la création"
+      - "Le contrôleur de ConfigMaps supprime les objets créés sans server-side apply"
+    answer: "Elles portaient des ownerReferences vers des uid qui n'existent pas dans le nouveau cluster : le garbage collector les a supprimées comme orphelines"
+    explanation: "Le GC vérifie chaque propriétaire par son uid, dans le namespace du dépendant. Un uid inconnu (ou un propriétaire dans un autre namespace, event OwnerRefInvalidNamespace) signifie « propriétaire disparu » : le dépendant est supprimé. Un export doit être nettoyé de ownerReferences, uid, resourceVersion et managedFields avant d'être réappliqué."
+
+  - question: "Un namespace est Terminating depuis une heure et ne contient plus aucun objet. Sa condition NamespaceDeletionDiscoveryFailure vaut True, avec le message « stale GroupVersion discovery: metrics.k8s.io/v1beta1 ». Que fais-tu ?"
+    options:
+      - "Réparer ou supprimer l'APIService v1beta1.metrics.k8s.io, dont le service ne répond plus"
+      - "Vider spec.finalizers par la sous-ressource /finalize du namespace"
+      - "Redémarrer le controller-manager pour vider son cache de discovery"
+      - "Supprimer les CRD du cluster, puis le namespace"
+    answer: "Réparer ou supprimer l'APIService v1beta1.metrics.k8s.io, dont le service ne répond plus"
+    explanation: "Le contrôleur de namespaces doit interroger tous les groupes d'API pour être sûr que le namespace est vide. Tant qu'une API agrégée ne répond pas, il ne conclut pas. kubectl get apiservices montre la ligne False. Forcer /finalize ferait disparaître le namespace, mais laisserait d'éventuels objets dans etcd, qui réapparaîtraient avec un namespace du même nom."
+
+  - question: "Un outil de supervision envoie des rafales de LIST depuis son ServiceAccount. Ses journaux montrent des 429, et les en-têtes X-Kubernetes-PF-PriorityLevel-UID désignent workload-low. Les nœuds et les contrôleurs fonctionnent normalement. Quelle est la meilleure réaction ?"
+    options:
+      - "C'est APF qui protège le cluster : réduire la charge de l'outil (cache, pagination), ou l'isoler dans son propre niveau de priorité ; surtout pas l'exempter"
+      - "Créer une FlowSchema qui envoie ce ServiceAccount vers le niveau exempt"
+      - "Doubler --max-requests-inflight pour que les 429 disparaissent"
+      - "Passer le niveau workload-low en limitResponse Reject"
+    answer: "C'est APF qui protège le cluster : réduire la charge de l'outil (cache, pagination), ou l'isoler dans son propre niveau de priorité ; surtout pas l'exempter"
+    explanation: "Les 429 sont le signe qu'APF fait son travail : l'outil est freiné, et le reste du cluster ne souffre pas. Exempter ce client retirerait la seule protection contre lui. Augmenter la capacité globale peut surcharger l'API server en mémoire. Un niveau de priorité dédié limite l'outil à sa part, et la mise en file (Queue) transforme les pics en latence plutôt qu'en erreurs."
+
+  - question: "Après avoir ajouté --authentication-config à l'API server, tu modifies plus tard une expression CEL du fichier, avec une erreur de syntaxe. Que se passe-t-il ?"
+    options:
+      - "Le rechargement à chaud échoue, l'API server garde l'ancienne configuration, et la métrique automatic_reloads_total{status=\"failure\"} augmente"
+      - "L'API server s'arrête immédiatement et kubectl ne répond plus"
+      - "Le fichier est ignoré jusqu'au prochain redémarrage du kubelet"
+      - "Tous les jetons OIDC sont refusés jusqu'à ce que l'erreur soit corrigée"
+    answer: "Le rechargement à chaud échoue, l'API server garde l'ancienne configuration, et la métrique automatic_reloads_total{status=\"failure\"} augmente"
+    explanation: "Le fichier est surveillé et rechargé sans redémarrage. Un rechargement invalide est rejeté, et la configuration précédente reste active : rien ne casse, mais ta modification n'est pas appliquée, d'où l'intérêt de surveiller cette métrique. En revanche, la même erreur au démarrage de l'API server l'empêche de démarrer : c'est ce qui arrive juste après avoir ajouté l'option dans le manifeste."
+
+  - question: "Un tableau de bord tourne avec un ServiceAccount qui a, en impersonation contrainte, impersonate:user-info sur les users alice et bob, et impersonate-on:user-info:list sur les pods. Alice a, par ses propres RoleBindings, le droit de supprimer des Pods. Le tableau de bord envoie un DELETE de Pod avec Impersonate-User: alice. Résultat ?"
+    options:
+      - "Refusé : il manque impersonate-on:user-info:delete sur les pods, même si Alice a ce droit (sauf si le ServiceAccount a aussi l'ancien verbe impersonate sur alice)"
+      - "Accepté : Alice a le droit de supprimer des Pods"
+      - "Refusé : on ne peut jamais supprimer en impersonant"
+      - "Accepté, mais l'audit enregistre la suppression au nom du ServiceAccount seul"
+    answer: "Refusé : il manque impersonate-on:user-info:delete sur les pods, même si Alice a ce droit (sauf si le ServiceAccount a aussi l'ancien verbe impersonate sur alice)"
+    explanation: "L'impersonation contrainte demande deux autorisations : qui (impersonate:user-info sur users, ici alice) et quoi (impersonate-on:user-info:<verbe> sur la ressource). Le tableau de bord ne peut que lister en son nom. Si l'ancien verbe impersonate était aussi accordé sur alice, l'API server l'accepterait en dernier recours, avec tous les droits d'Alice : c'est pourquoi il faut le retirer quand on adopte le modèle contraint."

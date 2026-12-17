@@ -1,0 +1,513 @@
+---
+title: Un contrôleur à la main, en Python
+description: Écrire un vrai contrôleur sans aucune bibliothèque, avec seulement l'API REST et le jeton du ServiceAccount, le faire tourner dans un Pod, lui donner ses droits RBAC, et voir ce qu'il fait bien et ce qu'il rate.
+duration: 25
+---
+
+Les frameworks d'opérateurs (controller-runtime, kopf, Java Operator SDK) cachent l'essentiel derrière quelques lignes. C'est pratique en production, mais on ne voit plus ce qui se passe. Dans cette leçon, on écrit un contrôleur **avec la bibliothèque standard de Python et rien d'autre** : des requêtes HTTPS vers l'API server, un flux de watch, un peu de JSON. Il tient en une centaine de lignes, tourne dans un Pod `python:3.15.3-slim` dont le code vient d'une ConfigMap, et il marche vraiment. Il a aussi des défauts, et c'est voulu : la leçon suivante les corrige un par un.
+
+## Ce qu'on construit
+
+Une ressource personnalisée **Annonce** (`demo.cursus.dev/v1`), qui porte un message :
+
+```yaml
+apiVersion: demo.cursus.dev/v1
+kind: Annonce
+metadata:
+  name: bonjour
+  namespace: equipe-a
+spec:
+  message: "Bonjour tout le monde"
+```
+
+Pour chaque Annonce, le contrôleur doit maintenir une **ConfigMap du même nom**, dans le même namespace, dont la clé `message` contient le message. Une application pourrait la monter pour afficher l'annonce. C'est volontairement simple : toute la difficulté est dans la boucle, pas dans le métier.
+
+La CRD est celle du [chapitre 19](/parcours/kubernetes/crd/premiere-crd), avec une sous-ressource `status` et deux colonnes ([crd/sous-ressources-et-colonnes](/parcours/kubernetes/crd/sous-ressources-et-colonnes)) :
+
+```yaml
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: annonces.demo.cursus.dev
+spec:
+  group: demo.cursus.dev
+  scope: Namespaced
+  names:
+    kind: Annonce
+    plural: annonces
+    singular: annonce
+    shortNames: [ann]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Message
+          type: string
+          jsonPath: .spec.message
+        - name: Prete
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Ready")].status
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [message]
+              properties:
+                message:
+                  type: string
+                  maxLength: 200
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required: [type, status]
+                    properties:
+                      type: {type: string}
+                      status: {type: string}
+                      reason: {type: string}
+                      message: {type: string}
+                      observedGeneration: {type: integer}
+                      lastTransitionTime: {type: string, format: date-time}
+```
+
+## Parler à l'API depuis un Pod
+
+Tu l'as vu au [chapitre 13](/parcours/kubernetes/securite/serviceaccounts) : chaque Pod reçoit trois choses pour appeler l'API.
+
+- les variables `KUBERNETES_SERVICE_HOST` et `KUBERNETES_SERVICE_PORT`, l'adresse du Service `kubernetes` ;
+- le **jeton** de son ServiceAccount, dans `/var/run/secrets/kubernetes.io/serviceaccount/token` ;
+- le **certificat de la CA** du cluster, dans le même dossier (`ca.crt`), pour vérifier l'API server.
+
+Le jeton est **projeté** : le kubelet le renouvelle avant qu'il expire (une heure environ). Un programme qui le lit une fois au démarrage finit par recevoir des `401 Unauthorized` au bout de quelques heures. On le relit donc à chaque requête : c'est un petit fichier, et c'est exactement ce que font les bibliothèques officielles.
+
+Pour le reste, l'API est du REST ordinaire ([api-en-profondeur/api-rest-et-discovery](/parcours/kubernetes/api-en-profondeur/api-rest-et-discovery)) : `GET` pour lire, `POST` pour créer, `PUT` pour remplacer, `PATCH` pour modifier, et un paramètre `?watch=1` pour recevoir les changements en flux.
+
+## Le flux de watch, vu de près
+
+Avant d'écrire le contrôleur, regardons ce qu'il va recevoir. Une liste rend les objets et un `resourceVersion` global :
+
+```bash
+$ kubectl get --raw /apis/demo.cursus.dev/v1/annonces | jq -c '.metadata'
+{"continue":"","resourceVersion":"1259"}
+```
+
+Un watch **à partir de ce resourceVersion** rend tout ce qui a changé depuis, une ligne JSON par événement. Dans un autre terminal, on modifie puis on supprime l'Annonce :
+
+```bash
+$ kubectl get --raw '/apis/demo.cursus.dev/v1/annonces?watch=1&allowWatchBookmarks=true&resourceVersion=1259' | jq -c '[.type, .object.metadata.name, .object.metadata.resourceVersion, .object.spec.message]'
+["MODIFIED","bonjour","1266","Bonjour à tous"]
+["BOOKMARK",null,"1266",null]
+["DELETED","bonjour","1270","Bonjour à tous"]
+```
+
+Trois types d'événements portent un objet : `ADDED`, `MODIFIED`, `DELETED`. Chaque événement contient **l'objet entier** dans son nouvel état (pour `DELETED`, son dernier état), et son `resourceVersion`. Le `BOOKMARK` ne porte rien d'autre qu'un `resourceVersion` : l'API server signale ainsi « je suis à jour jusque-là », pour que le client reprenne d'un point récent s'il est déconnecté.
+
+Et si on demande un watch à partir d'un `resourceVersion` trop ancien ?
+
+```bash
+$ kubectl get --raw '/apis/demo.cursus.dev/v1/annonces?watch=1&resourceVersion=1'
+{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"too old resource version: 1 (1171)","reason":"Expired","code":410}}
+```
+
+**410 Gone**, raison `Expired`. L'API server ne garde qu'une fenêtre d'historique récente (son *watch cache*, ici depuis le resourceVersion 1171) ; en dessous, il ne peut pas rejouer les changements. Remarque que l'erreur arrive **dans le flux**, comme un événement de type `ERROR`, avec un code HTTP 200 sur la requête elle-même. Un client qui ne regarde que le code de la réponse ne la voit pas. La seule réaction correcte est de **refaire un list complet**, puis de reprendre le watch à partir du nouveau resourceVersion. La leçon [watch et informers](/parcours/kubernetes/api-en-profondeur/watch-et-informers) du chapitre 18 détaille ces mécanismes.
+
+## Le code, version 1
+
+Voici le contrôleur complet. Il tient dans un seul fichier, `controleur.py` :
+
+```python
+"""Contrôleur Annonce, version 1 : list, watch, réconcilier. Bibliothèque standard seulement."""
+import http.client, json, os, signal, ssl, time
+
+SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+HOTE = os.environ["KUBERNETES_SERVICE_HOST"]
+PORT = int(os.environ["KUBERNETES_SERVICE_PORT"])
+TLS = ssl.create_default_context(cafile=SA + "/ca.crt")
+ANNONCES = "/apis/demo.cursus.dev/v1/annonces"
+
+
+def log(*args):
+    print(time.strftime("%H:%M:%S"), *args, flush=True)
+
+
+class ErreurApi(Exception):
+    def __init__(self, code, corps):
+        super().__init__(f"{code} {corps.get('reason', '')} : {corps.get('message', '')}")
+        self.code = code
+
+
+def entetes():
+    # Le kubelet renouvelle le jeton : on le relit à chaque requête.
+    with open(SA + "/token") as f:
+        return {"Authorization": "Bearer " + f.read(), "Accept": "application/json"}
+
+
+def api(methode, chemin, corps=None):
+    cnx = http.client.HTTPSConnection(HOTE, PORT, context=TLS, timeout=10)
+    try:
+        h = entetes()
+        if corps is not None:
+            h["Content-Type"] = "application/json"
+            corps = json.dumps(corps)
+        cnx.request(methode, chemin, body=corps, headers=h)
+        rep = cnx.getresponse()
+        donnees = json.loads(rep.read() or b"{}")
+    finally:
+        cnx.close()
+    if rep.status >= 300:
+        raise ErreurApi(rep.status, donnees)
+    return donnees
+
+
+def reconcilier(annonce):
+    ns, nom = annonce["metadata"]["namespace"], annonce["metadata"]["name"]
+    voulu = {"message": annonce["spec"]["message"]}
+    chemin = f"/api/v1/namespaces/{ns}/configmaps/{nom}"
+    try:
+        cm = api("GET", chemin)
+    except ErreurApi as e:
+        if e.code != 404:
+            raise
+        api("POST", f"/api/v1/namespaces/{ns}/configmaps", {
+            "metadata": {"name": nom, "namespace": ns},
+            "data": voulu,
+        })
+        log(f"{ns}/{nom} : ConfigMap créée")
+        return
+    if cm.get("data") != voulu:
+        cm["data"] = voulu
+        api("PUT", chemin, cm)  # cm contient son resourceVersion : 409 si quelqu'un l'a modifiée entre-temps
+        log(f"{ns}/{nom} : ConfigMap mise à jour")
+
+
+def regarder(rv):
+    """Un watch à partir de rv. Rend le dernier resourceVersion vu quand le serveur ferme le flux."""
+    cnx = http.client.HTTPSConnection(HOTE, PORT, context=TLS, timeout=330)
+    cnx.request("GET", f"{ANNONCES}?watch=1&allowWatchBookmarks=true&timeoutSeconds=300&resourceVersion={rv}", headers=entetes())
+    rep = cnx.getresponse()
+    if rep.status != 200:
+        raise ErreurApi(rep.status, json.loads(rep.read() or b"{}"))
+    for ligne in rep:  # une ligne JSON par événement
+        ev = json.loads(ligne)
+        if ev["type"] == "ERROR":  # par exemple 410 Gone, dans le flux lui-même
+            raise ErreurApi(ev["object"].get("code", 500), ev["object"])
+        rv = ev["object"]["metadata"]["resourceVersion"]
+        if ev["type"] == "BOOKMARK":
+            continue
+        log(f"événement {ev['type']} {ev['object']['metadata']['namespace']}/{ev['object']['metadata']['name']} rv={rv}")
+        if ev["type"] != "DELETED":
+            reconcilier(ev["object"])
+    cnx.close()
+    return rv
+
+
+def main():
+    # PID 1 dans le conteneur : sans gestionnaire, SIGTERM est ignoré et l'arrêt prend 30 s.
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    rv = None
+    while True:
+        try:
+            if rv is None:
+                liste = api("GET", ANNONCES)
+                rv = liste["metadata"]["resourceVersion"]
+                log(f"list : {len(liste['items'])} annonce(s), resourceVersion={rv}")
+                for a in liste["items"]:
+                    reconcilier(a)
+            rv = regarder(rv)
+        except ErreurApi as e:
+            log("erreur :", e)
+            if e.code == 410:
+                rv = None  # trop ancien : on refait un list complet
+            time.sleep(1)
+        except (OSError, http.client.HTTPException) as e:
+            log("connexion perdue :", e)
+            time.sleep(1)
+
+
+main()
+```
+
+Les morceaux importants, dans l'ordre où ils servent.
+
+**`main()` : list, puis watch, pour toujours.** Au démarrage, `rv` vaut `None`, donc on fait un **list** de toutes les Annonces de tous les namespaces, on réconcilie chacune, et on garde le `resourceVersion` de la liste. Puis on enchaîne les **watch** à partir de ce point. C'est le même schéma que l'informer de la leçon précédente, sans le cache.
+
+**`regarder()` : un watch qui finit.** Le paramètre `timeoutSeconds=300` demande au serveur de fermer le flux au bout de 5 minutes ; on repart alors du dernier `resourceVersion` vu, sans rien perdre. Pourquoi ne pas garder le flux ouvert indéfiniment ? Parce qu'une connexion longue finit toujours par mourir sans prévenir (un load balancer, un redémarrage de l'API server), et qu'un flux mort silencieux est le pire des bugs de contrôleur : tout a l'air normal et plus rien ne bouge. Les bookmarks font avancer `rv` même quand aucun objet ne change, pour reprendre d'un point récent.
+
+**Le 410.** Une `ErreurApi` de code 410 remet `rv` à `None` : le tour de boucle suivant refait un list complet. Toute autre erreur (403, 500, réseau) attend une seconde et réessaie à partir du même point.
+
+**`reconcilier()` : comparer et agir.** On lit la ConfigMap ; si elle n'existe pas (404), on la crée ; si son contenu diffère, on la remplace par un `PUT`. L'objet relu contient son `metadata.resourceVersion` : si quelqu'un l'a modifié entre notre `GET` et notre `PUT`, l'API server refuse avec un **409 Conflict** ([api-en-profondeur/versions-et-concurrence](/parcours/kubernetes/api-en-profondeur/versions-et-concurrence)). On ne risque pas d'écraser une modification qu'on n'a pas vue.
+
+**`signal.signal(SIGTERM, …)`.** Le processus Python est le PID 1 de son conteneur. Le noyau n'applique pas l'action par défaut des signaux au PID 1 : sans gestionnaire, SIGTERM est ignoré, et chaque arrêt du Pod attend les 30 secondes du délai de grâce avant le SIGKILL. Une ligne suffit à l'éviter.
+
+## Déployer
+
+Le code va dans une ConfigMap, montée dans un Pod `python:3.15.3-slim`. Pas d'image à construire, pas de registre :
+
+```bash
+$ kubectl apply -f crd.yaml
+customresourcedefinition.apiextensions.k8s.io/annonces.demo.cursus.dev created
+$ kubectl create namespace annonces-system
+namespace/annonces-system created
+$ kubectl -n annonces-system create serviceaccount annonces-controleur
+serviceaccount/annonces-controleur created
+$ kubectl -n annonces-system create configmap annonces-code --from-file=controleur.py
+configmap/annonces-code created
+```
+
+Le Deployment :
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: annonces-controleur
+  namespace: annonces-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: annonces-controleur
+  template:
+    metadata:
+      labels:
+        app: annonces-controleur
+    spec:
+      serviceAccountName: annonces-controleur
+      containers:
+        - name: controleur
+          image: python:3.15.3-slim
+          command: ["python", "/code/controleur.py"]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - name: code
+              mountPath: /code
+      volumes:
+        - name: code
+          configMap:
+            name: annonces-code
+```
+
+```bash
+$ kubectl apply -f deploiement.yaml
+deployment.apps/annonces-controleur created
+$ kubectl -n annonces-system logs deploy/annonces-controleur
+10:50:27 erreur : 403 Forbidden : annonces.demo.cursus.dev is forbidden: User "system:serviceaccount:annonces-system:annonces-controleur" cannot list resource "annonces" in API group "demo.cursus.dev" at the cluster scope
+10:50:28 erreur : 403 Forbidden : annonces.demo.cursus.dev is forbidden: User "system:serviceaccount:annonces-system:annonces-controleur" cannot list resource "annonces" in API group "demo.cursus.dev" at the cluster scope
+```
+
+Le message dit tout : **qui** (le ServiceAccount), **quoi** (`list` sur `annonces` du groupe `demo.cursus.dev`), **où** (*at the cluster scope* : dans tous les namespaces). Un contrôleur sans RBAC ne voit rien. Il lui faut lire et surveiller les Annonces partout, et lire, créer et modifier des ConfigMaps partout, donc un **ClusterRole** :
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: annonces-controleur
+rules:
+  - apiGroups: [demo.cursus.dev]
+    resources: [annonces]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: annonces-controleur
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: annonces-controleur
+subjects:
+  - kind: ServiceAccount
+    name: annonces-controleur
+    namespace: annonces-system
+```
+
+Pas de `delete` sur les ConfigMaps : ce contrôleur n'en supprime jamais. Pas de `watch` non plus : il ne les surveille pas (encore). Donner le minimum, c'est aussi documenter ce que fait le programme. Les droits s'appliquent dès la requête suivante, sans redémarrer le Pod :
+
+```bash
+$ kubectl apply -f rbac-v1.yaml
+clusterrole.rbac.authorization.k8s.io/annonces-controleur created
+clusterrolebinding.rbac.authorization.k8s.io/annonces-controleur created
+$ kubectl -n annonces-system logs deploy/annonces-controleur --tail=2
+10:50:40 erreur : 403 Forbidden : annonces.demo.cursus.dev is forbidden: User "system:serviceaccount:annonces-system:annonces-controleur" cannot list resource "annonces" in API group "demo.cursus.dev" at the cluster scope
+10:50:41 list : 0 annonce(s), resourceVersion=1360
+```
+
+## Le voir travailler
+
+Une Annonce, puis une modification :
+
+```bash
+$ kubectl create namespace equipe-a
+namespace/equipe-a created
+$ kubectl apply -f bonjour.yaml
+annonce.demo.cursus.dev/bonjour created
+$ kubectl -n equipe-a get cm bonjour -o jsonpath='{.data}'
+{"message":"Bonjour tout le monde"}
+$ kubectl -n equipe-a patch ann bonjour --type=merge -p '{"spec":{"message":"Réunion à 14 h"}}'
+annonce.demo.cursus.dev/bonjour patched
+$ kubectl -n equipe-a get cm bonjour -o jsonpath='{.data}'
+{"message":"Réunion à 14 h"}
+$ kubectl -n annonces-system logs deploy/annonces-controleur --tail=4
+10:50:44 événement ADDED equipe-a/bonjour rv=1372
+10:50:44 equipe-a/bonjour : ConfigMap créée
+10:50:46 événement MODIFIED equipe-a/bonjour rv=1380
+10:50:46 equipe-a/bonjour : ConfigMap mise à jour
+```
+
+(Les heures des journaux sont en UTC, l'heure du conteneur.) Ça marche. Le contrôleur pèse peu :
+
+```bash
+$ kubectl -n annonces-system exec deploy/annonces-controleur -- cat /sys/fs/cgroup/memory.current
+19152896
+```
+
+**19 Mo** de mémoire pour l'interpréteur Python et le contrôleur. Un opérateur Go basé sur controller-runtime en consomme typiquement entre 20 et 50 Mo à vide, l'essentiel pour ses caches.
+
+## Ce qu'il rate
+
+Maintenant, essayons de le prendre en défaut.
+
+**Une modification de l'enfant n'est pas corrigée.** Quelqu'un modifie la ConfigMap à la main :
+
+```bash
+$ kubectl -n equipe-a patch cm bonjour --type=merge -p '{"data":{"message":"modifié à la main"}}'
+configmap/bonjour patched
+$ kubectl -n equipe-a get cm bonjour -o jsonpath='{.data.message}'
+modifié à la main
+```
+
+Le contrôleur ne surveille que les Annonces : aucun événement ne le réveille. L'écart reste… jusqu'au prochain list. Redémarrons-le :
+
+```bash
+$ kubectl -n annonces-system rollout restart deploy/annonces-controleur
+deployment.apps/annonces-controleur restarted
+$ kubectl -n annonces-system logs deploy/annonces-controleur
+10:50:57 list : 1 annonce(s), resourceVersion=1443
+10:50:57 equipe-a/bonjour : ConfigMap mise à jour
+$ kubectl -n equipe-a get cm bonjour -o jsonpath='{.data.message}'
+Réunion à 14 h
+```
+
+C'est la bonne nouvelle cachée dans le défaut : parce que `reconcilier()` compare l'état voulu à l'état réel au lieu de rejouer des événements, **un simple redémarrage répare tout**. Pendant qu'il était arrêté, on aurait pu modifier dix Annonces et en créer cinq : le list de démarrage les aurait toutes rattrapées. C'est le déclenchement par niveau de la leçon précédente, et c'est ce qui rend ce code déjà presque correct.
+
+**La suppression laisse des orphelins.**
+
+```bash
+$ kubectl -n equipe-a delete ann bonjour
+annonce.demo.cursus.dev "bonjour" deleted from equipe-a namespace
+$ kubectl -n equipe-a get cm
+NAME               DATA   AGE
+bonjour            1      19s
+kube-root-ca.crt   1      19s
+```
+
+L'événement `DELETED` est arrivé (`10:51:00 événement DELETED equipe-a/bonjour rv=1453`), mais le contrôleur l'ignore. Et il aurait tort de le traiter : s'il était arrêté au moment de la suppression, il ne le verrait jamais. Le nettoyage ne doit pas dépendre d'un événement. La bonne solution, ce sont les `ownerReferences` (pour les objets du cluster) et les finalizers (pour le reste).
+
+**La liste complète des défauts**, que la leçon suivante corrige :
+
+1. pas de `ownerReferences` : la suppression laisse la ConfigMap ;
+2. pas de surveillance des enfants : une ConfigMap modifiée ou supprimée n'est corrigée qu'au redémarrage ;
+3. pas de status : impossible de savoir, depuis `kubectl get ann`, si l'annonce est publiée ;
+4. **une erreur fait perdre l'événement** : si le `POST` échoue (un 500 passager, un webhook en panne), l'exception remonte dans `main()`, qui reprend le watch… et l'Annonce ne sera retentée qu'au prochain list. Il faut une file avec nouvelles tentatives ;
+5. la réconciliation tourne **dans la boucle du watch** : une réconciliation lente bloque la lecture du flux, et dix événements de la même Annonce produisent dix réconciliations ;
+6. elle travaille sur **l'objet de l'événement**, qui peut déjà être périmé quand on le traite ;
+7. si on vole le nom d'une ConfigMap existante qui n'a rien à voir, on l'écrase sans prévenir.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes), déploie ce contrôleur et casse-le.
+
+<Etapes>
+<Etape title="Les fichiers">
+
+Crée `crd.yaml`, `controleur.py`, `deploiement.yaml` et `rbac-v1.yaml` dans `/root`, avec l'éditeur (onglet VS Code) et le contenu de cette leçon.
+
+```bash
+$ kubectl apply -f crd.yaml
+$ kubectl create namespace annonces-system
+$ kubectl -n annonces-system create serviceaccount annonces-controleur
+$ kubectl -n annonces-system create configmap annonces-code --from-file=controleur.py
+$ kubectl apply -f deploiement.yaml
+$ kubectl -n annonces-system logs deploy/annonces-controleur -f
+```
+
+Tu dois voir les 403. Laisse ce terminal ouvert.
+</Etape>
+<Etape title="Les droits">
+
+Dans un autre terminal :
+
+```bash
+$ kubectl apply -f rbac-v1.yaml
+```
+
+Le premier terminal affiche `list : 0 annonce(s)` dans la seconde.
+</Etape>
+<Etape title="Une Annonce">
+
+Crée `bonjour.yaml` avec l'Annonce du début de la leçon, puis :
+
+```bash
+$ kubectl create namespace equipe-a
+$ kubectl apply -f bonjour.yaml
+$ kubectl -n equipe-a get cm bonjour -o yaml
+```
+
+Remarque l'absence de `ownerReferences` et de labels.
+</Etape>
+<Etape title="Le prendre en défaut">
+
+```bash
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=0
+$ kubectl -n equipe-a patch ann bonjour --type=merge -p '{"spec":{"message":"v2"}}'
+$ kubectl -n equipe-a patch cm bonjour --type=merge -p '{"data":{"message":"pirate"}}'
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=1
+$ kubectl -n equipe-a get cm bonjour -o jsonpath='{.data.message}'
+```
+
+`v2` : le list de démarrage a tout rattrapé. Supprime enfin l'Annonce et constate que la ConfigMap reste.
+</Etape>
+<Etape title="Le 410">
+
+```bash
+$ kubectl get --raw '/apis/demo.cursus.dev/v1/annonces?watch=1&resourceVersion=1'
+```
+
+Tu dois lire `too old resource version` et `"code":410`.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Symptôme | Explication |
+| --- | --- |
+| `403 Forbidden … cannot list resource "annonces" … at the cluster scope` | Le ServiceAccount n'a pas le droit. Un contrôleur qui surveille tous les namespaces a besoin d'un ClusterRole avec `list` et `watch`. Vérifie avec `kubectl auth can-i list annonces.demo.cursus.dev -A --as=system:serviceaccount:annonces-system:annonces-controleur`. |
+| `401 Unauthorized` au bout de quelques heures | Le jeton a été lu une seule fois, au démarrage, et il a expiré. Il faut le relire (le kubelet le renouvelle dans le fichier). |
+| `ssl.SSLCertVerificationError` | Le contexte TLS n'utilise pas `ca.crt` du ServiceAccount. Ne désactive jamais la vérification pour « faire marcher » : n'importe qui sur le réseau pourrait se faire passer pour l'API server. |
+| Le contrôleur ne réagit plus à rien, aucune erreur | Un watch mort sans que la connexion soit fermée. D'où `timeoutSeconds` côté serveur et un `timeout` côté client un peu plus long. |
+| `too old resource version` en boucle dans les journaux | Le contrôleur reprend toujours au même `resourceVersion` après un 410 au lieu de refaire un list. |
+| `409 Conflict … the object has been modified` | Quelqu'un a modifié l'objet entre la lecture et l'écriture. Pas une panne : on relit et on recommence. |
+| Le Pod met 30 s à s'arrêter | Le processus est PID 1 et n'a pas de gestionnaire de SIGTERM. |
+
+## À retenir
+
+- Un contrôleur n'a besoin que de l'API REST : **list** (état complet + `resourceVersion`), puis **watch** à partir de ce `resourceVersion`, avec un délai côté serveur et des bookmarks.
+- Dans un Pod, l'adresse, le jeton (à relire, il change) et la CA sont fournis par le ServiceAccount. Il faut un **ClusterRole** pour surveiller tous les namespaces, et seulement les verbes nécessaires.
+- **410 Gone** arrive comme un événement `ERROR` dans le flux : la seule réponse est un nouveau list.
+- Une réconciliation qui **compare l'état voulu à l'état réel** se répare toute seule au redémarrage, même après des événements manqués.
+- Notre version 1 a sept défauts : pas d'`ownerReferences`, pas de surveillance des enfants, pas de status, des erreurs qui perdent le travail, une réconciliation dans la boucle du watch, des objets périmés, et aucun respect des objets d'autrui. Ils sont corrigés dans la [leçon suivante](/parcours/kubernetes/operateurs/reconcile-idempotent).

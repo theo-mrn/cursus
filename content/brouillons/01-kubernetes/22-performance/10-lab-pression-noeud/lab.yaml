@@ -1,0 +1,262 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Les kubelets des labs n'ont aucun seuil d'éviction sur la mémoire (cluster.ts), et un nœud kind voit toute la
+# mémoire de la VM Docker : on ne peut pas « remplir » le nœud. La préparation fait donc l'inverse : elle relève la
+# mémoire disponible de node01 (stats/summary, une fois web et cache lancés) et place le seuil evictionHard
+# memory.available juste en dessous (disponible − MARGE). Le Pod rapport, lancé ensuite, franchit le seuil.
+# Le reste est un vrai cycle d'éviction : MemoryPressure, taint, classement, éviction, Pods Failed/Evicted.
+#
+# Le kubelet de node01 est reconfiguré par un agent privilégié (namespace cursus-lab, hostPID, nsenter),
+# en Guaranteed et sous ses requests : il est le dernier de la liste d'éviction. Copie d'origine :
+# /var/lib/cursus-lab/config.yaml sur le nœud.
+#
+# Tailles : web 2 × WEB Mi (request 32Mi, donc au-dessus), cache CACHE Mi (request 16Mi), rapport RAPPORT Mi
+# (request 450Mi, donc en dessous). Le seuil est franchi de RAPPORT − MARGE ; une éviction de web le repasse.
+# cache a une request : un Pod BestEffort serait refusé à l'admission par le nœud en pression
+# (« The node had condition: [MemoryPressure] »), et son ReplicaSet en recréerait des dizaines (relevé sur kind).
+#
+# Relevés sur kind v1.36.4, mêmes réglages (expérience de la leçon 4) : seuil = disponible − 300Mi, première éviction
+# (web) 21 s après le lancement de rapport, puis web, cache… en boucle (transition 30 s) ; après la correction,
+# rapport (priorité 0) est arrêté et son remplaçant reste Pending (allocatable ~1370Mi).
+#
+# Relevés : voir le compte rendu du chapitre.
+
+cluster:
+  workers: 1
+
+setup: |
+  WEB=250 CACHE=150 RAPPORT=400 MARGE=300
+  curl -sSfL -o /tmp/metrics-server.yaml https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+  kubectl apply -f /tmp/metrics-server.yaml >/dev/null
+  kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
+  kubectl create namespace cursus-lab >/dev/null
+  kubectl create namespace prod >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1 && kubectl -n prod get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<EOF
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  spec:
+    nodeName: node01
+    hostPID: true
+    terminationGracePeriodSeconds: 1
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: agent
+        image: busybox:1.37
+        command: ["sleep", "infinity"]
+        securityContext:
+          privileged: true
+        resources:
+          requests: { cpu: 10m, memory: 32Mi }
+          limits: { cpu: 10m, memory: 32Mi }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: web
+    namespace: prod
+  spec:
+    replicas: 2
+    strategy:
+      rollingUpdate: { maxSurge: 0, maxUnavailable: 1 }
+    selector:
+      matchLabels: { app: web }
+    template:
+      metadata:
+        labels: { app: web }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: web
+            image: python:3.15-alpine
+            command: ["python", "-c", "import time; b = b'w' * ($WEB << 20); time.sleep(10**9)"]
+            resources:
+              requests: { cpu: 50m, memory: 32Mi }
+              limits: { memory: 512Mi }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: cache
+    namespace: prod
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: cache }
+    template:
+      metadata:
+        labels: { app: cache }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: cache
+            image: python:3.15-alpine
+            command: ["python", "-c", "import time; b = b'c' * ($CACHE << 20); time.sleep(10**9)"]
+            resources:
+              requests: { cpu: 10m, memory: 16Mi }
+              limits: { memory: 512Mi }
+  EOF
+  kubectl wait -n cursus-lab --for=condition=Ready pod/agent --timeout=90s >/dev/null
+  kubectl -n prod rollout status deployment/web --timeout=180s >/dev/null
+  kubectl -n prod rollout status deployment/cache --timeout=120s >/dev/null
+  sleep 10
+  A=$(kubectl get --raw /api/v1/nodes/node01/proxy/stats/summary | jq '.node.memory.availableBytes')
+  T=$(( A / 1048576 - MARGE ))
+  K=/var/lib/kubelet/config.yaml
+  kubectl -n cursus-lab exec agent -- nsenter -t 1 -m -u -i -n -p -- sh -c "mkdir -p /var/lib/cursus-lab && cp $K /var/lib/cursus-lab/ && sed -i -e 's#^evictionHard:#evictionHard:\n  memory.available: ${T}Mi#' -e '/^evictionPressureTransitionPeriod:/d' $K && echo 'evictionPressureTransitionPeriod: 30s' >> $K && systemd-run --on-active=2 systemctl restart kubelet" >/dev/null
+  until kubectl get --raw /api/v1/nodes/node01/proxy/configz 2>/dev/null | jq -e --arg t "${T}Mi" '.kubeletconfig.evictionHard["memory.available"] == $t' >/dev/null; do sleep 2; done
+  kubectl wait --for=condition=Ready node/node01 --timeout=60s >/dev/null
+  kubectl apply -f - >/dev/null <<EOF
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: rapport
+    namespace: prod
+  spec:
+    replicas: 1
+    selector:
+      matchLabels: { app: rapport }
+    template:
+      metadata:
+        labels: { app: rapport }
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: rapport
+            image: python:3.15-alpine
+            # un traitement par lots : 50Mi de plus toutes les 2 s, jusqu'à $RAPPORT Mi
+            command: ["python", "-c", "import time\nb = []\nfor _ in range($RAPPORT // 50):\n    b.append(b'r' * (50 << 20)); time.sleep(2)\ntime.sleep(10**9)"]
+            resources:
+              requests: { cpu: 50m, memory: 450Mi }
+              limits: { memory: 512Mi }
+  EOF
+  for i in $(seq 1 15); do
+    grep -q Evicted <<<"$(kubectl -n prod get pods -l app=web -o jsonpath='{.items[*].status.reason}')" && break
+    sleep 3
+  done
+
+tasks:
+  - type: choice
+    title: "Dans le namespace prod, des Pods web sont en échec (kubectl get pods -n prod). Qui les a arrêtés ?"
+    hint: "kubectl describe pod sur un Pod web en échec : regarde Status, Reason et Message. Puis kubectl get events -n prod --sort-by=.lastTimestamp, et kubectl describe node node01 (Conditions, Taints)."
+    options:
+      - "Le kubelet de node01, qui a évincé le Pod parce que le nœud manquait de mémoire"
+      - "Le noyau (OOM killer), parce que le conteneur a dépassé sa limit"
+      - "Le scheduler, pour faire de la place à un Pod plus prioritaire (préemption)"
+      - "Le contrôleur de Deployment, pendant un rolling update"
+    answer: "Le kubelet de node01, qui a évincé le Pod parce que le nœud manquait de mémoire"
+    solution: |
+      kubectl get pods -n prod                    # web-… 0/1 Error (ou ContainerStatusUnknown), STATUS Evicted dans -o wide
+      kubectl describe pod -n prod <pod-web-en-échec>
+      # Status: Failed · Reason: Evicted · Message: The node was low on resource: memory. …
+      kubectl get events -n prod --field-selector reason=Evicted
+      kubectl describe node node01 | grep -A8 Conditions   # MemoryPressure
+    solve: |
+      kubectl get pods -n prod -o wide
+      kubectl get events -n prod --field-selector reason=Evicted
+
+  - type: input
+    title: "Quel seuil d'éviction dur sur memory.available le kubelet de node01 applique-t-il ? Donne la valeur exacte de sa configuration en cours (par exemple 750Mi)."
+    hint: "La configuration chargée par le kubelet se lit par l'API : kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq .kubeletconfig.evictionHard. Le fichier /var/lib/kubelet/config.yaml (onglet ssh node01) dit la même chose, tant que le kubelet a été redémarré depuis."
+    answer_cmd: |
+      kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq -r '.kubeletconfig.evictionHard["memory.available"]'
+    solution: |
+      kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq .kubeletconfig.evictionHard
+      # "memory.available": "<seuil>Mi" : le nœud est en MemoryPressure dès que moins de mémoire reste disponible
+
+  - type: choice
+    title: "rapport est le Pod qui consomme le plus de mémoire (kubectl top pod -n prod), et c'est son arrivée qui a fait franchir le seuil. Pourquoi est-ce web que le kubelet a évincé ?"
+    hint: "Compare, pour chaque Pod, sa consommation (kubectl top pod -n prod) avec sa request de mémoire (kubectl get pods -n prod -o custom-columns=NOM:.metadata.name,REQ:.spec.containers[0].resources.requests.memory). Le kubelet classe d'abord sur ce critère, puis sur la priorité, puis sur l'écart."
+    options:
+      - "web dépasse largement sa request de mémoire, rapport reste sous la sienne : le kubelet évince d'abord les Pods qui dépassent leur request"
+      - "Le kubelet évince toujours le Pod le plus récent"
+      - "Le kubelet évince au hasard parmi les Pods du nœud"
+      - "web est en QoS BestEffort"
+    answer: "web dépasse largement sa request de mémoire, rapport reste sous la sienne : le kubelet évince d'abord les Pods qui dépassent leur request"
+    solution: |
+      kubectl top pod -n prod
+      kubectl get pods -n prod -o custom-columns=NOM:.metadata.name,QOS:.status.qosClass,REQ:.spec.containers[0].resources.requests.memory
+      # web : ~255Mi pour 32Mi demandés (+223Mi) · cache : ~155Mi pour 16Mi (+139Mi) · rapport : ~405Mi pour 450Mi (sous sa request)
+      # Ordre : dépasse sa request ? puis priorité, puis consommation − request : web passe avant cache.
+
+  - title: "Protège web : quand node01 manque de mémoire, le kubelet doit évincer d'autres Pods que les siens. Les deux Pods web doivent survivre à une éviction."
+    hint: "Deux leviers, à combiner : une request de mémoire qui couvre la consommation réelle de web (kubectl top : ~255Mi ; prends 300Mi), et une PriorityClass plus haute que celle des autres Pods. Puis observe le déploiement : le nœud repasse en pression, et c'est quelqu'un d'autre qui doit être sacrifié."
+    solution: |
+      kubectl create priorityclass critique --value=100000 --description="services exposés aux clients"
+      kubectl -n prod patch deployment web -p '{"spec":{"template":{"spec":{"priorityClassName":"critique","containers":[{"name":"web","resources":{"requests":{"memory":"300Mi"}}}]}}}}'
+      kubectl -n prod rollout status deployment web
+      kubectl get pods -n prod -w     # rapport (priorité 0) est arrêté, son remplaçant reste Pending ; web tient
+    solve: |
+      kubectl create priorityclass critique --value=100000 --description="services exposés aux clients" >/dev/null 2>&1 || true
+      kubectl -n prod patch deployment web -p '{"spec":{"template":{"spec":{"priorityClassName":"critique","containers":[{"name":"web","resources":{"requests":{"memory":"300Mi"}}}]}}}}'
+      kubectl -n prod rollout status deployment web --timeout=80s
+    check: |
+      kubectl -n prod rollout status deployment web --timeout=5s >/dev/null
+      H=$(kubectl -n prod get rs -l app=web -o jsonpath='{range .items[?(@.status.replicas>0)]}{.metadata.labels.pod-template-hash}{end}')
+      test -n "$H"
+      # les deux Pods web actuels tournent, et aucun Pod de ce template n'a été évincé
+      test "$(kubectl -n prod get pods -l app=web,pod-template-hash=$H --field-selector=status.phase=Running -o name | wc -l)" -eq 2
+      ! grep -q Evicted <<<"$(kubectl -n prod get pods -l app=web,pod-template-hash=$H -o jsonpath='{.items[*].status.reason}')"
+      # et un autre Pod a été sacrifié depuis la correction : web a tenu face à une vraie pression.
+      # Éviction par le kubelet : le Pod reste, Failed, avec une condition DisruptionTarget.
+      # Préemption par le scheduler : le Pod est supprimé, il ne reste que l'événement Preempted.
+      DEBUT=$(kubectl -n prod get rs -l app=web,pod-template-hash=$H -o jsonpath='{.items[0].metadata.creationTimestamp}')
+      EV=$(kubectl -n prod get pods -o json | jq --arg d "$DEBUT" '[.items[] | select(.metadata.labels.app != "web") | .status.conditions[]? | select(.type == "DisruptionTarget" and .lastTransitionTime >= $d)] | length')
+      PR=$(kubectl -n prod get events -o json | jq --arg d "$DEBUT" '[.items[] | select(.reason == "Preempted" and (.involvedObject.name | startswith("web-") | not) and ((.lastTimestamp // .eventTime // .metadata.creationTimestamp)[0:19] + "Z") >= $d)] | length')
+      echo "évictions : $EV, préemptions : $PR" >&2
+      test $(( EV + PR )) -gt 0
+
+  - title: "Reconfigure le kubelet de node01 comme un nœud de production : 256Mi réservés au système (systemReserved), 256Mi à Kubernetes (kubeReserved), un seuil dur à 200Mi et un seuil souple à 500Mi tenu pendant 30 s, sur memory.available. Les seuils de disque à 0% doivent rester en place."
+    hint: "Onglet ssh node01, fichier /var/lib/kubelet/config.yaml (garde une copie : cp /var/lib/kubelet/config.yaml /root/). Les champs : systemReserved et kubeReserved (memory), evictionHard et evictionSoft (memory.available), evictionSoftGracePeriod (memory.available: 30s). Attention : evictionHard remplace la liste entière ; si tu n'y écris que memory.available, les seuils de disque disparaissent. Vérifie le résultat par configz et kubectl describe node (Allocatable, Conditions), après systemctl restart kubelet."
+    solution: |
+      # Onglet ssh node01 :
+      cp /var/lib/kubelet/config.yaml /root/
+      sed -i 's#^  memory.available: .*#  memory.available: 200Mi#' /var/lib/kubelet/config.yaml
+      cat >> /var/lib/kubelet/config.yaml <<'FIN'
+      systemReserved:
+        memory: 256Mi
+      kubeReserved:
+        memory: 256Mi
+      evictionSoft:
+        memory.available: 500Mi
+      evictionSoftGracePeriod:
+        memory.available: 30s
+      FIN
+      systemctl restart kubelet
+      # Depuis le poste :
+      kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq '.kubeletconfig | {systemReserved, kubeReserved, evictionHard, evictionSoft, evictionSoftGracePeriod}'
+      kubectl describe node node01 | grep -A6 Allocatable     # capacité − 256Mi − 256Mi − 200Mi
+    solve: |
+      kubectl -n cursus-lab exec agent -- nsenter -t 1 -m -u -i -n -p -- sh -c "K=/var/lib/kubelet/config.yaml; sed -i -e 's#^  memory.available: .*#  memory.available: 200Mi#' -e '/^systemReserved:/d' -e '/^kubeReserved:/d' \$K && printf 'systemReserved:\n  memory: 256Mi\nkubeReserved:\n  memory: 256Mi\nevictionSoft:\n  memory.available: 500Mi\nevictionSoftGracePeriod:\n  memory.available: 30s\n' >> \$K && systemd-run --on-active=2 systemctl restart kubelet"
+      sleep 15
+      for i in $(seq 1 30); do kubectl -n cursus-lab exec agent -- true >/dev/null 2>&1 && break; sleep 2; done
+    check: |
+      C=$(kubectl get --raw /api/v1/nodes/node01/proxy/configz | jq -c '.kubeletconfig | [.systemReserved.memory, .kubeReserved.memory, .evictionHard["memory.available"], .evictionHard["nodefs.available"], .evictionSoft["memory.available"], .evictionSoftGracePeriod["memory.available"]]')
+      echo "$C"
+      test "$C" = '["256Mi","256Mi","200Mi","0%","500Mi","30s"]'
+      cap=$(kubectl get node node01 -o jsonpath='{.status.capacity.memory}')
+      alloc=$(kubectl get node node01 -o jsonpath='{.status.allocatable.memory}')
+      test "$(( ${cap%Ki} - ${alloc%Ki} ))" -eq $(( (256 + 256 + 200) * 1024 ))
+      test "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="DiskPressure")].status}')" = "False"
+
+  - type: input
+    title: "Le kubelet applique aussi les réservations au noyau : lis la limite de mémoire de kubepods.slice sur node01 (memory.max). De combien de Mi est-elle inférieure à la capacité du nœud ?"
+    hint: "Onglet ssh node01 : cat /sys/fs/cgroup/kubepods.slice/memory.max (en octets). La capacité : kubectl get node node01 -o jsonpath='{.status.capacity.memory}' (en Ki). Convertis tout en Mi, et compare avec ce qui entre dans Allocatable : est-ce que le seuil d'éviction y figure ?"
+    answer_cmd: |
+      for i in $(seq 1 30); do max=$(kubectl -n cursus-lab exec agent -- nsenter -t 1 -m -- cat /sys/fs/cgroup/kubepods.slice/memory.max 2>/dev/null) && break; sleep 2; done
+      cap=$(kubectl get node node01 -o jsonpath='{.status.capacity.memory}')
+      echo $(( (${cap%Ki} * 1024 - max) / 1048576 ))
+    solution: |
+      # Onglet ssh node01 :
+      cat /sys/fs/cgroup/kubepods.slice/memory.max
+      # Depuis le poste :
+      kubectl get node node01 -o jsonpath='{.status.capacity.memory}'
+      # écart = 512 Mi : systemReserved + kubeReserved. Le seuil d'éviction n'y est pas :
+      # il retire de la mémoire à Allocatable (le scheduler), pas au cgroup kubepods (le noyau).
+    solve: |
+      kubectl -n cursus-lab exec agent -- nsenter -t 1 -m -- cat /sys/fs/cgroup/kubepods.slice/memory.max
+      kubectl get node node01 -o jsonpath='{.status.capacity.memory}'

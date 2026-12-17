@@ -1,0 +1,170 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# CloudNativePG v1.31.0 (publiée le 10/12/2026, manifeste officiel, version figée) et son plugin kubectl-cnpg.
+# Image PostgreSQL figée par son étiquette immuable : 19.0-202612070809-minimal-trixie (PostgreSQL 19.0,
+# variante « minimal » : sans les outils de sauvegarde vers un stockage objet, inutiles ici).
+# Pas de sauvegarde dans ce lab : CloudNativePG sauvegarde vers un stockage objet (plugin Barman Cloud, qui
+# demande aussi cert-manager) ou par instantanés de volumes (CSI), et local-path ne fait pas d'instantanés.
+# Le lab couvre donc la création, la bascule (failover), le switchover et le passage à 3 instances.
+#
+# Relevés sur un cluster kind 1.36.4 à deux workers : opérateur prêt en 12 s, Cluster de 2 instances sain
+# en ~87 s (images à télécharger), ~60 s quand l'image est déjà sur les nœuds ; failover 2 s après la
+# suppression du primaire, cluster de nouveau sain en 14 s ; switchover en 3 s (sain en 13 s) ; 3e instance
+# en 17 s. Mémoire : opérateur ~33 Mo, une instance PostgreSQL ~120 à 160 Mo ; un nœud worker ~450 Mo.
+
+cluster:
+  workers: 2
+
+setup: |
+  case "$(dpkg --print-architecture)" in amd64) A=x86_64 ;; arm64) A=arm64 ;; esac
+  curl -sSfL "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.31.0/kubectl-cnpg_1.31.0_linux_${A}.tar.gz" | tar -xz -C /usr/local/bin kubectl-cnpg
+  curl -sSfL -o /tmp/cnpg-1.31.0.yaml https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.31.0/cnpg-1.31.0.yaml
+  kubectl apply --server-side -f /tmp/cnpg-1.31.0.yaml >/dev/null
+  # L'image PostgreSQL (~150 Mo) sur les deux workers avant de commencer.
+  for n in node01 node02; do
+    kubectl run "prechargement-$n" --image=ghcr.io/cloudnative-pg/postgresql:19.0-202612070809-minimal-trixie --restart=Never --overrides="{\"spec\":{\"nodeName\":\"$n\"}}" --command -- true >/dev/null
+  done
+  kubectl -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=180s >/dev/null
+  kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/prechargement-node01 pod/prechargement-node02 --timeout=240s >/dev/null
+  kubectl delete pod prechargement-node01 prechargement-node02 --wait=false >/dev/null
+
+tasks:
+  - title: "Crée un Cluster CloudNativePG nommé « bdd » dans le namespace default : 2 instances, 1 Gi de stockage chacune, avec l'image ghcr.io/cloudnative-pg/postgresql:19.0-202612070809-minimal-trixie. Valide quand il est sain."
+    hint: |
+      Piste : le kind est Cluster, dans le groupe postgresql.cnpg.io/v1 (kubectl explain cluster.spec).
+      Méthode : trois champs suffisent dans la spec : instances, imageName et storage.size. Suis la création avec kubectl get cluster bdd -w, ou kubectl cnpg status bdd.
+      Commande : écris bdd.yaml (apiVersion: postgresql.cnpg.io/v1, kind: Cluster), puis kubectl apply -f bdd.yaml. Compte une minute.
+    solution: |
+      cat > bdd.yaml <<'YAML'
+      apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      metadata:
+        name: bdd
+      spec:
+        instances: 2
+        imageName: ghcr.io/cloudnative-pg/postgresql:19.0-202612070809-minimal-trixie
+        storage:
+          size: 1Gi
+      YAML
+      kubectl apply -f bdd.yaml
+      kubectl get cluster bdd -w          # jusqu'à « Cluster in healthy state »
+    solve: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      metadata:
+        name: bdd
+      spec:
+        instances: 2
+        imageName: ghcr.io/cloudnative-pg/postgresql:19.0-202612070809-minimal-trixie
+        storage:
+          size: 1Gi
+      YAML
+    check: |
+      test "$(kubectl get cluster bdd -o jsonpath='{.spec.imageName}')" = "ghcr.io/cloudnative-pg/postgresql:19.0-202612070809-minimal-trixie"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.readyInstances}')" = "2"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.phase}')" = "Cluster in healthy state"
+
+  - type: choice
+    title: "Ton appli doit écrire dans la base. À quel Service doit-elle se connecter ?"
+    hint: "kubectl get services, puis kubectl get service <nom> -o jsonpath='{.spec.selector}' pour chacun des trois Services du Cluster."
+    options:
+      - "bdd-rw"
+      - "bdd-ro"
+      - "bdd-r"
+      - "Directement au Pod bdd-1"
+    answer: "bdd-rw"
+    solution: |
+      kubectl get service bdd-rw -o jsonpath='{.spec.selector}'
+      # {"cnpg.io/cluster":"bdd","cnpg.io/instanceRole":"primary"} : toujours le primaire, quel qu'il soit
+      # bdd-ro : les réplicas seulement (lecture) ; bdd-r : toutes les instances (lecture).
+      # Le Pod bdd-1 n'est primaire que jusqu'à la prochaine bascule.
+
+  - title: "Dans la base « app », crée une table notes(id serial primary key, texte text) et insères-y au moins 3 lignes, sur le primaire. Elles doivent apparaître sur le réplica."
+    hint: |
+      Piste : quel Pod est le primaire ? kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}'.
+      Méthode : le conteneur postgres de chaque instance contient psql ; l'utilisateur postgres y est superutilisateur sans mot de passe en local.
+      Commande : kubectl exec <primaire> -c postgres -- psql -U postgres -d app -c "create table …; insert into …"
+    solution: |
+      P=$(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')
+      kubectl exec "$P" -c postgres -- psql -U postgres -d app -c "create table notes(id serial primary key, texte text); insert into notes(texte) values ('un'), ('deux'), ('trois');"
+      kubectl exec bdd-2 -c postgres -- psql -U postgres -d app -tAc "select count(*), pg_is_in_recovery() from notes"
+      # 3|t : les lignes sont sur le réplica, qui est bien en recovery (lecture seule)
+    solve: |
+      P=$(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')
+      kubectl exec "$P" -c postgres -- psql -U postgres -d app -c "create table notes(id serial primary key, texte text); insert into notes(texte) values ('un'), ('deux'), ('trois');"
+    check: |
+      P=$(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')
+      for r in $(kubectl get pod -l cnpg.io/cluster=bdd,cnpg.io/instanceRole=replica -o name); do
+        test "$(kubectl exec "${r#pod/}" -c postgres -- psql -U postgres -d app -tAc 'select pg_is_in_recovery()')" = "t"
+        test "$(kubectl exec "${r#pod/}" -c postgres -- psql -U postgres -d app -tAc 'select count(*) from notes')" -ge 3
+      done
+      test "$(kubectl exec "$P" -c postgres -- psql -U postgres -d app -tAc 'select count(*) from notes')" -ge 3
+
+  - title: "Panne du primaire : supprime son Pod. Le Cluster doit élire un autre primaire, puis revenir à 2 instances saines, sans perdre tes lignes."
+    hint: |
+      Piste : dans un autre terminal, kubectl get cluster bdd -w, et kubectl get pods -L cnpg.io/instanceRole -w.
+      Méthode : supprimer le Pod du primaire simule sa perte. L'opérateur promeut le réplica le plus avancé, met à jour l'étiquette cnpg.io/instanceRole (donc le Service bdd-rw), puis recrée l'ancien Pod, qui revient comme réplica.
+      Commande : kubectl delete pod $(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')
+    solution: |
+      kubectl delete pod $(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')
+      kubectl get cluster bdd -w
+      # Failing over → Waiting for the instances to become active → Cluster in healthy state
+      kubectl get events --field-selector involvedObject.kind=Cluster | tail -2
+      # FailingOver  Current primary isn't healthy, initiating a failover from bdd-1
+      # FailoverTarget  Failing over from bdd-1 to bdd-2
+      kubectl cnpg status bdd     # Timeline: 2, bdd-1 revenu en Standby
+    solve: |
+      kubectl delete pod "$(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')" --wait=false
+    check: |
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.timelineID}')" -ge 2
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')" != "bdd-1"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.readyInstances}')" = "2"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.phase}')" = "Cluster in healthy state"
+      P=$(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')
+      test "$(kubectl exec "$P" -c postgres -- psql -U postgres -d app -tAc 'select count(*) from notes')" -ge 3
+
+  - type: input
+    title: "CloudNativePG tient lui aussi un Lease pour savoir qui est le primaire. Quel Pod le détient maintenant ? (le nom du Pod)"
+    hint: "kubectl get lease dans le namespace du Cluster. Regarde aussi son annotation cnpg.io/position."
+    answer_cmd: kubectl get lease bdd -o jsonpath='{.spec.holderIdentity}'
+    solution: |
+      kubectl get lease
+      kubectl get lease bdd -o yaml
+      # holderIdentity : le primaire ; leaseTransitions : le nombre de changements de primaire ;
+      # cnpg.io/position : sa position dans le WAL (lsn, timeline), qui sert lors d'un switchover.
+
+  - title: "Maintenance prévue : ramène le primaire sur bdd-1 par un switchover (bascule contrôlée), sans supprimer de Pod."
+    hint: |
+      Piste : un switchover se demande à l'opérateur, il ne se provoque pas en cassant quelque chose.
+      Méthode : le plugin kubectl cnpg sait le faire ; il écrit la cible dans le status du Cluster (status.targetPrimary), et l'opérateur arrête proprement l'ancien primaire avant de promouvoir le nouveau.
+      Commande : kubectl cnpg promote bdd bdd-1
+    solution: |
+      kubectl cnpg promote bdd bdd-1
+      kubectl get cluster bdd -w      # Switchover in progress → Cluster in healthy state
+      kubectl get cluster bdd -o jsonpath='{.status.currentPrimary} {.status.timelineID}'
+    solve: |
+      kubectl cnpg promote bdd bdd-1
+    check: |
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.currentPrimary}')" = "bdd-1"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.targetPrimary}')" = "bdd-1"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.readyInstances}')" = "2"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.phase}')" = "Cluster in healthy state"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.timelineID}')" -ge 3
+
+  - title: "Ajoute une troisième instance, comme on ajoute des réplicas à un Deployment."
+    hint: |
+      Piste : la CRD Cluster déclare une sous-ressource scale (kubectl get crd clusters.postgresql.cnpg.io -o jsonpath='{.spec.versions[0].subresources}').
+      Méthode : elle relie spec.instances à kubectl scale.
+      Commande : kubectl scale cluster bdd --replicas=3
+    solution: |
+      kubectl scale cluster bdd --replicas=3
+      kubectl get cluster bdd -w        # 3 instances prêtes en une vingtaine de secondes
+      kubectl get pods,pvc -l cnpg.io/cluster=bdd
+    solve: |
+      kubectl scale cluster bdd --replicas=3
+    check: |
+      test "$(kubectl get cluster bdd -o jsonpath='{.spec.instances}')" = "3"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.readyInstances}')" = "3"
+      test "$(kubectl get cluster bdd -o jsonpath='{.status.phase}')" = "Cluster in healthy state"
+      test "$(kubectl get pvc -l cnpg.io/cluster=bdd --no-headers | wc -l)" -eq 3

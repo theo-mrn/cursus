@@ -1,0 +1,235 @@
+---
+title: "Vertical Pod Autoscaler : recommandations, modes, cohabitation avec le HPA"
+description: "Les trois composants du VPA 1.8, l'algorithme du recommender (histogrammes, percentiles, marge, intervalle de confiance), les modes de mise à jour jusqu'à InPlaceOrRecreate, et les pièges : recommandation plus grosse que le nœud, HPA sur la même métrique, limits proportionnelles."
+duration: 18
+---
+
+Dans une entreprise qui fait tourner 400 Deployments, combien ont des requests justes ? Presque aucun. Les valeurs ont été choisies le jour de la mise en production, souvent recopiées d'un autre service (« mets 1 CPU et 1 Gio, on verra »), puis plus personne n'y a touché. Le résultat se mesure en euros : des nœuds remplis à 100 % de **requests**, mais à 20 % de **consommation réelle**. Le scheduler croit le cluster plein (leçon [Requests et limits](/parcours/kubernetes/scheduling/requests-et-limits)), l'autoscaling des nœuds en ajoute, et la facture monte. À l'inverse, quelques services sous-dimensionnés se font throttler ou tuer (`OOMKilled`) aux heures de pointe.
+
+Le HorizontalPodAutoscaler (leçon [HPA](/parcours/kubernetes/depannage/hpa)) ne résout pas ce problème : il change le **nombre** de Pods, pas leur **taille**. Le **Vertical Pod Autoscaler** (VPA) fait l'autre moitié du travail : il observe ce que chaque conteneur consomme vraiment, et en déduit des requests. Cette leçon le démonte pièce par pièce, avec une vraie installation et une vraie recommandation.
+
+## Trois composants, un seul qui compte au début
+
+Le VPA vient du dépôt `kubernetes/autoscaler`, comme le Cluster Autoscaler, mais il est indépendant. Version actuelle au moment d'écrire : **1.8.1** (publiée le 21 octobre 2026), compatible avec Kubernetes **1.36 à 1.38**. Il se compose de trois Deployments et de deux CRD :
+
+| Composant | Rôle | Indispensable ? |
+| --- | --- | --- |
+| **recommender** | lit la consommation (metrics-server), construit un historique par conteneur, écrit une **recommandation** dans le `status` de chaque objet `VerticalPodAutoscaler` | oui |
+| **updater** | compare les Pods à la recommandation et, si l'écart est trop grand, les **expulse** ou les **redimensionne en place** | non (pas en mode `Off` ni `Initial`) |
+| **admission-controller** | un webhook de mutation (chapitre 21) qui réécrit les requests des Pods **à leur création** | non (pas en mode `Off`) |
+
+Les CRD : `VerticalPodAutoscaler` (ce que tu crées) et `VerticalPodAutoscalerCheckpoint` (l'historique du recommender, sauvegardé dans l'API pour survivre à son redémarrage).
+
+On commence presque toujours par le **recommender seul**, en mode `Off` : le VPA observe et conseille, sans jamais toucher un Pod. C'est sans risque, et ça suffit à corriger des centaines de requests à la main ou par GitOps.
+
+### L'installation
+
+Le dépôt fournit un script (`hack/vpa-up.sh`) qui installe tout et génère les certificats du webhook. Pour le recommender seul, trois manifestes du dossier `deploy/` suffisent, à la version figée :
+
+```bash
+$ V=https://raw.githubusercontent.com/kubernetes/autoscaler/vertical-pod-autoscaler-1.8.1/vertical-pod-autoscaler/deploy
+$ kubectl apply -f $V/vpa-v1-crd-gen.yaml -f $V/vpa-rbac.yaml
+…
+$ kubectl wait --for=condition=Established crd/verticalpodautoscalers.autoscaling.k8s.io
+customresourcedefinition.apiextensions.k8s.io/verticalpodautoscalers.autoscaling.k8s.io condition met
+$ kubectl apply -f $V/recommender-deployment.yaml
+deployment.apps/vpa-recommender created
+$ kubectl -n kube-system get deploy vpa-recommender -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+registry.k8s.io/autoscaling/vpa-recommender:1.8.1
+$ kubectl -n kube-system top pod | grep -E 'vpa|metrics'
+metrics-server-5c48d6699f-p86m9                6m           24Mi
+vpa-recommender-7b7ddd5f58-kvq9l               1m           11Mi
+```
+
+Le recommender a besoin de **metrics-server** (leçon [Métriques](/parcours/kubernetes/depannage/metriques)) : c'est sa source de mesures, une par minute.
+
+## Une première recommandation
+
+Une appli surdimensionnée : elle demande 1 CPU et 1Gi, consomme 56m de CPU et moins de 1 Mio de mémoire (`kubectl top` affiche `0Mi` pour ce petit `busybox` qui compte en boucle).
+
+```yaml title="vpa.yaml"
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: catalogue
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: catalogue
+  updatePolicy:
+    updateMode: "Off"
+```
+
+```bash
+$ kubectl apply -f vpa.yaml
+verticalpodautoscaler.autoscaling.k8s.io/catalogue created
+$ kubectl get vpa catalogue
+NAME        MODE   CPU   MEM     PROVIDED   AGE
+catalogue   Off    78m   250Mi   True       61s
+$ kubectl get vpa catalogue -o jsonpath='{.status.recommendation.containerRecommendations[0]}' | jq .
+{
+  "containerName": "catalogue",
+  "lowerBound": {
+    "cpu": "25m",
+    "memory": "250Mi"
+  },
+  "target": {
+    "cpu": "78m",
+    "memory": "250Mi"
+  },
+  "uncappedTarget": {
+    "cpu": "78m",
+    "memory": "250Mi"
+  },
+  "upperBound": {
+    "cpu": "100G",
+    "memory": "97656250000Ki"
+  }
+}
+```
+
+**61 secondes** entre la création du VPA et la première recommandation. C'est le rythme du recommender : il travaille par cycles d'une minute, et la recommandation apparaît au premier cycle qui suit la création. Ses logs racontent ce cycle :
+
+```text
+I1212 11:15:31.310639       1 recommender.go:171] "Recommender Run"
+I1212 11:15:31.326702       1 metrics_client.go:76] "podMetrics retrieved for all namespaces" podMetrics=28
+I1212 11:15:31.326988       1 cluster_feeder.go:534] "ClusterSpec fed with ContainerUsageSamples" sampleCount=56 containerCount=28 droppedSampleCount=0
+I1212 11:15:31.327173       1 cluster_feeder.go:539] "OOM detected" oomInfo={"Timestamp":"2026-12-12T11:14:41Z","Memory":67108864,"ContainerID":{"Namespace":"default","PodName":"tmpfs","ContainerName":"app"}}
+I1212 11:15:31.354240       1 checkpoint_writer.go:97] "Saved checkpoint for VPA" vpa="catalogue/catalogue" container="catalogue"
+```
+
+Il lit les métriques de **tous** les Pods du cluster (28 conteneurs), pas seulement ceux qui ont un VPA ; il a même relevé l'OOM du Pod `tmpfs` de la leçon sur la mémoire, qui tournait sur le même cluster. Et il sauvegarde son historique dans des objets `VerticalPodAutoscalerCheckpoint`, pour ne pas repartir de zéro s'il redémarre.
+
+Lis la recommandation : la **target** dit 78m et 250Mi, contre 1 CPU et 1Gi demandés. Mais la borne haute dit 100 000 CPU (`100G`) : une seule minute d'historique ne permet de rien exclure.
+
+La recommandation a quatre valeurs par conteneur :
+
+| Champ | Ce que c'est |
+| --- | --- |
+| `target` | la request conseillée |
+| `lowerBound` | en dessous, le Pod est **sous-dimensionné** : l'updater le mettrait à jour |
+| `upperBound` | au-dessus, il est **surdimensionné** : idem |
+| `uncappedTarget` | la cible avant application des bornes `minAllowed` / `maxAllowed` |
+
+## L'algorithme du recommender
+
+Ce qui suit vient du code de la version 1.8.1 (`pkg/recommender/logic`) et des valeurs par défaut de ses options. Le comprendre évite de prendre la recommandation pour une vérité.
+
+### Le CPU : un percentile d'histogramme
+
+À chaque cycle (`--recommender-interval`, **1 minute**), le recommender ajoute la consommation CPU de chaque conteneur à un **histogramme** : des tranches de valeurs (à pas exponentiel, de 0,01 CPU à 1000 CPU), et pour chaque tranche un poids. Ce poids **décroît avec le temps** : un échantillon perd la moitié de son importance en **24 heures** (`--cpu-histogram-decay-half-life`). L'histogramme reflète donc surtout les derniers jours, sans oublier complètement les semaines passées.
+
+> target CPU = percentile 90 de l'histogramme × 1,15
+
+Le **90e percentile** (`--target-cpu-percentile 0.9`) : la consommation que le conteneur ne dépasse pas 90 % du temps. Le **× 1,15** est la marge de sécurité (`--recommendation-margin-fraction 0.15`). `lowerBound` utilise le percentile 50, `upperBound` le percentile 95, avec la même marge.
+
+### La mémoire : le pic de chaque journée
+
+Pour la mémoire, un pic compte plus qu'une moyenne : dépasser une fois, c'est un OOMKilled. Le recommender garde donc **le maximum** du working set sur chaque intervalle de **24 heures** (`--memory-aggregation-interval`), sur une fenêtre de **8 intervalles** (8 jours), puis applique le même calcul : percentile 90 de ces pics journaliers, plus 15 %.
+
+Et après un `OOMKilled`, il ne raisonne plus en percentile : il ajoute un échantillon à **1,2 fois** la mémoire au moment de l'OOM (au moins +100Mi, `--oom-bump-up-ratio`, `--oom-min-bump-up-bytes`), pour remonter vite.
+
+### La confiance : des bornes larges au début
+
+Avec quelques minutes d'historique, le 90e percentile ne veut pas dire grand-chose. Le recommender élargit donc les bornes selon la durée d'historique :
+
+- `upperBound` est multiplié par (1 + 1/jours d'historique) : ×3 après 12 heures, ×2 après un jour, ×1,14 après une semaine ; sans historique, l'infini ;
+- `lowerBound` est multiplié par (1 + 0,001/jours)⁻² : ×0,6 après 5 minutes, ×0,95 après une heure.
+
+C'est voulu : avec peu de recul, l'updater ne doit **rien** toucher, puisque presque toute request tombe entre les deux bornes. On le voit en relisant la recommandation quelques minutes plus tard :
+
+```bash
+$ kubectl get vpa catalogue -o jsonpath='{.status.recommendation.containerRecommendations[0]}{"\n"}'
+{"containerName":"catalogue","lowerBound":{"cpu":"36m","memory":"250Mi"},"target":{"cpu":"78m","memory":"250Mi"},"uncappedTarget":{"cpu":"78m","memory":"250Mi"},"upperBound":{"cpu":"35735m","memory":"5268642857"}}
+```
+
+Cinq minutes plus tard, la target n'a pas bougé, mais les bornes se resserrent : `lowerBound` est passé de 25m à 36m de CPU, `upperBound` de 100 000 CPU à 35,7 CPU et d'une valeur absurde à 5,3 Go de mémoire. Il faudra des jours pour que l'intervalle devienne étroit.
+
+### Les planchers
+
+Le recommender ne descend jamais sous **25m de CPU** et **250Mi de mémoire par Pod** (`--pod-recommendation-min-cpu-millicores`, `--pod-recommendation-min-memory-mb`), répartis entre les conteneurs du Pod. D'où une `target` mémoire de 250Mi pour une appli qui en consomme moins de 1 Mio : ce n'est pas une mesure, c'est un plancher. Ce plancher s'abaisse seulement par les options du recommender (pour tout le cluster). Par VPA, on peut **borner** la recommandation : `minAllowed` la relève, `maxAllowed` la plafonne (et peut donc passer sous le plancher) :
+
+```yaml
+spec:
+  resourcePolicy:
+    containerPolicies:
+      - containerName: "*"
+        minAllowed: {cpu: 10m, memory: 32Mi}
+        maxAllowed: {cpu: "2", memory: 2Gi}
+        controlledResources: ["cpu", "memory"]
+        controlledValues: RequestsAndLimits
+```
+
+`maxAllowed` est indispensable en production : sans lui, une recommandation peut dépasser l'allocatable de tous les nœuds, et le Pod recréé reste `Pending`.
+
+## Les modes de mise à jour
+
+| `updateMode` | Ce que fait le VPA | Composants nécessaires |
+| --- | --- | --- |
+| `Off` | recommande seulement | recommender |
+| `Initial` | applique la recommandation **à la création** des Pods, ne touche jamais aux Pods existants | + admission-controller |
+| `Recreate` | comme `Initial`, et **expulse** les Pods trop éloignés de la recommandation pour qu'ils soient recréés | + updater |
+| `InPlaceOrRecreate` | essaie d'abord le **redimensionnement en place** (leçon précédente) ; en cas d'échec (`Infeasible`, `Deferred` plus de 5 minutes, en cours depuis plus d'une heure, changement de classe QoS), revient à l'expulsion | + updater |
+| `InPlace` | redimensionne en place, **n'expulse jamais** ; laisse le kubelet réessayer | + updater, feature gate `InPlace` (alpha) |
+| `Auto` | **déprécié** : équivaut à `Recreate`. À remplacer par un mode explicite | |
+
+`InPlaceOrRecreate` est **GA** depuis le VPA 1.6.0 (alpha en 1.4, bêta en 1.5), et son feature gate a disparu en 1.7 ; il s'appuie sur le resize en place de Kubernetes. `InPlace` est **alpha** depuis le VPA 1.7.0. C'est la grande évolution récente du VPA : appliquer une recommandation ne coûte plus forcément un redémarrage.
+
+L'updater ne touche pas à n'importe quoi : il agit toutes les minutes (`--updater-interval`), sur les Pods dont la request sort de `[lowerBound, upperBound]` (ou qui vivent depuis plus de 12 heures avec un écart d'au moins 10 %), pas sur un contrôleur de moins de **2 réplicas** (`--min-replicas`), au plus la moitié des réplicas à la fois (`--eviction-tolerance 0.5`), et en respectant les PodDisruptionBudgets (chapitre 15).
+
+### Les limits : proportionnelles
+
+Avec `controlledValues: RequestsAndLimits` (le défaut), le VPA ne fixe pas les limits à la recommandation : il les fait varier **dans la même proportion** que la request. Un conteneur à 100m / 500m (rapport 5) qui reçoit une request de 300m aura une limit de 1500m. Si le rapport d'origine était absurde, il le reste. Avec `RequestsOnly`, les limits ne bougent pas… et une request peut alors dépasser la limit, que le VPA plafonne.
+
+## Cohabiter avec le HPA
+
+Le HPA raisonne en **pourcentage de la request** (leçon [HPA](/parcours/kubernetes/depannage/hpa)). Le VPA change cette request. Sur la même métrique, les deux boucles se nourrissent l'une l'autre : le VPA monte la request de CPU, l'utilisation en pourcentage baisse, le HPA retire des Pods, la consommation par Pod monte, le VPA remonte la request… La documentation du VPA l'interdit explicitement : **pas de VPA et de HPA sur la même ressource**.
+
+Les combinaisons qui marchent :
+
+- **HPA sur le CPU, VPA sur la mémoire seule** (`controlledResources: ["memory"]`) : le cas le plus courant pour un service web ;
+- **HPA sur une métrique métier** (requêtes par seconde, longueur d'une file, chapitre 23), VPA sur CPU et mémoire ;
+- **VPA en mode `Off`** comme conseiller, appliqué à la main ou par GitOps, avec un HPA sur tout ce qu'on veut.
+
+## Essaie
+
+Le [lab de ce chapitre](/parcours/kubernetes/performance/lab-vpa-et-resize) installe le recommender pour toi. Dans le playground, tu peux tout refaire :
+
+<Etapes>
+<Etape title="Installer">
+metrics-server (avec `--kubelet-insecure-tls`), puis les trois manifestes du VPA 1.8.1.
+
+**À observer :** `kubectl api-resources | grep verticalpod` et le Pod `vpa-recommender` en `Running`.
+</Etape>
+<Etape title="Recommander">
+Un Deployment qui demande 1 CPU et 1Gi pour presque rien, un VPA en mode `Off`.
+
+**À observer :** le temps avant la première recommandation, et des bornes très larges.
+</Etape>
+<Etape title="Suivre la confiance">
+Relis la recommandation toutes les cinq minutes pendant une demi-heure.
+
+**À observer :** `lowerBound` qui remonte vers la `target`, `upperBound` qui reste très haut.
+</Etape>
+</Etapes>
+
+## Les erreurs et les pièges
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| Pas de `status.recommendation` après plusieurs minutes | metrics-server absent ou en panne, Deployment sans Pod `Running`, ou `targetRef` erroné : logs du recommender. |
+| Condition `ConfigUnsupported` ou `NoPodsMatched` | Le `targetRef` ne désigne pas un contrôleur connu, ou ses Pods n'ont pas démarré. |
+| Recommandation mémoire de 250Mi pour un tout petit conteneur | Le plancher par Pod : `--pod-recommendation-min-memory-mb` du recommender, ou un `maxAllowed` dans le VPA. |
+| Pods `Pending` après une mise à jour par le VPA | Recommandation plus grosse que les nœuds : fixe `maxAllowed`. |
+| Le nombre de réplicas oscille avec un HPA | HPA et VPA sur la même ressource. |
+| Le VPA n'agit pas sur un Deployment d'un seul Pod | `--min-replicas 2` par défaut de l'updater. |
+| `Auto` dans un manifeste | Déprécié : `Recreate` ou `InPlaceOrRecreate`. |
+
+## À retenir
+
+- Le VPA (1.8.1, pour Kubernetes 1.36 à 1.38) = **recommender** (calcule), **updater** (applique aux Pods existants), **admission-controller** (applique à la création). Le recommender seul, en mode `Off`, est un conseiller sans risque.
+- CPU : percentile 90 d'un histogramme à demi-vie de 24 h, +15 %. Mémoire : percentile 90 des **pics journaliers** sur 8 jours, +15 %, et ×1,2 après un OOM. Planchers : 25m et 250Mi par Pod.
+- Les bornes `lowerBound` / `upperBound` s'élargissent quand l'historique est court : au début, l'updater ne touche à rien.
+- Modes : `Off`, `Initial`, `Recreate`, `InPlaceOrRecreate` (GA depuis VPA 1.6), `InPlace` (alpha) ; `Auto` est déprécié.
+- Jamais de HPA et de VPA sur la même ressource. Toujours un `maxAllowed`.

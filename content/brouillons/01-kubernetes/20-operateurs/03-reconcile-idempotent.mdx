@@ -1,0 +1,437 @@
+---
+title: Une réconciliation correcte
+description: Rendre le contrôleur Annonce digne de la production. File de travail et nouvelles tentatives, surveillance des enfants, ownerReferences, finalizer pour l'état externe, status et conditions sans boucle infinie, et la preuve qu'il survit aux redémarrages et aux événements manqués.
+duration: 22
+---
+
+La version 1 du contrôleur Annonce marchait, mais avait sept défauts. Cette leçon les corrige un par un, et chaque correction illustre une règle que tous les contrôleurs sérieux appliquent, qu'ils soient écrits en Python, en Go ou en Java. La règle qui les résume :
+
+> **Une réconciliation reçoit une clé, relit l'état actuel, et fait ce qu'il faut pour que l'état réel corresponde à l'état voulu. Elle doit pouvoir être appelée n'importe quand, autant de fois qu'on veut, et donner le même résultat.**
+
+C'est la définition de l'**idempotence** appliquée à un contrôleur : appeler `reconcilier("equipe-a/bonjour")` une fois ou dix fois de suite doit laisser le cluster dans le même état, et la dixième fois ne doit **rien écrire du tout**.
+
+Le code complet (360 lignes, toujours sans dépendance) est dans le dossier `/root/annonce` du lab [Réparer un contrôleur](/parcours/kubernetes/operateurs/lab-controleur). Les extraits ci-dessous en suivent l'ordre.
+
+## 1. Une file de travail : des clés, pas des objets
+
+La version 1 réconciliait **dans la boucle du watch**, avec **l'objet de l'événement**. Trois problèmes : une réconciliation lente bloque la lecture du flux, dix événements donnent dix réconciliations, et l'objet reçu peut déjà être périmé quand on le traite.
+
+La correction reprend le modèle de client-go. Le watch ne fait plus qu'une chose : transformer chaque événement en **clé** `namespace/nom` et la mettre dans une file. Un worker prend les clés une par une :
+
+```python
+class FileDeTravail:
+    """Comme la workqueue de client-go : une clé n'y figure qu'une fois, et deux workers
+    ne traitent jamais la même clé en même temps."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.file, self.sales, self.en_cours = [], set(), set()
+        self.echecs = {}
+
+    def ajouter(self, cle):
+        with self.cond:
+            if cle in self.sales:
+                return  # déjà en attente : les événements fusionnent
+            self.sales.add(cle)
+            if cle not in self.en_cours:
+                self.file.append(cle)
+                self.cond.notify()
+
+    def reessayer(self, cle):
+        """Backoff exponentiel par clé : 0,5 s, 1 s, 2 s… plafonné à 60 s."""
+        n = self.echecs.get(cle, 0)
+        self.echecs[cle] = n + 1
+        delai = min(0.5 * 2 ** n, 60)
+        self.ajouter_plus_tard(cle, delai)
+        return delai
+
+    def prendre(self):
+        with self.cond:
+            while not self.file:
+                self.cond.wait()
+            cle = self.file.pop(0)
+            self.sales.discard(cle)
+            self.en_cours.add(cle)
+            return cle
+
+    def terminer(self, cle):
+        with self.cond:
+            self.en_cours.discard(cle)
+            if cle in self.sales:  # modifiée pendant le traitement : on repassera
+                self.file.append(cle)
+                self.cond.notify()
+```
+
+Les deux ensembles font tout le travail. `sales` contient les clés **en attente** : une clé déjà en attente n'est pas ajoutée deux fois. `en_cours` contient les clés **en traitement** : une clé modifiée pendant son traitement est marquée « sale » mais pas remise dans la file tout de suite ; `terminer()` l'y remet à la fin. On obtient les deux garanties de la workqueue de client-go : déduplication, et jamais deux traitements simultanés de la même clé.
+
+Le worker, lui, transforme toute exception en nouvelle tentative :
+
+```python
+def worker(file):
+    while True:
+        cle = file.prendre()
+        try:
+            reconcilier(cle)
+            file.oublier(cle)
+        except Exception as e:  # noqa: BLE001 : toute erreur se réessaie
+            delai = file.reessayer(cle)
+            log(f"{cle} : échec ({e}), nouvel essai dans {delai:g} s")
+        finally:
+            file.terminer(cle)
+```
+
+Et `reconcilier()` commence par **relire l'objet** : il ne travaille jamais sur une copie reçue plus tôt.
+
+```python
+def reconcilier(cle):
+    ns, nom = cle.split("/")
+    try:
+        a = api("GET", chemin_annonce(ns, nom))  # toujours l'état actuel, jamais celui de l'événement
+    except ErreurApi as e:
+        if e.code == 404:
+            return  # déjà partie : rien à faire
+        raise
+```
+
+Un 404 n'est pas une erreur : l'Annonce a été supprimée entre l'événement et le traitement, il n'y a plus rien à faire. (Un vrai informer lit dans son cache plutôt que dans l'API : c'est plus économe, et c'est la seule différence.)
+
+## 2. Surveiller les enfants
+
+Pour qu'une ConfigMap modifiée ou supprimée à la main soit corrigée tout de suite, il faut la surveiller. Mais on ne veut pas recevoir **toutes** les ConfigMaps du cluster : on étiquette celles qu'on crée (`demo.cursus.dev/annonce: <nom>`), et on surveille avec un `labelSelector`. Un événement sur une ConfigMap produit la clé **de son Annonce** :
+
+```python
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    if ELECTION:
+        devenir_leader()
+    file = FileDeTravail()
+    threading.Thread(target=surveiller, daemon=True, args=(
+        ANNONCES, "", lambda o: f"{o['metadata']['namespace']}/{o['metadata']['name']}", file)).start()
+    # Les ConfigMaps enfants : un changement (ou une suppression) réveille leur Annonce.
+    threading.Thread(target=surveiller, daemon=True, args=(
+        "/api/v1/configmaps", f"labelSelector={ETIQUETTE}",
+        lambda o: f"{o['metadata']['namespace']}/{o['metadata']['labels'][ETIQUETTE]}", file)).start()
+    worker(file)
+```
+
+C'est le `Owns(&corev1.ConfigMap{})` de controller-runtime, que tu verras dans la [leçon suivante](/parcours/kubernetes/operateurs/controller-runtime), qui utilise l'`ownerReference` plutôt qu'une étiquette pour retrouver le propriétaire. Il faut maintenant `list` et `watch` sur les ConfigMaps dans le ClusterRole.
+
+## 3. ownerReferences : laisser le garbage collector nettoyer
+
+La ConfigMap est créée avec une **ownerReference** vers son Annonce :
+
+```python
+    proprio = {"apiVersion": "demo.cursus.dev/v1", "kind": "Annonce", "name": nom,
+               "uid": a["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
+```
+
+Le garbage collector de kube-controller-manager surveille ces références : quand le propriétaire disparaît, il supprime les objets qui en dépendent. Le contrôleur n'a **rien à faire** à la suppression, et c'est tant mieux, puisqu'il pourrait être arrêté à ce moment-là. Trois détails comptent ([api-en-profondeur/finalizers-et-gc](/parcours/kubernetes/api-en-profondeur/finalizers-et-gc)) :
+
+- **`uid`** : la référence désigne une instance précise. Si on supprime l'Annonce `bonjour` et qu'on en recrée une du même nom, l'ancienne ConfigMap appartient à un objet disparu et sera collectée ;
+- **`controller: true`** : un objet peut avoir plusieurs propriétaires, mais **un seul contrôleur**. C'est ce champ qui permet de répondre à « qui gère cette ConfigMap ? » ;
+- **une ownerReference ne traverse pas les namespaces.** Une ConfigMap de `equipe-a` ne peut appartenir qu'à un objet de `equipe-a` (ou à un objet sans namespace). Une référence vers un autre namespace est ignorée par le garbage collector, qui la traite comme un propriétaire absent : l'objet serait supprimé.
+
+L'ownerReference sert aussi à **ne pas voler l'objet d'un autre**. Si une ConfigMap `bonjour` existe déjà et appartient à quelqu'un d'autre, on ne l'écrase pas ; on le signale dans le status, sans lever d'erreur (réessayer ne changerait rien) :
+
+```python
+    else:
+        chef = next((o for o in cm["metadata"].get("ownerReferences", []) if o.get("controller")), None)
+        a_nous = chef["uid"] == a["metadata"]["uid"] if chef else cm["metadata"].get("labels", {}).get(ETIQUETTE) == nom
+        if not a_nous:
+            ecrire_status(a, "False", "ConfigMapEtrangere", f"la ConfigMap {nom} existe et ne nous appartient pas")
+            return  # on ne vole pas l'objet d'un autre ; pas d'erreur : réessayer ne changerait rien
+        if cm.get("data") != voulu or chef is None:
+            cm["data"] = voulu
+            cm["metadata"]["ownerReferences"] = [proprio]
+            api("PUT", f"/api/v1/namespaces/{ns}/configmaps/{nom}", cm)  # resourceVersion inclus : 409 possible
+            log(f"{cle} : ConfigMap corrigée")
+```
+
+Remarque la condition `cm.get("data") != voulu` : si tout est déjà correct, **on n'écrit rien**. C'est le cœur de l'idempotence.
+
+## 4. Un finalizer pour ce qui est hors de portée du garbage collector
+
+Pour que l'exemple ait un « système externe », chaque Annonce publiée est aussi inscrite dans un **registre** : la ConfigMap `registre` du namespace du contrôleur, `annonces-system`, avec une clé `equipe-a_bonjour`. Dans la réalité, ce serait une entrée DNS, un bucket, un utilisateur dans une base, un enregistrement chez un fournisseur cloud. Le garbage collector ne peut rien pour lui : le registre est dans un autre namespace, et il n'appartient pas à l'Annonce.
+
+Pour nettoyer à coup sûr, il faut que la suppression **attende** le contrôleur. C'est le rôle d'un **finalizer** : une chaîne dans `metadata.finalizers`. Tant qu'elle y est, `kubectl delete` ne fait que poser `metadata.deletionTimestamp` ; l'objet reste visible, en cours de suppression, jusqu'à ce que la liste soit vide.
+
+```python
+    # 1. Suppression demandée : nettoyer l'extérieur, puis retirer notre finalizer.
+    if m.get("deletionTimestamp"):
+        if FINALIZER in finalizers:
+            patch_fusion(REGISTRE, {"data": {entree: None}})
+            patch_fusion(chemin_annonce(ns, nom), {"metadata": {
+                "finalizers": [f for f in finalizers if f != FINALIZER],
+                "resourceVersion": m["resourceVersion"]}})  # concurrence optimiste : 409 si l'objet a bougé
+            log(f"{cle} : registre nettoyé, finalizer retiré")
+        return
+
+    # 2. Poser le finalizer AVANT de créer quoi que ce soit à l'extérieur.
+    if FINALIZER not in finalizers:
+        a = patch_fusion(chemin_annonce(ns, nom), {"metadata": {
+            "finalizers": finalizers + [FINALIZER], "resourceVersion": m["resourceVersion"]}})
+        log(f"{cle} : finalizer posé")
+```
+
+L'ordre est essentiel :
+
+- **poser le finalizer avant d'écrire à l'extérieur.** Dans l'autre ordre, un arrêt entre les deux laisserait une entrée dans le registre sans finalizer pour la nettoyer ;
+- **nettoyer avant de retirer le finalizer.** Dans l'autre ordre, l'objet disparaît avant le nettoyage, et il n'y a plus rien pour le rappeler ;
+- **nettoyer de façon idempotente.** `{"data": {"equipe-a_bonjour": null}}` supprime la clé si elle existe et ne fait rien sinon. Si le contrôleur meurt entre le nettoyage et le retrait du finalizer, il recommencera sans erreur ;
+- **le patch des finalizers contient `resourceVersion`.** Un merge patch remplace la liste entière ; si un autre contrôleur a ajouté son propre finalizer entre-temps, on l'écraserait. Avec `resourceVersion`, l'API refuse et on recommence :
+
+```bash
+$ kubectl -n equipe-a patch ann menu --type=merge -p '{"metadata":{"resourceVersion":"1","finalizers":[]}}'
+Error from server (Conflict): Operation cannot be fulfilled on annonces.demo.cursus.dev "menu": the object has been modified; please apply your changes to the latest version and try again
+```
+
+Le prix du finalizer : **si le contrôleur ne tourne pas, la suppression reste bloquée.**
+
+```bash
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=0
+deployment.apps/annonces-controleur scaled
+$ kubectl -n equipe-a delete ann menu --timeout=5s
+annonce.demo.cursus.dev "menu" deleted from equipe-a namespace
+error: timed out waiting for the condition on annonces/menu
+$ kubectl -n equipe-a get ann menu
+NAME   MESSAGE          PRETE
+menu   Couscous jeudi   True
+```
+
+Dès que le contrôleur revient, il voit l'objet avec un `deletionTimestamp`, nettoie et retire son finalizer, et l'objet disparaît. Désinstaller un opérateur **avant** d'avoir supprimé ses objets laisse donc des objets bloqués pour toujours. On peut retirer le finalizer à la main, mais on renonce alors au nettoyage.
+
+## 5. Le status, et la boucle infinie
+
+Le status rapporte ce que le contrôleur a **observé** : il est écrit par le contrôleur seul, par la sous-ressource `/status` (un `PATCH` sur `…/annonces/bonjour/status` ne peut pas modifier la spec, et inversement). On suit les conventions de l'API :
+
+- **`observedGeneration`** : la `metadata.generation` que le contrôleur a traitée. L'API server incrémente `generation` à chaque changement de la spec ; tant que `observedGeneration` est plus petit, le status décrit une ancienne version ;
+- **`conditions`** : une liste d'états nommés (`Ready`, `Available`, `Progressing`…), chacun avec `status` (`True`, `False`, `Unknown`), `reason` (un mot en CamelCase, pour les machines), `message` (pour les humains) et `lastTransitionTime` : **la dernière fois que `status` a changé**, pas la dernière fois qu'on a regardé.
+
+```python
+def condition(ancien, statut, raison, message, generation):
+    """La condition Ready. lastTransitionTime ne bouge que si le statut change."""
+    precedent = next((c for c in ancien.get("conditions", []) if c["type"] == "Ready"), None)
+    quand = precedent["lastTransitionTime"] if precedent and precedent["status"] == statut else maintenant()
+    return {"type": "Ready", "status": statut, "reason": raison, "message": message,
+            "observedGeneration": generation, "lastTransitionTime": quand}
+
+
+def ecrire_status(a, statut, raison, message):
+    ancien = a.get("status", {})
+    nouveau = {"observedGeneration": a["metadata"]["generation"],
+               "conditions": [condition(ancien, statut, raison, message, a["metadata"]["generation"])]}
+    if ancien == nouveau:
+        return  # rien n'a changé : pas d'écriture, donc pas d'événement, donc pas de boucle
+    m = a["metadata"]
+    patch_fusion(chemin_annonce(m["namespace"], m["name"]) + "/status", {"status": nouveau})
+```
+
+Pourquoi tant de soin pour `lastTransitionTime` et la comparaison ? Parce qu'**écrire le status modifie l'objet**, donc produit un événement `MODIFIED`, donc remet la clé dans la file, donc relance une réconciliation, qui réécrit le status… Si chaque passe écrit quelque chose de différent, le contrôleur ne s'arrête jamais. Démonstration avec un horodatage à la microseconde à chaque passe (`quand = datetime.now(timezone.utc).isoformat()`) :
+
+```bash
+$ kubectl -n equipe-a get ann menu -o jsonpath='{.metadata.resourceVersion}'
+2073
+$ kubectl -n equipe-a get ann menu -o jsonpath='{.metadata.resourceVersion}'
+3063
+$ kubectl -n annonces-system logs deploy/annonces-controleur --since=10s | wc -l
+959
+$ kubectl -n annonces-system logs deploy/annonces-controleur --tail=2
+10:52:52 equipe-a/menu : status écrit
+10:52:52 equipe-a/travaux : status écrit
+```
+
+**959 écritures en 10 secondes** pour deux Annonces, et le `resourceVersion` global qui a avancé de près de mille. Sur un vrai cluster, avec des centaines d'objets, c'est etcd et l'API server qui saturent, et tous les autres contrôleurs qui ralentissent. C'est l'un des bugs d'opérateurs les plus fréquents, sous des formes variées : un horodatage `lastSyncTime`, une liste dont l'ordre change à chaque passe, un champ calculé à partir de l'heure.
+
+Deux remarques pour le reconnaître et l'éviter :
+
+- au repos, le `resourceVersion` d'un objet géré **ne doit pas bouger**. Avec la version corrigée : `rv 3747 -> 3747` à quelques secondes d'intervalle ;
+- un champ que le schéma de la CRD ne déclare pas est **élagué** par l'API server (*pruning*, [crd/premiere-crd](/parcours/kubernetes/crd/premiere-crd)) : l'écriture ne change alors rien et ne relance rien. Le piège n'existe donc que pour des champs déclarés.
+
+## 6. Les erreurs : réessayer, avec patience
+
+Toute erreur dans `reconcilier()` remet la clé dans la file **avec un délai qui double**. Supprimons le registre, puis créons une Annonce :
+
+```bash
+$ kubectl -n annonces-system delete cm registre
+configmap "registre" deleted from annonces-system namespace
+$ kubectl -n equipe-a apply -f travaux.yaml
+annonce.demo.cursus.dev/travaux created
+$ kubectl -n annonces-system create cm registre
+configmap/registre created
+$ kubectl -n annonces-system logs deploy/annonces-controleur
+10:51:50 equipe-a/travaux : finalizer posé
+10:51:50 equipe-a/travaux : ConfigMap créée
+10:51:50 equipe-a/travaux : échec (404 NotFound : configmaps "registre" not found), nouvel essai dans 0.5 s
+10:51:50 equipe-a/travaux : échec (404 NotFound : configmaps "registre" not found), nouvel essai dans 1 s
+10:51:50 equipe-a/travaux : échec (404 NotFound : configmaps "registre" not found), nouvel essai dans 2 s
+10:51:51 equipe-a/travaux : échec (404 NotFound : configmaps "registre" not found), nouvel essai dans 4 s
+10:51:52 equipe-a/travaux : échec (404 NotFound : configmaps "registre" not found), nouvel essai dans 8 s
+10:51:55 equipe-a/travaux : échec (404 NotFound : configmaps "registre" not found), nouvel essai dans 16 s
+10:52:00 equipe-a/travaux : registre à jour
+```
+
+Les premiers essais se suivent de plus près que les délais annoncés : nos propres écritures (le finalizer, la ConfigMap créée) produisent des événements qui remettent la clé en file, et chaque échec planifie en plus son propre essai. Le compteur d'échecs, lui, ne fait que grandir, et les essais s'espacent. Le registre a été recréé vers 10:51:59 ; l'essai planifié à 10:51:52 + 8 s réussit à 10:52:00. **Aucune intervention** n'a été nécessaire.
+
+Trois catégories d'erreurs, trois traitements :
+
+| Erreur | Exemple | Traitement |
+| --- | --- | --- |
+| passagère | 500, délai dépassé, webhook indisponible, dépendance absente | nouvelle tentative avec backoff |
+| conflit | 409 `the object has been modified` | nouvelle tentative **immédiate ou presque** : on relira la bonne version |
+| définitive | spec invalide, objet appartenant à un autre | condition `False` avec une raison claire, **pas** de nouvelle tentative ; le prochain changement de spec relancera |
+
+controller-runtime fait exactement la même distinction, avec `reconcile.TerminalError` pour la troisième.
+
+## 7. La preuve : idempotent et rattrapable
+
+Maintenant, essayons de le prendre en défaut comme la version 1. Avec le contrôleur en marche :
+
+```bash
+$ kubectl -n equipe-a delete cm bonjour
+configmap "bonjour" deleted from equipe-a namespace
+$ kubectl -n equipe-a patch cm bonjour --type=merge -p '{"data":{"message":"pirate"}}'
+configmap/bonjour patched
+$ kubectl -n equipe-a get cm bonjour -o jsonpath='{.data.message}'
+Bonjour tout le monde
+$ kubectl -n annonces-system logs deploy/annonces-controleur --tail=2
+10:51:19 equipe-a/bonjour : ConfigMap créée
+10:51:22 equipe-a/bonjour : ConfigMap corrigée
+```
+
+Recréée en une seconde, corrigée aussitôt. Et au repos, le `resourceVersion` de `bonjour` ne bouge plus : `1528 -> 1528`.
+
+Puis l'épreuve sérieuse : **arrêter le contrôleur et tout modifier pendant ce temps**. Deux modifications de `bonjour`, une nouvelle Annonce `menu`, la ConfigMap de `bonjour` supprimée, puis `bonjour` elle-même supprimée :
+
+```bash
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=0
+deployment.apps/annonces-controleur scaled
+$ kubectl -n equipe-a patch ann bonjour --type=merge -p '{"spec":{"message":"Version 2"}}'
+annonce.demo.cursus.dev/bonjour patched
+$ kubectl -n equipe-a patch ann bonjour --type=merge -p '{"spec":{"message":"Version 3"}}'
+annonce.demo.cursus.dev/bonjour patched
+$ kubectl -n equipe-a apply -f menu.yaml
+annonce.demo.cursus.dev/menu created
+$ kubectl -n equipe-a delete cm bonjour
+configmap "bonjour" deleted from equipe-a namespace
+$ kubectl -n equipe-a delete ann bonjour --wait=false
+annonce.demo.cursus.dev "bonjour" deleted from equipe-a namespace
+$ kubectl -n equipe-a get ann
+NAME      MESSAGE          PRETE
+bonjour   Version 3        True
+menu      Couscous jeudi
+$ kubectl -n annonces-system get cm registre -o jsonpath='{.data}'
+{"equipe-a_bonjour":"Bonjour tout le monde"}
+```
+
+`bonjour` est en cours de suppression (son finalizer la retient), son status `True` est périmé, le registre aussi. On relance :
+
+```bash
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=1
+deployment.apps/annonces-controleur scaled
+$ kubectl -n annonces-system logs deploy/annonces-controleur
+10:51:42 list /api/v1/configmaps : 0 objet(s), resourceVersion=1654
+10:51:42 list /apis/demo.cursus.dev/v1/annonces : 2 objet(s), resourceVersion=1654
+10:51:42 equipe-a/bonjour : registre nettoyé, finalizer retiré
+10:51:42 equipe-a/menu : finalizer posé
+10:51:42 equipe-a/menu : ConfigMap créée
+10:51:42 equipe-a/menu : registre à jour
+$ kubectl -n equipe-a get ann,cm
+NAME                           MESSAGE          PRETE
+annonce.demo.cursus.dev/menu   Couscous jeudi   True
+
+NAME                         DATA   AGE
+configmap/kube-root-ca.crt   1      61s
+configmap/menu               1      3s
+$ kubectl -n annonces-system get cm registre -o jsonpath='{.data}'
+{"equipe-a_menu":"Couscous jeudi"}
+```
+
+Le contrôleur n'a vu **aucun** des cinq événements. Il n'a pas eu besoin d'eux : le list de démarrage lui a donné l'état actuel, et chaque réconciliation a calculé ce qu'il fallait faire. Les deux versions intermédiaires de `bonjour` n'ont jamais existé pour lui, et c'est très bien ainsi.
+
+## Une alternative : server-side apply
+
+Lire, comparer, puis créer ou corriger demande beaucoup de code pour chaque enfant. **Server-side apply** ([api-en-profondeur/server-side-apply-avance](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)) le fait en une requête : on envoie l'état voulu complet avec un `fieldManager`, et l'API server crée, corrige, ou **ne fait rien** si tout est déjà conforme. Le « rien » est garanti :
+
+```bash
+$ kubectl apply --server-side --field-manager=annonces -f essai-ssa.yaml
+configmap/essai-ssa serverside-applied
+$ kubectl get cm essai-ssa -o jsonpath='{.metadata.resourceVersion}'
+3785
+$ kubectl apply --server-side --field-manager=annonces -f essai-ssa.yaml
+configmap/essai-ssa serverside-applied
+$ kubectl get cm essai-ssa -o jsonpath='{.metadata.resourceVersion}'
+3785
+```
+
+Le second apply n'a rien écrit : pas d'événement, pas de boucle. Le lab de ce chapitre utilise cette technique (une fonction `appliquer()`, un `PATCH` de type `application/apply-patch+yaml`). Elle a aussi l'avantage de **ne revendiquer que les champs qu'on envoie** : un autre acteur (un HorizontalPodAutoscaler sur `replicas`, un webhook qui ajoute une annotation) peut gérer les siens sans conflit, à condition que l'état voulu ne les mentionne pas.
+
+## Essaie
+
+Les fichiers complets du contrôleur sont dans le lab [Réparer un contrôleur](/parcours/kubernetes/operateurs/lab-controleur), dossier `/root/annonce`. Ouvre le lab et, avant de commencer ses questions, fais ces expériences (elles ne gênent pas le lab) :
+
+<Etapes>
+<Etape title="Déployer le contrôleur complet">
+
+```bash
+$ cd /root/annonce
+$ kubectl apply -f crd.yaml -f rbac.yaml
+$ kubectl -n annonces-system create configmap annonces-code --from-file=controleur.py
+$ kubectl apply -f deploiement.yaml
+$ kubectl create namespace equipe-a
+```
+
+Crée une Annonce `bonjour` dans `equipe-a` (le manifeste de la leçon précédente), puis regarde son finalizer, son status et l'ownerReference de sa ConfigMap.
+</Etape>
+<Etape title="Arrêter, modifier, relancer">
+
+```bash
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=0
+$ kubectl -n equipe-a patch ann bonjour --type=merge -p '{"spec":{"message":"pendant la panne"}}'
+$ kubectl -n equipe-a delete cm bonjour
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=1
+$ kubectl -n equipe-a get cm bonjour -o jsonpath='{.data.message}'
+```
+
+`pendant la panne`, et le registre à jour.
+</Etape>
+<Etape title="Au repos, rien ne bouge">
+
+```bash
+$ kubectl -n equipe-a get ann bonjour -o jsonpath='{.metadata.resourceVersion}'
+```
+
+Relance la commande dix secondes plus tard : même valeur.
+</Etape>
+<Etape title="Le finalizer qui bloque">
+
+```bash
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=0
+$ kubectl -n equipe-a delete ann bonjour --timeout=5s
+$ kubectl -n equipe-a get ann bonjour -o jsonpath='{.metadata.deletionTimestamp}'
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=1
+```
+
+Quelques secondes après, l'Annonce, sa ConfigMap et son entrée du registre ont disparu.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Symptôme | Explication |
+| --- | --- |
+| Le `resourceVersion` d'un objet grimpe sans arrêt, le contrôleur consomme du CPU | Boucle infinie : chaque passe écrit quelque chose de différent (horodatage, ordre d'une liste, `lastTransitionTime` remis à maintenant). Comparer avant d'écrire. |
+| Un objet reste en `Terminating`, `deletionTimestamp` posé | Un finalizer attend un contrôleur arrêté, désinstallé ou en erreur. Lis ses journaux avant de retirer le finalizer à la main. |
+| Les enfants survivent à la suppression du parent | Pas d'`ownerReference`, une ownerReference vers un autre namespace, ou un `uid` faux. |
+| Les enfants disparaissent juste après leur création | ownerReference vers un propriétaire absent (autre namespace, `uid` d'un objet supprimé) : le garbage collector les considère orphelins. |
+| `Operation cannot be fulfilled … the object has been modified` dans les journaux | Conflit 409 normal ; il doit se résorber à l'essai suivant. S'il se répète sans fin, deux acteurs se disputent l'objet. |
+| Des enfants en double, avec des noms aléatoires | Création avec `generateName` sans garde-fou : le cache n'avait pas encore vu le premier. Utiliser des noms déterministes. |
+| Un status `True` alors que rien ne marche | Le contrôleur est arrêté ou en erreur ; vérifie `observedGeneration` et `lastTransitionTime`. |
+
+## À retenir
+
+- Une réconciliation reçoit une **clé**, **relit** l'état actuel, compare, agit, et **n'écrit rien** quand tout est conforme. Elle doit donner le même résultat appelée une ou dix fois.
+- La **file de travail** déduplique les clés, ne traite jamais une clé deux fois en même temps, et réessaie les erreurs avec un **délai qui double**.
+- On **surveille les enfants** (par étiquette ou ownerReference) pour corriger les dérives tout de suite.
+- Les **ownerReferences** (`uid`, `controller: true`, même namespace) confient le nettoyage au garbage collector ; un **finalizer** est réservé à ce qu'il ne peut pas nettoyer : posé **avant** d'écrire dehors, retiré **après** avoir nettoyé.
+- Le **status** rapporte ce qui a été observé : `observedGeneration`, conditions dont `lastTransitionTime` ne bouge qu'au changement. Un status différent à chaque passe, c'est une **boucle infinie**.
+- La preuve d'un bon contrôleur : arrêté pendant des modifications, il rattrape tout au redémarrage avec un simple list, et au repos ses objets ne bougent plus.

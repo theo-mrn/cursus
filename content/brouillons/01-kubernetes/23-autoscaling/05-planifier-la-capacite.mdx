@@ -1,0 +1,200 @@
+---
+title: "Planifier la capacité : surprovisionnement, PDB et autoscaling"
+description: "Masquer les minutes que met un nœud à arriver : des Pods « pause » de basse priorité que la préemption chasse, pourquoi leur PriorityClass doit valoir exactement -10 avec Cluster Autoscaler, comment dimensionner cette marge, la pré-montée à heure fixe, et les PodDisruptionBudgets qui bloquent (ou non) chaque étage de l'autoscaling."
+duration: 15
+---
+
+Mettons bout à bout les délais des leçons précédentes. Une rafale arrive. Le HPA la voit en 15 à 30 s et demande 10 Pods de plus. Six trouvent de la place ; quatre restent `Pending`. Cluster Autoscaler réagit en 10 s, le fournisseur crée une machine en **2 à 4 minutes**, le nœud rejoint le cluster, le CNI s'installe, l'image de l'appli se télécharge. Pendant ces minutes, l'appli tourne avec 40 % de capacité en moins, précisément au moment du pic.
+
+L'autoscaling des nœuds est **réactif** : il commande une machine quand il manque déjà de la place. Pour un service qui doit absorber un pic tout de suite, il faut une **marge** : de la place libre **avant** d'en avoir besoin. Le tout est de la payer le moins possible, et de la reconstituer automatiquement.
+
+## L'idée : réserver la place avec des Pods qui s'effacent
+
+On pourrait laisser des nœuds vides. Mais un autoscaler de nœuds les retire (CA après 10 minutes, Karpenter dès `consolidateAfter`). L'astuce, documentée dans la FAQ de Cluster Autoscaler, consiste à **occuper** la marge avec des Pods qui ne font rien, et qui **cèdent leur place** au premier Pod utile :
+
+1. Un Deployment de Pods **`pause`** (le conteneur le plus léger qui soit : il dort) avec de **grosses requests**. Pour l'autoscaler de nœuds, ces requests sont réelles : il garde, voire ajoute, les nœuds nécessaires.
+2. Une **PriorityClass négative** pour ces Pods. Les Pods normaux (priorité 0 par défaut) sont plus prioritaires.
+3. Quand un vrai Pod ne trouve pas de place, le scheduler **préempte** des Pods pause ([nodeName, PriorityClass et préemption](/parcours/kubernetes/scheduling/nodename-et-priorites)) : ils sont supprimés, le vrai Pod prend leur place **en quelques secondes**.
+4. Le ReplicaSet recrée les Pods pause, qui ne trouvent plus de place : ils sont `Pending`… et **déclenchent l'ajout d'un nœud**. La marge se reconstitue, en arrière-plan.
+
+<Schema src="/schemas/kubernetes/surprovisionnement.png" alt="Un nœud contient deux Pods de l'appli et deux Pods pause de priorité -10. Un nouveau Pod de l'appli arrive : le scheduler préempte un Pod pause et place le Pod de l'appli à sa place. Le Pod pause recréé est Pending et déclenche l'ajout d'un nœud, sur lequel il s'installe." />
+
+Le pic est absorbé à la vitesse de la **préemption**, pas à celle du cloud.
+
+## La PriorityClass : -10, pas moins
+
+```yaml title="surprovisionnement.yaml"
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: surprovisionnement
+value: -10
+globalDefault: false
+preemptionPolicy: Never
+description: "Pods pause qui réservent de la place ; chassés par tout Pod normal."
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reserve
+  namespace: capacite
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: reserve
+  template:
+    metadata:
+      labels:
+        app: reserve
+    spec:
+      priorityClassName: surprovisionnement
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+```
+
+Chaque champ compte :
+
+- **`value: -10`** : Cluster Autoscaler traite les Pods de priorité **strictement inférieure** à `--expendable-pods-priority-cutoff` (**-10** par défaut) comme « jetables » : ils ne déclenchent **jamais** d'ajout de nœud, et ne retiennent jamais un nœud. Avec `-100`, la préemption marche, mais les Pods pause recréés restent `Pending` pour toujours : la marge n'est consommée qu'une fois. **-10 est la plus basse valeur qui déclenche encore un ajout.** Karpenter n'a pas ce seuil : avec lui, toute valeur négative convient.
+- **`preemptionPolicy: Never`** : les Pods pause ne doivent jamais chasser qui que ce soit, même un autre Pod encore moins prioritaire.
+- **`terminationGracePeriodSeconds: 0`** : une victime de préemption a droit à son délai de grâce ; `pause` n'a rien à sauvegarder, autant libérer la place immédiatement.
+- **`globalDefault: false`** : sinon tous les Pods sans classe deviendraient chassables.
+
+<Encadre type="attention" title="Une PriorityClass à valeur négative est-elle permise ?">
+Oui : seule la borne haute est limitée (un milliard pour les classes des utilisateurs, au-delà c'est réservé à `system-cluster-critical` et `system-node-critical`). Les Pods sans `priorityClassName` ont la priorité **0**, sauf si une classe est `globalDefault`.
+</Encadre>
+
+## Le voir en vrai : la préemption
+
+On remplit d'abord la place avec la réserve, puis on fait arriver l'appli. Pour que l'expérience soit lisible, on travaille sur les nœuds simulés de la [leçon précédente](/parcours/kubernetes/autoscaling/autoscaling-des-noeuds) (Cluster Autoscaler + kwok, groupe `petit-2cpu` de 2 CPU). Les deux fichiers sont dans `~/exemples/` du [lab HPA](/parcours/kubernetes/autoscaling/lab-hpa-metriques) :
+
+- `surprovisionnement-kwok.yaml` : le namespace `capacite`, la PriorityClass et la réserve ci-dessus, avec une toleration de la taint `kwok-provider` et une affinité vers `kwok-nodegroup=petit-2cpu`. Les requests passent à **900m** : les DaemonSets qui tolèrent toutes les taints (kindnet, 100m) atterrissent aussi sur les nœuds kwok, et deux Pods de 1 CPU ne tiendraient plus sur le même nœud ;
+- `appli.yaml` : un Deployment `appli` d'un Pod de 1 CPU, **sans** `priorityClassName` (priorité 0), avec la même toleration et la même affinité.
+
+```bash
+$ kubectl apply -f ~/exemples/surprovisionnement-kwok.yaml
+$ kubectl get pods -A -o wide --field-selector spec.nodeName!=controlplane | grep -v capacite
+⟪à relever : Pods de DaemonSet (kindnet, kube-proxy) présents ou non sur le nœud kwok, et leurs requests⟫
+$ kubectl -n capacite get pods -o wide
+⟪à relever : 2 Pods reserve Pending puis Running sur 1 nœud petit-2cpu ajouté par CA (TriggeredScaleUp petit-2cpu 0->1) ; le nœud est gardé tant que la réserve y est⟫
+```
+
+La réserve a **elle-même** déclenché la création d'un nœud : c'est voulu, la marge existe maintenant. Arrive l'appli, un Pod de 1 CPU, priorité 0 :
+
+```bash
+$ kubectl apply -f ~/exemples/appli.yaml
+$ kubectl -n capacite get pods -o wide -w
+⟪à relever : appli Pending quelques secondes (nominatedNodeName posé), un Pod reserve Terminating puis un nouveau reserve Pending ; appli Running sur le nœud petit-2cpu-xxxxx⟫
+$ kubectl -n capacite get events --sort-by=.lastTimestamp
+⟪à relever : Preempted (sur la victime) « Preempted by pod … on node petit-2cpu-xxxxx » ; FailedScheduling de appli sans partie « preemption: » puis Scheduled ; TriggeredScaleUp du nouveau Pod reserve petit-2cpu 1->2⟫
+$ kubectl get pod -n capacite -l app=appli -o jsonpath='{.items[0].status.nominatedNodeName}{"\n"}'
+⟪à relever : vide une fois planifié (le champ n'existe que pendant l'attente)⟫
+```
+
+Mesure ce qui compte, le **temps entre la création du Pod de l'appli et son état Running**, avec et sans réserve :
+
+```bash
+$ kubectl -n capacite get pod -l app=appli -o jsonpath='{.items[0].metadata.creationTimestamp} {.items[0].status.conditions[?(@.type=="Ready")].lastTransitionTime}{"\n"}'
+⟪à relever : quelques secondes avec la réserve ; refaire sans la réserve : le temps d'un ajout de nœud (rapide avec kwok, à ne pas généraliser)⟫
+```
+
+Avec kwok, un nœud arrive en une seconde : la différence sera faible. Sur un vrai cloud, c'est la différence entre **quelques secondes et plusieurs minutes**.
+
+## Dimensionner la marge
+
+La bonne taille dépend de deux chiffres :
+
+- **le délai d'arrivée d'un nœud**, mesuré chez ton fournisseur : de la commande à un Pod `Running` dessus (souvent 2 à 5 minutes) ;
+- **la croissance maximale** à absorber pendant ce délai, en requests : si le pic ajoute 40 Pods de 250m CPU en 3 minutes, il faut **10 CPU** de marge.
+
+D'où une marge = croissance par minute × minutes d'arrivée d'un nœud. Quelques règles issues de la production :
+
+- **Un Pod pause par profil de Pod critique.** Une réserve en Pods de 4 CPU ne sert à rien à un Pod de 6 CPU (il ne tient pas dans la place libérée par un seul Pod pause, et le scheduler ne préempte que s'il trouve un nœud où ça suffit), ni à un Pod qui exige une zone ou un type de nœud où la réserve n'est pas.
+- **Une marge proportionnelle.** Une réserve fixe de 10 CPU est énorme pour un cluster de 20 CPU, dérisoire pour 2 000. Le **cluster-proportional-autoscaler** (projet `kubernetes-sigs`) ajuste le nombre de réplicas d'un Deployment au nombre de nœuds ou de cœurs du cluster : c'est la méthode recommandée par la FAQ de CA.
+- **Le prix.** La marge, ce sont des nœuds payés pour rien la plupart du temps. On la réserve aux services dont la latence au démarrage d'un pic coûte plus cher que les machines.
+
+### Monter avant le pic
+
+Quand le pic est **prévisible** (9 h tous les jours, une campagne annoncée), la marge peut être temporelle plutôt que permanente. Le scaler `cron` de KEDA, combiné à un autre trigger, impose un minimum à certaines heures :
+
+```yaml title="extrait de ScaledObject"
+triggers:
+  - type: cron
+    metadata:
+      timezone: Europe/Paris
+      start: 30 8 * * 1-5      # dès 8 h 30 en semaine…
+      end: 0 11 * * 1-5
+      desiredReplicas: "20"    # …au moins 20 Pods
+  - type: prometheus
+    metadata: …                # le reste du temps, la charge réelle
+```
+
+KEDA prend le maximum des triggers : à 8 h 30, 20 Pods sont demandés, donc 20 places, donc des nœuds commandés **avant** l'arrivée des utilisateurs.
+
+## PodDisruptionBudgets et autoscaling : qui les respecte ?
+
+Un PDB ([chapitre 15](/parcours/kubernetes/administration/pod-disruption-budgets)) ne protège que contre les **évictions**, c'est-à-dire les appels à la sous-ressource `pods/eviction`. Or chaque étage de l'autoscaling supprime des Pods à sa façon :
+
+| Qui arrête des Pods | Comment | Le PDB le retient ? |
+| --- | --- | --- |
+| le HPA (ou KEDA) qui réduit un Deployment | le ReplicaSet supprime des Pods directement | **non** |
+| Cluster Autoscaler qui vide un nœud | éviction | **oui** (le nœud est gardé si une éviction échoue) |
+| Karpenter (consolidation, dérive) | éviction | **oui**, et un PDB bloquant exclut le nœud de la consolidation |
+| Karpenter (expiration, interruption) | éviction, puis suppression forcée à `terminationGracePeriod` | jusqu'à l'échéance seulement |
+| la préemption du scheduler | suppression | il **essaie** de choisir des victimes qui respectent les PDB, sans garantie |
+| l'éviction du kubelet sous pression | arrêt local | **non** |
+
+Le premier point surprend : un PDB `minAvailable: 5` n'empêche **pas** un HPA de descendre à 2 réplicas. Le PDB borne les interruptions **en plus** de ce que décide le propriétaire de l'appli, pas la taille voulue.
+
+Et les PDB mal réglés bloquent la descente des nœuds :
+
+```bash
+$ kubectl get pdb -A
+⟪à relever : un PDB minAvailable égal au nombre de réplicas → ALLOWED DISRUPTIONS 0⟫
+```
+
+Un PDB à `ALLOWED DISRUPTIONS 0` en permanence (`minAvailable` égal au nombre de réplicas, ou `maxUnavailable: 0`) rend tous les nœuds de l'appli **indéplaçables** : CA les garde, Karpenter ne les consolide pas, et les mises à jour de nœuds se bloquent. Avec un HPA, préfère `maxUnavailable: 1` ou un pourcentage, qui suit automatiquement le nombre de réplicas, plutôt qu'un `minAvailable` fixe qui devient égal au total dès que le HPA descend au minimum.
+
+## Les erreurs fréquentes
+
+| Symptôme | Cause | Que faire |
+| --- | --- | --- |
+| la préemption marche une fois, puis les Pods pause restent `Pending` sans nouveau nœud | PriorityClass sous -10 avec Cluster Autoscaler | `value: -10` exactement |
+| les Pods de l'appli restent `Pending` malgré la réserve | un Pod pause ne libère pas assez de place, ou pas au bon endroit (zone, type, taint) | une réserve au profil des Pods critiques, dans chaque zone |
+| tous les Pods sans classe deviennent chassables | `globalDefault: true` sur la classe de réserve | `globalDefault: false` |
+| la réserve préempte d'autres Pods | `preemptionPolicy` par défaut (`PreemptLowerPriority`) et des Pods encore moins prioritaires | `preemptionPolicy: Never` |
+| un nœud presque vide n'est jamais retiré | PDB à 0 interruption autorisée | `maxUnavailable: 1` ou un pourcentage |
+| le HPA descend sous le `minAvailable` du PDB | le HPA ne passe pas par l'éviction | régler `minReplicas`, pas le PDB |
+
+## Essaie
+
+Dans le playground à deux workers (sans autoscaler de nœuds), la préemption se voit déjà :
+
+<Etapes>
+<Etape title="Remplir avec la réserve">
+Crée la PriorityClass de la leçon et un Deployment `reserve` dont les requests remplissent presque les deux workers (lis leur `allocatable` avec `kubectl describe node node01 | grep -A6 Allocatable`).
+</Etape>
+<Etape title="Faire arriver l'appli">
+Crée un Deployment de 2 Pods qui demandent chacun autant qu'un Pod pause. Observe `kubectl get pods -w` et `kubectl get events --sort-by=.lastTimestamp`. Combien de temps entre la création et `Running` ?
+</Etape>
+<Etape title="Passer sous le seuil">
+Recommence avec une PriorityClass à `-100`. Sans autoscaler de nœuds, rien ne change ici : explique ce qui changerait avec Cluster Autoscaler.
+</Etape>
+<Etape title="PDB et HPA">
+Crée un PDB `minAvailable: 3` sur un Deployment de 4 Pods, puis `kubectl scale --replicas=1`. Le PDB l'a-t-il empêché ? Puis essaie `kubectl drain` d'un nœud qui porte deux de ses Pods.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- L'autoscaling des nœuds est réactif : un nœud met des **minutes** à arriver. Le **surprovisionnement** paie une marge pour absorber un pic à la vitesse de la **préemption**.
+- La marge : des Pods **`pause`** aux grosses requests, avec une **PriorityClass négative**, `preemptionPolicy: Never`, `terminationGracePeriodSeconds: 0`, `globalDefault: false`. Préemptés par les vrais Pods, recréés `Pending`, ils font ajouter un nœud.
+- Avec Cluster Autoscaler, la classe vaut **-10** exactement : en dessous (`--expendable-pods-priority-cutoff`), les Pods pause ne déclenchent plus d'ajout et ne retiennent plus de nœud.
+- Taille de la marge = croissance pendant le délai d'arrivée d'un nœud, au profil des Pods critiques ; proportionnelle avec cluster-proportional-autoscaler ; temporelle avec le scaler `cron` de KEDA.
+- Un PDB ne retient que les **évictions** (CA, Karpenter, drain), pas la réduction d'un Deployment par le HPA. Un PDB à 0 interruption autorisée bloque la descente des nœuds : `maxUnavailable: 1` ou un pourcentage.

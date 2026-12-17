@@ -1,0 +1,369 @@
+---
+title: "Autoscaling des nœuds : Cluster Autoscaler et Karpenter"
+description: "Quand le HPA crée des Pods qui ne trouvent pas de place : comment Cluster Autoscaler simule le scheduler sur des nœuds modèles, choisit un groupe (expanders) et retire les nœuds sous-utilisés (seuil de 50 %, 10 minutes, Pods bloquants, safe-to-evict), observé en vrai avec le fournisseur kwok ; puis le modèle de Karpenter (NodePool, NodeClaim, consolidation, budgets de perturbation) et les compromis entre les deux."
+duration: 18
+---
+
+Le HPA a fait son travail : il a demandé 30 Pods. Mais le cluster n'a de place que pour 18. Les 12 autres restent `Pending` avec `FailedScheduling … Insufficient cpu`, et le [recalcul prudent du HPA](/parcours/kubernetes/autoscaling/hpa-en-profondeur) les compte pour zéro. L'autoscaling horizontal s'arrête au bord du cluster : **il faut des machines**.
+
+C'est le travail d'un autoscaler de nœuds. Deux grandes familles existent : **Cluster Autoscaler** (projet SIG Autoscaling, depuis 2016), qui fait grandir des **groupes de nœuds** préparés à l'avance, et **Karpenter** (né chez AWS, aujourd'hui projet SIG Autoscaling aussi), qui choisit et crée **chaque machine** à la demande. Les deux ont besoin d'un fournisseur de machines. Dans un cluster de lab, il n'y en a pas : on utilisera **kwok**, un simulateur officiel de nœuds, pour observer le vrai Cluster Autoscaler au travail.
+
+## Ce que voit un autoscaler de nœuds
+
+Les deux outils partent du même signal : des Pods que le scheduler a déclarés **non planifiables**.
+
+```bash
+$ kubectl get pod gros-7f8c9-abcde -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")]}' | jq .
+⟪à relever : status False, reason Unschedulable, message "0/3 nodes are available: … Insufficient cpu …"⟫
+```
+
+Point capital : ils raisonnent sur les **requests**, jamais sur la consommation réelle. Un nœud dont le CPU est à 95 % mais dont les requests ne totalisent que 30 % est « à moitié vide » pour eux. Un Pod sans request ne déclenche jamais d'ajout de nœud (il est toujours planifiable). Des requests justes, c'est le prérequis de tout l'autoscaling des nœuds ([VPA](/parcours/kubernetes/performance/vpa)).
+
+## Cluster Autoscaler : des groupes et une simulation
+
+### Le modèle
+
+Cluster Autoscaler (CA) ne crée pas de machines lui-même : il change la **taille de groupes** gérés par le fournisseur (Auto Scaling Group chez AWS, Managed Instance Group chez Google Cloud, Virtual Machine Scale Set chez Azure, MachineDeployment de Cluster API…). Dans un groupe, toutes les machines sont **identiques** : même type, mêmes étiquettes, mêmes taints. Chaque groupe a un minimum et un maximum.
+
+On aligne la version de CA sur celle du cluster : **CA 1.36.x pour Kubernetes 1.36** (ici v1.36.2, image `registry.k8s.io/autoscaling/cluster-autoscaler:v1.36.2`).
+
+### La boucle de montée
+
+Toutes les **10 secondes** (`--scan-interval`) :
+
+1. CA liste les Pods non planifiables (et ignore ceux de priorité inférieure à **-10**, `--expendable-pods-priority-cutoff` : ils ne déclenchent jamais d'ajout).
+2. Pour chaque groupe, il fabrique un **nœud modèle** : à partir d'un nœud existant du groupe, ou d'une description fournie par le cloud quand le groupe est vide.
+3. Il **simule le scheduler** : il fait tourner les vrais filtres de kube-scheduler (ressources, affinités, taints, topologie…) sur ces nœuds modèles, et compte combien de nœuds de chaque groupe il faudrait pour placer les Pods.
+4. Si plusieurs groupes conviennent, un **expander** choisit.
+5. Il augmente la taille du groupe, publie l'événement `TriggeredScaleUp` sur chaque Pod concerné, et attend que les nœuds s'enregistrent (au plus `--max-node-provision-time`, 15 min).
+
+Les expanders disponibles :
+
+| Expander | Choisit le groupe… |
+| --- | --- |
+| `least-waste` (défaut) | qui laisse le moins de CPU (puis de mémoire) inutilisé après l'ajout |
+| `random` | au hasard |
+| `most-pods` | qui permet de placer le plus de Pods |
+| `least-nodes` | qui demande le moins de nœuds |
+| `price` | le moins cher (seulement sur certains fournisseurs) |
+| `priority` | de plus haute priorité, d'après une ConfigMap `cluster-autoscaler-priority-expander` |
+| `grpc` | décidé par un service externe |
+
+Ils s'enchaînent : `--expander=priority,least-waste` applique `priority`, puis départage les ex æquo avec `least-waste`.
+
+### La boucle de descente
+
+Quand aucune montée n'est nécessaire, CA cherche des nœuds **inutiles**. Un nœud l'est si :
+
+- la somme des requests de ses Pods, en CPU **et** en mémoire, est sous **50 %** de son allocatable (`--scale-down-utilization-threshold`, on prend le maximum des deux) ;
+- **tous** ses Pods peuvent être replacés ailleurs, d'après une nouvelle simulation ;
+- rien ne l'interdit (voir plus bas).
+
+Il doit le rester **10 minutes** (`--scale-down-unneeded-time`), et aucune montée ne doit avoir eu lieu depuis **10 minutes** (`--scale-down-delay-after-add`). CA vide alors le nœud par l'**API d'éviction**, qui respecte les **PodDisruptionBudgets** ([chapitre 15](/parcours/kubernetes/administration/pod-disruption-budgets)), laisse à chaque Pod jusqu'à 10 minutes pour s'arrêter, puis supprime la machine. Les nœuds non vides partent **un par un** ; les nœuds vides par lots.
+
+### Ce qui empêche un nœud de partir
+
+C'est la question qu'on se pose le plus en production (« pourquoi ce nœud à 5 % est-il encore là ? »). Un Pod **bloque** la suppression de son nœud s'il :
+
+- n'est géré par **aucun contrôleur** (Pod créé à la main) ;
+- utilise du **stockage local** : `emptyDir` sur disque ou `hostPath` (un `emptyDir` en mémoire ne bloque pas) ;
+- est dans `kube-system`, n'est pas un DaemonSet, et n'a pas de PDB ;
+- a un **PDB** qui n'autorise aucune interruption maintenant ;
+- ne trouve **aucune** autre place dans la simulation (affinité, `nodeSelector`, `hostPort`…) ;
+- porte l'annotation `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`.
+
+Et l'annotation inverse lève les trois premiers blocages :
+
+```yaml
+metadata:
+  annotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "true"                    # ce Pod peut partir, même sans contrôleur ou avec un emptyDir
+    cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: "cache,tmp" # ces volumes locaux peuvent être perdus
+```
+
+Côté nœud, `cluster-autoscaler.kubernetes.io/scale-down-disabled: "true"` le protège entièrement.
+
+<Encadre type="attention" title="Le Pod de métriques qui garde un nœud en vie">
+Un cas d'école : metrics-server, l'adaptateur Prometheus ou un Pod de supervision tournent dans `kube-system` sans PDB. Chacun bloque son nœud indéfiniment. Les nœuds les plus vides du cluster sont souvent ceux qui ne partent jamais. `kubectl describe` du nœud, ou les événements de CA, nomment le Pod coupable.
+</Encadre>
+
+## Le voir en vrai : Cluster Autoscaler sur des nœuds simulés
+
+**kwok** (Kubernetes WithOut Kubelet, projet SIG Scheduling, v0.8.0) est un contrôleur qui fait vivre des objets `Node` et `Pod` **sans machine** : il marque les nœuds `Ready`, passe les Pods qui y sont placés à `Running`, sans rien exécuter. Et CA embarque un fournisseur `kwok` : au lieu d'appeler une API de cloud, il **crée des objets Node** gérés par kwok. Tout le reste (simulation, expanders, descente) est le code réel de CA.
+
+Installation (le tout tient en environ ⟪à relever : mémoire de kwok + CA⟫ de mémoire) :
+
+```bash
+$ kubectl apply -f https://github.com/kubernetes-sigs/kwok/releases/download/v0.8.0/kwok.yaml
+$ kubectl apply -f https://github.com/kubernetes-sigs/kwok/releases/download/v0.8.0/stage-fast.yaml
+$ kubectl apply -f ca-kwok.yaml
+```
+
+`ca-kwok.yaml` contient le Deployment de CA v1.36.2 lancé avec `--cloud-provider=kwok`, ses droits, et deux ConfigMaps. La première configure le fournisseur ; la seconde décrit **deux groupes**, par un nœud modèle chacun :
+
+```yaml title="ca-kwok.yaml (extrait)"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kwok-provider-config
+  namespace: kube-system
+data:
+  config: |
+    apiVersion: v1alpha1
+    readNodesFrom: configmap
+    nodegroups:
+      fromNodeLabelKey: "kwok-nodegroup"   # l'étiquette qui définit le groupe
+    configmap:
+      name: kwok-provider-templates
+    kwok:
+      install: false                       # kwok est installé à part, en version figée
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kwok-provider-templates
+  namespace: kube-system
+data:
+  templates: |
+    apiVersion: v1
+    kind: List
+    items:
+      - apiVersion: v1
+        kind: Node
+        metadata:
+          name: petit-2cpu
+          annotations:
+            cluster-autoscaler.kwok.nodegroup/min-count: "0"
+            cluster-autoscaler.kwok.nodegroup/max-count: "5"
+          labels:
+            kwok-nodegroup: petit-2cpu
+            node.kubernetes.io/instance-type: petit-2cpu
+        status:
+          allocatable: {cpu: "2", memory: 4Gi, pods: "110"}
+          capacity: {cpu: "2", memory: 4Gi, pods: "110"}
+      # … et un groupe gros-8cpu : 8 CPU, 32 Gi, au plus 3 nœuds
+```
+
+Pour l'expérience, CA tourne avec `--scale-down-unneeded-time=1m` et `--scale-down-delay-after-add=1m` au lieu de 10 minutes. Le fournisseur kwok pose la taint `kwok-provider=true:NoSchedule` sur ses nœuds : nos Pods de test la tolèrent, et exigent un nœud kwok par affinité, pour ne jamais tomber sur les vrais nœuds du lab.
+
+```yaml title="charge-noeuds.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: charge
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: charge
+  template:
+    metadata:
+      labels:
+        app: charge
+    spec:
+      tolerations:
+        - key: kwok-provider
+          operator: Exists
+          effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kwok-nodegroup
+                    operator: Exists
+      containers:
+        - name: app
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 1500m
+              memory: 1Gi
+```
+
+### La montée
+
+Trois Pods de 1,5 CPU : sur `petit-2cpu`, un seul par nœud (3 nœuds, 1,5 CPU perdu au total) ; sur `gros-8cpu`, les trois sur un nœud (3,5 CPU perdus). `least-waste` doit choisir les **petits**.
+
+```bash
+$ kubectl apply -f charge-noeuds.yaml
+$ kubectl get pods -l app=charge
+⟪à relever : 3 Pending, puis Running sur des nœuds petit-2cpu-xxxxx⟫
+$ kubectl get events --field-selector reason=TriggeredScaleUp
+⟪à relever : pod triggered scale-up: [{petit-2cpu 0->3 (max: 5)}]⟫
+$ kubectl get nodes -L kwok-nodegroup
+⟪à relever : controlplane, node01, node02 + 3 nœuds petit-2cpu-xxxxx Ready (VERSION fake)⟫
+$ kubectl -n kube-system logs deploy/cluster-autoscaler | grep -iE 'expander|best option|scale-up'
+⟪à relever : lignes de décision : options évaluées, « Best option to resize: petit-2cpu », « Estimated 3 nodes needed in petit-2cpu »⟫
+```
+
+Pour forcer l'autre choix, un Pod de 6 CPU : il ne tient que sur un gros.
+
+```bash
+$ kubectl scale deployment charge --replicas=0 && kubectl run enorme --image=registry.k8s.io/pause:3.10 --overrides='⟪à écrire : tolérance, affinité kwok, requests cpu 6⟫'
+⟪à relever : TriggeredScaleUp gros-8cpu 0->1⟫
+```
+
+Et un Pod de 12 CPU ne tient nulle part : CA ne fait **rien**, et le dit.
+
+```bash
+⟪à relever : event NotTriggerScaleUp "pod didn't trigger scale-up: 2 Insufficient cpu" (ou formulation exacte de 1.36)⟫
+```
+
+### L'état et la descente
+
+CA publie un résumé dans une ConfigMap :
+
+```bash
+$ kubectl -n kube-system get configmap cluster-autoscaler-status -o jsonpath='{.data.status}'
+⟪à relever : le statut YAML (clusterWide health, scaleUp, scaleDown ; par groupe : ready, registered, cloudProviderTarget, min, max)⟫
+```
+
+On retire la charge. Une minute plus tard (notre réglage), les nœuds vides partent :
+
+```bash
+$ kubectl delete deployment charge
+$ kubectl get events --field-selector reason=ScaleDown -w
+⟪à relever : ScaleDown "node removed by cluster autoscaler" ou « marked the node as toBeDeleted/unschedulable », horodatés⟫
+$ kubectl get nodes
+⟪à relever : il ne reste que controlplane, node01, node02⟫
+```
+
+Puis on rejoue avec un Pod qui bloque : un Pod nu (sans contrôleur), avec un `emptyDir`, sur un nœud kwok.
+
+```bash
+⟪à relever : CA garde le nœud ; logs « node … cannot be removed: pod … is not replicated » / « has local storage » ; même chose après l'annotation safe-to-evict "true" → le nœud part⟫
+```
+
+<Encadre type="info" title="Ce que la simulation ne montre pas">
+kwok crée un nœud en une seconde. Un vrai fournisseur met **1 à 5 minutes** (démarrage de la VM, image, `kubeadm join` ou équivalent, CNI). La documentation de CA estime le total « charge → Pod qui tourne sur un nouveau nœud » à **environ 5 minutes**, dont l'essentiel est la création de la machine, pas CA. C'est ce délai que le surprovisionnement de la [leçon suivante](/parcours/kubernetes/autoscaling/planifier-la-capacite) sert à masquer.
+</Encadre>
+
+## Karpenter : une machine par besoin
+
+Karpenter part d'un constat : les groupes de nœuds homogènes obligent à prévoir à l'avance tous les types de machines utiles, et à en gérer des dizaines (par zone, par architecture, par type de capacité). Karpenter supprime les groupes. Il crée **chaque nœud** directement par l'API du cloud, en choisissant le type de machine au moment du besoin. Le cœur est un projet SIG Autoscaling (`kubernetes-sigs/karpenter`, v1.15.2) ; les fournisseurs officiels sont AWS et Azure (le « Node Auto Provisioning » d'AKS est un Karpenter).
+
+<Encadre type="info" title="Pourquoi pas d'expérience ici">
+Karpenter a lui aussi un fournisseur kwok, mais il n'est pas publié en image : il faut compiler Karpenter soi-même (Go, `ko`) et le charger dans le cluster. Trop lourd pour un lab de 25 minutes. Les mécanismes ci-dessous viennent de la documentation de la v1.15 et du code du projet.
+</Encadre>
+
+### Les objets
+
+- **`NodePool`** (`karpenter.sh/v1`) : les **contraintes** des nœuds qu'il a le droit de créer (types, zones, architectures, capacité *spot* ou *on-demand*), leurs étiquettes et taints, des **limites** globales (au plus 1 000 CPU au total), et la politique de **perturbation**.
+- **`NodeClass`** (propre au fournisseur, par exemple `EC2NodeClass`) : l'image, les sous-réseaux, les groupes de sécurité, le disque.
+- **`NodeClaim`** : un objet par nœud demandé, créé par Karpenter, qui suit la machine de sa création à sa suppression.
+
+```yaml title="nodepool.yaml"
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: general
+spec:
+  template:
+    spec:
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64", "arm64"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["c", "m", "r"]
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
+      expireAfter: 720h              # 30 jours : durée de vie maximale d'un nœud
+  limits:
+    cpu: "1000"
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+    budgets:
+      - nodes: "10%"                 # défaut si aucun budget n'est écrit
+      - nodes: "0"
+        schedule: "0 9 * * mon-fri"  # pas de consolidation aux heures de pointe
+        duration: 8h
+        reasons: ["Underutilized"]
+```
+
+### La création
+
+Karpenter surveille les Pods non planifiables, les **regroupe** pendant un court instant (il attend que les arrivées cessent 1 s, au plus 10 s), puis résout un problème de placement : quels nœuds, de quels types, pour placer **tous** ces Pods au moindre coût, en respectant leurs requests, affinités, contraintes de topologie et le NodePool. Il crée les NodeClaims, publie sur chaque Pod un événement `Nominated` qui dit sur quel futur nœud il l'attend, et c'est kube-scheduler qui place les Pods dès que la machine est prête. Pendant ce temps, Karpenter compte ces places comme déjà prises, pour ne pas commander deux fois les mêmes machines.
+
+Différence pratique avec CA : 40 Pods de profils variés peuvent donner un seul gros nœud, ou trois moyens, selon les prix du moment, sans qu'aucun groupe n'ait été préparé.
+
+### La perturbation : consolidation, dérive, expiration
+
+C'est le vrai changement de philosophie. CA retire des nœuds **vides ou presque**. Karpenter **remplace activement** des nœuds pour réduire le coût :
+
+| Méthode | Quand | Limitée par les budgets |
+| --- | --- | --- |
+| **Consolidation** | un nœud est vide, ou ses Pods tiennent ailleurs, ou un nœud moins cher suffit | oui |
+| **Dérive** (*drift*) | le nœud ne correspond plus à son NodePool ou à sa NodeClass (nouvelle image, nouvelle exigence) | oui |
+| **Réparation** | une condition de santé du nœud reste mauvaise trop longtemps | oui |
+| **Expiration** | le nœud a dépassé `expireAfter` | **non** |
+| **Interruption** | avertissement de reprise d'une machine *spot*, maintenance | **non** |
+
+`consolidationPolicy` règle l'agressivité : `WhenEmpty` (seulement les nœuds vides), `WhenEmptyOrUnderutilized` (tout ce qui réduit le coût, défaut), ou `Balanced` (seulement quand l'économie vaut les Pods déplacés). `consolidateAfter` est le temps de calme exigé, remis à zéro à chaque arrivée ou départ de Pod.
+
+Les **budgets de perturbation** limitent combien de nœuds peuvent être perturbés en même temps : `nodes: "10%"` par défaut, arrondi au-dessus, moins les nœuds déjà en cours de suppression. Plusieurs budgets : le plus restrictif gagne. Un `schedule` cron (en UTC) avec une `duration` crée des fenêtres, par exemple « aucune consolidation pendant les heures de bureau ».
+
+Côté Pod, deux annotations :
+
+- `karpenter.sh/do-not-disrupt: "true"` (ou une durée, `"30m"`) : aucune perturbation **volontaire** du nœud tant que ce Pod y tourne. Ni l'expiration ni l'interruption ne la respectent.
+- `karpenter.sh/disruption-cost` : un coût relatif ; les nœuds aux Pods chers à déplacer sont consolidés en dernier.
+
+<Encadre type="danger" title="Consolider, c'est redémarrer des Pods">
+Avec `WhenEmptyOrUnderutilized`, Karpenter peut déplacer des Pods **plusieurs fois par jour** pour gagner quelques pour cent. Les applis doivent le supporter : plusieurs réplicas, PDB, readiness probe, arrêt propre. Les Pods qui ne le supportent pas (un traitement long, un cache coûteux à reconstruire) portent `do-not-disrupt`. Et un nœud plein de Pods `do-not-disrupt` avec `expireAfter` mais sans `terminationGracePeriod` peut rester bloqué à moitié vidé.
+</Encadre>
+
+## Le comparatif
+
+| | Cluster Autoscaler | Karpenter |
+| --- | --- | --- |
+| Unité | groupe de nœuds homogène, préparé à l'avance | nœud individuel, type choisi à la demande |
+| Création | change la taille du groupe, le cloud crée la VM | crée la VM directement (NodeClaim) |
+| Choix du type | parmi les groupes existants, par expander | parmi tous les types permis par le NodePool, au prix |
+| Descente | nœuds sous 50 % de requests, inutiles 10 min | consolidation active (suppression **et** remplacement par moins cher) |
+| Contrôle du rythme | délais et seuils globaux | budgets par NodePool, avec fenêtres horaires |
+| Fournisseurs | presque tous les clouds, Cluster API, kwok | AWS, Azure ; d'autres en dehors du projet |
+| Points forts | mûr, prévisible, partout | rapidité, coût, moins de configuration |
+| Points faibles | beaucoup de groupes à gérer, lent à choisir entre types | Pods plus souvent déplacés, moins de fournisseurs |
+
+## Les erreurs fréquentes
+
+| Symptôme | Cause | Que faire |
+| --- | --- | --- |
+| Pods `Pending`, aucun nœud ajouté, `NotTriggerScaleUp` | aucun groupe ne peut les accueillir (trop gros, affinité, groupe au max) | lire le message, vérifier les max et les nœuds modèles |
+| Pods `Pending`, rien ne se passe, pas d'événement | Pods de priorité sous -10, ou sans request | `spec.priority`, requests |
+| un nœud presque vide ne part jamais | Pod bloquant (sans contrôleur, `emptyDir`, `kube-system` sans PDB, PDB à 0, `safe-to-evict: "false"`) | événements et logs de CA, annotation `safe-to-evict` |
+| nœuds ajoutés puis retirés en boucle | seuils trop courts, charge en dents de scie | allonger `scale-down-unneeded-time` / `consolidateAfter` |
+| Pods déplacés plusieurs fois par jour (Karpenter) | consolidation `WhenEmptyOrUnderutilized` | `Balanced`, budgets, `do-not-disrupt` pour les Pods fragiles |
+| StatefulSet `Pending` dans une zone pleine | volume attaché à une zone, groupe multi-zones | un groupe par zone, `--balance-similar-node-groups` |
+
+## Essaie
+
+Dans le playground à deux workers, installe kwok v0.8.0 (les deux commandes de la leçon), puis CA avec le fournisseur kwok (`ca-kwok.yaml` est dans le dossier `/root/exemples` du [lab HPA](/parcours/kubernetes/autoscaling/lab-hpa-metriques)) :
+
+<Etapes>
+<Etape title="Une montée choisie par l'expander">
+Applique `charge-noeuds.yaml`. Quel groupe CA choisit-il ? Passe le Deployment à 6 réplicas : combien de nœuds de plus ?
+</Etape>
+<Etape title="Changer d'expander">
+Ajoute `--expander=least-nodes` dans les arguments de CA, supprime les nœuds kwok, et recommence. Le choix change-t-il ?
+</Etape>
+<Etape title="Un nœud qui refuse de partir">
+Crée un Pod nu avec un `emptyDir` sur un nœud kwok, retire la charge, et lis les logs de CA. Puis annote le Pod `cluster-autoscaler.kubernetes.io/safe-to-evict="true"`.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Un autoscaler de nœuds réagit aux Pods **non planifiables** et raisonne sur les **requests**, jamais sur la consommation.
+- **Cluster Autoscaler** (version alignée sur le cluster, v1.36.2) change la taille de **groupes homogènes** : toutes les 10 s, il simule le scheduler sur un nœud modèle par groupe, choisit avec un **expander** (`least-waste` par défaut), et retire un nœud dont les requests sont sous **50 %** depuis **10 minutes**, par éviction (PDB respectés).
+- Un nœud ne part pas si un Pod est sans contrôleur, a du stockage local, est dans `kube-system` sans PDB, a un PDB bloquant, ne trouve pas d'autre place, ou porte `safe-to-evict: "false"`. `safe-to-evict: "true"` et `safe-to-evict-local-volumes` lèvent ces blocages ; `scale-down-disabled` protège un nœud.
+- Le fournisseur **kwok** permet de faire tourner le vrai CA sur des nœuds simulés, sans cloud.
+- **Karpenter** supprime les groupes : un **NodePool** fixe les contraintes, chaque nœud est un **NodeClaim** au type choisi au prix. Il **consolide** activement (supprime ou remplace par moins cher), sous le contrôle de **budgets** (`10 %` par défaut, fenêtres cron) et des annotations `do-not-disrupt` et `disruption-cost`. Expiration et interruption ignorent les budgets.

@@ -1,0 +1,460 @@
+---
+title: "Le HPA en profondeur : l'algorithme, la tolérance, plusieurs métriques, behavior"
+description: "Ce que fait vraiment le contrôleur HPA toutes les 15 secondes : la formule exacte (et le nombre de Pods qu'elle multiplie vraiment), la tolérance de 10 % et son réglage par HPA, les Pods non prêts et les métriques manquantes, le maximum de plusieurs métriques, les fenêtres de stabilisation et les policies de behavior, et les conditions qui disent pourquoi il ne bouge pas."
+duration: 20
+---
+
+Au [chapitre 14](/parcours/kubernetes/depannage/hpa), tu as fait grossir une appli sur son CPU, réglé une fenêtre de descente et lu les trois conditions d'un HPA. En production, ça suffit rarement. Un jour, le HPA reste à 4 Pods alors que la métrique est « au-dessus de la cible ». Un autre jour, il ajoute 8 Pods d'un coup au démarrage d'une appli Java, puis les retire. Ou bien il refuse de descendre parce qu'une seule de ses deux métriques est illisible. Chaque fois, la réponse est dans l'algorithme, et la documentation le résume en une formule trompeuse.
+
+Cette leçon ouvre le contrôleur. Les extraits de code viennent du dépôt Kubernetes à la version 1.36.4 (`pkg/controller/podautoscaler/horizontal.go` et `replica_calculator.go`). Les expériences utilisent une métrique qu'on règle à la main, Pod par Pod : c'est le moyen le plus sûr de vérifier chaque règle au chiffre près.
+
+## La boucle, vue de kube-controller-manager
+
+Le HPA n'est pas un programme à part : c'est un contrôleur de **kube-controller-manager**, qui traite chaque objet `HorizontalPodAutoscaler` toutes les **15 secondes**. Ses réglages sont des options de kube-controller-manager, donc valables pour **tout le cluster** :
+
+| Option | Défaut | Rôle |
+| --- | --- | --- |
+| `--horizontal-pod-autoscaler-sync-period` | `15s` | intervalle entre deux calculs d'un même HPA |
+| `--horizontal-pod-autoscaler-tolerance` | `0.1` | écart relatif ignoré autour de la cible |
+| `--horizontal-pod-autoscaler-downscale-stabilization` | `5m0s` | fenêtre de descente quand `behavior` ne la fixe pas |
+| `--horizontal-pod-autoscaler-cpu-initialization-period` | `5m0s` | période où le CPU d'un Pod qui démarre est suspect |
+| `--horizontal-pod-autoscaler-initial-readiness-delay` | `30s` | délai pendant lequel un Pod non prêt est considéré comme « en démarrage » |
+| `--concurrent-horizontal-pod-autoscaler-syncs` | `5` | HPA traités en parallèle |
+
+kubeadm n'en pose aucune : tu peux le vérifier sur le control plane.
+
+```bash
+$ kubectl -n kube-system get pod kube-controller-manager-controlplane -o yaml | grep -c horizontal-pod-autoscaler
+⟪à relever : 0 attendu⟫
+```
+
+À chaque passage, pour un HPA donné, le contrôleur :
+
+1. lit la sous-ressource **`/scale`** de la cible (`scaleTargetRef`) : `spec.replicas`, `status.replicas`, et surtout `status.selector`, le sélecteur des Pods ;
+2. liste les Pods de ce sélecteur dans son cache (un informer, voir [Watch et informers](/parcours/kubernetes/api-en-profondeur/watch-et-informers)) ;
+3. interroge l'API de métriques qui correspond à chaque entrée de `spec.metrics` ;
+4. calcule une proposition par métrique, garde la plus grande ;
+5. la passe dans la stabilisation, puis dans les limites de vitesse (`behavior`), puis dans `minReplicas` / `maxReplicas` ;
+6. écrit le résultat dans `/scale`, publie l'événement `SuccessfulRescale` et met à jour `status`.
+
+L'étape 1 se rejoue à la main. C'est exactement ce que lit le contrôleur, pour n'importe quel type qui a une sous-ressource scale (Deployment, StatefulSet, ReplicaSet, ou ta propre CRD, voir [Sous-ressources et colonnes](/parcours/kubernetes/crd/sous-ressources-et-colonnes)) :
+
+```bash
+$ kubectl get --raw /apis/apps/v1/namespaces/default/deployments/jauge/scale | jq .
+⟪à relever : objet Scale complet (apiVersion autoscaling/v1, spec.replicas, status.replicas, status.selector "app=jauge")⟫
+```
+
+<Encadre type="info" title="Le HPA n'a pas besoin de connaître le type de sa cible">
+Le contrôleur ne lit jamais le Deployment lui-même, seulement `/scale`. C'est pour ça qu'un HPA marche sur un Argo Rollout ou sur une CRD maison : il suffit que la CRD déclare `subresources.scale` avec un `labelSelectorPath`. Sans sélecteur dans `status.selector`, le HPA s'arrête sur `ScalingActive False InvalidSelector` (« the HPA target's scale is missing a selector »).
+</Encadre>
+
+## Le banc d'essai : une métrique qu'on règle à la main
+
+Pour vérifier les règles au chiffre près, il faut une métrique qu'on maîtrise. L'appli `jauge` est un httpd busybox dont chaque Pod publie, au format Prometheus, la valeur écrite dans son fichier `/tmp/valeur` :
+
+```yaml title="jauge.yaml (extrait)"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jauge-cgi
+data:
+  metrics: |
+    #!/bin/sh
+    echo "Content-Type: text/plain; version=0.0.4"
+    echo ""
+    echo "# TYPE jauge gauge"
+    echo "jauge $(cat /tmp/valeur 2>/dev/null || echo 0)"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jauge
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: jauge
+  template:
+    metadata:
+      labels:
+        app: jauge
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /cgi-bin/metrics
+    spec:
+      containers:
+        - name: jauge
+          image: busybox:1.37
+          command: ["httpd", "-f", "-p", "80", "-h", "/www"]
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "test ! -f /tmp/pas-pret"]
+            periodSeconds: 2
+          volumeMounts:
+            - name: cgi
+              mountPath: /www/cgi-bin
+      volumes:
+        - name: cgi
+          configMap:
+            name: jauge-cgi
+            defaultMode: 0755
+```
+
+Prometheus la collecte toutes les 5 secondes, et Prometheus Adapter la publie dans l'API `custom.metrics.k8s.io` comme une métrique **par Pod**. Cette chaîne est le sujet de la [leçon suivante](/parcours/kubernetes/autoscaling/metriques-personnalisees) ; ici, on la prend comme une boîte noire. Le HPA vise **2 en moyenne par Pod** :
+
+```yaml title="hpa-jauge.yaml"
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: jauge
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: jauge
+  minReplicas: 1
+  maxReplicas: 10
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: jauge
+        target:
+          type: AverageValue
+          averageValue: "2"
+```
+
+Une petite fonction shell écrit une valeur dans chaque Pod :
+
+```bash
+$ regle() { for p in $(kubectl get pods -l app=jauge -o name); do kubectl exec ${p#pod/} -- sh -c "echo $1 > /tmp/valeur"; done; }
+```
+
+## La formule, la vraie
+
+La documentation écrit `desiredReplicas = ceil(currentReplicas × currentMetricValue / desiredMetricValue)`. Le code, lui, fait ceci (`calcPlainMetricReplicas`, simplifié) :
+
+```go title="replica_calculator.go (1.36.4, extrait)"
+usageRatio, usage := metricsclient.GetMetricUsageRatio(metrics, targetUsage)
+if !scaleUpWithUnready && len(missingPods) == 0 {
+    if tolerances.isWithin(usageRatio) {
+        return currentReplicas, usage, nil
+    }
+    return int32(math.Ceil(usageRatio * float64(readyPodCount))), usage, nil
+}
+```
+
+Trois différences avec la formule de la documentation :
+
+- `usageRatio` est la **moyenne des Pods mesurés** divisée par la cible, pas une valeur globale ;
+- on multiplie par **`readyPodCount`**, le nombre de Pods retenus dans le calcul, et non par `spec.replicas` ;
+- avant tout, la **tolérance** peut court-circuiter le calcul et renvoyer le nombre actuel tel quel.
+
+Vérifions. Deux Pods, chacun à 3 :
+
+```bash
+$ regle 3
+$ kubectl get hpa jauge -w
+⟪à relever : TARGETS 0/2 puis 3/2, REPLICAS 2 puis 3 (environ 15 à 30 s après regle 3)⟫
+```
+
+Moyenne 3, cible 2 : ratio 1,5, et `ceil(1,5 × 2) = 3`. Le troisième Pod démarre avec un fichier vide, donc à 0 : la moyenne tombe à `(3 + 3 + 0) / 3 = 2`, pile sur la cible. Le HPA s'arrête à 3. C'est la boucle de rétroaction qui fait le travail : le HPA ne cherche pas le « bon » nombre en une fois, il corrige à chaque passage.
+
+```bash
+$ kubectl describe hpa jauge | sed -n '/^Events/,$p'
+⟪à relever : SuccessfulRescale  New size: 3; reason: pods metric jauge above target⟫
+```
+
+### La tolérance : 10 %, bornes comprises
+
+```go title="replica_calculator.go"
+func (t Tolerances) isWithin(usageRatio float64) bool {
+    return (1.0-t.scaleDown) <= usageRatio && usageRatio <= (1.0+t.scaleUp)
+}
+```
+
+Avec la tolérance par défaut de 0,1, le HPA ne fait **rien** tant que le ratio reste dans **[0,9 ; 1,1]**, bornes **comprises**. Sur trois Pods visant 2 en moyenne :
+
+| Valeur dans chaque Pod | Ratio | Décision |
+| --- | --- | --- |
+| 2,2 | 1,10 | rien (borne comprise) |
+| 2,3 | 1,15 | `ceil(1,15 × 3) = 4` Pods |
+| 1,8 | 0,90 | rien |
+| 1,7 | 0,85 | `ceil(0,85 × 3) = 3` : la descente ne change rien ici |
+
+```bash
+$ regle 2.2
+$ kubectl get hpa jauge
+⟪à relever : 2200m/2, REPLICAS 3, et aucun nouvel événement après une minute⟫
+$ regle 2.3
+$ kubectl get hpa jauge
+⟪à relever : 2300m/2, REPLICAS 4 quelques secondes plus tard⟫
+```
+
+La dernière ligne du tableau est un piège classique : un ratio hors tolérance ne garantit pas un changement, car l'arrondi au-dessus peut retomber sur le nombre actuel. Sur 3 Pods, il faut descendre sous 0,667 de ratio (1,33 en valeur) pour en perdre un.
+
+Sur un petit nombre de Pods, la tolérance est grossière : à 2 Pods, 10 % de la cible, c'est 0,2 « Pod de charge ». Sur 200 Pods, ces mêmes 10 %, ce sont 20 Pods que le HPA refuse d'ajouter. C'est là qu'on veut la régler **par HPA**.
+
+### Régler la tolérance par HPA (bêta en 1.36)
+
+Depuis 1.33, `behavior.scaleUp.tolerance` et `behavior.scaleDown.tolerance` remplacent la valeur globale pour un seul HPA. La fonctionnalité (feature gate `HPAConfigurableTolerance`) est **alpha en 1.33 et 1.34, bêta en 1.35 et 1.36, activée par défaut** d'après le code de 1.36.4. Attention : la page de la documentation qui liste les feature gates l'indique « désactivée par défaut » en 1.35-1.36, ce qui contredit le code. Le cluster tranche :
+
+```bash
+$ kubectl explain hpa.spec.behavior.scaleUp.tolerance
+⟪à relever : la description du champ (s'il n'existe pas, le gate est désactivé côté API server)⟫
+$ kubectl patch hpa jauge --type=merge -p '{"spec":{"behavior":{"scaleUp":{"tolerance":"0.02"}}}}'
+$ kubectl get hpa jauge -o jsonpath='{.spec.behavior.scaleUp.tolerance}'
+⟪à relever : 20m (si le gate était désactivé, le champ serait effacé en silence et la sortie vide)⟫
+```
+
+Le type est une **quantité** (`"0.02"` est stocké `20m`). Avec 2 % vers le haut, la même jauge à 2,1 (ratio 1,05) déclenche maintenant un Pod de plus :
+
+```bash
+$ regle 2.1
+$ kubectl get hpa jauge -w
+⟪à relever : 2100m/2, REPLICAS passe de 4 à 5⟫
+```
+
+Une tolérance asymétrique est le réglage typique d'un gros service : **petite vers le haut** (réagir tôt à la charge), **grande vers le bas** (ne pas rendre des Pods pour quelques pour cent).
+
+## Les Pods qui ne comptent pas comme les autres
+
+Le contrôleur range chaque Pod du sélecteur dans une catégorie avant de calculer (`groupPods`) :
+
+| Pod | Catégorie | Effet |
+| --- | --- | --- |
+| en cours de suppression, ou `Failed` | ignoré | totalement hors du calcul |
+| `Pending` | non prêt | hors de la moyenne ; compte pour 0 en cas de montée |
+| sans métrique | métrique manquante | voir plus bas |
+| non prêt, **pour une métrique de CPU seulement** | non prêt | idem `Pending` |
+| les autres | prêt | dans la moyenne et dans `readyPodCount` |
+
+Deux subtilités se cachent dans ce tableau.
+
+**La readiness ne compte que pour le CPU.** Pour une métrique de mémoire, de type `Pods`, `Object` ou `External`, un Pod `Running` mais **non prêt** qui publie une valeur compte comme les autres. Vérifions en rendant un Pod non prêt (sa readiness probe échoue dès que `/tmp/pas-pret` existe) :
+
+```bash
+$ kubectl exec jauge-⟪pod⟫ -- touch /tmp/pas-pret
+$ kubectl get pods -l app=jauge
+⟪à relever : un Pod 0/1 Running⟫
+$ kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/jauge" | jq -r '.items[] | "\(.describedObject.name) \(.value)"'
+⟪à relever : le Pod non prêt a toujours sa valeur⟫
+```
+
+Le Service ne lui envoie plus de trafic, mais le HPA continue de faire la moyenne avec lui. Si ta métrique est « requêtes en cours », un Pod sorti du Service publie 0 et **tire la moyenne vers le bas** : le HPA retire des Pods alors que les autres sont surchargés. Le remède : une métrique qui ne compte que le trafic réel, ou un `metricsQuery` qui exclut les Pods non prêts (avec `kube_pod_status_ready` de kube-state-metrics).
+
+**Le CPU d'un Pod qui démarre est suspect.** Une JVM ou un interpréteur qui chauffe consomme beaucoup de CPU au démarrage. Pendant `cpu-initialization-period` (5 min), le contrôleur écarte le CPU d'un Pod non prêt, ou dont l'échantillon a été pris avant qu'il devienne prêt. Après cette période, il écarte encore un Pod non prêt qui ne l'a jamais été (transition dans les 30 s de `initial-readiness-delay` après le démarrage). D'où le conseil de la documentation : une **startupProbe** ou une readiness qui ne passe qu'après le pic de démarrage.
+
+### Le recalcul prudent
+
+Si des Pods ont été mis de côté, le contrôleur refait le calcul avec des hypothèses **défavorables au mouvement** :
+
+- sur une **montée**, les Pods non prêts et ceux sans métrique comptent pour **0** ;
+- sur une **descente**, ceux sans métrique comptent pour **la cible** (pour le CPU : 100 % de la request, ou la cible si elle dépasse 100 %).
+
+Puis il refuse d'agir si ce nouveau ratio tombe dans la tolérance, ou **change le sens** du mouvement. C'est ce qui freine les montées en rafale : les Pods qu'il vient de créer sont `Pending`, ils comptent pour zéro, et la moyenne recalculée retombe près de la cible.
+
+Exemple, à la main. 5 Pods : 3 prêts à 3,4 en moyenne, 2 `Pending`, cible 2.
+
+- Premier ratio, sur les prêts : 3,4 / 2 = 1,7. Montée, avec des Pods non prêts : recalcul.
+- Nouveau ratio : (3 × 3,4 + 2 × 0) / 5 / 2 = 10,2 / 10 = 1,02. Dans la tolérance : **rien**, le HPA reste à 5.
+
+```bash
+$ kubectl describe hpa jauge
+⟪à relever : Metrics: "jauge" on pods: 3400m (avg) / 2 alors que le HPA ne bouge pas, pendant que 2 Pods restent Pending (provoquer le Pending avec un nodeSelector impossible sur un patch du Deployment)⟫
+```
+
+Remarque la valeur affichée : `status.currentMetrics` publie la moyenne **d'origine** (3,4), pas celle du recalcul. Le HPA affiche « au-dessus de la cible » et ne fait rien : ce n'est pas un bug, c'est la prudence. Le jour où des Pods restent `Pending` faute de place (aucun nœud libre), le HPA est donc freiné aussi : c'est à l'autoscaling des **nœuds** de prendre le relais ([leçon 4](/parcours/kubernetes/autoscaling/autoscaling-des-noeuds)).
+
+## Les cinq sources de métriques
+
+| `type` | API interrogée | Cibles possibles | Calcul |
+| --- | --- | --- | --- |
+| `Resource` | `metrics.k8s.io` | `Utilization` (en % de la request), `AverageValue` | moyenne des Pods, × Pods retenus |
+| `ContainerResource` | `metrics.k8s.io` | idem, pour **un** conteneur du Pod | idem, sans les sidecars |
+| `Pods` | `custom.metrics.k8s.io` | `AverageValue` seulement | moyenne des Pods, × Pods retenus |
+| `Object` | `custom.metrics.k8s.io` | `Value` ou `AverageValue` | une valeur pour un objet (Service, Ingress, namespace…) |
+| `External` | `external.metrics.k8s.io` | `Value` ou `AverageValue` | **somme** des séries retournées |
+
+Pour `Object` et `External`, le type de cible change tout :
+
+- **`AverageValue`** : `desired = ceil(valeur / cible)`. Le nombre de Pods actuel ne compte pas. Une file de 23 messages, une cible de 5 par Pod : 5 Pods.
+- **`Value`** : `desired = ceil(ratio × Pods Running et prêts)`. La valeur est une grandeur qui **baisse quand on ajoute des Pods** (une latence, un âge de message). 3 Pods prêts, latence 400 ms pour une cible de 200 ms : 6 Pods.
+
+`ContainerResource` (GA depuis 1.30) mérite d'être connu : un sidecar de service mesh qui consomme peu fausse le pourcentage de tout le Pod, alors qu'on veut scaler sur le conteneur applicatif seul.
+
+## Plusieurs métriques : le maximum, sauf si une est illisible
+
+Quand `spec.metrics` en contient plusieurs, le contrôleur calcule une proposition par métrique et garde **la plus grande**. Le cas délicat : **une des métriques est illisible**. Le code (`computeReplicasForMetrics`, dans `horizontal.go`) applique une règle asymétrique :
+
+- si **toutes** les métriques sont illisibles, rien ne bouge ;
+- si une partie est illisible et que les autres proposent de **descendre**, rien ne bouge non plus (on ne réduit pas à l'aveugle) ;
+- si les lisibles proposent de **monter** (ou de rester), le HPA agit, et l'erreur est seulement signalée.
+
+Le conteneur de `jauge` ne déclare **aucune request de CPU**. Ajoutons quand même une cible de CPU à 80 % : cette deuxième métrique est illisible d'emblée, puisque le HPA ne peut pas calculer un pourcentage d'une request absente.
+
+```bash
+$ kubectl patch hpa jauge --type=json -p '[{"op":"add","path":"/spec/metrics/-","value":{"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":80}}}}]'
+$ regle 0
+$ kubectl describe hpa jauge | sed -n '/Conditions/,$p'
+⟪à relever : ScalingActive False FailedGetResourceMetric … missing request for cpu in container jauge … ; event FailedComputeMetricsReplicas "invalid metrics (1 invalid out of 2), first error is: …" ; le HPA ne descend pas alors que jauge vaut 0⟫
+$ regle 5
+$ kubectl get hpa jauge
+⟪à relever : il monte quand même ; TARGETS montre 5/2 et cpu: <unknown>/80%⟫
+```
+
+Conséquence en production : un adaptateur de métriques en panne **bloque toutes les descentes** des HPA qui en dépendent, même si leur métrique de CPU est parfaite. Les coûts montent en silence ; l'événement `FailedComputeMetricsReplicas` est le seul signal.
+
+## behavior : stabilisation, puis vitesse
+
+Après le calcul brut, deux étages de lissage s'appliquent, toujours dans le même ordre.
+
+### 1. La fenêtre de stabilisation
+
+Le contrôleur garde en mémoire chaque proposition brute avec son heure. Puis :
+
+- **vers le bas**, il retient le **maximum** des propositions de la fenêtre `scaleDown.stabilizationWindowSeconds` (300 s par défaut) ;
+- **vers le haut**, le **minimum** des propositions de la fenêtre `scaleUp.stabilizationWindowSeconds` (0 par défaut, donc aucun lissage).
+
+Autrement dit, pour descendre à 3, il faut que **toutes** les propositions des 5 dernières minutes aient été à 3 ou moins. Pendant ce temps, la condition `AbleToScale` affiche `ScaleDownStabilized`. Une fenêtre de montée de 60 s, à l'inverse, exige qu'une charge dure une minute avant d'ajouter des Pods : utile contre des pics de quelques secondes.
+
+<Encadre type="attention" title="La mémoire du HPA est dans kube-controller-manager">
+Ces propositions ne sont **pas** dans l'objet HPA : elles vivent dans la mémoire du processus kube-controller-manager. Un redémarrage, ou un changement de leader sur un control plane à plusieurs nœuds, les efface. Juste après, le HPA n'a plus d'historique : une descente qui attendait sa fenêtre peut partir tout de suite.
+</Encadre>
+
+### 2. Les policies : combien de Pods par période
+
+Ensuite, les **policies** limitent la vitesse. Chacune dit « au plus `value` Pods (type `Pods`) ou `value` % (type `Percent`) sur les `periodSeconds` dernières secondes » (1800 au maximum). Le contrôleur additionne les changements déjà faits pendant la période, et calcule la limite de chaque policy. Puis `selectPolicy` choisit :
+
+- `Max` (défaut) : la policy qui permet **le plus** de changement ;
+- `Min` : celle qui en permet **le moins** ;
+- `Disabled` : aucun mouvement dans ce sens.
+
+Les valeurs par défaut, que l'API server écrit dès que `behavior` existe :
+
+```yaml
+behavior:
+  scaleUp:
+    stabilizationWindowSeconds: 0
+    selectPolicy: Max
+    policies:
+      - type: Pods
+        value: 4
+        periodSeconds: 15
+      - type: Percent
+        value: 100
+        periodSeconds: 15
+  scaleDown:
+    # stabilizationWindowSeconds : non écrit, kube-controller-manager applique 300
+    selectPolicy: Max
+    policies:
+      - type: Percent
+        value: 100
+        periodSeconds: 15
+```
+
+Vers le haut : au plus le **double**, ou **4 Pods** si c'est plus, toutes les 15 secondes. De 1 Pod, la suite des tailles maximales est donc 5, 10, 20, 40…
+
+<Encadre type="danger" title="policies remplace la liste, il ne la complète pas">
+L'API server fusionne ton `behavior` avec les défauts **champ par champ**, mais `policies` est copié **en bloc**. Si tu écris seulement `scaleUp.policies: [{type: Pods, value: 2, periodSeconds: 60}]`, la policy `Percent 100` par défaut disparaît : ton HPA monte d'au plus 2 Pods par minute, quelle que soit la charge. C'est parfois voulu, souvent une surprise le jour d'un pic.
+</Encadre>
+
+Mettons-le à l'épreuve. Montée limitée à 1 Pod toutes les 30 secondes, descente avec 20 s de stabilisation et 1 Pod par 20 s :
+
+```yaml title="behavior-lent.yaml"
+spec:
+  behavior:
+    scaleUp:
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 20
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 20
+```
+
+```bash
+$ kubectl patch hpa jauge --type=merge --patch-file behavior-lent.yaml
+$ regle 6
+$ kubectl get events --field-selector involvedObject.name=jauge,reason=SuccessfulRescale -w
+⟪à relever : les événements New size: N+1 espacés d'environ 30 s, et la condition ScalingLimited True ScaleUpLimit "the desired replica count is increasing faster than the maximum scale rate"⟫
+```
+
+## Lire les conditions comme un journal de bord
+
+Le chapitre 14 a montré trois conditions. Voici toutes leurs raisons dans 1.36, telles que le code les écrit :
+
+| Condition | Raison | Ce que ça veut dire |
+| --- | --- | --- |
+| `AbleToScale` | `SucceededGetScale` | il lit `/scale` |
+| | `FailedGetScale` | cible introuvable, ou pas de sous-ressource scale |
+| | `ReadyForNewScale` | rien ne retient la proposition |
+| | `ScaleDownStabilized` / `ScaleUpStabilized` | la fenêtre de stabilisation retient la proposition |
+| | `SucceededRescale` | il vient d'écrire une nouvelle taille |
+| | `FailedUpdateScale` | l'écriture de `/scale` a échoué (RBAC, webhook…) |
+| `ScalingActive` | `ValidMetricFound` | au moins une proposition calculée |
+| | `FailedGetResourceMetric`, `FailedGetPodsMetric`, `FailedGetObjectMetric`, `FailedGetExternalMetric`… | métrique illisible (le message dit pourquoi) |
+| | `InvalidSelector` / `AmbiguousSelector` | sélecteur absent, ou Pods partagés avec un autre HPA |
+| | `ScalingDisabled` | la cible est à 0 réplica : le HPA est en pause |
+| `ScalingLimited` | `DesiredWithinRange` | rien ne bride la proposition |
+| | `TooManyReplicas` / `TooFewReplicas` | `maxReplicas` / `minReplicas` atteint |
+| | `ScaleUpLimit` / `ScaleDownLimit` | une policy freine le mouvement |
+
+Deux d'entre elles valent le détour :
+
+- **`AmbiguousSelector`** : deux HPA dont les sélecteurs attrapent les mêmes Pods. Les deux s'arrêtent, avec « pods by selector app=jauge are controlled by multiple HPAs: [default/jauge default/jauge-bis] ». Une erreur fréquente quand un outil (KEDA, leçon 3) crée son propre HPA à côté d'un HPA écrit à la main.
+- **`ScalingDisabled`** : mettre la cible à 0 avec `kubectl scale --replicas=0` met le HPA **en pause**, volontairement (« maintenance mode »). Remettre 1 réplica le relance. Le scale à zéro piloté par le HPA lui-même (feature gate `HPAScaleToZero`, `minReplicas: 0` pour les métriques `Object` et `External`) est **alpha et désactivé** en 1.36 : il passe bêta en 1.37. D'ici là, c'est KEDA qui fait le zéro.
+
+```bash
+$ kubectl apply -f - <<'EOF'
+⟪à relever : HPA « zero » avec minReplicas: 0 et une métrique External → refus attendu de l'API server, avec le message exact⟫
+EOF
+```
+
+## Les erreurs et pièges fréquents
+
+| Symptôme | Cause | Que faire |
+| --- | --- | --- |
+| métrique « au-dessus de la cible », mais rien ne bouge | ratio dans la tolérance (bornes comprises), ou recalcul prudent à cause de Pods `Pending` | `kubectl get pods`, puis faire le calcul ; régler `tolerance` si le HPA est gros |
+| le HPA ne descend plus jamais | une métrique illisible bloque les descentes | events `FailedComputeMetricsReplicas`, condition `ScalingActive` |
+| après un `kubectl apply`, le nombre de Pods saute puis revient | `spec.replicas` encore dans le manifeste (ou dans le dépôt GitOps) | retirer `replicas` du manifeste, transférer le champ au HPA (Server-Side Apply, voir [SSA avancé](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)) |
+| `AmbiguousSelector` | deux HPA sur les mêmes Pods | un seul HPA par cible |
+| scale-up à 2 Pods par minute pendant un pic | `policies` personnalisées ont remplacé les défauts | ajouter une policy `Percent`, garder `selectPolicy: Max` |
+| descente immédiate juste après une mise à jour du control plane | l'historique de stabilisation est en mémoire de kube-controller-manager | accepter, ou fixer `minReplicas` plus haut pendant les maintenances |
+| un Pod sorti du Service fait baisser la moyenne | la readiness n'est prise en compte que pour le CPU | une métrique qui ignore les Pods non prêts |
+| HPA sur CPU et [VPA](/parcours/kubernetes/performance/vpa) sur la même ressource | les deux réagissent à la même mesure et se contredisent | HPA sur une métrique métier, VPA sur CPU et mémoire |
+
+## Essaie
+
+Le [lab de ce chapitre](/parcours/kubernetes/autoscaling/lab-hpa-metriques) fournit Prometheus, l'adaptateur et une appli qui publie ses requêtes en cours. Une fois sa première question faite, tu peux y rejouer cette leçon :
+
+<Etapes>
+<Etape title="Vérifier la formule">
+Crée un HPA sur `http_requests_in_flight` (cible 2), puis passe le Deployment `client` à 1 réplica avec `PARALLELE=6` (`kubectl set env deployment/client PARALLELE=6`). Calcule le nombre de Pods attendu avant de regarder `kubectl get hpa -w`.
+</Etape>
+<Etape title="Trouver la tolérance">
+Avec 3 Pods, règle `PARALLELE` à 7 (ratio 1,17), puis à 6 (ratio 1,0). Lis les événements à chaque fois.
+</Etape>
+<Etape title="Brider la montée">
+Ajoute `scaleUp.policies: [{type: Pods, value: 1, periodSeconds: 30}]`, passe `PARALLELE` à 16, et chronomètre les événements `SuccessfulRescale`. Repère `ScaleUpLimit` dans `kubectl describe hpa`.
+</Etape>
+<Etape title="La mise en pause">
+`kubectl scale deployment api --replicas=0`, puis lis la condition `ScalingActive`. Remets 1 réplica.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Le HPA est un contrôleur de kube-controller-manager : toutes les **15 s**, il lit `/scale` de sa cible, les Pods de `status.selector` et les API de métriques. Ses réglages globaux (tolérance, fenêtre de descente, délais du CPU) sont des options de ce processus.
+- Le calcul réel : `ceil(moyenne / cible × Pods retenus)`. Rien ne bouge si le ratio est dans **[0,9 ; 1,1]**, bornes comprises. En 1.36, `behavior.scaleUp.tolerance` et `scaleDown.tolerance` règlent cette tolérance par HPA (bêta, activée d'après le code, à confirmer sur ton cluster avec `kubectl explain`).
+- Les Pods `Pending` (et, pour le CPU seulement, les non prêts) sont mis de côté ; en cas de montée ils comptent pour 0, les métriques manquantes aussi ; en descente, une métrique manquante compte pour la cible. Si le recalcul inverse le sens ou tombe dans la tolérance, rien ne bouge.
+- `Object` et `External` en `AverageValue` : `ceil(valeur / cible)`, sans regarder le nombre de Pods. En `Value` : multiplié par les Pods prêts.
+- Plusieurs métriques : **le maximum**. Une métrique illisible bloque les descentes, pas les montées.
+- `behavior` : d'abord la **stabilisation** (max des propositions pour descendre, min pour monter, historique en mémoire), puis les **policies** (`Max` par défaut, `Min`, `Disabled`). Écrire `policies` remplace toute la liste par défaut.
+- Les conditions sont le journal du HPA : `ScaleDownStabilized`, `ScaleUpLimit`, `TooManyReplicas`, `AmbiguousSelector`, `ScalingDisabled`… Le scale à zéro par le HPA lui-même (`HPAScaleToZero`) reste alpha en 1.36.

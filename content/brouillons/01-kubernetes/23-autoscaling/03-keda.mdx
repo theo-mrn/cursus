@@ -1,0 +1,295 @@
+---
+title: "KEDA : autoscaling piloté par les événements, jusqu'à zéro Pod"
+description: "Ce que KEDA ajoute au HPA et comment : l'opérateur qui gère 0 ↔ 1, le serveur de métriques externes qui nourrit le HPA qu'il crée pour 1 ↔ N, pollingInterval, cooldownPeriod et seuils d'activation, TriggerAuthentication, ScaledJob pour les traitements longs, et les pièges : travaux perdus à la descente, HPA en double, APIService partagé."
+duration: 20
+video: /videos/kubernetes/keda-file-d-attente.mp4
+---
+
+Une équipe traite des commandes déposées dans une file Redis. Le jour, quelques centaines par minute ; la nuit, rien pendant des heures ; à 9 h, une rafale de 20 000 d'un partenaire. Avec un HPA classique, il faut au moins un Pod qui tourne en permanence (`minReplicas: 1`), et le HPA ne sait pas lire une file Redis. Avec la leçon précédente, on pourrait monter Prometheus, un exportateur Redis et un adaptateur… pour une seule métrique.
+
+**KEDA** (Kubernetes Event-Driven Autoscaling, projet diplômé de la CNCF) règle les deux problèmes. Il sait interroger directement plus de 70 sources (Redis, Kafka, RabbitMQ, SQS, Prometheus, une requête SQL, une URL…), et il sait **descendre à zéro Pod** puis **en repartir**. La version utilisée ici est la **v2.21.1** (novembre 2026), testée par le projet sur Kubernetes 1.34 à 1.36.
+
+La vidéo en haut de page montre toute la séquence : une file qui grossit, KEDA qui réveille le premier worker, le HPA qui monte à N, la file qui se vide, et le retour à 0 après le cooldown.
+
+## Ce que KEDA installe
+
+```bash
+$ kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v2.21.1/keda-2.21.1.yaml
+⟪à relever : la liste des objets créés (CRD, namespace keda, 3 Deployments, APIService, ValidatingWebhookConfiguration), en raccourci avec …⟫
+```
+
+`--server-side` n'est pas une option de confort : les CRD de KEDA sont si volumineuses que l'annotation `last-applied-configuration` d'un `kubectl apply` classique dépasse la limite de 256 Kio, et l'application échoue (voir [Server-Side Apply avancé](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)).
+
+```bash
+$ kubectl -n keda get deploy
+⟪à relever : keda-admission, keda-metrics-apiserver, keda-operator, 1/1 chacun⟫
+$ kubectl get crd | grep keda
+⟪à relever : cloudeventsources, clustercloudeventsources, clustertriggerauthentications, scaledjobs, scaledobjects, triggerauthentications (.keda.sh / .eventing.keda.sh)⟫
+$ kubectl top pods -n keda
+⟪à relever : mémoire des trois Pods au repos⟫
+```
+
+Trois programmes, trois rôles :
+
+| Composant | Rôle |
+| --- | --- |
+| `keda-operator` | le contrôleur : il surveille les `ScaledObject` et `ScaledJob`, interroge les sources (*scalers*), crée et met à jour un HPA par ScaledObject, et gère seul le passage **0 ↔ 1** |
+| `keda-metrics-apiserver` | un serveur d'API agrégé pour **`external.metrics.k8s.io`** : le HPA lui demande la valeur de la métrique, il la demande à l'opérateur (gRPC) |
+| `keda-admission` (Pods `keda-admission-webhooks`) | refuse les configurations incohérentes : deux ScaledObjects sur la même cible, un ScaledObject sur une cible qui a déjà un HPA |
+
+Le serveur de métriques prend l'APIService `v1beta1.external.metrics.k8s.io` : s'il y avait un autre adaptateur pour ce groupe, il est remplacé ([leçon précédente](/parcours/kubernetes/autoscaling/metriques-personnalisees)).
+
+## Le partage du travail : 0 ↔ 1 pour KEDA, 1 ↔ N pour le HPA
+
+C'est l'idée centrale. KEDA ne remplace pas le HPA, il s'appuie dessus :
+
+- **L'activation** (0 ↔ 1) : toutes les `pollingInterval` secondes, l'opérateur interroge la source et se demande seulement si le *scaler* est **actif**, c'est-à-dire si la valeur dépasse le seuil d'activation (`activationListLength` pour Redis, 0 par défaut). Si la cible est à 0 et que le scaler devient actif, **l'opérateur** écrit lui-même 1 réplica dans `/scale`. S'il est inactif depuis `cooldownPeriod` secondes, il écrit 0.
+- **Le scaling** (1 ↔ N) : entre 1 et `maxReplicaCount`, c'est un **HPA ordinaire**, créé par KEDA, qui décide. Il interroge `external.metrics.k8s.io` toutes les 15 s et applique exactement l'algorithme de la [première leçon](/parcours/kubernetes/autoscaling/hpa-en-profondeur).
+
+Pourquoi ce partage ? Parce qu'en 1.36 le HPA ne sait pas descendre à 0 : `minReplicas: 0` est refusé tant que le feature gate `HPAScaleToZero` reste alpha et désactivé. Et un HPA dont la cible est à 0 se met en pause (`ScalingDisabled`). KEDA contourne les deux.
+
+## Un ScaledObject sur une file Redis
+
+Le Deployment `worker` dépile la liste Redis `travaux` (un `BLPOP` avec 5 s d'attente), et met 3 s à traiter chaque travail. Redis exige un mot de passe, rangé dans le Secret `redis`.
+
+```yaml title="scaledobject.yaml"
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: redis-auth
+spec:
+  secretTargetRef:
+    - parameter: password      # paramètre attendu par le scaler redis
+      name: redis              # Secret du même namespace
+      key: password
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker
+spec:
+  scaleTargetRef:
+    name: worker               # Deployment par défaut (apps/v1)
+  pollingInterval: 5           # défaut 30 s
+  cooldownPeriod: 30           # défaut 300 s
+  minReplicaCount: 0           # défaut 0
+  maxReplicaCount: 10          # défaut 100
+  triggers:
+    - type: redis
+      metadata:
+        address: redis.default.svc:6379
+        listName: travaux
+        listLength: "5"        # cible : 5 travaux en attente par Pod
+      authenticationRef:
+        name: redis-auth
+```
+
+```bash
+$ kubectl apply -f scaledobject.yaml
+$ kubectl get scaledobject worker
+⟪à relever : colonnes SCALETARGETKIND, SCALETARGETNAME, MIN, MAX, READY True, ACTIVE False, FALLBACK, PAUSED, TRIGGERS redis, AUTHENTICATIONS redis-auth⟫
+$ kubectl get deploy worker
+⟪à relever : 0/0 (KEDA l'a mis à zéro dès la création : file vide)⟫
+```
+
+Le `cooldownPeriod` ne s'applique qu'**après** une activité : à la création, si la source est inactive, KEDA ramène tout de suite la cible à `minReplicaCount`.
+
+### Le HPA que KEDA a créé
+
+```bash
+$ kubectl get hpa
+⟪à relever : keda-hpa-worker, REFERENCE Deployment/worker, TARGETS <unknown>/5 (avg), MINPODS 1, MAXPODS 10, REPLICAS 0⟫
+$ kubectl get hpa keda-hpa-worker -o yaml | sed -n '/^spec:/,/^status:/p'
+⟪à relever : spec complète : metrics[0].type External, external.metric.name s0-redis-travaux, selector.matchLabels scaledobject.keda.sh/name: worker, target AverageValue 5 ; minReplicas 1⟫
+```
+
+Trois choses à lire dans ce HPA :
+
+- **`minReplicas: 1`**, même si le ScaledObject dit 0 : le HPA ne descendra jamais à 0, c'est l'opérateur qui s'en charge.
+- La métrique est **`External`**, nommée `s0-redis-travaux` (`s<index du trigger>-<scaler>-<liste>`), avec un sélecteur `scaledobject.keda.sh/name: worker` qui permet au serveur de métriques de retrouver le ScaledObject.
+- La cible est en **`AverageValue`** : `desired = ceil(longueur / 5)`, quel que soit le nombre de workers. 23 travaux en attente : 5 Pods.
+
+Tu peux poser la même question que le HPA :
+
+```bash
+$ kubectl get --raw "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/s0-redis-travaux?labelSelector=scaledobject.keda.sh%2Fname%3Dworker" | jq .
+⟪à relever : ExternalMetricValueList avec metricName s0-redis-travaux et value "0"⟫
+```
+
+<Encadre type="attention" title="Ne modifie pas ce HPA à la main">
+L'opérateur le réconcilie en permanence depuis le ScaledObject : une modification directe est écrasée. Ses réglages passent par `spec.advanced.horizontalPodAutoscalerConfig` (nom, `behavior`, y compris `tolerance`). Et n'écris jamais ton propre HPA sur une cible gérée par KEDA : le webhook le refuse s'il est actif, sinon les deux HPA s'arrêtent sur `AmbiguousSelector`.
+</Encadre>
+
+### De 0 à N, puis retour à 0
+
+On dépose 60 travaux d'un coup et on chronomètre :
+
+```bash
+$ kubectl exec deploy/redis -- sh -c 'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" RPUSH travaux $(seq -s " " 1 60)'
+60
+$ kubectl get deploy worker -w
+⟪à relever : READY 0/0 → 0/1 → 1/1 → x/5 → x/10 … avec un horodatage (date +%T) à chaque ligne⟫
+$ kubectl get events --sort-by=.lastTimestamp | grep -E 'worker|keda-hpa'
+⟪à relever : KEDAScaleTargetActivated "Scaled apps/v1.Deployment default/worker from 0 to 1, triggered by redisScaler", puis SuccessfulRescale du HPA New size: 5 / 10 ; reason: external metric s0-redis-travaux(&LabelSelector…) above target, puis KEDAScaleTargetDeactivated "… from N to 0"⟫
+```
+
+La chronologie attendue, avec ces réglages :
+
+1. **0 → 1** : au plus `pollingInterval` (5 s) après le dépôt. C'est l'opérateur.
+2. **1 → 5 → 10** : le HPA, à son rythme de 15 s, et avec ses policies par défaut (au plus le double ou +4 par période de 15 s). La file vaut 60 : `ceil(60 / 5) = 12`, plafonné à `maxReplicaCount` (10). Remarque que le premier Pod est encore en démarrage quand le HPA calcule : en `AverageValue` sur une métrique externe, les Pods non prêts n'entrent pas dans le calcul, donc pas de recalcul prudent.
+3. **la file se vide** : 10 workers à 3 s par travail traitent 60 travaux en une vingtaine de secondes. Le HPA voudrait descendre, mais sa fenêtre de stabilisation (300 s par défaut) le retient.
+4. **N → 0** : l'opérateur constate une file vide depuis `cooldownPeriod` (30 s) et écrit **0** directement, sans attendre la fenêtre du HPA.
+
+```bash
+$ kubectl describe scaledobject worker | sed -n '/Conditions/,$p'
+⟪à relever : Ready True ScaledObjectReady ; Active False ScalerNotActive ; Fallback False ; Paused False ; événements⟫
+```
+
+## Les réglages qui comptent
+
+| Champ | Défaut | Effet |
+| --- | --- | --- |
+| `pollingInterval` | 30 s | fréquence d'interrogation par l'opérateur (activation, status). Entre 1 et N, c'est le HPA qui interroge, toutes les 15 s |
+| `cooldownPeriod` | 300 s | délai d'inactivité avant de **passer à 0**. N'a aucun effet sur 1 ↔ N |
+| `initialCooldownPeriod` | 0 | délai après la création avant que le cooldown puisse s'appliquer |
+| `minReplicaCount` / `maxReplicaCount` | 0 / 100 | bornes ; le HPA reçoit `max(1, min)` |
+| `idleReplicaCount` | absent | nombre de réplicas quand rien n'est actif (seul 0 est pris en charge), avec un `minReplicaCount` plus haut dès que ça repart |
+| `fallback` | absent | nombre de réplicas à tenir si la source est en erreur `failureThreshold` fois de suite |
+| `advanced.horizontalPodAutoscalerConfig.behavior` | défauts du HPA | le `behavior` du HPA créé |
+| `triggers[].metricType` | `AverageValue` | `AverageValue` (par Pod) ou `Value` (valeur globale, multipliée par les Pods prêts) |
+| `triggers[].useCachedMetrics` | `false` | le serveur de métriques répond depuis le cache de l'opérateur au lieu de réinterroger la source à chaque appel du HPA |
+
+Le **seuil d'activation** mérite qu'on s'y arrête : `activationListLength: "10"` signifie « ne réveille pas les workers pour moins de 11 travaux ». Une fois réveillés (au moins 1 Pod), c'est `listLength` qui pilote. Les deux sont indépendants : un seuil d'activation plus haut que la cible est fréquent pour éviter de démarrer un Pod pour un message isolé.
+
+Le `fallback` mérite aussi qu'on s'y arrête : sans lui, si Redis devient injoignable, le scaler renvoie une erreur, le HPA passe à `FailedGetExternalMetric` et **ne bouge plus**. Avec `fallback: {failureThreshold: 3, replicas: 6}`, KEDA renvoie au HPA la valeur `cible × 6`, ce qui le pousse à exactement 6 Pods : un mode dégradé prévisible plutôt qu'un gel.
+
+### Mettre en pause
+
+```bash
+$ kubectl annotate scaledobject worker autoscaling.keda.sh/paused-replicas="0"
+$ kubectl get scaledobject worker
+⟪à relever : PAUSED True ; worker à 0 et le HPA keda-hpa-worker supprimé⟫
+```
+
+`paused-replicas: "N"` fixe la cible à N et arrête l'autoscaling, `paused: "true"` la fige à sa taille actuelle. Retirer l'annotation relance tout. C'est l'outil des maintenances (« la base est en migration, ne consomme rien »).
+
+## TriggerAuthentication : les secrets des sources
+
+Un scaler doit souvent s'authentifier. Trois façons, de la pire à la meilleure :
+
+1. Le mot de passe en clair dans `metadata` : refusé par la plupart des scalers, et visible de quiconque lit le ScaledObject.
+2. `passwordFromEnv: REDIS_PASSWORD` : KEDA lit la variable dans la **définition** du conteneur de la cible (pas dans le Pod en cours). Pratique, mais lie l'autoscaling à la configuration de l'appli.
+3. Un objet **`TriggerAuthentication`** (ou `ClusterTriggerAuthentication`, sans namespace, référencé avec `kind: ClusterTriggerAuthentication`) qui va chercher chaque paramètre dans un Secret, une variable d'environnement, HashiCorp Vault, ou une identité de Pod du fournisseur cloud (`podIdentity`).
+
+C'est **l'opérateur** qui lit ces Secrets et ouvre la connexion vers la source, pas le Pod de l'appli. Deux conséquences :
+
+- l'opérateur doit pouvoir **joindre** Redis : une NetworkPolicy qui n'autorise que les workers casse l'autoscaling ;
+- il doit pouvoir **lire** les Secrets référencés : son ServiceAccount a donc des droits larges, à traiter comme un composant sensible.
+
+Sans authentification, l'erreur est explicite :
+
+```bash
+$ kubectl describe scaledobject worker | grep -A3 Events
+⟪à relever : Warning KEDAScalerFailed … NOAUTH Authentication required (avec un ScaledObject sans authenticationRef)⟫
+$ kubectl -n keda logs deploy/keda-operator | grep -i noauth | tail -1
+⟪à relever : la ligne de log correspondante⟫
+```
+
+## Le piège des travaux perdus
+
+Regarde ce que fait le worker : `BLPOP` **retire** le travail de la liste, puis le traite pendant 3 s. Si le Pod est arrêté pendant ces 3 s, le travail est **perdu**. Or l'autoscaling arrête des Pods en permanence : le HPA en retire quand la file baisse, KEDA les arrête tous au retour à 0. Le Pod reçoit SIGTERM, puis SIGKILL après `terminationGracePeriodSeconds`.
+
+Trois parades, à combiner :
+
+- **finir le travail en cours** : intercepter SIGTERM, ne plus dépiler, terminer le travail courant, et prévoir une `terminationGracePeriodSeconds` plus longue que le plus long travail ([Hooks et arrêt](/parcours/kubernetes/sante/hooks-et-arret)) ;
+- **une file fiable** : `LMOVE travaux en-cours` au lieu de `BLPOP`, puis suppression après traitement ; un travail resté dans `en-cours` est repris. Kafka, RabbitMQ et SQS font l'équivalent avec l'acquittement ;
+- **un Job par travail** : c'est le rôle du ScaledJob.
+
+## ScaledJob : un Job par lot de travaux
+
+Pour des traitements longs (encodage vidéo, calcul de plusieurs minutes), un Deployment qu'on réduit est un mauvais modèle : on ne sait pas quel Pod le HPA va arrêter. Un **ScaledJob** crée des **Jobs** à la place : chacun prend un travail, le traite, et se termine. Rien n'est jamais interrompu par une descente.
+
+```yaml title="scaledjob.yaml"
+apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata:
+  name: encodage
+spec:
+  jobTargetRef:
+    backoffLimit: 2
+    template:
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: encodeur
+            image: redis:8.12.2-alpine
+            env:
+              - name: REDIS_PASSWORD
+                valueFrom:
+                  secretKeyRef: {name: redis, key: password}
+            command: ["sh", "-c", "job=$(redis-cli -h redis --no-auth-warning -a \"$REDIS_PASSWORD\" LPOP videos); echo encodage de $job; sleep 30"]
+  pollingInterval: 10
+  maxReplicaCount: 20
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  scalingStrategy:
+    strategy: default
+  triggers:
+    - type: redis
+      metadata:
+        address: redis.default.svc:6379
+        listName: videos
+        listLength: "1"
+      authenticationRef:
+        name: redis-auth
+```
+
+Il n'y a **pas de HPA** ici : l'opérateur calcule lui-même, à chaque `pollingInterval`, combien de Jobs créer. Avec la stratégie `default`, c'est `ceil(longueur / listLength)`, plafonné à `maxReplicaCount`, **moins** le nombre de Jobs déjà en cours. Les autres stratégies (`accurate`, `eager`, `custom`) corrigent ce calcul selon que la source compte ou non les messages déjà pris par un Job.
+
+```bash
+$ kubectl exec deploy/redis -- sh -c 'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" RPUSH videos a b c'
+$ kubectl get jobs -l scaledjob.keda.sh/name=encodage
+⟪à relever : 3 Jobs créés dans les 10 s, puis Complete après 30 s⟫
+```
+
+Le prix : chaque travail paie le démarrage d'un Pod (planification, image, démarrage du processus). Pour des milliers de petits messages par minute, un ScaledObject reste bien plus efficace.
+
+## Les erreurs fréquentes
+
+| Symptôme ou message | Cause | Que faire |
+| --- | --- | --- |
+| `READY False`, `KEDAScalerFailed … NOAUTH` | pas d'authentification, ou mauvais Secret | `TriggerAuthentication`, vérifier `parameter` et `key` |
+| `READY False`, `connection refused` / `i/o timeout` | l'**opérateur** ne joint pas la source (adresse, NetworkPolicy) | tester depuis le namespace `keda` |
+| le webhook refuse le ScaledObject : la cible a déjà un HPA | un HPA écrit à la main existe | le supprimer, ou annotation `scaledobject.keda.sh/transfer-hpa-ownership: "true"` |
+| le Deployment reste à 1 alors que la file est vide | `minReplicaCount: 1`, ou le cooldown n'est pas écoulé | vérifier `minReplicaCount`, attendre `cooldownPeriod` |
+| la file monte, rien ne démarre depuis 0 | valeur sous `activation…` | baisser le seuil d'activation |
+| modification du HPA `keda-hpa-…` annulée | l'opérateur le réconcilie | passer par `advanced.horizontalPodAutoscalerConfig` |
+| `FailedGetExternalMetric` sur d'anciens HPA après l'installation | KEDA a pris l'APIService `external.metrics` | migrer ces HPA vers des ScaledObjects |
+| des travaux disparaissent quand on réduit | travail retiré de la file puis Pod arrêté | SIGTERM géré, file fiable, ou ScaledJob |
+
+## Essaie
+
+Le [lab KEDA](/parcours/kubernetes/autoscaling/lab-keda) fournit KEDA, Redis et les workers. Ou, dans le playground, installe KEDA avec la commande du début de la leçon, puis :
+
+<Etapes>
+<Etape title="Activer et chronométrer">
+Crée le ScaledObject de la leçon, dépose 60 travaux, et note l'heure de chaque changement (`kubectl get deploy worker -w | while read l; do echo "$(date +%T) $l"; done`). Retrouve les quatre étapes de la chronologie.
+</Etape>
+<Etape title="Lire ce que lit le HPA">
+Pendant que la file se vide, interroge `external.metrics.k8s.io` avec la commande de la leçon, et compare avec `LLEN travaux`.
+</Etape>
+<Etape title="Le seuil d'activation">
+Ajoute `activationListLength: "10"`, puis dépose 8 travaux, puis 5 de plus. À quel moment le premier worker démarre-t-il ?
+</Etape>
+<Etape title="Perdre un travail">
+Dépose 10 travaux, puis supprime un Pod worker en plein traitement avec `kubectl delete pod --grace-period=1` (un `kubectl scale` ne servirait à rien : KEDA et le HPA reprendraient la main). Compte les travaux traités dans les logs : il en manque un.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- KEDA (v2.21.1) = un **opérateur** qui interroge les sources et gère **0 ↔ 1**, un **serveur de métriques** qui sert `external.metrics.k8s.io` au HPA qu'il crée pour **1 ↔ N**, et des **webhooks** qui refusent les doublons.
+- Un ScaledObject crée le HPA `keda-hpa-<nom>`, avec `minReplicas: 1` et une métrique `External` (`s0-redis-travaux`) en `AverageValue` : `ceil(longueur / listLength)`. On ne modifie jamais ce HPA directement.
+- `pollingInterval` (30 s) règle l'activation, `cooldownPeriod` (300 s) le retour à **0** seulement ; entre 1 et N, ce sont le rythme de 15 s et le `behavior` du HPA. Le seuil d'activation est distinct de la cible.
+- `TriggerAuthentication` / `ClusterTriggerAuthentication` : c'est l'**opérateur** qui lit le Secret et joint la source. `fallback` évite le gel quand la source est en panne ; les annotations `paused…` mettent en pause.
+- La descente tue des Pods : un travail retiré de la file et non terminé est perdu. SIGTERM, file fiable, ou **ScaledJob** (un Job par travail, pas de HPA) pour les traitements longs.

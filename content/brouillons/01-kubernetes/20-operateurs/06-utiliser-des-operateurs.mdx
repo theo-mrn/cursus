@@ -1,0 +1,299 @@
+---
+title: Utiliser des opérateurs
+description: Ce qu'un opérateur apporte vraiment, comment juger sa maturité, les risques qu'on accepte en l'installant (droits, webhooks, CRD, désinstallation), l'exemple complet de CloudNativePG mesuré sur un cluster, et quand s'en passer.
+duration: 18
+---
+
+Tu sais maintenant comment un opérateur fonctionne de l'intérieur. Dans la vraie vie, tu en écriras peu, mais tu en **installeras** beaucoup : cert-manager pour les certificats, un opérateur PostgreSQL, Prometheus Operator, Strimzi pour Kafka, External Secrets, Argo CD (qui est aussi un ensemble de contrôleurs). Chacun ajoute des CRD, un Deployment avec de larges droits, souvent des webhooks d'admission. Cette leçon apprend à les **choisir**, à les **exploiter**, et à savoir quand **s'en passer**.
+
+## Ce qu'un opérateur apporte
+
+Installer PostgreSQL dans Kubernetes avec un StatefulSet et un chart Helm, c'est facile ([chapitre 11](/parcours/kubernetes/workloads/statefulsets)). Le jour 1 est réglé. C'est le **jour 2** qui coûte : qui promeut un réplica quand le primaire tombe ? Qui reconstruit un réplica qui a divergé ? Qui fait la mise à jour mineure de PostgreSQL instance par instance, en terminant par le primaire après un switchover ? Qui lance les sauvegardes, et vérifie qu'elles se restaurent ?
+
+Un opérateur répond à ces questions **avec du code**, dans une boucle de réconciliation, au lieu d'un runbook et d'une astreinte. Le projet Operator Framework classe les opérateurs en cinq **niveaux de capacité** :
+
+| Niveau | Ce que l'opérateur sait faire |
+| --- | --- |
+| 1 · Basic Install | installer l'application à partir d'une CRD |
+| 2 · Seamless Upgrades | mettre à jour l'application (et lui-même) sans interruption |
+| 3 · Full Lifecycle | sauvegarder, restaurer, basculer, gérer les pannes |
+| 4 · Deep Insights | exposer des métriques, des alertes, des événements utiles |
+| 5 · Auto Pilot | se régler et se réparer seul (dimensionnement, détection d'anomalies) |
+
+Un opérateur de niveau 1 n'apporte presque rien de plus qu'un chart Helm, et coûte bien plus cher (un Pod de plus, des droits, des CRD à suivre). L'intérêt commence au niveau 3.
+
+## CloudNativePG, vu de près
+
+CloudNativePG est un opérateur PostgreSQL écrit en Go avec controller-runtime, projet de la CNCF. Version installée ici : **v1.31.0**, du 10 décembre 2026, par son manifeste officiel :
+
+```bash
+$ kubectl apply --server-side -f https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.31.0/cnpg-1.31.0.yaml
+namespace/cnpg-system serverside-applied
+customresourcedefinition.apiextensions.k8s.io/backups.postgresql.cnpg.io serverside-applied
+customresourcedefinition.apiextensions.k8s.io/clusterimagecatalogs.postgresql.cnpg.io serverside-applied
+customresourcedefinition.apiextensions.k8s.io/clusters.postgresql.cnpg.io serverside-applied
+…
+clusterrole.rbac.authorization.k8s.io/cnpg-manager serverside-applied
+clusterrolebinding.rbac.authorization.k8s.io/cnpg-manager-rolebinding serverside-applied
+configmap/cnpg-default-monitoring serverside-applied
+service/cnpg-webhook-service serverside-applied
+deployment.apps/cnpg-controller-manager serverside-applied
+mutatingwebhookconfiguration.admissionregistration.k8s.io/cnpg-mutating-webhook-configuration serverside-applied
+validatingwebhookconfiguration.admissionregistration.k8s.io/cnpg-validating-webhook-configuration serverside-applied
+```
+
+**11 CRD**, un ClusterRole, un Deployment, deux configurations de webhooks. L'option `--server-side` n'est pas décorative : les CRD de CloudNativePG sont si grosses que l'annotation `last-applied-configuration` d'un apply classique dépasserait la limite de 256 Ko des annotations. L'opérateur est prêt en une douzaine de secondes.
+
+Une base de deux instances tient en quelques lignes :
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: bdd
+spec:
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:19.0-202612070809-minimal-trixie
+  storage:
+    size: 1Gi
+```
+
+L'image est épinglée par une étiquette **immuable** (version de PostgreSQL et date de construction) : `19.0` seul bougerait à chaque reconstruction. Quatre-vingt-dix secondes plus tard, images téléchargées :
+
+```bash
+$ kubectl get cluster bdd
+NAME   AGE     INSTANCES   READY   STATUS                     PRIMARY
+bdd    6m40s   2           2       Cluster in healthy state   bdd-1
+$ kubectl get pods,svc,pvc -l cnpg.io/cluster=bdd
+NAME        READY   STATUS    RESTARTS   AGE
+pod/bdd-1   1/1     Running   0          6m39s
+pod/bdd-2   1/1     Running   0          6m14s
+
+NAME             TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)    AGE
+service/bdd-r    ClusterIP   10.96.251.97    <none>        5432/TCP   6m40s
+service/bdd-ro   ClusterIP   10.96.114.237   <none>        5432/TCP   6m40s
+service/bdd-rw   ClusterIP   10.96.119.90    <none>        5432/TCP   6m40s
+
+NAME                          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+persistentvolumeclaim/bdd-1   Bound    pvc-882a3ac0-5ae8-4fc3-b04b-4fbc177b8a34   1Gi        RWO            standard       <unset>                 6m39s
+persistentvolumeclaim/bdd-2   Bound    pvc-085fb11d-d288-4f40-a683-71f2fbbb7c4c   1Gi        RWO            standard       <unset>                 6m14s
+```
+
+Ce qui frappe, c'est ce qui **manque** : pas de StatefulSet. CloudNativePG crée et supprime lui-même chaque Pod et chaque PVC, un par un, parce qu'un StatefulSet ne sait pas faire ce dont PostgreSQL a besoin : choisir **quelle** instance supprimer ou mettre à jour en premier (jamais le primaire avant les réplicas), ou garder le volume d'une instance pour la reconstruire.
+
+<Schema src="/schemas/kubernetes/cloudnativepg.png" alt="L'opérateur CloudNativePG, dans cnpg-system, réconcilie le Cluster bdd. Il gère directement deux Pods, bdd-1 primaire et bdd-2 réplica, chacun avec son PVC, et trois Services : bdd-rw vers le primaire, bdd-ro vers les réplicas, bdd-r vers toutes les instances. Le primaire tient le Lease bdd. La réplication de PostgreSQL va de bdd-1 vers bdd-2." />
+
+Les pièces :
+
+- **trois Services**, distingués par leur sélecteur : `bdd-rw` sélectionne `cnpg.io/instanceRole: primary` (les écritures), `bdd-ro` les réplicas, `bdd-r` toutes les instances. Une bascule ne change pas d'adresse : l'opérateur déplace l'**étiquette** d'un Pod à l'autre, et le Service suit ;
+- dans chaque Pod, le conteneur `postgres` ne lance pas PostgreSQL directement, mais le **gestionnaire d'instance** de CloudNativePG, copié par l'init container `bootstrap-controller`. Il démarre PostgreSQL, rapporte son état à l'opérateur et exécute ses ordres (promotion, arrêt propre). Le second init container, `bootstrap-instance`, prépare les données (`initdb` pour la première instance, copie du primaire pour les autres) ;
+- un **Lease** `bdd`, détenu par le primaire, avec sa position dans le journal de PostgreSQL :
+
+```bash
+$ kubectl get lease bdd -o yaml
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  annotations:
+    cnpg.io/operatorVersion: 1.31.0
+    cnpg.io/position: '{"lsn":"0/05000060","timeline":1,"state":"in production","pod":"bdd-1"}'
+  labels:
+    cnpg.io/cluster: bdd
+  name: bdd
+  ownerReferences:
+  - apiVersion: postgresql.cnpg.io/v1
+    controller: true
+    kind: Cluster
+    name: bdd
+    uid: bfcc2541-6511-4736-94be-ded93c9b34ed
+  …
+spec:
+  acquireTime: "2026-12-12T10:49:01.012110Z"
+  holderIdentity: bdd-1
+  leaseDurationSeconds: 15
+  leaseTransitions: 1
+  renewTime: "2026-12-12T10:55:20.710248Z"
+```
+
+Tout ce que tu as vu dans ce chapitre s'y retrouve : une ownerReference vers le Cluster (le garbage collector nettoiera le Lease), un Lease pour éviter deux primaires, et l'opérateur lui-même élu par son propre Lease, `db9c8771.cnpg.io` dans `cnpg-system`.
+
+## Une bascule, chronométrée
+
+On écrit trois lignes, puis on supprime le Pod du primaire, en relevant l'état du Cluster chaque seconde :
+
+```bash
+$ kubectl delete pod bdd-1 --wait=false
+pod "bdd-1" deleted from default namespace
+$ kubectl get cluster bdd -o jsonpath='{.status.currentPrimary} {.status.targetPrimary} {.status.readyInstances} {.status.phase}'
+```
+
+| Temps | currentPrimary | targetPrimary | prêtes | phase |
+| --- | --- | --- | --- | --- |
+| +0 s | bdd-1 | bdd-1 | 2 | Cluster in healthy state |
+| +1 s | bdd-1 | bdd-2 | 1 | Failing over |
+| +2 s | bdd-2 | bdd-2 | 1 | Waiting for the instances to become active |
+| +14 s | bdd-2 | bdd-2 | 2 | Cluster in healthy state |
+
+```bash
+$ kubectl get events --field-selector involvedObject.kind=Cluster | tail -2
+14s         Normal   FailingOver                   cluster/bdd   Current primary isn't healthy, initiating a failover from bdd-1
+13s         Normal   FailoverTarget                cluster/bdd   Failing over from bdd-1 to bdd-2
+$ kubectl get pods -L cnpg.io/instanceRole
+NAME    READY   STATUS    RESTARTS   AGE     INSTANCEROLE
+bdd-1   1/1     Running   0          12s     replica
+bdd-2   1/1     Running   0          6m51s   primary
+$ kubectl get endpointslices -l kubernetes.io/service-name=bdd-rw -o jsonpath='{.items[0].endpoints[*].targetRef.name}'
+bdd-2
+$ kubectl exec bdd-2 -c postgres -- psql -U postgres -d app -tAc "select count(*), pg_is_in_recovery() from notes"
+3|f
+```
+
+En **2 secondes**, `bdd-2` est promu et `bdd-rw` pointe sur lui ; en 14 secondes, `bdd-1` est recréé, avec son PVC d'origine, et revenu comme réplica. Les données sont là, et `bdd-2` n'est plus en recovery (`f`). La vue de l'opérateur, avec son plugin `kubectl cnpg` :
+
+```bash
+$ kubectl cnpg status bdd
+Cluster Summary
+Name                     default/bdd
+System ID:               7718367777649061916
+PostgreSQL Image:        ghcr.io/cloudnative-pg/postgresql:19.0-202612070809-minimal-trixie
+Primary instance:        bdd-2
+Primary promotion time:  2026-12-12 10:55:46 +0000 UTC (30s)
+Status:                  Cluster in healthy state
+Instances:               2
+Ready instances:         2
+Size:                    112M
+Current Write LSN:       0/0600CC40 (Timeline: 2 - WAL File: 000000020000000000000006)
+
+Continuous Backup not configured
+…
+Instances status
+Name   Current LSN  Replication role  Status  QoS         Manager Version  Node
+----   -----------  ----------------  ------  ---         ---------------  ----
+bdd-2  0/0600CC40   Primary           OK      BestEffort  1.31.0           node01
+bdd-1  0/0600CC40   Standby (async)   OK      BestEffort  1.31.0           node02
+```
+
+Remarque `Timeline: 2` : chaque promotion ouvre une nouvelle « ligne de temps » dans PostgreSQL. Et lis les deux avertissements que l'opérateur te fait passer : `Continuous Backup not configured`, et au moment d'une modification du Cluster, `This cluster has no synchronous replication configured. A primary failure can cause data loss for transactions not yet replicated.` Avec la réplication asynchrone par défaut, une transaction validée sur le primaire juste avant sa perte peut ne pas avoir atteint le réplica. Un opérateur **automatise** la bascule ; il ne change pas les **compromis** de PostgreSQL. Il faut toujours les connaître.
+
+## Le coût
+
+Mesuré sur ce cluster, avec `docker stats` pour les nœuds et `memory.current` pour les conteneurs :
+
+| Quoi | Mémoire |
+| --- | --- |
+| l'opérateur `cnpg-controller-manager` | ~33 Mo |
+| l'instance primaire `bdd-1` (PostgreSQL et gestionnaire d'instance) | ~160 Mo |
+| l'instance réplica `bdd-2` | ~120 Mo |
+| un nœud worker complet (kubelet, système, une instance) | ~430 à 450 Mio |
+
+L'opérateur lui-même est léger. Son vrai coût est ailleurs : ses droits, ses webhooks, et ce qu'il faut savoir pour le dépanner.
+
+## Juger un opérateur avant de l'installer
+
+### Ses droits
+
+Le ClusterRole de CloudNativePG, abrégé :
+
+```yaml
+- apiGroups: [""]
+  resources: [configmaps, secrets, services]
+  verbs: [create, delete, get, list, patch, update, watch]
+- apiGroups: [""]
+  resources: [persistentvolumeclaims, pods, pods/exec]
+  verbs: [create, delete, get, list, patch, watch]
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [rolebindings, roles]
+  verbs: [create, get, list, patch, update, watch]
+```
+
+Lecture de **tous les Secrets de tous les namespaces**, `exec` dans tous les Pods, création de Roles et de RoleBindings : quiconque prend le contrôle de ce Pod a presque les droits d'un administrateur. C'est le cas de la plupart des opérateurs installés pour tout le cluster, et ça se justifie (il doit créer des mots de passe, des comptes pour ses instances). Mais c'est un **choix de confiance**, à faire en connaissance de cause : regarde qui maintient le projet, à quelle fréquence sortent les correctifs de sécurité, et si l'opérateur sait se limiter à certains namespaces (CloudNativePG le peut, par exemple, avec une installation restreinte à un namespace).
+
+### Ses webhooks
+
+CloudNativePG installe 9 webhooks d'admission, tous en `failurePolicy: Fail`. Si son Pod est arrêté, **toute création ou modification** d'un Cluster, d'un Backup, d'un Pooler… est refusée par l'API server. C'est voulu (mieux vaut refuser qu'accepter un objet invalide), mais c'est une dépendance de plus dans le chemin de chaque requête. Le [chapitre 21](/parcours/kubernetes/admission/webhooks) montre comment un webhook en panne peut bloquer un cluster.
+
+### Ses CRD et leurs versions
+
+Les CRD d'un opérateur sont une API que tu vas utiliser dans tes manifestes pendant des années. Questions à poser :
+
+- les versions sont-elles stables (`v1`) ou encore en `v1alpha1` ? Comment l'opérateur gère-t-il le passage d'une version à l'autre (webhook de conversion, [crd/versions-de-crd](/parcours/kubernetes/crd/versions-de-crd)) ?
+- la mise à jour de l'opérateur est-elle documentée, version par version ? Que deviennent les instances pendant ce temps ? (Chez CloudNativePG, le gestionnaire d'instance de chaque Pod est mis à jour en place, sans redémarrer PostgreSQL quand c'est possible.)
+- **supprimer une CRD supprime tous ses objets**, dans tous les namespaces, et par le garbage collector, tous leurs enfants. Un `kubectl delete -f cnpg-1.31.0.yaml` mal placé détruit toutes les bases. Protège les CRD critiques (droits RBAC restreints, outils de déploiement configurés pour ne jamais les supprimer).
+
+### Sa désinstallation
+
+Les objets d'un opérateur portent souvent des **finalizers** (`clusters/finalizers` figure dans le ClusterRole de CloudNativePG). Désinstaller l'opérateur avant d'avoir supprimé ses objets les laisse **bloqués en `Terminating`**, comme l'Annonce de la leçon [Une réconciliation correcte](/parcours/kubernetes/operateurs/reconcile-idempotent). L'ordre est toujours : supprimer les objets, attendre qu'ils aient disparu, puis désinstaller l'opérateur, puis ses CRD.
+
+### Sa santé
+
+Un opérateur expose les métriques de controller-runtime (`controller_runtime_reconcile_total`, `workqueue_depth`… voir [controller-runtime](/parcours/kubernetes/operateurs/controller-runtime)), et souvent des métriques métier. Surveille au minimum : le Pod de l'opérateur, ses erreurs de réconciliation, la profondeur de sa file, et l'état de ses objets (`kubectl get cluster -A` ; le champ `STATUS` est fait pour ça).
+
+## Quand s'en passer
+
+Un opérateur n'est pas toujours la bonne réponse :
+
+- **une application sans état** (une API web, un frontal) n'a pas de jour 2 particulier : un Deployment, un HPA et un chart Helm ou Kustomize ([chapitre 16](/parcours/kubernetes/packaging/helm-ou-kustomize)) suffisent ;
+- **un service géré** par ton fournisseur cloud (une base managée) fait le jour 2 à ta place, sans droits dans ton cluster. Si tu n'as pas de raison forte d'héberger la base toi-même, c'est souvent plus simple et plus sûr ;
+- **un opérateur de niveau 1 ou 2** n'apporte qu'une installation : un chart fait la même chose, sans Pod de plus ni CRD à maintenir ;
+- **une équipe qui ne connaît pas l'application** : l'opérateur automatise les gestes d'un expert, il ne remplace pas son jugement. Le jour où la bascule ne se fait pas (`NoPromotableInstance`, un réplica qui a divergé), il faut comprendre PostgreSQL, et l'opérateur ;
+- **un projet peu maintenu** : un opérateur abandonné, c'est un composant avec des droits d'administrateur, des webhooks bloquants et des CRD dont tu ne peux plus te défaire facilement.
+
+Et pour **écrire** le tien ? Seulement quand tu as un vrai savoir-faire d'exploitation à encoder, pour une application que tu maîtrises, et que personne ne l'a déjà fait correctement. Les outils : kubebuilder ou Operator SDK en Go (la [leçon sur controller-runtime](/parcours/kubernetes/operateurs/controller-runtime)), kopf en Python, Java Operator SDK. Le lab [Réparer un contrôleur](/parcours/kubernetes/operateurs/lab-controleur) te montre, à petite échelle, tout ce qu'il faut réussir.
+
+## Essaie
+
+Le lab [Une base PostgreSQL pilotée par un opérateur](/parcours/kubernetes/operateurs/lab-operateur-postgres) installe CloudNativePG 1.31.0 et son plugin. Avant ou après ses questions, explore :
+
+<Etapes>
+<Etape title="Ce que l'opérateur a installé">
+
+```bash
+$ kubectl get crd | grep cnpg
+$ kubectl get validatingwebhookconfiguration cnpg-validating-webhook-configuration -o jsonpath='{range .webhooks[*]}{.name} {.failurePolicy}{"\n"}{end}'
+$ kubectl auth can-i --list --as=system:serviceaccount:cnpg-system:cnpg-manager | grep -E 'secrets|pods/exec'
+```
+
+Onze CRD, des webhooks en `Fail`, et des droits sur tous les Secrets.
+</Etape>
+<Etape title="Ses Leases">
+
+```bash
+$ kubectl get lease -A
+$ kubectl -n cnpg-system get deploy cnpg-controller-manager -o jsonpath='{.spec.template.spec.containers[0].args}'
+```
+
+Repère `--leader-elect` et `--max-concurrent-reconciles=10`.
+</Etape>
+<Etape title="Le webhook en panne">
+
+Une fois le Cluster `bdd` créé :
+
+```bash
+$ kubectl -n cnpg-system scale deploy cnpg-controller-manager --replicas=0
+$ kubectl annotate cluster bdd essai=1
+$ kubectl -n cnpg-system scale deploy cnpg-controller-manager --replicas=1
+```
+
+L'annotation est refusée tant que l'opérateur est arrêté : son webhook ne répond plus. Les Pods PostgreSQL, eux, continuent de tourner.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Symptôme | Explication |
+| --- | --- |
+| `failed calling webhook "mcluster.cnpg.io"` à la création d'un objet | Le Pod de l'opérateur ne tourne pas ou n'est pas encore prêt ; ses webhooks en `Fail` refusent tout. |
+| `metadata.annotations: Too long` (limite de 262144 octets) à l'installation | `kubectl apply` sans `--server-side` sur de grosses CRD. |
+| Des objets bloqués en `Terminating` après une désinstallation | Opérateur supprimé avant ses objets : leurs finalizers ne seront jamais retirés. Réinstalle-le, supprime les objets, puis désinstalle. |
+| Toutes les bases ont disparu | Les CRD ont été supprimées (désinstallation, outil GitOps qui « nettoie ») : leurs objets et enfants ont suivi. Seules les sauvegardes peuvent aider. |
+| Un Cluster reste en `Failing over` ou `NoPromotableInstance` | Aucun réplica sain à promouvoir (réplicas divergés, nœuds absents). Lis le status et les événements avant d'intervenir. |
+| L'opérateur redémarre en boucle avec `leader election lost` | Il n'arrive pas à renouveler son Lease : API server lent, CPU bridé, droits. |
+
+## À retenir
+
+- Un opérateur vaut par son **jour 2** : bascule, mise à jour, sauvegarde, réparation. Un opérateur qui ne fait qu'installer (niveau 1) n'apporte pas plus qu'un chart.
+- CloudNativePG gère **lui-même** Pods et PVC, sans StatefulSet ; trois Services suivent les rôles par **étiquette** ; un **Lease** désigne le primaire. Bascule mesurée : nouveau primaire en **2 s**, cluster sain en **14 s**.
+- Il automatise les gestes, pas les compromis : réplication asynchrone par défaut, et **pas de sauvegarde** tant qu'on n'en configure pas.
+- Avant d'installer : ses **droits** (souvent tous les Secrets), ses **webhooks** (`Fail` bloque tout s'il est arrêté), ses **CRD** (les supprimer supprime tout), sa **désinstallation** (finalizers), sa maintenance.
+- Ordre de désinstallation : objets, puis opérateur, puis CRD.
+- S'en passer quand l'application est sans état, quand un service géré existe, ou quand personne ne saura le dépanner.

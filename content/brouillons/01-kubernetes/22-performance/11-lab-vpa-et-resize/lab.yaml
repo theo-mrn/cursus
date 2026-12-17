@@ -1,0 +1,180 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation :
+# - metrics-server v0.9.1 (manifeste officiel, version figée), avec --kubelet-insecure-tls.
+# - VPA v1.8.1 (kubernetes/autoscaler, tag vertical-pod-autoscaler-1.8.1) : CRD, RBAC et recommender seulement,
+#   depuis les manifestes du dossier deploy/. Ni updater ni admission controller (mode Off uniquement).
+# - namespace catalogue : un Deployment d'un Pod, très surdimensionné (requests 1 CPU / 1Gi, limits 2 CPU / 2Gi),
+#   avec resizePolicy RestartContainer pour la mémoire. Il consomme ~55m de CPU et moins de 1Mi (kubectl top : 0Mi).
+#   Relevé sur kind v1.36.4 : première recommandation 61 s après la création du VPA (78m / 250Mi).
+#   Le nom du Pod d'origine est noté dans la ConfigMap lab-etat (questions 4 et 5 : même Pod, pas recréé).
+#
+# Relevés : voir le compte rendu du chapitre (délai de la première recommandation).
+
+cluster:
+  workers: 1
+
+setup: |
+  curl -sSfL -o /tmp/metrics-server.yaml https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml
+  kubectl apply -f /tmp/metrics-server.yaml >/dev/null
+  kubectl -n kube-system patch deployment metrics-server --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
+  VPA=https://raw.githubusercontent.com/kubernetes/autoscaler/vertical-pod-autoscaler-1.8.1/vertical-pod-autoscaler/deploy
+  for f in vpa-v1-crd-gen.yaml vpa-rbac.yaml recommender-deployment.yaml; do
+    curl -sSfL -o /tmp/$f $VPA/$f
+  done
+  kubectl apply -f /tmp/vpa-v1-crd-gen.yaml -f /tmp/vpa-rbac.yaml >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/verticalpodautoscalers.autoscaling.k8s.io --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f /tmp/recommender-deployment.yaml >/dev/null
+  kubectl create namespace catalogue >/dev/null
+  until kubectl -n catalogue get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: catalogue
+    namespace: catalogue
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: catalogue
+    template:
+      metadata:
+        labels:
+          app: catalogue
+      spec:
+        terminationGracePeriodSeconds: 2
+        containers:
+          - name: catalogue
+            image: busybox:1.37
+            # un peu de calcul toutes les 100 ms : quelques dizaines de millicores
+            command: ["sh", "-c", "while true; do i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; sleep 0.1; done"]
+            resources:
+              requests:
+                cpu: "1"
+                memory: 1Gi
+              limits:
+                cpu: "2"
+                memory: 2Gi
+            resizePolicy:
+              - resourceName: cpu
+                restartPolicy: NotRequired
+              - resourceName: memory
+                restartPolicy: RestartContainer
+  EOF
+  kubectl -n catalogue rollout status deployment/catalogue --timeout=120s >/dev/null
+  kubectl -n catalogue create configmap lab-etat --from-literal=pod="$(kubectl -n catalogue get pod -l app=catalogue -o jsonpath='{.items[0].metadata.name}')" >/dev/null
+
+tasks:
+  - title: "Crée un VerticalPodAutoscaler nommé « catalogue » dans le namespace catalogue, qui vise le Deployment catalogue, en mode recommandation seule."
+    hint: "kind: VerticalPodAutoscaler, apiVersion autoscaling.k8s.io/v1. La cible se décrit dans spec.targetRef (apiVersion, kind, name), le mode dans spec.updatePolicy.updateMode. Le mode qui ne touche à aucun Pod s'appelle « Off »."
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: autoscaling.k8s.io/v1
+      kind: VerticalPodAutoscaler
+      metadata:
+        name: catalogue
+        namespace: catalogue
+      spec:
+        targetRef:
+          apiVersion: apps/v1
+          kind: Deployment
+          name: catalogue
+        updatePolicy:
+          updateMode: "Off"
+      EOF
+    check: |
+      test "$(kubectl -n catalogue get vpa catalogue -o jsonpath='{.spec.targetRef.kind}/{.spec.targetRef.name}')" = "Deployment/catalogue"
+      test "$(kubectl -n catalogue get vpa catalogue -o jsonpath='{.spec.updatePolicy.updateMode}')" = "Off"
+
+  - title: "Attends la première recommandation du recommender. Valide quand le VPA affiche une cible de CPU et de mémoire pour le conteneur catalogue."
+    hint: "kubectl -n catalogue get vpa catalogue -w (colonnes CPU et MEM). Le recommender travaille par cycles d'une minute et a besoin de mesures de metrics-server : compte une à deux minutes. S'il ne se passe rien, regarde ses logs : kubectl -n kube-system logs deploy/vpa-recommender --tail=20."
+    solution: |
+      kubectl -n catalogue get vpa catalogue -w
+      # NAME        MODE   CPU   MEM         PROVIDED   AGE
+      # catalogue   Off    78m   250Mi   True       61s
+      kubectl -n catalogue describe vpa catalogue
+    solve: |
+      for i in $(seq 1 28); do
+        grep -q . <<<"$(kubectl -n catalogue get vpa catalogue -o jsonpath='{.status.recommendation.containerRecommendations[0].target.cpu}')" && break
+        sleep 3
+      done
+    check: |
+      test -n "$(kubectl -n catalogue get vpa catalogue -o jsonpath='{.status.recommendation.containerRecommendations[?(@.containerName=="catalogue")].target.cpu}')"
+      test -n "$(kubectl -n catalogue get vpa catalogue -o jsonpath='{.status.recommendation.containerRecommendations[?(@.containerName=="catalogue")].target.memory}')"
+
+  - type: choice
+    title: "La cible mémoire recommandée est de 250Mi, alors que kubectl top pod affiche 0Mi pour catalogue. D'où vient ce chiffre ?"
+    hint: "Compare avec les options du recommender (kubectl -n kube-system get deploy vpa-recommender -o yaml : aucune n'est réglée, ce sont donc les défauts) et la documentation des options --pod-recommendation-min-*."
+    options:
+      - "C'est le plancher du recommender : 250Mi de mémoire au minimum par Pod (--pod-recommendation-min-memory-mb)"
+      - "C'est la consommation réelle plus la marge de sécurité de 15 %"
+      - "Le recommender compte la mémoire du nœud entier"
+      - "C'est la moitié de la request actuelle (1Gi)"
+    answer: "C'est le plancher du recommender : 250Mi de mémoire au minimum par Pod (--pod-recommendation-min-memory-mb)"
+    solution: |
+      kubectl top pod -n catalogue                      # 0Mi
+      kubectl -n catalogue get vpa catalogue -o jsonpath='{.status.recommendation.containerRecommendations[0]}'
+      # target.memory 250Mi : le plancher par Pod, pas une mesure (le plancher CPU est 25m)
+
+  - title: "Applique la recommandation de CPU au Pod qui tourne, sans le recréer : request de CPU 100m et limit de CPU 500m. Le conteneur ne doit pas redémarrer."
+    hint: "Un patch normal du Pod est refusé : passe par la sous-ressource resize (kubectl patch pod <nom> -n catalogue --subresource resize -p …). Le nom du Pod est dans la ConfigMap lab-etat. Vérifie ensuite status.containerStatuses[0].resources et RESTARTS."
+    solution: |
+      POD=$(kubectl -n catalogue get configmap lab-etat -o jsonpath='{.data.pod}')
+      kubectl -n catalogue patch pod $POD --subresource resize -p '{"spec":{"containers":[{"name":"catalogue","resources":{"requests":{"cpu":"100m"},"limits":{"cpu":"500m"}}}]}}'
+      kubectl -n catalogue get pod $POD -o jsonpath='{.status.containerStatuses[0].resources}'
+      kubectl -n catalogue exec $POD -- cat /sys/fs/cgroup/cpu.max     # 50000 100000
+    check: |
+      POD=$(kubectl -n catalogue get configmap lab-etat -o jsonpath='{.data.pod}')
+      kubectl -n catalogue get pod "$POD" >/dev/null
+      test "$(kubectl -n catalogue get pod "$POD" -o jsonpath='{.status.containerStatuses[0].resources.requests.cpu}')" = "100m"
+      test "$(kubectl -n catalogue get pod "$POD" -o jsonpath='{.status.containerStatuses[0].resources.limits.cpu}')" = "500m"
+      test "$(kubectl -n catalogue get pod "$POD" -o jsonpath='{.status.containerStatuses[0].restartCount}')" = "0"
+      test "$(kubectl -n catalogue exec "$POD" -- cat /sys/fs/cgroup/cpu.max)" = "50000 100000"
+
+  - title: "Réduis aussi la mémoire du même Pod : request 256Mi, limit 512Mi. Cette fois, le conteneur va redémarrer : vérifie pourquoi dans le Deployment."
+    hint: "Même sous-ressource resize, avec memory dans requests et limits. Puis regarde RESTARTS, et la resizePolicy du conteneur (kubectl -n catalogue get pod <nom> -o jsonpath='{.spec.containers[0].resizePolicy}')."
+    solution: |
+      POD=$(kubectl -n catalogue get configmap lab-etat -o jsonpath='{.data.pod}')
+      kubectl -n catalogue patch pod $POD --subresource resize -p '{"spec":{"containers":[{"name":"catalogue","resources":{"requests":{"memory":"256Mi"},"limits":{"memory":"512Mi"}}}]}}'
+      kubectl -n catalogue get pod $POD      # RESTARTS 1 : resizePolicy memory = RestartContainer
+      kubectl -n catalogue get pod $POD -o jsonpath='{.spec.containers[0].resizePolicy}'
+    check: |
+      POD=$(kubectl -n catalogue get configmap lab-etat -o jsonpath='{.data.pod}')
+      kubectl -n catalogue get pod "$POD" >/dev/null
+      test "$(kubectl -n catalogue get pod "$POD" -o jsonpath='{.status.containerStatuses[0].resources.requests.memory}')" = "256Mi"
+      test "$(kubectl -n catalogue get pod "$POD" -o jsonpath='{.status.containerStatuses[0].resources.limits.memory}')" = "512Mi"
+      test "$(kubectl -n catalogue exec "$POD" -- cat /sys/fs/cgroup/memory.max)" = "536870912"
+
+  - type: input
+    title: "Essaie maintenant de donner au Pod 64 CPU (sur place, toujours) : que répond l'API server ? Puis demande une request de CPU égale à tout le CPU allouable de node01. Quelle raison le kubelet donne-t-il dans la condition PodResizePending ? Remets ensuite 100m / 500m."
+    hint: "Même patch qu'à la question 4, avec \"cpu\":\"64\" en request et en limit : lis le message d'erreur. Le CPU allouable : kubectl get node node01 -o jsonpath='{.status.allocatable.cpu}'. Mets cette valeur en request (et en limit), puis kubectl -n catalogue get pod <nom> -o jsonpath='{.status.conditions[?(@.type==\"PodResizePending\")]}'."
+    answer: "Deferred"
+    solution: |
+      POD=$(kubectl -n catalogue get configmap lab-etat -o jsonpath='{.data.pod}')
+      kubectl -n catalogue patch pod $POD --subresource resize -p '{"spec":{"containers":[{"name":"catalogue","resources":{"requests":{"cpu":"64"},"limits":{"cpu":"64"}}}]}}'
+      # Error from server (Forbidden): … node didn't have enough allocatable resources: cpu, requested: 64000, allocatable: …
+      # L'API server refuse : 64 CPU ne tiendraient même pas sur node01 vide.
+      A=$(kubectl get node node01 -o jsonpath='{.status.allocatable.cpu}')
+      kubectl -n catalogue patch pod $POD --subresource resize -p "{\"spec\":{\"containers\":[{\"name\":\"catalogue\",\"resources\":{\"requests\":{\"cpu\":\"$A\"},\"limits\":{\"cpu\":\"$A\"}}}]}}"
+      kubectl -n catalogue get pod $POD -o jsonpath='{.status.conditions[?(@.type=="PodResizePending")]}'
+      # reason Deferred : ça tiendrait sur le nœud vide, pas à côté des autres Pods. Le kubelet réessaiera.
+      kubectl -n catalogue patch pod $POD --subresource resize -p '{"spec":{"containers":[{"name":"catalogue","resources":{"requests":{"cpu":"100m"},"limits":{"cpu":"500m"}}}]}}'
+    solve: |
+      POD=$(kubectl -n catalogue get configmap lab-etat -o jsonpath='{.data.pod}')
+      A=$(kubectl get node node01 -o jsonpath='{.status.allocatable.cpu}')
+      kubectl -n catalogue patch pod $POD --subresource resize -p "{\"spec\":{\"containers\":[{\"name\":\"catalogue\",\"resources\":{\"requests\":{\"cpu\":\"$A\"},\"limits\":{\"cpu\":\"$A\"}}}]}}"
+      sleep 3
+      grep -q Deferred <<<"$(kubectl -n catalogue get pod $POD -o jsonpath='{.status.conditions[?(@.type=="PodResizePending")].reason}')"
+      kubectl -n catalogue patch pod $POD --subresource resize -p '{"spec":{"containers":[{"name":"catalogue","resources":{"requests":{"cpu":"100m"},"limits":{"cpu":"500m"}}}]}}'
+
+  - title: "Rends le dimensionnement durable : le Deployment catalogue doit créer ses Pods avec 100m / 500m de CPU et 256Mi / 512Mi de mémoire, et son Pod actuel doit tourner avec ces valeurs."
+    hint: "Le resize n'a touché qu'un Pod : le template du Deployment a toujours 1 CPU et 1Gi. kubectl set resources deployment catalogue -n catalogue --requests=… --limits=…, puis kubectl rollout status."
+    solution: |
+      kubectl -n catalogue set resources deployment catalogue --requests=cpu=100m,memory=256Mi --limits=cpu=500m,memory=512Mi
+      kubectl -n catalogue rollout status deployment catalogue
+    check: |
+      test "$(kubectl -n catalogue get deploy catalogue -o jsonpath='{.spec.template.spec.containers[0].resources.requests.cpu}/{.spec.template.spec.containers[0].resources.limits.cpu}/{.spec.template.spec.containers[0].resources.requests.memory}/{.spec.template.spec.containers[0].resources.limits.memory}')" = "100m/500m/256Mi/512Mi"
+      kubectl -n catalogue rollout status deployment catalogue --timeout=5s >/dev/null
+      test "$(kubectl -n catalogue get pods -l app=catalogue --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.status.containerStatuses[0].resources.requests.cpu}/{.status.containerStatuses[0].resources.limits.memory} {end}' | xargs)" = "100m/512Mi"

@@ -1,0 +1,102 @@
+# Questions du quiz. « answer » : le texte exact de la bonne option, ou une liste s'il y en a plusieurs.
+questions:
+  - question: "Ton contrôleur était arrêté pendant 10 minutes. Pendant ce temps, un utilisateur a modifié trois fois le même objet, puis l'a supprimé et recréé. Que doit faire le contrôleur à son redémarrage ?"
+    options:
+      - "Un list, puis réconcilier chaque objet existant d'après son état actuel : les étapes intermédiaires n'ont aucune importance"
+      - "Rejouer les cinq événements manqués, dans l'ordre, pour ne rien perdre"
+      - "Demander à l'API server l'historique des événements avec ?watch=1&resourceVersion=0"
+      - "Rien : les événements manqués sont perdus, l'objet restera faux jusqu'à sa prochaine modification"
+    answer: "Un list, puis réconcilier chaque objet existant d'après son état actuel : les étapes intermédiaires n'ont aucune importance"
+    explanation: "Un contrôleur Kubernetes est déclenché par niveau, pas par événement : il compare l'état voulu actuel à l'état réel actuel. Les événements ne servent qu'à savoir quand regarder. Après un redémarrage, le list donne l'état complet ; la réconciliation de chaque objet suffit, quelle que soit l'histoire. L'API ne garde d'ailleurs pas l'historique indéfiniment (compaction d'etcd)."
+
+  - question: "Ton watch reçoit dans son flux un événement de type ERROR avec un Status code 410 et le message « too old resource version ». Que doit faire le contrôleur ?"
+    options:
+      - "Refaire un list complet, puis reprendre le watch à partir du resourceVersion de cette nouvelle liste"
+      - "Relancer le watch avec le même resourceVersion après une pause"
+      - "Relancer le watch sans resourceVersion, pour ne recevoir que les nouveautés"
+      - "Arrêter le processus : la base etcd est corrompue"
+    answer: "Refaire un list complet, puis reprendre le watch à partir du resourceVersion de cette nouvelle liste"
+    explanation: "410 Gone signifie que l'API server ne peut plus fournir les changements depuis ce resourceVersion (compaction, ou fenêtre du cache de watch dépassée). Réessayer avec le même donne la même erreur. Un watch sans resourceVersion commence par envoyer tout l'état actuel sous forme d'événements ADDED, mais ce n'est pas la méthode attendue des informers : ils refont un list, qui sert aussi à détecter les suppressions manquées. Les bookmarks (allowWatchBookmarks) rendent ce cas beaucoup plus rare."
+
+  - question: "Après le déploiement d'une nouvelle version de ton contrôleur, le resourceVersion de chaque objet géré augmente plusieurs fois par seconde, sans que personne ne touche à rien. Quelle est la cause la plus probable ?"
+    options:
+      - "Le contrôleur écrit à chaque réconciliation un status qui change toujours (un horodatage par exemple), ce qui produit un événement, qui déclenche une réconciliation"
+      - "Le garbage collector met à jour les ownerReferences en permanence"
+      - "Les bookmarks du watch modifient le resourceVersion des objets"
+      - "Le kubelet renouvelle le jeton du ServiceAccount du contrôleur"
+    answer: "Le contrôleur écrit à chaque réconciliation un status qui change toujours (un horodatage par exemple), ce qui produit un événement, qui déclenche une réconciliation"
+    explanation: "C'est la boucle infinie classique. Une écriture qui ne change rien n'est pas enregistrée par l'API server (pas de nouveau resourceVersion, pas d'événement). Mais un champ toujours différent (heure de dernière synchronisation, lastTransitionTime remis à maintenant à chaque passage, liste dans un ordre instable) fabrique une vraie modification à chaque tour. Remède : comparer avant d'écrire, et ne changer lastTransitionTime que lors d'une transition."
+
+  - question: "Un objet de ta CRD reste en Terminating depuis une heure. Son metadata.finalizers contient « exemple.cursus.dev/nettoyage », et le Deployment du contrôleur qui pose ce finalizer a été désinstallé la veille. Quelle est la bonne démarche ?"
+    options:
+      - "Comprendre ce que le finalizer devait nettoyer, le nettoyer à la main si besoin, puis retirer le finalizer par un patch"
+      - "kubectl delete --force --grace-period=0 sur l'objet"
+      - "Redémarrer l'API server pour vider sa file de suppression"
+      - "Attendre : le garbage collector retire les finalizers orphelins au bout de 24 heures"
+    answer: "Comprendre ce que le finalizer devait nettoyer, le nettoyer à la main si besoin, puis retirer le finalizer par un patch"
+    explanation: "Seul celui qui a posé un finalizer le retire. Sans contrôleur, personne ne le fera, et --force n'y change rien pour un objet de l'API (il ne court-circuite que l'attente du kubelet pour les Pods). Retirer le finalizer à la main débloque l'objet, mais abandonne le nettoyage qu'il protégeait (une ressource externe, une entrée dans un autre namespace) : il faut le faire soi-même d'abord. Désinstaller un opérateur avant ses objets est une cause fréquente de ce blocage."
+
+  - question: "Ton contrôleur crée, pour chaque objet Annonce du namespace « equipe-a », une entrée dans une ConfigMap du namespace « annonces-system ». Comment garantir que l'entrée disparaît quand l'Annonce est supprimée ?"
+    options:
+      - "Un finalizer sur l'Annonce : le contrôleur supprime l'entrée, puis retire son finalizer"
+      - "Une ownerReference sur la ConfigMap, qui pointe vers l'Annonce"
+      - "Une ownerReference sur l'Annonce, qui pointe vers la ConfigMap"
+      - "Rien : le garbage collector supprime les clés de ConfigMap orphelines"
+    answer: "Un finalizer sur l'Annonce : le contrôleur supprime l'entrée, puis retire son finalizer"
+    explanation: "Une ownerReference ne peut pas désigner un propriétaire d'un autre namespace (et un objet namespacé ne peut pas posséder un objet cluster-wide). Et elle supprimerait toute la ConfigMap, pas une clé. Pour tout ce que le garbage collector ne sait pas nettoyer (autre namespace, partie d'un objet, ressource hors de Kubernetes), il faut un finalizer, posé avant de créer la ressource externe."
+
+  - question: "Dans un contrôleur, quelle est la différence de comportement entre une ConfigMap enfant qui porte une ownerReference vers son parent et une ConfigMap qui n'en a pas, quand le parent est supprimé avec kubectl delete (sans option) ?"
+    options:
+      - "Avec ownerReference, le garbage collector supprime la ConfigMap juste après le parent ; sans, elle reste orpheline"
+      - "Dans les deux cas, le contrôleur doit supprimer la ConfigMap lui-même"
+      - "Avec ownerReference, le parent ne peut être supprimé qu'après la ConfigMap"
+      - "Aucune : kubectl delete supprime tous les objets qui portent le même nom"
+    answer: "Avec ownerReference, le garbage collector supprime la ConfigMap juste après le parent ; sans, elle reste orpheline"
+    explanation: "La suppression par défaut est en arrière-plan (background) : le parent disparaît aussitôt, puis le garbage collector de kube-controller-manager supprime ses dépendants. blockOwnerDeletion ne joue qu'en suppression foreground. Sans ownerReference, rien ne relie les deux objets : c'est le bug typique d'un enfant oublié dans un opérateur."
+
+  - question: "Dans un Reconcile controller-runtime, le Deployment enfant n'est pas encore prêt. Aucun autre événement n'est attendu. Que retourner ?"
+    options:
+      - "Rien de spécial si le contrôleur fait Owns(&appsv1.Deployment{}) : le changement de status du Deployment réveillera le parent"
+      - "ctrl.Result{Requeue: true}, nil"
+      - "ctrl.Result{}, errors.New(\"pas prêt\")"
+      - "Faire une boucle time.Sleep jusqu'à ce que le Deployment soit prêt"
+    answer: "Rien de spécial si le contrôleur fait Owns(&appsv1.Deployment{}) : le changement de status du Deployment réveillera le parent"
+    explanation: "Owns surveille les Deployments et met en file le propriétaire de chaque Deployment modifié : quand ses Pods deviennent prêts, le status du Deployment change et le parent est réconcilié. Requeue: true est déprécié dans controller-runtime v0.25 (on utilise RequeueAfter, utile pour ce qui ne produit pas d'événement, comme une ressource externe). Retourner une erreur pour « pas encore prêt » pollue les métriques d'erreurs et déclenche un backoff qui grandit jusqu'à 1 000 s. Dormir dans Reconcile bloque un worker."
+
+  - question: "Ton opérateur controller-runtime ne fait que Owns(&corev1.Secret{}) pour les Secrets qu'il crée. Sur le cluster de production (40 000 Secrets), il consomme 3 Go de mémoire. Pourquoi ?"
+    options:
+      - "Son cache garde une copie de tous les Secrets du cluster, pas seulement les siens : il faut restreindre le cache (sélecteur d'étiquettes, namespaces, ou métadonnées seules)"
+      - "Les Secrets sont chiffrés, et le déchiffrement occupe la mémoire"
+      - "La workqueue garde l'historique de toutes les réconciliations"
+      - "C'est une fuite de mémoire de Go, il faut redémarrer l'opérateur chaque nuit"
+    answer: "Son cache garde une copie de tous les Secrets du cluster, pas seulement les siens : il faut restreindre le cache (sélecteur d'étiquettes, namespaces, ou métadonnées seules)"
+    explanation: "Owns démarre un informer sur tout le type, dans tous les namespaces. Le cache de controller-runtime se configure par type (cache.Options : ByObject avec un sélecteur d'étiquettes, DefaultNamespaces) ou se limite aux métadonnées (builder.OnlyMetadata). C'est l'une des premières causes de consommation excessive des opérateurs."
+
+  - question: "Le leader d'un contrôleur (élection par Lease, leaseDuration 15 s, renewDeadline 10 s) est isolé du réseau pendant 30 secondes, puis revient. Que se passe-t-il, si tout est bien implémenté ?"
+    options:
+      - "L'ancien leader arrête de travailler (et en général quitte le processus) dès qu'il n'a pas pu renouveler depuis 10 s ; un autre réplica prend le Lease une fois les 15 s écoulées"
+      - "Les deux réplicas travaillent en même temps pendant 30 secondes, puis l'ancien reprend la main"
+      - "Le Lease est supprimé par l'API server au bout de 15 secondes"
+      - "Aucun autre réplica ne peut prendre le Lease tant que l'ancien leader ne l'a pas libéré"
+    answer: "L'ancien leader arrête de travailler (et en général quitte le processus) dès qu'il n'a pas pu renouveler depuis 10 s ; un autre réplica prend le Lease une fois les 15 s écoulées"
+    explanation: "renewDeadline (10 s) est plus court que leaseDuration (15 s) : le leader abandonne avant que les autres aient le droit de prendre le bail, ce qui laisse une marge pour éviter deux leaders. Les candidats mesurent les 15 s avec leur propre horloge, à partir du moment où ils ont vu le dernier renouvellement. L'API server ne supprime jamais un Lease : il n'est qu'un objet, la logique est dans les clients. L'exclusion reste approximative (pauses du processus, horloges) : un contrôleur doit tout de même rester correct si deux réplicas écrivent un instant en même temps, grâce à la concurrence optimiste."
+
+  - question: "Tu vois dans kube-system un Lease kube-controller-manager dont holderIdentity vaut « controlplane_6b1a… » et leaseTransitions vaut 3. Qu'en déduis-tu ?"
+    options:
+      - "Le leader actuel est le kube-controller-manager du nœud controlplane, et la direction a changé de main 3 fois depuis la création du Lease (redémarrages compris)"
+      - "Trois instances de kube-controller-manager travaillent en même temps"
+      - "Le Lease a expiré 3 fois et le cluster est dégradé"
+      - "Le kube-controller-manager a été mis à jour 3 fois"
+    answer: "Le leader actuel est le kube-controller-manager du nœud controlplane, et la direction a changé de main 3 fois depuis la création du Lease (redémarrages compris)"
+    explanation: "holderIdentity contient le nom d'hôte suivi d'un identifiant unique par processus. leaseTransitions augmente chaque fois qu'un nouveau détenteur prend le bail, y compris le même nœud après un redémarrage du Pod statique (l'identifiant change). Avec un seul control plane, il n'y a jamais qu'un candidat."
+
+  - question: "Ton équipe veut une base PostgreSQL hautement disponible dans Kubernetes. Lesquels de ces points sont de vrais arguments POUR un opérateur comme CloudNativePG ?"
+    options:
+      - "Il automatise la bascule : il élit et promeut un réplica quand le primaire tombe, et met à jour le Service -rw"
+      - "Il connaît les opérations propres à PostgreSQL (réplication, promotion, mises à jour de version mineure en roulement)"
+      - "Il rend la base indépendante de Kubernetes : on peut le désinstaller sans rien perdre"
+      - "Il ne demande aucun droit particulier dans le cluster"
+    answer:
+      - "Il automatise la bascule : il élit et promeut un réplica quand le primaire tombe, et met à jour le Service -rw"
+      - "Il connaît les opérations propres à PostgreSQL (réplication, promotion, mises à jour de version mineure en roulement)"
+    explanation: "Un opérateur encode le savoir d'un administrateur de la base : bascule, promotion, réplication, mises à jour. En contrepartie, il crée un couplage fort : ses CRD et son contrôleur deviennent indispensables (le désinstaller ne supprime pas les données, mais plus personne ne gère la base), et il demande des droits étendus (ClusterRole, webhooks d'admission). C'est un logiciel de plus à mettre à jour et à surveiller."

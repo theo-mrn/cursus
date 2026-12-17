@@ -1,0 +1,136 @@
+# Vidéo de l'étape api-en-profondeur/watch-et-informers (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/watch-et-informers
+# Fidèle aux relevés de la leçon (kubeadm 1.36) : événements ADDED/MODIFIED/DELETED/BOOKMARK, bookmark
+# envoyé avant la fin d'un watch, 410 « too old resource version: <demandée> (<plus ancienne connue>) »
+# livré dans le flux avec un HTTP 200. Délai du watch de client-go : 5 à 10 minutes, tiré au hasard.
+kicker: "<b>kubernetes</b> · l'API en profondeur"
+
+scenes:
+  - title: "« Qu'est-ce qui a changé ? »"
+    beats:
+      - text: "Des dizaines de contrôleurs doivent suivre l'état de milliers d'objets."
+        show: [cl-1, cl-2, cl-3]
+        focus: [api, cl-1, cl-2, cl-3]
+      - text: "Tout relister chaque seconde ? L'API server et etcd s'effondreraient."
+        show: [l-poll]
+        flow: [{ path: l-poll, at: 0.2, dur: 0.7 }, { path: l-poll, at: 1.0, dur: 0.7 }, { path: l-poll, at: 1.8, dur: 0.7 }]
+        focus: [api]
+
+  - title: "LIST, puis WATCH"
+    beats:
+      - text: "Chaque contrôleur a un **informer**. Son **reflector** commence par un LIST."
+        hide: [cl-1, cl-2, cl-3, l-poll]
+        show: [informer, refl, fifo, cache, hand, l-api-refl, l-refl-fifo, l-fifo-cache, l-cache-hand, term]
+        focus: [refl, term]
+      - text: "Trois Pods, et la **resourceVersion** de la liste : **1000**."
+        set:
+          - { id: term-out, text: "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"<span class='amber'>1000</span>\"},\"items\":[…]}", at: 0.6 }
+          - { id: refl-rv, text: "rv connue : 1000", at: 1.0 }
+          - { id: cache-rows, text: "web-1  rv 1000\nweb-2  rv 1000\nweb-3  rv 1000", at: 2.0 }
+        flow: [{ path: l-api-refl, at: 0.2, dur: 0.5, reverse: true }, { path: l-refl-fifo, at: 1.2, dur: 0.4 }, { path: l-fifo-cache, at: 1.6, dur: 0.4 }]
+        focus: [refl, term, cache]
+      - text: "Puis un **WATCH** depuis 1000 : la réponse ne se termine pas, un événement par ligne."
+        set:
+          - { id: term-cmd, text: "<span class='p'>$</span> GET …/pods?<span class='amber'>watch=1&amp;resourceVersion=1000</span>" }
+          - { id: term-out, text: "" }
+        show: [tag-stream]
+        focus: [refl, term, tag-stream]
+
+  - title: Le chemin d'un événement
+    beats:
+      - text: "web-2 est modifié : l'API server pousse un **MODIFIED**, avec l'objet complet."
+        hide: [tag-stream]
+        set:
+          - { id: term-out, text: "{\"type\":\"<span class='t'>MODIFIED</span>\",\"object\":{…\"name\":\"web-2\",\"resourceVersion\":\"1012\"…}}", at: 0.6 }
+          - { id: api-rv, text: "rv courante : 1012" }
+          - { id: refl-rv, text: "rv connue : 1012", at: 0.9 }
+        flow: [{ path: l-api-refl, at: 0.4, dur: 0.5, reverse: true }]
+        focus: [api, refl, term]
+      - text: "La DeltaFIFO garde l'ordre des changements de chaque objet."
+        set: [{ id: fifo-q, text: "MODIFIED web-2", at: 0.4 }]
+        show: [tag-order]
+        flow: [{ path: l-refl-fifo, at: 0.2, dur: 0.4 }]
+        focus: [fifo, tag-order]
+      - text: "L'indexer met le cache à jour, puis les gestionnaires sont prévenus : **OnUpdate**."
+        hide: [tag-order]
+        set:
+          - { id: fifo-q, text: " ", at: 0.6 }
+          - { id: cache-rows, text: "web-1  rv 1000\n<span class='amber'>web-2  rv 1012</span>\nweb-3  rv 1000", at: 0.6 }
+        flow: [{ path: l-fifo-cache, at: 0.2, dur: 0.4 }, { path: l-cache-hand, at: 1.2, dur: 0.4 }]
+        focus: [cache, hand]
+      - text: "Un Pod créé, un autre supprimé : **ADDED**, puis **DELETED**, dans l'ordre des versions."
+        set:
+          - { id: term-out, text: "{\"type\":\"MODIFIED\",\"object\":{…\"name\":\"web-2\",\"resourceVersion\":\"1012\"…}}\n{\"type\":\"<span class='t'>ADDED</span>\",\"object\":{…\"name\":\"web-4\",\"resourceVersion\":\"1015\"…}}\n{\"type\":\"<span class='t'>DELETED</span>\",\"object\":{…\"name\":\"web-1\",\"resourceVersion\":\"1019\"…}}", at: 0.5 }
+          - { id: api-rv, text: "rv courante : 1019" }
+          - { id: refl-rv, text: "rv connue : 1019", at: 1.6 }
+          - { id: cache-rows, text: "web-2  rv 1012\nweb-3  rv 1000\n<span class='amber'>web-4  rv 1015</span>", at: 2.2 }
+        flow:
+          - { path: l-api-refl, at: 0.4, dur: 0.5, reverse: true }
+          - { path: l-api-refl, at: 1.0, dur: 0.5, reverse: true }
+          - { path: l-refl-fifo, at: 1.4, dur: 0.4 }
+          - { path: l-fifo-cache, at: 1.9, dur: 0.4 }
+          - { path: l-cache-hand, at: 2.4, dur: 0.4 }
+        focus: [term, cache]
+
+  - title: Lire sans appeler l'API
+    beats:
+      - text: "Pour lire, la réconciliation passe par un **lister** : le cache, en mémoire. Zéro requête à l'API."
+        show: [ctrl, l-lister]
+        set: [{ id: cache-rows, text: "web-2  rv 1012\nweb-3  rv 1000\nweb-4  rv 1015" }]
+        flow: [{ path: l-lister, at: 0.4, dur: 0.5, reverse: true }, { path: l-lister, at: 1.2, dur: 0.5, reverse: true }, { path: l-lister, at: 2.0, dur: 0.5, reverse: true }]
+        focus: [ctrl, cache]
+      - text: "Le prix : un léger retard sur etcd. Une écriture faite d'après le cache peut prendre un **409**."
+        focus: [cache, ctrl]
+
+  - title: "Le calme, et les bookmarks"
+    beats:
+      - text: "Plus rien ne change dans demo, mais le cluster vit : sa version monte à **1406**."
+        set: [{ id: api-rv, text: "rv courante : 1406" }]
+        focus: [api, refl]
+      - text: "Un **BOOKMARK** apporte juste cette version, sans objet."
+        set:
+          - { id: term-out, text: "{\"type\":\"DELETED\",\"object\":{…\"name\":\"web-1\",\"resourceVersion\":\"1019\"…}}\n{\"type\":\"<span class='t'>BOOKMARK</span>\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"1406\"}}}", at: 0.5 }
+          - { id: refl-rv, text: "rv connue : 1406", at: 1.4 }
+        show: [tag-bm]
+        flow: [{ path: l-api-refl, at: 0.4, dur: 0.5, reverse: true }]
+        focus: [term, refl, tag-bm]
+      - text: "Le watch est coupé par son délai : le reflector rouvre depuis **1406**, sans rien relister."
+        hide: [tag-bm]
+        show: [tag-cut]
+        set:
+          - { id: term-cmd, text: "<span class='p'>$</span> GET …/pods?watch=1&amp;resourceVersion=<span class='amber'>1406</span>" }
+          - { id: term-out, text: "" }
+        flow: [{ path: l-api-refl, at: 0.6, dur: 0.5 }]
+        focus: [refl, term, tag-cut]
+
+  - title: "410 : l'historique est perdu"
+    beats:
+      - text: "Si la coupure dure, l'historique de l'API server ne remonte plus jusqu'à 1406 : etcd compacte toutes les 5 minutes."
+        hide: [tag-cut]
+        set: [{ id: api-rv, text: "historique depuis : 2575" }]
+        focus: [api]
+      - text: "Reprendre de trop loin donne un **410**, dans le flux, avec un HTTP 200."
+        set:
+          - { id: term-out, text: "{\"type\":\"<span class='e'>ERROR</span>\",\"object\":{\"kind\":\"Status\",\"reason\":\"Expired\",\n \"message\":\"too old resource version: 1406 (2575)\",\"code\":<span class='e'>410</span>}}", at: 0.5 }
+        show: [tag-410]
+        flow: [{ path: l-api-refl, at: 0.3, dur: 0.5, reverse: true }]
+        focus: [api, term, tag-410]
+      - text: "Seule réponse : **tout relister**, remplacer le cache, repartir de la nouvelle version."
+        set:
+          - { id: term-cmd, text: "<span class='p'>$</span> GET /api/v1/namespaces/demo/pods" }
+          - { id: term-out, text: "{\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"<span class='amber'>2611</span>\"},\"items\":[…]}", at: 0.8 }
+          - { id: refl-rv, text: "rv connue : 2611", at: 1.2 }
+          - { id: cache-rows, text: "web-2  rv 1012\nweb-3  rv 1000\nweb-4  rv 1015", at: 1.8 }
+        flow: [{ path: l-api-refl, at: 0.3, dur: 0.5 }, { path: l-api-refl, at: 0.9, dur: 0.5, reverse: true }, { path: l-refl-fifo, at: 1.3, dur: 0.4 }, { path: l-fifo-cache, at: 1.6, dur: 0.4 }]
+        focus: [refl, cache, term]
+      - text: "Après un redémarrage de l'API server, des centaines de clients le font **en même temps**."
+        show: [tag-herd]
+        focus: [api, tag-herd]
+
+  - title: En résumé
+    beats:
+      - text: "Une liste, un flux d'événements, un cache local : c'est ainsi que le cluster observe l'API."
+        hold: 7
+        hide: [api, informer, refl, fifo, cache, hand, term, ctrl, tag-410, tag-herd, l-api-refl, l-refl-fifo, l-fifo-cache, l-cache-hand, l-lister]
+        show: [rc-1, rc-2, rc-3]
+        focus: []

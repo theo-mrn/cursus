@@ -1,0 +1,359 @@
+---
+title: Leases et élection d'un leader
+description: Plusieurs réplicas d'un contrôleur pour la disponibilité, un seul actif pour la cohérence. L'objet Lease, l'algorithme de client-go et ses trois durées, les vrais Leases de kube-controller-manager et kube-scheduler, puis une élection écrite à la main en Python et mise à l'épreuve.
+duration: 15
+---
+
+Un contrôleur qui tourne en un seul exemplaire est un point de défaillance : si son nœud tombe, plus rien n'est réconcilié jusqu'à ce que le Pod soit recréé ailleurs, ce qui peut prendre plusieurs minutes ([chapitre 15](/parcours/kubernetes/administration/maintenance-noeuds)). On veut donc **plusieurs réplicas**. Mais deux contrôleurs qui réconcilient les mêmes objets en même temps, c'est la porte ouverte aux conflits 409 en rafale, aux enfants créés en double, aux actions externes faites deux fois (deux sauvegardes, deux promotions de réplica).
+
+La réponse de Kubernetes : tous les réplicas tournent, mais **un seul travaille**, le **leader**. Les autres attendent, prêts à prendre la relève. C'est ce que fait kube-controller-manager avec `--leader-elect=true`, et c'est ce que proposent tous les frameworks d'opérateurs.
+
+## L'objet Lease
+
+L'élection repose sur un objet tout simple de l'API, le **Lease** (bail), du groupe `coordination.k8s.io` :
+
+```bash
+$ kubectl api-resources --api-group=coordination.k8s.io
+NAME     SHORTNAMES   APIVERSION               NAMESPACED   KIND
+leases                coordination.k8s.io/v1   true         Lease
+$ kubectl get lease -A
+NAMESPACE         NAME                                   HOLDER                                                                          AGE
+cnpg-system       db9c8771.cnpg.io                       cnpg-controller-manager-5898f84968-qg94f_299e21cb-93c7-4feb-bc14-8c5b3ecaf2f5   12s
+default           bdd                                                                                                                    4s
+kube-node-lease   controlplane                           controlplane                                                                    49s
+kube-node-lease   node01                                 node01                                                                          27s
+kube-node-lease   node02                                 node02                                                                          37s
+kube-system       apiserver-rg442eqqchl4thpjwyerztdwvm   apiserver-rg442eqqchl4thpjwyerztdwvm_75cbe5a6-7226-4e0c-9aaa-2c4f13c2a881       51s
+kube-system       kube-controller-manager                controlplane_6adf7b40-89a3-4b13-8bfc-0c7f736422a0                               48s
+kube-system       kube-scheduler                         controlplane_06ec37e2-666b-421b-a82e-e47a43e62980                               48s
+```
+
+Ce cluster, qui a aussi CloudNativePG installé (leçon [Utiliser des opérateurs](/parcours/kubernetes/operateurs/utiliser-des-operateurs)), montre les trois usages des Leases :
+
+- **l'élection d'un leader** : `kube-controller-manager` et `kube-scheduler` dans `kube-system`, `db9c8771.cnpg.io` pour l'opérateur CloudNativePG, `bdd` pour désigner l'instance PostgreSQL primaire d'un cluster CloudNativePG ;
+- **le battement de cœur des nœuds** : un Lease par nœud dans `kube-node-lease`, renouvelé par le kubelet toutes les 10 secondes environ. C'est ce que surveille le contrôleur de nœuds pour passer un nœud en `NotReady` ([chapitre 14](/parcours/kubernetes/depannage/depanner-un-noeud)) ;
+- **l'identité des API servers** : chaque API server tient un Lease `apiserver-…`, qui permet de savoir combien d'instances tournent.
+
+Celui de kube-controller-manager en détail :
+
+```bash
+$ kubectl -n kube-system get lease kube-controller-manager -o yaml
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  creationTimestamp: "2026-12-12T10:47:58Z"
+  name: kube-controller-manager
+  namespace: kube-system
+  resourceVersion: "775"
+  uid: 6ab37e57-8e8a-491c-8837-44da815b043f
+spec:
+  acquireTime: "2026-12-12T10:47:58.567344Z"
+  holderIdentity: controlplane_6adf7b40-89a3-4b13-8bfc-0c7f736422a0
+  leaseDurationSeconds: 15
+  leaseTransitions: 0
+  renewTime: "2026-12-12T10:48:44.758727Z"
+```
+
+| Champ | Sens |
+| --- | --- |
+| `holderIdentity` | qui détient le bail : le nom d'hôte, plus un identifiant unique tiré **au démarrage du processus** |
+| `leaseDurationSeconds` | combien de temps les autres attendent, après le dernier renouvellement vu, avant de considérer le bail comme abandonné |
+| `renewTime` | le dernier renouvellement, toutes les 2 secondes environ tant que le leader va bien |
+| `acquireTime` | quand le détenteur actuel l'a obtenu |
+| `leaseTransitions` | combien de fois le bail a changé de main |
+
+Un Lease n'a **aucune logique** côté serveur : l'API server ne vérifie pas les durées, n'expire rien, ne choisit personne. C'est un objet ordinaire, et ce sont les candidats qui appliquent tous le même algorithme. Une seule garantie vient du serveur, et elle suffit : la **concurrence optimiste**. Si deux candidats tentent d'écrire le même Lease à partir de la même version, un seul réussit, l'autre reçoit un 409.
+
+## L'algorithme de client-go
+
+La bibliothèque `leaderelection` de client-go (utilisée par kube-controller-manager, kube-scheduler et controller-runtime) repose sur trois durées, dont les valeurs par défaut sont partout les mêmes :
+
+| Durée | Défaut | Rôle |
+| --- | --- | --- |
+| `LeaseDuration` | 15 s | un candidat ne prend le bail que s'il n'a vu **aucun changement** depuis 15 s |
+| `RenewDeadline` | 10 s | le leader qui n'a pas réussi à renouveler depuis 10 s **abandonne** |
+| `RetryPeriod` | 2 s | intervalle entre deux tentatives, pour le leader comme pour les candidats |
+
+Le déroulement :
+
+1. chaque candidat lit le Lease toutes les 2 secondes. S'il est libre (pas de détenteur) ou abandonné, il écrit son identité, avec le `resourceVersion` lu : un seul gagne ;
+2. le leader réécrit `renewTime` toutes les 2 secondes ;
+3. un candidat ne compare **jamais** `renewTime` à sa propre horloge. Il note, avec son horloge locale, **le moment où il a vu le Lease changer**. Si 15 secondes passent sans changement, le leader est présumé mort. Ainsi, un décalage d'horloge entre les nœuds ne fausse rien ;
+4. le leader qui n'arrive pas à renouveler pendant 10 secondes (API injoignable, droits retirés) **s'arrête de travailler** avant que les 15 secondes ne soient écoulées pour les autres. kube-controller-manager et la plupart des opérateurs quittent carrément le processus, et le Pod redémarre en candidat.
+
+Les 5 secondes d'écart entre `RenewDeadline` et `LeaseDuration` sont la marge de sécurité : l'ancien leader a cessé d'agir avant qu'un nouveau commence.
+
+<Schema src="/schemas/kubernetes/leader-election.png" alt="Une frise de 0 à 22 secondes. Le leader A renouvelle le Lease toutes les 2 secondes, puis meurt à 4 secondes sans le libérer. Le candidat B lit le Lease toutes les 2 secondes, voit le même renewTime depuis 4 secondes, attend leaseDurationSeconds = 15 secondes, et prend le bail à sa tentative suivante, vers 20 secondes, en incrémentant leaseTransitions." />
+
+C'est exactement ce qu'on a vu dans la leçon [Anatomie d'un contrôleur](/parcours/kubernetes/operateurs/boucle-de-controle) : le nouveau kube-controller-manager a attendu 15 secondes avant de travailler.
+
+```bash
+$ kubectl -n kube-system logs kube-controller-manager-controlplane | grep -i lease | head -3
+I1212 10:49:23.545861       1 leaderelection.go:258] "Attempting to acquire leader lease..." lock="kube-system/kube-controller-manager"
+I1212 10:49:38.579534       1 leaderelection.go:272] "Successfully acquired lease" lock="kube-system/kube-controller-manager"
+I1212 10:49:38.579590       1 event.go:389] "Event occurred" object="kube-system/kube-controller-manager" fieldPath="" kind="Lease" apiVersion="coordination.k8s.io/v1" type="Normal" reason="LeaderElection" message="controlplane_58229e77-7f7a-40c6-9266-b0fddd122180 became leader"
+```
+
+L'ancien processus avait été arrêté sans **libérer** son bail. Le nouveau, sur le même nœud, a une identité différente (`controlplane_58229e77…` au lieu de `controlplane_6adf7b40…`) : il a dû attendre 15 secondes comme n'importe quel candidat. `leaseTransitions` est passé à 1.
+
+## Une élection en Python
+
+Ajoutons l'élection au contrôleur Annonce. D'abord, les droits, limités au namespace du contrôleur :
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: annonces-election
+  namespace: annonces-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: annonces-election
+  namespace: annonces-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: annonces-election
+subjects:
+  - kind: ServiceAccount
+    name: annonces-controleur
+    namespace: annonces-system
+```
+
+Puis une tentative de prise ou de renouvellement du bail :
+
+```python
+MOI = f'{os.environ.get("HOSTNAME", "controleur")}_{uuid.uuid4().hex[:8]}'
+BAIL = f"/apis/coordination.k8s.io/v1/namespaces/{MON_NS}/leases/annonces-controleur"
+DUREE_BAIL, DELAI_RENOUVELLEMENT, PERIODE = 15, 10, 2  # comme client-go : 15 s, 10 s, 2 s
+
+
+def essayer_bail(vu):
+    """Une tentative de prise ou de renouvellement du Lease. vu = [dernier enregistrement vu, heure locale où on l'a vu]."""
+    try:
+        bail = api("GET", BAIL)
+    except ErreurApi as e:
+        if e.code != 404:
+            raise
+        api("POST", BAIL.rsplit("/", 1)[0], {"metadata": {"name": "annonces-controleur"}, "spec": {
+            "holderIdentity": MOI, "leaseDurationSeconds": DUREE_BAIL, "acquireTime": heure_bail(),
+            "renewTime": heure_bail(), "leaseTransitions": 0}})
+        return True
+    spec = bail["spec"]
+    detenteur = spec.get("holderIdentity") or ""
+    enregistrement = (detenteur, spec.get("renewTime"))
+    if enregistrement != vu[0]:
+        vu[0], vu[1] = enregistrement, time.monotonic()  # horloge locale seulement : pas de piège de décalage d'horloges
+    if detenteur not in ("", MOI) and time.monotonic() - vu[1] < spec.get("leaseDurationSeconds", DUREE_BAIL):
+        return False  # un autre le tient, et il l'a renouvelé récemment
+    if detenteur != MOI:
+        spec["leaseTransitions"] = spec.get("leaseTransitions", 0) + 1
+        spec["acquireTime"] = heure_bail()
+    spec.update(holderIdentity=MOI, renewTime=heure_bail(), leaseDurationSeconds=DUREE_BAIL)
+    api("PUT", BAIL, bail)  # contient metadata.resourceVersion : si un autre a écrit entre-temps, 409
+    return True
+```
+
+Les points de l'algorithme s'y retrouvent : `time.monotonic()` (l'horloge locale, qui ne recule jamais) mesure depuis quand on voit le même enregistrement ; le `PUT` contient le `resourceVersion` lu, donc deux candidats ne peuvent pas gagner ensemble. Enfin, la boucle du leader :
+
+```python
+def devenir_leader():
+    vu = [None, 0.0]
+    log(f"{MOI} : candidat au Lease annonces-controleur")
+    while True:
+        try:
+            if essayer_bail(vu):
+                break
+        except ErreurApi as e:
+            log("élection :", e)
+        time.sleep(PERIODE)
+    log(f"{MOI} : je suis le leader")
+
+    def renouveler():
+        dernier = time.monotonic()
+        while True:
+            time.sleep(PERIODE)
+            try:
+                if essayer_bail(vu):
+                    dernier = time.monotonic()
+            except Exception as e:  # noqa: BLE001
+                log("renouvellement :", e)
+            if time.monotonic() - dernier > DELAI_RENOUVELLEMENT:
+                log(f"{MOI} : bail perdu, j'arrête tout")  # deux leaders seraient pires qu'aucun
+                os._exit(1)
+
+    threading.Thread(target=renouveler, daemon=True).start()
+
+    def ceder(*_):  # arrêt propre : on libère le bail pour que le suivant n'attende pas 15 s
+        try:
+            bail = api("GET", BAIL)
+            if bail["spec"].get("holderIdentity") == MOI:
+                bail["spec"]["holderIdentity"] = ""
+                api("PUT", BAIL, bail)
+                log(f"{MOI} : bail libéré")
+        finally:
+            os._exit(0)
+
+    signal.signal(signal.SIGTERM, ceder)
+```
+
+`main()` appelle `devenir_leader()` **avant** de lancer les watch et le worker : un candidat ne fait strictement rien d'autre qu'attendre. Le gestionnaire de SIGTERM **libère** le bail (`holderIdentity` vide) : à l'arrêt normal d'un Pod (mise à jour, drain de nœud), le suivant n'attend pas 15 secondes. controller-runtime offre la même chose avec `LeaderElectionReleaseOnCancel: true`.
+
+## À l'épreuve
+
+Deux réplicas, avec l'élection activée (variable `ELECTION=1` dans notre Deployment). Les sorties de cette partie viennent d'une première version du code, où l'identité était **seulement le nom du Pod** ; on verra plus bas pourquoi ce n'est pas suffisant.
+
+```bash
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=2
+deployment.apps/annonces-controleur scaled
+$ kubectl -n annonces-system get pods -o wide | awk '{print $1,$2,$3,$7}'
+NAME READY STATUS NODE
+annonces-controleur-96d69f7f9-2qrt5 1/1 Running node02
+annonces-controleur-96d69f7f9-b57ll 1/1 Running node01
+$ kubectl -n annonces-system logs -l app=annonces-controleur --prefix
+[pod/annonces-controleur-96d69f7f9-2qrt5/controleur] 10:53:17 annonces-controleur-96d69f7f9-2qrt5 : candidat au Lease annonces-controleur
+[pod/annonces-controleur-96d69f7f9-b57ll/controleur] 10:53:14 annonces-controleur-96d69f7f9-b57ll : candidat au Lease annonces-controleur
+[pod/annonces-controleur-96d69f7f9-b57ll/controleur] 10:53:14 annonces-controleur-96d69f7f9-b57ll : je suis le leader
+[pod/annonces-controleur-96d69f7f9-b57ll/controleur] 10:53:14 list /apis/demo.cursus.dev/v1/annonces : 2 objet(s), resourceVersion=3839
+[pod/annonces-controleur-96d69f7f9-b57ll/controleur] 10:53:14 list /api/v1/configmaps : 2 objet(s), resourceVersion=3839
+$ kubectl -n annonces-system get lease annonces-controleur
+NAME                  HOLDER                                AGE
+annonces-controleur   annonces-controleur-96d69f7f9-b57ll   9s
+```
+
+Un seul des deux fait des list ; l'autre reste candidat et ne fait rien d'autre.
+
+**Arrêt propre.** On supprime le Pod leader : son gestionnaire de SIGTERM libère le bail, et la relève est quasi immédiate.
+
+```bash
+$ kubectl -n annonces-system delete pod annonces-controleur-96d69f7f9-b57ll --wait=false
+pod "annonces-controleur-96d69f7f9-b57ll" deleted from annonces-system namespace
+$ kubectl -n annonces-system get lease annonces-controleur -o jsonpath='{.spec}'
+{"acquireTime":"2026-12-12T10:53:29.054996Z","holderIdentity":"annonces-controleur-96d69f7f9-f98k4","leaseDurationSeconds":15,"leaseTransitions":1,"renewTime":"2026-12-12T10:53:29.055014Z"}
+```
+
+Reprise en **0,8 seconde**… et pas par `2qrt5`, le réplica qui attendait, mais par `f98k4`, le Pod **tout neuf** que le ReplicaSet venait de créer pour remplacer le supprimé. Il a démarré au moment où le bail était libre, alors que l'autre candidat ne regarde que toutes les 2 secondes. Personne n'est privilégié : le premier qui voit le bail libre le prend.
+
+**Le piège de l'identité.** Sur le nœud du leader `f98k4`, on tue son processus avec SIGKILL (`kill -9`, le PID étant trouvé avec `pgrep -f 'python /code/controleur.py'`) : pas de gestionnaire, pas de libération. On s'attend à 15 secondes d'attente. Mais le kubelet redémarre le conteneur **dans le même Pod**, donc avec le même nom d'hôte ; le nouveau processus lit le Lease, y trouve… son propre nom, et reprend le bail immédiatement, `leaseTransitions` inchangé :
+
+```bash
+$ kubectl -n annonces-system logs annonces-controleur-96d69f7f9-f98k4 --tail=4
+10:53:37 annonces-controleur-96d69f7f9-f98k4 : candidat au Lease annonces-controleur
+10:53:37 annonces-controleur-96d69f7f9-f98k4 : je suis le leader
+10:53:37 list /apis/demo.cursus.dev/v1/annonces : 2 objet(s), resourceVersion=3964
+10:53:37 list /api/v1/configmaps : 2 objet(s), resourceVersion=3964
+$ kubectl -n annonces-system get lease annonces-controleur -o jsonpath='{.spec.leaseTransitions}'
+1
+```
+
+Ici, sans conséquence. Mais si l'ancien processus n'était pas vraiment mort (un conteneur figé, un réseau coupé dans un seul sens), deux processus se seraient crus leaders sous la même identité, chacun renouvelant le bail de l'autre. C'est pour ça que client-go ajoute un identifiant unique au nom d'hôte, tiré au démarrage du processus, et que la version finale du code fait de même (la ligne `MOI = …` plus haut).
+
+**Arrêt brutal, avec la bonne identité.** Même expérience avec la version finale. Le leader est `rwkn2_0f5677e0` ; on tue son processus avec SIGKILL depuis son nœud, et on mesure le temps jusqu'au changement de détenteur :
+
+```bash
+$ kubectl -n annonces-system get lease annonces-controleur -o jsonpath='{.spec}'
+{"acquireTime":"2026-12-12T10:57:27.929184Z","holderIdentity":"annonces-controleur-644dbc5c68-hr8rr_3e020921","leaseDurationSeconds":15,"leaseTransitions":3,"renewTime":"2026-12-12T10:57:27.929370Z"}
+$ kubectl -n annonces-system get pods
+NAME                                   READY   STATUS    RESTARTS      AGE
+annonces-controleur-644dbc5c68-hr8rr   1/1     Running   0             27s
+annonces-controleur-644dbc5c68-rwkn2   1/1     Running   1 (17s ago)   27s
+```
+
+Reprise en **16,5 secondes**, par l'autre réplica (`hr8rr_3e020921`) : les 15 secondes de `leaseDurationSeconds`, plus l'attente de la tentative suivante (2 secondes au plus). Le conteneur tué a redémarré (`RESTARTS 1`) avec une nouvelle identité, et attend désormais comme candidat. Pendant ces 16 secondes, **aucune Annonce n'est réconciliée** : c'est le prix de la sécurité.
+
+**Droits retirés.** On supprime le RoleBinding de l'élection : le leader ne peut plus renouveler.
+
+```bash
+$ kubectl -n annonces-system delete rolebinding annonces-election
+rolebinding.rbac.authorization.k8s.io "annonces-election" deleted from annonces-system namespace
+$ kubectl -n annonces-system logs annonces-controleur-644dbc5c68-hr8rr --previous --tail=3
+10:57:40 renouvellement : 403 Forbidden : leases.coordination.k8s.io "annonces-controleur" is forbidden: User "system:serviceaccount:annonces-system:annonces-controleur" cannot get resource "leases" in API group "coordination.k8s.io" in the namespace "annonces-system"
+10:57:42 renouvellement : 403 Forbidden : leases.coordination.k8s.io "annonces-controleur" is forbidden: User "system:serviceaccount:annonces-system:annonces-controleur" cannot get resource "leases" in API group "coordination.k8s.io" in the namespace "annonces-system"
+10:57:42 annonces-controleur-644dbc5c68-hr8rr_3e020921 : bail perdu, j'arrête tout
+```
+
+Un 403 toutes les 2 secondes, puis l'arrêt au bout de 10 secondes : le leader **cède avant** que les autres puissent prendre le bail. Tant que les droits ne sont pas rendus, aucun réplica ne peut plus devenir leader, et le contrôleur ne fait plus rien : une panne nette, plutôt que deux leaders.
+
+## Ce que l'élection ne garantit pas
+
+Un Lease n'est pas un verrou parfait. Un leader peut être **figé** (une pause de plusieurs secondes du processus, une machine virtuelle suspendue) pendant plus de 15 secondes, puis reprendre et terminer l'écriture qu'il avait commencée, alors qu'un autre est déjà leader. Pendant un court instant, deux processus agissent.
+
+C'est pourquoi l'élection ne dispense de rien de ce qu'on a vu avant :
+
+- des réconciliations **idempotentes**, qui donnent le même résultat jouées deux fois ;
+- des écritures avec **concurrence optimiste** (`resourceVersion`), qui échouent si l'objet a changé ;
+- pour les actions externes critiques (promouvoir une base, déplacer de l'argent), un contrôle supplémentaire côté système externe (un numéro de génération, appelé *fencing token*).
+
+L'élection réduit les doublons à des cas rares ; la conception les rend inoffensifs.
+
+Une évolution est en cours dans Kubernetes : la **coordinated leader election** (KEP-4355), où les candidats se déclarent et l'API server choisit le leader, ce qui permet par exemple de préférer la version la plus ancienne pendant une mise à jour. En 1.36, la fonctionnalité `CoordinatedLeaderElection` est en **bêta, désactivée par défaut**, et seule la version `coordination.k8s.io/v1` est servie. L'algorithme de client-go reste celui que tu as vu ici.
+
+## Essaie
+
+Dans le lab [Réparer un contrôleur](/parcours/kubernetes/operateurs/lab-controleur), où tu as déployé le contrôleur Annonce à la leçon précédente (sinon, refais l'étape 1 de son Essaie) :
+
+<Etapes>
+<Etape title="Les Leases du cluster">
+
+```bash
+$ kubectl get lease -A
+$ kubectl -n kube-system get lease kube-scheduler -o yaml
+```
+
+Relance la seconde commande : `renewTime` a avancé de quelques secondes.
+</Etape>
+<Etape title="Deux réplicas, un leader">
+
+```bash
+$ kubectl -n annonces-system set env deploy/annonces-controleur ELECTION=1
+$ kubectl -n annonces-system scale deploy annonces-controleur --replicas=2
+$ kubectl -n annonces-system get lease annonces-controleur
+$ kubectl -n annonces-system logs -l app=annonces-controleur --prefix
+```
+
+Un seul Pod affiche `je suis le leader` et des `list`.
+</Etape>
+<Etape title="Arrêt propre">
+
+```bash
+$ kubectl -n annonces-system delete pod $(kubectl -n annonces-system get lease annonces-controleur -o jsonpath='{.spec.holderIdentity}' | cut -d_ -f1) --wait=false
+$ kubectl -n annonces-system get lease annonces-controleur -o jsonpath='{.spec.holderIdentity} {.spec.leaseTransitions}{"\n"}'
+```
+
+La première commande supprime le Pod leader, dont le nom est la partie de l'identité avant `_`. Observe qui prend le bail, et en combien de temps.
+</Etape>
+<Etape title="Droits retirés">
+
+```bash
+$ kubectl -n annonces-system delete rolebinding annonces-election
+$ kubectl -n annonces-system get pods -w
+```
+
+Au bout d'une dizaine de secondes, le leader redémarre, et aucun Pod ne devient plus leader. Remets les droits avec `kubectl apply -f /root/annonce/rbac.yaml`.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Symptôme | Explication |
+| --- | --- |
+| Après la perte du leader, rien ne se passe pendant 15 à 17 secondes | Normal : le bail n'a pas été libéré, les candidats attendent `leaseDurationSeconds`. Libérer le bail à l'arrêt propre (`ReleaseOnCancel`) supprime cette attente dans le cas courant. |
+| Tous les réplicas sont candidats, aucun ne devient leader | Le ServiceAccount ne peut pas `get`, `create` ou `update` le Lease (403 dans les journaux), ou l'API est injoignable. |
+| Un opérateur redémarre régulièrement avec `leader election lost` ou `failed to renew lease` | Il n'arrive pas à renouveler en 10 secondes : API server surchargé, limitation par APF ([api-en-profondeur/apf-et-limites](/parcours/kubernetes/api-en-profondeur/apf-et-limites)), CPU du Pod bridé, réseau. |
+| Deux réplicas agissent en même temps | Élection désactivée (`--leader-elect=false`), deux noms de Lease différents (versions différentes de l'opérateur), ou identité non unique. |
+| `holderIdentity` d'un Pod qui n'existe plus | Il a été tué sans libérer le bail ; un candidat le prendra au bout de `leaseDurationSeconds`. Ne modifie pas le Lease à la main. |
+
+## À retenir
+
+- Plusieurs réplicas pour la disponibilité, **un seul leader** pour la cohérence : les autres ne font rien d'autre qu'attendre.
+- Un **Lease** (`coordination.k8s.io/v1`) est un objet ordinaire : `holderIdentity`, `renewTime`, `leaseDurationSeconds`, `leaseTransitions`. Il sert aussi au battement de cœur des nœuds (`kube-node-lease`) et à l'identité des API servers.
+- L'algorithme de client-go : tentatives toutes les **2 s**, le leader abandonne s'il n'a pas renouvelé depuis **10 s**, les candidats prennent le bail après **15 s** sans changement mesurées **avec leur propre horloge**. La concurrence optimiste garantit un seul gagnant par tour.
+- Libérer le bail à l'arrêt propre rend la relève quasi immédiate ; un arrêt brutal coûte 15 à 17 secondes sans réconciliation.
+- L'identité doit être **unique par processus** (nom d'hôte + identifiant aléatoire), sinon un conteneur redémarré se croit encore leader.
+- L'élection ne remplace ni l'idempotence ni la concurrence optimiste : deux leaders brefs restent possibles.
