@@ -1,0 +1,311 @@
+---
+title: "Métriques personnalisées et externes : custom.metrics, external.metrics, Prometheus Adapter"
+description: "Faire grossir une appli sur ce qui la sature vraiment : les deux API de métriques que le HPA sait interroger (forme des URL, objets renvoyés, unités), la chaîne appli → Prometheus → Prometheus Adapter → APIService → HPA, l'écriture des règles de l'adaptateur, le budget de latence de bout en bout, et les pannes typiques, dont le conflit entre deux adaptateurs."
+duration: 20
+---
+
+L'appli `api` de ce chapitre traite chaque requête en 2 secondes, en attendant une base de données. Pendant ce temps, elle **dort** : son CPU reste à 1 %. Un HPA sur le CPU ne verra jamais qu'elle est saturée. Ce qui la sature, c'est le nombre de **requêtes en cours** dans chaque Pod : au-delà de quelques-unes, les suivantes font la queue et la latence s'envole.
+
+C'est le cas général. Le CPU est un bon signal pour une appli qui calcule. Pour presque tout le reste, le bon signal est métier : requêtes en cours, longueur d'une file, retard d'un consommateur Kafka, âge du plus vieux message. La [leçon précédente](/parcours/kubernetes/autoscaling/hpa-en-profondeur) a montré que le HPA sait scaler sur des métriques de type `Pods`, `Object` et `External`. Reste à les lui **servir**.
+
+<Encadre type="info" title="Pourquoi « requêtes en cours » est un si bon signal">
+D'après la loi de Little, le nombre moyen de requêtes en cours est égal au **débit** multiplié par la **latence**. Il monte donc quand le trafic monte, **et** quand l'appli ralentit (base lente, dépendance en panne). C'est un signal de saturation direct, borné (un Pod ne traite pas 1 000 requêtes à la fois), et qui ne dépend ni du langage ni de la taille des requêtes.
+</Encadre>
+
+## Trois API de métriques, trois contrats
+
+Le HPA n'interroge jamais Prometheus, Datadog ou CloudWatch. Il ne parle qu'à l'API Kubernetes, à trois groupes **agrégés** : chacun est servi par un autre programme, branché par un `APIService` (le mécanisme vu dans [L'agrégation d'API](/parcours/kubernetes/crd/api-aggregation)).
+
+| Groupe | Version utilisée par le HPA | Qui le sert d'habitude | Ce qu'il décrit |
+| --- | --- | --- | --- |
+| `metrics.k8s.io` | `v1beta1` | metrics-server | CPU et mémoire des Pods et des nœuds |
+| `custom.metrics.k8s.io` | `v1beta2` | un **adaptateur** (Prometheus Adapter…) | une métrique **attachée à un objet Kubernetes** : un Pod, un Service, un namespace… |
+| `external.metrics.k8s.io` | `v1beta1` | un adaptateur, ou **KEDA** | une métrique **sans objet** : une file SQS, un topic Kafka, un compteur dans une base |
+
+La différence entre les deux derniers est dans la forme des URL.
+
+**custom.metrics** est rangé par **objet**. Le chemin ressemble à celui de l'objet lui-même, suivi du nom de la métrique :
+
+```
+/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/http_requests_in_flight?labelSelector=app%3Dapi
+/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/services/api/http_requests_per_second
+/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/metrics/queue_depth
+```
+
+La première ligne demande la métrique pour **tous les Pods** (`*`) qui portent `app=api` : c'est ce que fait le HPA pour une métrique de type `Pods`. La deuxième, pour **un** Service : type `Object`. La troisième vise le namespace lui-même.
+
+**external.metrics** n'a pas d'objet : seulement un namespace, un nom de métrique, et un sélecteur sur les **étiquettes de la métrique** (pas sur des Pods) :
+
+```
+/apis/external.metrics.k8s.io/v1beta1/namespaces/default/http_requests_in_flight?labelSelector=service%3Dapi
+```
+
+Le namespace est obligatoire dans l'URL, mais c'est l'adaptateur qui décide s'il en tient compte. C'est un point de sécurité : quiconque peut lire `external.metrics.k8s.io` dans un namespace lit ce que l'adaptateur veut bien lui renvoyer, éventuellement des données d'autres équipes.
+
+### Ce que renvoie l'API
+
+```bash
+$ kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/http_requests_in_flight?labelSelector=app%3Dapi" | jq .
+⟪à relever : MetricValueList v1beta2 avec 3 items ; pour chacun describedObject (kind Pod, name, namespace, apiVersion "/v1"), metric.name, timestamp, windowSeconds, value (par ex. "3" ou "2500m")⟫
+```
+
+Note la forme des valeurs : ce sont des **quantités** Kubernetes. `2500m` veut dire 2,5, pas 2 500. Le HPA compare des quantités ; un `averageValue: "2"` et une valeur `2500m` donnent un ratio de 1,25.
+
+Côté external, la liste est plate :
+
+```bash
+$ kubectl get --raw "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/http_requests_in_flight" | jq .
+⟪à relever : ExternalMetricValueList avec metricName, metricLabels, timestamp, value⟫
+```
+
+Le HPA **additionne** toutes les valeurs reçues pour une métrique externe (leçon précédente). Un sélecteur trop large, qui ramène les séries de deux applis, double la charge apparente.
+
+### Un seul serveur par groupe
+
+Un `APIService` s'appelle `<version>.<groupe>` : il ne peut donc y avoir **qu'un seul** serveur pour `v1beta1.external.metrics.k8s.io` dans tout le cluster. C'est la source d'un conflit très courant, à retenir dès maintenant :
+
+```bash
+$ kubectl get apiservice v1beta1.external.metrics.k8s.io -o jsonpath='{.spec.service.namespace}/{.spec.service.name}{"\n"}'
+monitoring/prometheus-adapter
+
+$ kubectl apply --server-side -f keda-2.21.1.yaml
+⟪à relever : … apiservice.apiregistration.k8s.io/v1beta1.external.metrics.k8s.io serverside-applied (ou conflit de champs signalé par SSA)⟫
+
+$ kubectl get apiservice v1beta1.external.metrics.k8s.io -o jsonpath='{.spec.service.namespace}/{.spec.service.name}{"\n"}'
+keda/keda-metrics-apiserver
+```
+
+Installer KEDA (leçon suivante) **réécrit** l'APIService : toutes les métriques externes servies jusque-là par Prometheus Adapter disparaissent, et les HPA qui les utilisaient passent à `ScalingActive False FailedGetExternalMetric`. Règle pratique : **Prometheus Adapter sert `custom.metrics`, KEDA sert `external.metrics`**, jamais deux candidats pour le même groupe.
+
+## La chaîne de bout en bout
+
+<Schema src="/schemas/kubernetes/chaine-metriques-personnalisees.png" alt="L'appli publie /metrics. Prometheus la collecte toutes les 5 à 30 secondes. Prometheus Adapter découvre les séries, puis traduit chaque requête de l'API custom.metrics en requête PromQL. kube-apiserver la relaie par l'APIService v1beta2.custom.metrics.k8s.io. Le HPA de kube-controller-manager l'interroge toutes les 15 secondes et écrit /scale." />
+
+Cinq maillons, chacun avec son délai :
+
+1. **L'appli** publie sa métrique en texte, sur une URL HTTP (`/metrics`).
+2. **Prometheus** la collecte (le *scrape*) à intervalle fixe, ici 5 s ; 15 à 30 s est plus courant en production.
+3. **Prometheus Adapter**, un serveur d'API agrégé, fait deux choses distinctes :
+   - la **découverte** : toutes les `--metrics-relist-interval` (10 min par défaut, 1 min dans les manifestes du projet), il demande à Prometheus la liste des séries (`/api/v1/series`) et en déduit les métriques qu'il publie ;
+   - la **requête** : à chaque appel du HPA, il traduit l'URL en une requête PromQL et renvoie le résultat.
+4. **kube-apiserver** relaie l'appel par l'APIService, avec l'identité du HPA.
+5. **Le HPA** interroge toutes les 15 s, calcule, et écrit `/scale`.
+
+Le **budget de latence** se calcule : dans le pire cas, la charge arrive juste après un scrape (5 s), la requête PromQL moyenne sur une fenêtre (`rate(…[1m])` réagit en plusieurs dizaines de secondes), le HPA vient de passer (15 s), puis le nouveau Pod démarre. Avec un scrape à 30 s et un `rate` sur 2 minutes, compte **une à deux minutes** avant le premier Pod supplémentaire. Une jauge instantanée comme « requêtes en cours » réagit bien plus vite qu'un débit calculé par `rate`.
+
+## Monter la chaîne
+
+Tout ce qui suit tourne dans le lab du chapitre. Prometheus v3.17.0 y est installé avec un seul *job* qui découvre les Pods annotés `prometheus.io/scrape: "true"` :
+
+```yaml title="prometheus.yml (extrait)"
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: pods
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        action: keep
+        regex: "true"
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+```
+
+Les deux dernières règles sont **indispensables** à la suite : elles collent à chaque série les étiquettes `namespace` et `pod`. Sans elles, l'adaptateur ne saurait pas à quel Pod rattacher une valeur.
+
+L'appli `api` publie deux métriques :
+
+```bash
+$ kubectl exec deploy/api -- wget -qO- localhost/cgi-bin/metrics
+⟪à relever : les lignes # HELP / # TYPE et http_requests_in_flight 0, http_requests_total N⟫
+```
+
+Prometheus les voit avec leurs étiquettes :
+
+```bash
+$ kubectl -n monitoring exec deploy/prometheus -- wget -qO- 'http://localhost:9090/api/v1/query?query=http_requests_in_flight' | jq -c '.data.result[] | [.metric.pod, .value[1]]'
+⟪à relever : une ligne par Pod de api avec sa valeur⟫
+```
+
+### Les règles de l'adaptateur
+
+Prometheus Adapter v0.12.0 (image `registry.k8s.io/prometheus-adapter/prometheus-adapter:v0.12.0`) lit un fichier de règles. Chaque règle a quatre parties :
+
+```yaml title="config.yaml de l'adaptateur"
+rules:
+  - seriesQuery: 'http_requests_in_flight{namespace!="",pod!=""}'     # 1. découverte
+    resources:                                                       # 2. association
+      overrides:
+        namespace: {resource: namespace}
+        pod: {resource: pod}
+    metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'   # 4. requête
+  - seriesQuery: 'http_requests_total{namespace!="",pod!=""}'
+    resources:
+      overrides:
+        namespace: {resource: namespace}
+        pod: {resource: pod}
+    name:                                                            # 3. nommage
+      matches: "^(.*)_total$"
+      as: "${1}_per_second"
+    metricsQuery: 'sum(rate(<<.Series>>{<<.LabelMatchers>>}[1m])) by (<<.GroupBy>>)'
+```
+
+1. **`seriesQuery`** : quelles séries Prometheus examiner pendant la découverte.
+2. **`resources`** : quelle étiquette Prometheus désigne quel objet Kubernetes. Ici, l'étiquette `pod` désigne des Pods, `namespace` des namespaces. C'est ce qui rend la métrique disponible sous `pods/*/…`.
+3. **`name`** : sous quel nom la publier. Un **compteur** (`_total`, qui ne fait que croître) n'a aucun sens pour scaler : on le transforme en débit avec `rate()`, et on le renomme `…_per_second` pour que personne ne s'y trompe.
+4. **`metricsQuery`** : un gabarit Go (délimiteurs `<<` `>>`) transformé en PromQL à chaque appel. `<<.Series>>` est le nom de la série, `<<.LabelMatchers>>` les filtres correspondant à l'URL demandée, `<<.GroupBy>>` les étiquettes de regroupement (ici `pod`).
+
+Pour l'URL `pods/*/http_requests_in_flight?labelSelector=app=api`, l'adaptateur liste les Pods `app=api` du namespace, puis envoie une requête de cette forme :
+
+```
+sum(http_requests_in_flight{namespace="default",pod=~"api-7d9f-abcde|api-7d9f-fghij|api-7d9f-klmno"}) by (pod)
+```
+
+Le `sum … by (pod)` n'est pas décoratif : si deux séries existent pour le même Pod (deux *jobs* Prometheus qui le collectent, ou une métrique avec une étiquette `route`), elles sont additionnées en une valeur par Pod. Sans `by (pod)`, l'adaptateur ne pourrait pas rattacher le résultat.
+
+### L'adaptateur, côté Kubernetes
+
+Il lui faut ce qu'il faut à tout serveur agrégé :
+
+- un **APIService** par version servie (`v1beta2.custom.metrics.k8s.io`, et `v1beta1` pour les vieux clients), avec `insecureSkipTLSVerify: true` dans le lab (certificat auto-signé généré au démarrage, `--cert-dir`) ;
+- le rôle `system:auth-delegator` et le Role `extension-apiserver-authentication-reader` (authentification déléguée) ;
+- le droit de lister Pods, Services, namespaces et nœuds, pour traduire `pods/*` et un `labelSelector` en noms.
+
+Le HPA, lui, n'a besoin de rien : le ClusterRole `system:controller:horizontal-pod-autoscaler` créé par Kubernetes autorise déjà `get`, `list` et `watch` sur `custom.metrics.k8s.io` et `external.metrics.k8s.io`.
+
+```bash
+$ kubectl get apiservices | grep metrics
+⟪à relever : v1beta1.custom.metrics.k8s.io, v1beta2.custom.metrics.k8s.io → monitoring/prometheus-adapter True ; v1beta1.metrics.k8s.io → kube-system/metrics-server True⟫
+
+$ kubectl get --raw /apis/custom.metrics.k8s.io/v1beta2 | jq -r '.resources[].name'
+⟪à relever : pods/http_requests_in_flight, namespaces/http_requests_in_flight, pods/http_requests_per_second, namespaces/http_requests_per_second⟫
+```
+
+La découverte publie chaque métrique **deux fois** : rattachée aux Pods, et rattachée au namespace (somme des Pods), parce que les séries portent les deux étiquettes.
+
+### Le HPA
+
+```yaml title="hpa-api.yaml"
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 1
+  maxReplicas: 8
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: http_requests_in_flight
+        target:
+          type: AverageValue
+          averageValue: "2"
+```
+
+Le client lance 10 requêtes en parallèle, en boucle. Chacune dure 2 s, donc il y a en permanence environ 10 requêtes en cours, réparties par le Service entre les Pods. Avec une cible de 2 par Pod, le HPA doit viser `ceil(10 / 2) = 5` Pods.
+
+```bash
+$ kubectl scale deployment client --replicas=1
+$ kubectl get hpa api -w
+⟪à relever : TARGETS 0/2 → 10/2 → … ; REPLICAS 1 → 5 (temps entre chaque ligne)⟫
+$ kubectl describe hpa api | sed -n '/^Metrics/,$p'
+⟪à relever : "http_requests_in_flight" on pods: 2 (avg) / 2 ; conditions ; events SuccessfulRescale New size: 5; reason: pods metric http_requests_in_flight above target⟫
+```
+
+Mesure aussi ce que coûte la chaîne, car Prometheus est souvent le composant le plus lourd d'un petit cluster :
+
+```bash
+$ kubectl top pods -n monitoring
+⟪à relever : mémoire de prometheus et de prometheus-adapter après 10 minutes⟫
+```
+
+## L'état du projet Prometheus Adapter
+
+Prometheus Adapter est l'adaptateur de référence pour `custom.metrics.k8s.io`, et il fonctionne sur un cluster 1.36 ⟪à confirmer sur le cluster⟫. Mais regarde ses publications : la dernière version, **v0.12.0, date de mai 2024**, et le dépôt n'a plus reçu de modification depuis avril 2025. Le code n'évolue plus, les dépendances vieillissent, et les failles de sécurité de ses bibliothèques ne seront pas corrigées par un nouveau binaire.
+
+En production, cela pèse dans le choix :
+
+| Besoin | Choix raisonnable en 2026 |
+| --- | --- |
+| scaler sur une requête PromQL | **KEDA** et son scaler `prometheus` (leçon suivante) : maintenu, publié en `external.metrics` |
+| scaler sur une métrique de type `Pods` ou `Object` (par Pod) | Prometheus Adapter, en connaissance de cause, ou l'adaptateur de ton fournisseur de supervision |
+| cloud managé | l'adaptateur du fournisseur (Google Cloud Managed Service for Prometheus, Azure Monitor, Datadog Cluster Agent…) |
+
+La différence n'est pas que cosmétique : une métrique `External` est **une seule valeur** (la somme des séries) que le HPA divise par la cible, sans regarder les Pods un par un ; une métrique `Pods` est **mesurée Pod par Pod**, avec les règles de mise de côté vues à la leçon précédente (Pods `Pending`, métriques manquantes). Pour une métrique qui n'existe que par Pod (requêtes en cours), `Pods` est plus fidèle.
+
+## Les pannes typiques
+
+### La métrique n'existe pas (encore)
+
+```bash
+$ kubectl describe hpa api | grep -A1 ScalingActive
+⟪à relever : ScalingActive False FailedGetPodsMetric the HPA was unable to compute the replica count: unable to get metric http_requests_in_flight: unable to fetch metrics from custom metrics API: the server could not find the metric http_requests_in_flight for pods⟫
+```
+
+Trois causes, dans l'ordre où les vérifier :
+
+1. **Prometheus n'a pas la série**, ou sans les étiquettes `namespace` / `pod` : requête directe dans Prometheus.
+2. **Aucune règle de l'adaptateur ne l'attrape** : `kubectl get --raw /apis/custom.metrics.k8s.io/v1beta2 | jq -r '.resources[].name'`.
+3. **La découverte n'est pas repassée** : une métrique apparue après le dernier *relist* reste invisible jusqu'au suivant. Avec la valeur par défaut de 10 minutes, c'est le piège classique « j'ai déployé l'appli, ça ne marche pas, je reviens après le café, ça marche ». Le fichier de règles, lui, n'est lu **qu'au démarrage** : après une modification de la ConfigMap, il faut redémarrer l'adaptateur.
+
+### La métrique existe pour le namespace, pas pour les Pods
+
+Si une série n'a pas d'étiquette `pod` (une métrique publiée par un exportateur central, par exemple), elle n'apparaît que sous `namespaces/…`. Un HPA de type `Pods` échoue ; un HPA de type `Object` sur le namespace, ou `External`, convient.
+
+### L'adaptateur est en panne
+
+C'est un serveur agrégé : s'il tombe, l'APIService passe `Available=False`, toute requête reçoit un 503, et les HPA passent à `FailedGetPodsMetric`. Rappel de la leçon précédente : **les descentes sont bloquées**, et si l'adaptateur est désinstallé sans son APIService, la **suppression des namespaces** se bloque aussi ([L'agrégation d'API](/parcours/kubernetes/crd/api-aggregation)). Donne-lui deux réplicas et un PodDisruptionBudget, comme le font les manifestes du projet.
+
+### Les valeurs sont doublées
+
+Deux *jobs* Prometheus collectent le même Pod (un `ServiceMonitor` et des annotations, par exemple) : le `sum … by (pod)` additionne deux séries identiques, et le HPA voit deux fois trop de charge. Vérifie dans Prometheus avec `count by (pod) (http_requests_in_flight)`.
+
+## Les erreurs fréquentes
+
+| Symptôme ou message | Cause | Que faire |
+| --- | --- | --- |
+| `the server could not find the metric … for pods` | pas de règle, pas d'étiquette `pod`, ou *relist* pas encore passé | Prometheus, puis la découverte, puis attendre ou redémarrer l'adaptateur |
+| `FailedGetExternalMetric` juste après l'installation de KEDA | KEDA a pris l'APIService `v1beta1.external.metrics.k8s.io` | un seul serveur par groupe : migrer ces HPA vers KEDA |
+| `ServiceUnavailable` sur `custom.metrics.k8s.io` | adaptateur arrêté ou en échec | `kubectl get apiservices`, logs de l'adaptateur |
+| HPA qui scale sur un compteur et ne redescend jamais | la règle publie un compteur brut (`_total`) | `rate()` dans `metricsQuery` |
+| valeur `2500m` incomprise | quantité Kubernetes : 2,5 | rien, c'est normal |
+| modification de la ConfigMap sans effet | règles lues au démarrage | `kubectl rollout restart` de l'adaptateur |
+
+## Essaie
+
+Dans le [lab du chapitre](/parcours/kubernetes/autoscaling/lab-hpa-metriques), une fois l'adaptateur réparé :
+
+<Etapes>
+<Etape title="Parcourir l'API">
+`kubectl get --raw /apis/custom.metrics.k8s.io/v1beta2 | jq -r '.resources[].name'`, puis demande `pods/*/http_requests_in_flight` et `namespaces/default/metrics/http_requests_in_flight`. Compare les deux valeurs.
+</Etape>
+<Etape title="Suivre une requête du HPA">
+Lis les logs de l'adaptateur avec `kubectl -n monitoring logs deploy/prometheus-adapter -f` pendant que le HPA tourne. Retrouve le rythme de 15 s.
+</Etape>
+<Etape title="Le débit plutôt que la concurrence">
+Ajoute au HPA une deuxième métrique `http_requests_per_second` (cible 3 par Pod). Laquelle des deux propose le plus de Pods ? Vérifie avec `kubectl describe hpa api`.
+</Etape>
+<Etape title="La panne">
+`kubectl -n monitoring scale deployment prometheus-adapter --replicas=0`, arrête la charge, et observe : le HPA descend-il ? Relance l'adaptateur.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Le HPA ne parle qu'à l'API Kubernetes : `metrics.k8s.io` (CPU, mémoire), `custom.metrics.k8s.io` (une métrique **attachée à un objet** : `pods/*/m`, `services/x/m`, `metrics/m` pour le namespace) et `external.metrics.k8s.io` (une métrique **sans objet**, filtrée par ses étiquettes, que le HPA **additionne**).
+- Chaque groupe est servi par **un seul** serveur agrégé (un APIService par version) : Prometheus Adapter et KEDA ne peuvent pas servir tous les deux `external.metrics`. Installer KEDA prend l'APIService.
+- La chaîne appli → Prometheus → adaptateur → APIService → HPA a un budget de latence : scrape, fenêtre PromQL, 15 s du HPA, démarrage du Pod. Une jauge réagit plus vite qu'un `rate()`.
+- Une règle de Prometheus Adapter : `seriesQuery` (découverte), `resources` (étiquette → objet), `name` (renommage, `_total` → `_per_second`), `metricsQuery` (gabarit PromQL avec `<<.Series>>`, `<<.LabelMatchers>>`, `<<.GroupBy>>`). Les étiquettes `namespace` et `pod` sur les séries sont indispensables.
+- Les règles sont lues au démarrage, la découverte repasse toutes les `--metrics-relist-interval` (10 min par défaut) : deux causes de « métrique introuvable » qui se règlent toutes seules… ou par un redémarrage.
+- Prometheus Adapter n'est plus publié depuis v0.12.0 (mai 2024). Pour une requête PromQL, KEDA et son scaler `prometheus` sont l'option maintenue.

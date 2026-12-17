@@ -1,0 +1,41 @@
+---
+title: "Lab : faire grossir une appli sur une métrique métier"
+description: "Une API lente qui dort au lieu de calculer : son CPU ne dit rien. Faire arriver sa métrique « requêtes en cours » jusqu'au HPA (Prometheus, Prometheus Adapter, custom.metrics.k8s.io), le faire grossir sous une vraie charge, prévoir son nombre de Pods, régler son behavior, puis combiner deux métriques."
+duration: 25
+---
+
+L'appli **`api`** répond en 2 secondes à chaque requête : elle attend une dépendance lente. Pendant ce temps, elle ne consomme presque pas de CPU. Un HPA sur le CPU ne la verrait jamais saturer. Le bon signal, c'est le nombre de **requêtes en cours** dans chaque Pod, que l'appli publie sous le nom **`http_requests_in_flight`**.
+
+La chaîne de la [leçon sur les métriques personnalisées](/parcours/kubernetes/autoscaling/metriques-personnalisees) est déjà en place, mais incomplète :
+
+| Composant | Où | État |
+| --- | --- | --- |
+| `api` (httpd busybox) | `default` | publie `/cgi-bin/metrics` : `http_requests_in_flight` (jauge) et `http_requests_total` (compteur) |
+| `client` | `default` | 10 boucles de requêtes en parallèle, **à 0 réplica** |
+| Prometheus v3.17.0 | `monitoring` | collecte les Pods annotés `prometheus.io/scrape`, toutes les 5 s |
+| Prometheus Adapter v0.12.0 | `monitoring` | sert `custom.metrics.k8s.io` ; découverte toutes les 30 s ; configuration dans la ConfigMap `adapter-config` |
+
+À toi de faire arriver la métrique jusqu'au HPA, puis de le régler. Chaque question donne l'objectif ; l'indice donne la piste si tu bloques.
+
+## Pour remonter la chaîne
+
+| Pour… | Commande |
+| --- | --- |
+| lire la métrique à la source | `kubectl exec deploy/api -- wget -qO- localhost/cgi-bin/metrics` |
+| interroger Prometheus | `kubectl -n monitoring exec deploy/prometheus -- wget -qO- 'http://localhost:9090/api/v1/query?query=http_requests_in_flight'` |
+| voir les cibles de Prometheus | `kubectl -n monitoring exec deploy/prometheus -- wget -qO- http://localhost:9090/api/v1/targets \| jq -r '.data.activeTargets[] \| "\(.labels.pod) \(.health)"'` |
+| l'état de l'APIService | `kubectl get apiservices \| grep custom.metrics` |
+| ce que publie l'adaptateur | `kubectl get --raw /apis/custom.metrics.k8s.io/v1beta2 \| jq -r '.resources[].name'` |
+| une valeur par Pod | `kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta2/namespaces/default/pods/*/http_requests_in_flight" \| jq .` |
+| les logs de l'adaptateur | `kubectl -n monitoring logs deploy/prometheus-adapter` |
+| suivre le HPA | `kubectl get hpa api -w`, `kubectl describe hpa api` |
+
+<Encadre type="info" title="Rappels de la leçon">
+Une règle de Prometheus Adapter a quatre parties : `seriesQuery` (quelles séries découvrir), `resources` (quelle étiquette désigne quel objet : ici `namespace` et `pod`), `name` (renommage facultatif, utile pour transformer un compteur `_total` en `_per_second`) et `metricsQuery` (gabarit PromQL avec `<<.Series>>`, `<<.LabelMatchers>>`, `<<.GroupBy>>`). Le fichier de règles n'est lu **qu'au démarrage** de l'adaptateur, et une métrique n'apparaît qu'après la **découverte** suivante.
+</Encadre>
+
+<Encadre type="info" title="Rappels sur le HPA">
+Métrique de type `Pods`, cible `AverageValue` : `ceil(moyenne / cible × Pods retenus)`, rien ne bouge si le ratio est dans [0,9 ; 1,1]. Dans `behavior`, écrire `policies` **remplace** la liste par défaut. Plusieurs métriques : le HPA garde la plus grande proposition.
+</Encadre>
+
+Le dossier `~/exemples/` contient aussi les fichiers des leçons du chapitre (`jauge.yaml` et `hpa-jauge.yaml` pour la leçon sur le HPA, `ca-kwok.yaml` et `charge-noeuds.yaml` pour la leçon sur les nœuds, `surprovisionnement-kwok.yaml` et `appli.yaml` pour la leçon sur la capacité), si tu veux rejouer leurs expériences ici une fois le lab terminé.

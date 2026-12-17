@@ -1,0 +1,144 @@
+# Vidéo de l'étape autoscaling/keda (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/keda-file-d-attente
+# Scénario de la leçon : ScaledObject worker (listLength 5, pollingInterval 5, cooldownPeriod 30, 0 à 10 Pods),
+# 60 travaux de 3 s. 0 → 1 par l'opérateur ; 1 → 5 → 10 par le HPA (policies par défaut : +4 ou ×2 par 15 s) ;
+# file vide en ~20 s ; 10 → 0 par l'opérateur après 30 s sans travail, sans attendre la stabilisation du HPA.
+# ⟪à relever⟫ sur cluster : délais réels de chaque étape, à comparer avec la vidéo.
+kicker: "<b>kubernetes</b> · autoscaling avancé"
+
+scenes:
+  - title: Une file de travaux
+    beats:
+      - text: "Une liste Redis, **travaux**, se remplit par à-coups. Des **workers** la vident, un travail à la fois."
+        focus: [redis, deploy]
+      - text: "Quand la liste est vide, on veut **zéro** worker : zéro Pod, zéro ressource réservée."
+        focus: [deploy]
+      - text: "Un HPA seul ne descend jamais sous 1 Pod. **KEDA** ajoute ce qui manque : un opérateur et un serveur de métriques."
+        focus: [op, ms]
+      - text: "On lui décrit la mise à l'échelle dans un **ScaledObject** : 5 travaux par Pod, de 0 à 10 Pods."
+        focus: [so]
+      - text: "KEDA en tire un **HPA**, `keda-hpa-worker`. Avec 0 réplica, il ne fait rien."
+        focus: [hpa]
+
+  - title: "0 → 1 : l'opérateur"
+    beats:
+      - text: "Un producteur dépose **60 travaux** d'un coup."
+        show: [prod, l-prod]
+        focus: [prod, redis]
+        flow: [{ path: l-prod, at: 0.3, dur: 0.5 }, { path: l-prod, at: 0.9, dur: 0.5 }]
+        set:
+          - { id: llen, text: "60<small>travaux en attente</small>", at: 1.2 }
+          - { id: queue, text: "<span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span>", at: 1.2 }
+      - text: "Toutes les 5 secondes, l'**opérateur** de KEDA interroge Redis : `LLEN travaux`."
+        focus: [op, redis]
+        flow: [{ path: l-redis-op, at: 0.3, dur: 0.8, reverse: true }, { path: l-redis-op, at: 1.3, dur: 0.8 }]
+      - text: "La liste n'est plus vide : la source est **active**. L'opérateur écrit lui-même `replicas: 1`."
+        show: [tag-actif, w1]
+        focus: [op, deploy, w1]
+        flow: [{ path: l-op-dep, at: 0.4, dur: 0.6 }]
+        set:
+          - { id: dep-rep, text: "replicas: 1", at: 1.0 }
+          - { id: term-out, text: "KEDAScaleTargetActivated · 0 → 1", at: 1.0 }
+          - { id: w1-st, text: Running, at: 2.6 }
+        cls: [{ id: w1-st, remove: wait, add: ok, at: 2.6 }]
+      - text: "Ce passage de 0 à 1, le HPA ne sait pas le faire : c'est le rôle de l'opérateur."
+        hide: [tag-actif]
+        focus: [op]
+
+  - title: "1 → N : le HPA"
+    beats:
+      - text: "Entre 1 et N, c'est le **HPA** qui décide. Il ne connaît pas Redis."
+        focus: [hpa]
+        set: [{ id: hpa-calc, text: "réplicas : 1" }]
+      - text: "Toutes les 15 s, il demande la métrique externe `s0-redis-travaux` au **serveur de métriques** de KEDA."
+        focus: [hpa, ms, op]
+        flow:
+          - { path: l-hpa-ms, at: 0.3, dur: 0.6 }
+          - { path: l-ms-op, at: 0.9, dur: 0.6 }
+          - { path: l-redis-op, at: 1.5, dur: 0.8, reverse: true }
+          - { path: l-redis-op, at: 2.4, dur: 0.8 }
+          - { path: l-ms-op, at: 3.2, dur: 0.6, reverse: true }
+          - { path: l-hpa-ms, at: 3.8, dur: 0.6, reverse: true }
+      - text: "Réponse : 60. Cible : 5 par Pod. 60 / 5 = 12, plafonné au maximum : **10**."
+        focus: [hpa]
+        set: [{ id: hpa-calc, text: "ceil(60 / 5) = 12 → max 10" }]
+      - text: "Mais il monte par paliers : au plus +4 Pods, ou le double, par 15 s. D'abord **5**."
+        show: [tag-palier, w2, w3, w4, w5]
+        focus: [hpa, deploy, w1, w2, w3, w4, w5]
+        flow: [{ path: l-hpa-dep, at: 0.3, dur: 0.6 }]
+        set:
+          - { id: dep-rep, text: "replicas: 5", at: 0.9 }
+          - { id: term-out, text: "SuccessfulRescale · New size: 5", at: 0.9 }
+          - { id: w2-st, text: Running, at: 2.4 }
+          - { id: w3-st, text: Running, at: 2.4 }
+          - { id: w4-st, text: Running, at: 2.4 }
+          - { id: w5-st, text: Running, at: 2.4 }
+        cls:
+          - { id: w2-st, remove: wait, add: ok, at: 2.4 }
+          - { id: w3-st, remove: wait, add: ok, at: 2.4 }
+          - { id: w4-st, remove: wait, add: ok, at: 2.4 }
+          - { id: w5-st, remove: wait, add: ok, at: 2.4 }
+      - text: "15 secondes plus tard, nouvelle décision : **10 workers**."
+        show: [w6, w7, w8, w9, w10]
+        focus: [hpa, deploy, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10]
+        flow: [{ path: l-hpa-dep, at: 0.3, dur: 0.6 }]
+        set:
+          - { id: dep-rep, text: "replicas: 10", at: 0.9 }
+          - { id: term-out, text: "SuccessfulRescale · New size: 10", at: 0.9 }
+          - { id: llen, text: "50<small>travaux en attente</small>", at: 0.9 }
+          - { id: queue, text: "<span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span>", at: 0.9 }
+          - { id: w6-st, text: Running, at: 2.4 }
+          - { id: w7-st, text: Running, at: 2.4 }
+          - { id: w8-st, text: Running, at: 2.4 }
+          - { id: w9-st, text: Running, at: 2.4 }
+          - { id: w10-st, text: Running, at: 2.4 }
+        cls:
+          - { id: w6-st, remove: wait, add: ok, at: 2.4 }
+          - { id: w7-st, remove: wait, add: ok, at: 2.4 }
+          - { id: w8-st, remove: wait, add: ok, at: 2.4 }
+          - { id: w9-st, remove: wait, add: ok, at: 2.4 }
+          - { id: w10-st, remove: wait, add: ok, at: 2.4 }
+
+  - title: La file se vide
+    beats:
+      - text: "10 workers, 3 secondes par travail : la file se vide en une vingtaine de secondes."
+        hide: [tag-palier]
+        focus: [redis, deploy]
+        set:
+          - { id: llen, text: "30<small>travaux en attente</small>", at: 0.8 }
+          - { id: queue, text: "<span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span><span class=\"cell\"></span>", at: 0.8 }
+          - { id: llen, text: "10<small>travaux en attente</small>", at: 2.0 }
+          - { id: queue, text: "<span class=\"cell\"></span><span class=\"cell\"></span>", at: 2.0 }
+          - { id: llen, text: "0<small>travaux en attente</small>", at: 3.2 }
+          - { id: queue, text: '<span class="vide">(vide)</span>', at: 3.2 }
+      - text: "Le HPA voudrait redescendre à 1. Sa fenêtre de stabilisation le retient **5 minutes**."
+        show: [tag-stab]
+        focus: [hpa]
+        set: [{ id: hpa-calc, text: "ceil(0 / 5) → 1, dans 5 min" }]
+      - text: "L'opérateur, lui, compte son **cooldownPeriod** : 30 secondes sans travail."
+        show: [tag-cool]
+        focus: [op]
+        flow: [{ path: l-redis-op, at: 0.3, dur: 0.8, reverse: true }, { path: l-redis-op, at: 1.2, dur: 0.8 }]
+
+  - title: "N → 0"
+    beats:
+      - text: "30 secondes sans travail : l'opérateur écrit **replicas: 0**, sans attendre le HPA."
+        hide: [tag-cool, tag-stab, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10]
+        focus: [op, deploy]
+        flow: [{ path: l-op-dep, at: 0.3, dur: 0.6 }]
+        set:
+          - { id: dep-rep, text: "replicas: 0", at: 0.9 }
+          - { id: term-out, text: "KEDAScaleTargetDeactivated · 10 → 0", at: 0.9 }
+      - text: "Le HPA voit 0 réplica : il se met en veille (`ScalingDisabled`) jusqu'au prochain réveil."
+        focus: [hpa]
+        set: [{ id: hpa-calc, text: "en veille : 0 réplica" }]
+      - text: "Au prochain travail, tout recommence : l'opérateur réveille, le HPA prend le relais."
+        focus: [op, hpa]
+
+  - title: En résumé
+    beats:
+      - text: "Deux acteurs se relaient : l'**opérateur** pour 0 ↔ 1, le **HPA** pour 1 ↔ N."
+        hold: 9
+        hide: [prod, l-prod, redis, so, op, ms, hpa, deploy, term, l-redis-op, l-op-dep, l-ms-op, l-hpa-ms, l-hpa-dep]
+        show: [rc-1, rc-2, rc-3]
+        focus: []

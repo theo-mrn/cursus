@@ -1,0 +1,38 @@
+---
+title: "Lab : des workers qui descendent à zéro avec KEDA"
+description: "Une file de travaux dans Redis et des workers qui doivent coûter zéro quand elle est vide. Réparer l'authentification d'un ScaledObject, lire le HPA que KEDA fabrique, suivre une file de 40 travaux de 0 à N puis à 0, mettre le traitement en pause, et passer à un Job par travail avec un ScaledJob."
+duration: 25
+---
+
+L'équipe a une liste Redis, **`travaux`**, et un Deployment **`worker`** qui la vide : chaque Pod retire un travail (`BLPOP`) et le traite en 6 secondes. La file est vide la plupart du temps, pleine par moments. Le but : **0 worker** quand il n'y a rien à faire, assez de workers quand la file se remplit.
+
+KEDA 2.21.1 est installé, et quelqu'un a commencé le travail :
+
+| Objet | État |
+| --- | --- |
+| `redis` | Redis 8.12, **protégé par un mot de passe** (Secret `redis`, clé `password`) |
+| `worker` | 1 réplica, alors que la liste est vide |
+| ScaledObject `worker` | déclencheur `redis` sur la liste `travaux`, `listLength: "5"`, `pollingInterval: 5`, `cooldownPeriod: 30`, de 0 à 8 Pods ; **pas prêt** |
+
+Dans ton dossier : `~/produire.sh`, qui dépose des travaux (`sh ~/produire.sh 40`, ou `sh ~/produire.sh 6 videos` pour une autre liste), et `~/encodage.yaml`, un ScaledJob à compléter pour la dernière question.
+
+## Pour suivre KEDA
+
+| Pour… | Commande |
+| --- | --- |
+| l'état du ScaledObject | `kubectl get scaledobject worker` (colonnes READY, ACTIVE, PAUSED) |
+| ses conditions et ses events | `kubectl describe scaledobject worker` |
+| ce que voit l'opérateur | `kubectl -n keda logs deploy/keda-operator --tail=30` |
+| le HPA que KEDA a créé | `kubectl get hpa`, `kubectl describe hpa keda-hpa-worker` |
+| les workers, en direct | `kubectl get deploy worker -w` |
+| la longueur de la file | `kubectl exec deploy/redis -- sh -c 'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" LLEN travaux'` |
+| ce que traite un worker | `kubectl logs deploy/worker -f` |
+| les Jobs d'un ScaledJob | `kubectl get jobs -w` |
+
+<Encadre type="info" title="Rappels de la leçon">
+Deux acteurs se relaient : l'**opérateur** de KEDA passe la cible de 0 à 1 dès que la source est active, et de 1 à 0 quand elle est restée inactive pendant `cooldownPeriod` ; entre 1 et N, c'est le **HPA** `keda-hpa-<nom>`, qui lit une métrique `External` servie par `keda-metrics-apiserver`. Le mot de passe d'une source ne s'écrit pas dans le ScaledObject : une **TriggerAuthentication** le lit dans un Secret, et le déclencheur la cite par `authenticationRef`.
+</Encadre>
+
+<Encadre type="attention">
+Ce worker retire un travail de la liste **avant** de le traiter. Quand le HPA ou l'opérateur arrête un Pod, le travail en cours est perdu. C'est acceptable dans ce lab, pas en production : relis la partie « travaux perdus » de la [leçon KEDA](/parcours/kubernetes/autoscaling/keda) avant de copier ce modèle.
+</Encadre>
