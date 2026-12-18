@@ -1,0 +1,234 @@
+---
+title: "eBPF et Cilium : sans kube-proxy, politiques L7, Hubble"
+description: "Ce qu'eBPF change au réseau des Pods : des programmes vérifiés et compilés dans le noyau, accrochés aux interfaces et aux sockets, et des maps à la place des chaînes. Cilium installé à la place de kindnet et de kube-proxy, le load balancing au connect(), les identités de sécurité, une politique HTTP appliquée par Envoy, et l'observation des flux avec Hubble."
+duration: 20
+---
+
+Tout ce que tu as vu jusqu'ici repose sur netfilter : des chaînes iptables ou des tables nftables, la table conntrack, et des règles que kube-proxy réécrit à chaque changement. Ce modèle a trois limites, qu'on rencontre toutes en production :
+
+- **le coût par paquet** : chaque paquet traverse les crochets de netfilter, conntrack et (pour le premier) les règles de traduction. À très gros débit, c'est du CPU en plus sur chaque nœud ;
+- **la couche 4 seulement** : une NetworkPolicy parle d'adresses et de ports ([NetworkPolicy avancées](/parcours/kubernetes/securite/network-policies-avance)). « `front` peut faire `GET /produits` sur `api`, mais pas `POST` » est hors de sa portée ;
+- **la visibilité** : quand un paquet est jeté, rien ne le dit. Le chapitre précédent montrait qu'il faut des captures à cinq endroits pour le retrouver.
+
+**eBPF** et les CNI qui s'en servent, dont **Cilium**, répondent aux trois. Cette leçon explique le mécanisme, puis le met en œuvre sur un cluster du lab : kindnet et kube-proxy remplacés par Cilium, une politique HTTP, et Hubble pour voir passer le trafic.
+
+## eBPF en cinq idées
+
+**eBPF** (à l'origine *extended Berkeley Packet Filter*, aujourd'hui un nom propre) permet de charger de petits programmes **dans le noyau**, sans module et sans redémarrage :
+
+1. **Le vérificateur** : avant d'être accepté, chaque programme est analysé par le noyau. Pas de boucle infinie, pas d'accès mémoire hors limites, pas d'appel interdit. Un programme refusé ne se charge pas : c'est ce qui rend eBPF sûr là où un module du noyau peut tout casser.
+2. **La compilation à la volée** : le programme accepté est traduit en instructions de la machine. Il s'exécute à la vitesse du code du noyau.
+3. **Les points d'accroche** (*hooks*) : un programme se branche à un endroit précis. Pour le réseau, les trois qui comptent :
+   - **XDP**, dans le pilote de la carte réseau, avant même que le noyau ait construit sa structure de paquet : le plus rapide, pour jeter ou rediriger en masse ;
+   - **tc** (*traffic control*), à l'entrée et à la sortie d'une interface : sur l'`eth0` du nœud, sur chaque veth de Pod ;
+   - les crochets de **socket** (`connect`, `sendmsg`, `recvmsg`) : le programme agit au moment où une application ouvre une connexion, avant qu'un seul paquet existe.
+4. **Les maps** : des tables (hachage, tableaux, tables de routage par préfixe) partagées entre les programmes du noyau et un programme de l'espace utilisateur. L'agent écrit dans une map « ClusterIP:port → liste de backends », le programme y lit à chaque connexion. Une mise à jour est une écriture dans la map, sans rien recompiler ni réécrire.
+5. **Le contrôle reste dans un agent** : c'est un programme ordinaire (le `cilium-agent`) qui surveille l'API Kubernetes, calcule l'état voulu, charge les programmes et remplit les maps. Exactement le rôle de kube-proxy, avec une autre mécanique.
+
+## Cilium : les pièces
+
+| Pièce | Forme | Rôle |
+| --- | --- | --- |
+| `cilium-agent` | DaemonSet, `hostNetwork` | CNI (crée les interfaces des Pods), charge les programmes eBPF, remplit les maps, applique les politiques, remplace kube-proxy |
+| `cilium-operator` | Deployment | tâches de cluster : IPAM en mode `cluster-pool`, ménage des objets orphelins |
+| `cilium-envoy` | DaemonSet | le proxy **Envoy** d'un nœud, pour les politiques de couche 7 |
+| Hubble | dans l'agent | enregistre chaque flux vu par les programmes eBPF (un tampon circulaire par nœud) |
+| `hubble-relay` | Deployment | rassemble les flux de tous les nœuds, pour la commande `hubble` et l'interface web |
+
+Cilium apporte ses propres types d'objets (des CRD, chapitre 19) : `CiliumNetworkPolicy` et `CiliumClusterwideNetworkPolicy` (des politiques plus riches que les NetworkPolicy, qu'il applique aussi), `CiliumEndpoint` (un par Pod géré), `CiliumIdentity`, `CiliumNode`.
+
+## Remplacer kindnet et kube-proxy
+
+On ne change pas de CNI sur un cluster en production comme on change d'image : c'est une migration à part entière (Cilium documente une migration nœud par nœud). Sur un cluster de lab qui vient de démarrer, on peut le faire franchement. Les étapes, dans l'ordre, et pourquoi chacune compte :
+
+<Etapes>
+<Etape title="Retirer kindnet et kube-proxy">
+`kubectl -n kube-system delete ds kindnet kube-proxy`. Supprimer un DaemonSet ne nettoie pas ce qu'il a écrit sur les nœuds : la configuration CNI dans `/etc/cni/net.d`, les règles iptables de kube-proxy, les routes de kindnet. Il faut le faire à la main.
+</Etape>
+<Etape title="Nettoyer chaque nœud">
+Sur chaque nœud : supprimer `/etc/cni/net.d/10-kindnet.conflist` (sinon containerd, qui prend le **premier** fichier par ordre alphabétique, continuerait à l'utiliser), retirer les règles `KUBE-*` (`iptables-save | grep -v KUBE | iptables-restore`), et les routes vers les podCIDR des autres nœuds.
+</Etape>
+<Etape title="Installer Cilium, en lui disant où est l'API">
+Sans kube-proxy, la ClusterIP du Service `kubernetes` (`10.96.0.1`) ne mène plus nulle part tant que Cilium ne tourne pas. L'agent doit donc joindre l'API server **directement** : `k8sServiceHost=controlplane` et `k8sServicePort=6443`. Avec `kubeProxyReplacement=true`, Cilium prend en charge les ClusterIP, NodePorts et LoadBalancers.
+</Etape>
+<Etape title="Redémarrer les Pods existants">
+Les Pods créés avant Cilium (CoreDNS, local-path-provisioner) ont une interface faite par kindnet : Cilium ne les gère pas. On les supprime, leurs contrôleurs les recréent, et Cilium les branche.
+</Etape>
+</Etapes>
+
+Avec Helm (chapitre 16) et la version de Cilium figée pour ce cours, **1.20.5** :
+
+```bash
+$ helm repo add cilium https://helm.cilium.io
+$ helm install cilium cilium/cilium --version 1.20.5 -n kube-system --set kubeProxyReplacement=true --set k8sServiceHost=controlplane --set k8sServicePort=6443 --set ipam.mode=kubernetes --set routingMode=tunnel --set tunnelProtocol=vxlan --set operator.replicas=1 --set hubble.relay.enabled=true
+⟪à relever : la sortie de helm install, le temps total (suppression de kindnet → CoreDNS prêt sous Cilium), et la mémoire de chaque nœud avec `docker stats` (script cil.sh, out/20-cilium-install.txt). Si l'installation n'est pas fiable en moins de 5 minutes, la leçon reste théorique : retirer cette section pratique et le renvoi au lab.⟫
+```
+
+- `ipam.mode=kubernetes` : Cilium prend les adresses des Pods dans le `spec.podCIDR` de chaque nœud, comme kindnet (leçon 6) ;
+- `routingMode=tunnel` : les Pods de nœuds différents se parlent par un tunnel VXLAN entre nœuds (leçon 1), ce qui marche sur n'importe quel réseau ;
+- `operator.replicas=1` : par défaut 2, inutile sur un cluster de 2 nœuds.
+
+L'état d'un agent se lit avec la commande `cilium-dbg`, présente dans son conteneur :
+
+```bash
+$ kubectl -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg status
+⟪à relever : la sortie complète, en particulier les lignes KubeProxyReplacement: True, Routing: Network: Tunnel [vxlan], Controller Status, Proxy Status (Envoy), Hubble: Ok, et la version du noyau⟫
+```
+
+## Les Services sans kube-proxy
+
+Plus de kube-proxy, plus de règles `KUBE-*`. Les Services vivent dans des maps :
+
+```bash
+root@node01:~# iptables-save | grep -c KUBE
+⟪à relever : 0 (ou presque)⟫
+$ kubectl -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg service list
+⟪à relever : une ligne par ClusterIP:port avec ses backends, dont le Service web⟫
+$ kubectl -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg bpf lb list
+⟪à relever : le contenu brut de la map de load balancing pour web⟫
+```
+
+### Le load balancing au connect()
+
+Pour le trafic d'un Pod vers un Service, Cilium ne traduit pas les **paquets** : il traduit la **connexion**. Un programme eBPF accroché à l'appel système `connect()` voit l'application demander `ClusterIP:80`, choisit un backend dans la map, et ouvre directement la connexion vers `10.244.1.5:80`. Le socket de l'application est relié au backend dès le départ.
+
+La conséquence se voit avec la méthode de la leçon 1 : capture sur la veth du Pod client, pendant un `curl http://web` :
+
+```bash
+root@node02:~# tcpdump -ni <veth du client> -c 4 tcp port 80
+⟪à relever : le SYN part directement vers l'IP du Pod web, jamais vers la ClusterIP⟫
+```
+
+En mode kube-proxy, la veth voyait la ClusterIP. Ici, la ClusterIP n'apparaît dans **aucun** paquet. Pas de DNAT par paquet, pas de traduction inverse au retour, pas d'entrée conntrack de netfilter. Pour le trafic qui arrive **de l'extérieur** (NodePort, LoadBalancer), où il n'y a pas d'application locale dont on pourrait intercepter le `connect()`, Cilium traduit les paquets avec des programmes `tc` sur l'interface du nœud, et garde sa propre table de connexions dans une map (`cilium-dbg bpf ct list global`).
+
+## Les identités, au lieu des adresses
+
+Pour filtrer, une NetworkPolicy « classique » se traduit en listes d'**adresses** : chaque fois qu'un Pod naît ou meurt, les règles de tous les nœuds concernés doivent être réécrites. Cilium filtre par **identité** :
+
+- chaque ensemble de labels de Pods distinct reçoit un **numéro d'identité** (un objet `CiliumIdentity`), le même pour tous les Pods qui partagent ces labels ;
+- une map de chaque nœud (l'*ipcache*) associe chaque IP de Pod du cluster à son identité ;
+- en mode tunnel, l'identité de la source voyage **dans l'en-tête VXLAN** : le nœud de destination n'a même pas à la chercher.
+
+```bash
+$ kubectl get ciliumidentities
+⟪à relever : quelques identités avec leurs labels (namespace, app)⟫
+$ kubectl -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg endpoint list
+⟪à relever : les endpoints du nœud avec leur identité et l'état de la politique en entrée et en sortie⟫
+```
+
+Une politique compile donc en « l'identité 12345 peut joindre l'identité 67890 sur le port 80 » : un ajout de réplica ne change que l'ipcache, jamais la politique.
+
+## Une politique de couche 7
+
+Le cas d'école : le Pod `front` peut **lire** le catalogue de l'`api` (`GET /produits…`), mais ne doit rien y écrire. Une `CiliumNetworkPolicy` le dit directement :
+
+```yaml title="api-l7.yaml"
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: api-lecture-seule
+  namespace: boutique
+spec:
+  endpointSelector:
+    matchLabels:
+      app: api
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app: front
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP
+          rules:
+            http:
+              - method: GET
+                path: "/produits.*"
+```
+
+- `endpointSelector` : à quels Pods s'applique la politique (comme `podSelector`). Dès qu'une politique sélectionne un Pod en entrée, tout ce qui n'est pas autorisé est refusé, comme pour une NetworkPolicy ;
+- `fromEndpoints` : qui a le droit (ici, les Pods `app=front` du même namespace) ;
+- `toPorts[].rules.http` : la partie couche 7. `path` est une **expression régulière** sur le chemin complet.
+
+Quand une règle `http` existe pour un port, Cilium **redirige** le trafic de ce port vers l'Envoy du nœud, qui lit chaque requête HTTP et la compare aux règles. Le résultat, vu des clients :
+
+```bash
+$ kubectl -n boutique exec deploy/front -- curl -s -o /dev/null -w '%{http_code}\n' http://api/produits
+⟪à relever : 200⟫
+$ kubectl -n boutique exec deploy/front -- curl -s -w '\n%{http_code}\n' -X POST http://api/produits
+⟪à relever : Access denied, puis 403⟫
+$ kubectl -n boutique exec deploy/intrus -- curl -s -m 3 http://api/produits; echo "code=$?"
+⟪à relever : rien, code=28 (délai dépassé)⟫
+```
+
+Deux refus, deux natures différentes :
+
+- le `POST` de `front` est refusé **par Envoy**, en couche 7 : la connexion TCP s'est établie, et c'est une **réponse HTTP 403** (`Access denied`) qui revient. L'application voit une erreur HTTP propre ;
+- la requête d'`intrus` est jetée **par le programme eBPF**, en couche 3/4 : le SYN n'obtient jamais de réponse, le client attend son délai. C'est le comportement des NetworkPolicy.
+
+Le prix de la couche 7 : chaque requête concernée traverse un proxy (de l'ordre de la milliseconde en plus), et Envoy consomme de la mémoire sur chaque nœud. On le réserve aux ports où la règle HTTP apporte vraiment quelque chose.
+
+## Hubble : voir passer chaque flux
+
+Hubble enregistre ce que voient les programmes eBPF : chaque flux, avec sa source, sa destination (en **noms** de Pods, grâce aux identités), et son **verdict**. La commande `hubble` interroge le relais :
+
+```bash
+$ kubectl -n kube-system port-forward svc/hubble-relay 4245:80 &
+$ hubble status
+⟪à relever : Healthcheck (via localhost:4245): Ok, Current/Max Flows, Flows/s, Connected Nodes: 2/2⟫
+$ hubble observe -n boutique --verdict DROPPED --last 5
+⟪à relever : les flux d'intrus vers api, verdict DROPPED, avec la raison (Policy denied)⟫
+$ hubble observe -n boutique -t l7 --last 5
+⟪à relever : les flux http-request / http-response, GET /produits FORWARDED et POST /produits DROPPED (ou 403)⟫
+```
+
+Les filtres qui servent tous les jours : `--pod boutique/front`, `--to-pod`, `--verdict DROPPED`, `--protocol http`, `--http-status 403`, `--http-path '/admin.*'`, `-f` pour suivre en direct, `-o json` pour traiter les flux avec `jq`. Comparé aux captures de la leçon 1, c'est une seule commande, pour tout le cluster, qui dit **pourquoi** un paquet a été jeté.
+
+La commande `hubble` (version 1.20.5 dans le lab) est aussi présente dans le conteneur de l'agent, limitée à ce nœud : `kubectl -n kube-system exec ds/cilium -c cilium-agent -- hubble observe --last 5`.
+
+## kube-proxy ou eBPF : le comparatif
+
+| | kube-proxy (iptables) | kube-proxy (nftables) | Cilium (eBPF) |
+| --- | --- | --- | --- |
+| recherche du Service | liste linéaire | map nftables | map eBPF |
+| traduction Pod → Service | DNAT par paquet + conntrack | DNAT par paquet + conntrack | au `connect()`, une fois par connexion |
+| mise à jour | réécriture de chaînes | éléments de map | éléments de map eBPF |
+| politiques | celles du CNI | celles du CNI | identités, couche 3 à 7, DNS (`toFQDNs`) |
+| observation | compteurs, captures | compteurs, captures | Hubble, flux et verdicts nommés |
+| prérequis | presque rien | noyau ≥ 5.13 | noyau récent, et une équipe qui sait lire `cilium-dbg` |
+
+Le dernier point n'est pas une boutade : un datapath eBPF se dépanne avec ses propres outils. `iptables-save` ne montre plus rien d'utile, `conntrack -L` non plus pour le trafic des Pods. C'est un changement de métier autant que de technologie.
+
+## Essaie
+
+Le lab du chapitre ([politiques L7 et observation du trafic avec Cilium](/parcours/kubernetes/reseau-avance/lab-cilium)) démarre avec un cluster où Cilium remplace déjà kindnet et kube-proxy. Tu y retrouves :
+
+<Etapes>
+<Etape title="Vérifier qui fait le travail">
+`kubectl -n kube-system get ds`, puis `cilium-dbg status` dans un agent : plus de kube-proxy, `KubeProxyReplacement: True`. Sur un nœud, `iptables-save | grep -c KUBE`.
+</Etape>
+<Etape title="Voir le connect()">
+Capture sur la veth d'un Pod client pendant un `curl` vers un Service : quelle adresse de destination porte le SYN ?
+</Etape>
+<Etape title="Écrire la politique et la regarder agir">
+Applique une `CiliumNetworkPolicy` HTTP, teste un `GET` et un `POST`, puis `hubble observe -t l7` et `hubble observe --verdict DROPPED`.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+- **Des Pods sans réseau après l'installation**, ou qui gardent une adresse de l'ancien CNI : ils ont été créés avant Cilium. `cilium-dbg endpoint list` ne les connaît pas. Supprime-les pour qu'ils soient recréés.
+- **L'agent Cilium en boucle avec un délai d'accès à `10.96.0.1:443`** ⟪à relever : le message exact si k8sServiceHost est oublié⟫ : kube-proxy est parti, et personne ne traduit plus la ClusterIP de l'API. Il faut `k8sServiceHost` et `k8sServicePort`.
+- **Deux configurations CNI dans `/etc/cni/net.d`** : containerd prend la première par ordre alphabétique. Un `10-kindnet.conflist` oublié à côté de `05-cilium.conflist` ne gêne pas ; un `00-…` en trop, si.
+- **Des règles `KUBE-*` restées en place** après la suppression de kube-proxy : elles continuent de traduire les ClusterIP avec d'anciens endpoints. Nettoie-les sur chaque nœud.
+- **Une politique L7 sans effet** : la règle `http` est sur un port que le client n'utilise pas (le port du **Pod**, `targetPort`, pas celui du Service), ou le chemin ne correspond pas à l'expression régulière (`/produits` ne correspond pas à `/produits/.*`).
+- **`hubble: connect: connection refused`** : pas de port-forward vers `hubble-relay`, ou relais désactivé (`hubble.relay.enabled`). La commande vise `localhost:4245` par défaut.
+
+## À retenir
+
+- **eBPF** : des programmes vérifiés puis compilés dans le noyau, accrochés à XDP, à `tc` (interfaces) ou aux sockets, qui lisent des **maps** remplies par un agent. Mettre à jour, c'est écrire dans une map.
+- **Cilium** : `cilium-agent` (DaemonSet : CNI, programmes, maps, politiques), `cilium-operator`, `cilium-envoy` (couche 7), Hubble et `hubble-relay`.
+- Remplacer kube-proxy : `kubeProxyReplacement=true` et `k8sServiceHost`/`k8sServicePort`, car la ClusterIP de l'API ne marche plus sans lui. Nettoyer les restes de l'ancien CNI et de kube-proxy, et recréer les Pods existants.
+- Pour le trafic des Pods, Cilium traduit au **`connect()`** : la ClusterIP n'apparaît dans aucun paquet. Pour le trafic externe, des programmes `tc` et sa propre table de connexions.
+- Les politiques reposent sur des **identités** (labels → numéro), pas sur des listes d'IP. Une règle `http` dans une `CiliumNetworkPolicy` redirige le port vers **Envoy** : refus en `403`, là où la couche 3/4 jette les paquets.
+- **Hubble** : `hubble observe` avec `--verdict DROPPED`, `-t l7`, `--http-status`… dit qui parle à qui, et pourquoi un flux a été jeté.

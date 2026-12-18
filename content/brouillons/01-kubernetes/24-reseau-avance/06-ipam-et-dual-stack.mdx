@@ -1,0 +1,253 @@
+---
+title: "IPAM, plages des Pods et des Services, dual-stack"
+description: "Qui distribue les adresses du cluster et selon quelles règles : --cluster-cidr et les podCIDR par nœud, ce que fait le CNI de son côté, --service-cluster-ip-range, les bandes statique et dynamique, les objets ServiceCIDR et IPAddress pour agrandir la plage des Services à chaud, et le dual-stack IPv4/IPv6."
+duration: 15
+---
+
+Trois plages d'adresses cohabitent dans un cluster, et aucune ne se change facilement après coup :
+
+- le réseau des **nœuds** (dans tes labs, le réseau Docker `172.19.0.0/16`), choisi par l'infrastructure ;
+- la plage des **Pods** (`10.244.0.0/16`), découpée en un morceau par nœud ;
+- la plage des **Services** (`10.96.0.0/16`), où sont tirées les ClusterIP.
+
+Les incidents qu'elles provoquent arrivent tard et font mal : un nouveau nœud qui reste sans réseau parce que la plage des Pods est épuisée, une création de Service refusée parce qu'il n'y a plus de ClusterIP, un VPN d'entreprise qui chevauche la plage des Pods et rend une partie du réseau injoignable. Cette leçon montre qui distribue quoi, avec quels réglages et quels chiffres, et comment Kubernetes 1.36 permet enfin d'agrandir la plage des Services sans tout reconstruire.
+
+L'**IPAM** (*IP Address Management*, la gestion des adresses) a été présentée au chapitre 6 côté CNI ([CNI et communication](/parcours/kubernetes/services/cni-et-communication)) : l'IPAM `host-local` de kindnet range une adresse par fichier dans `/run/cni-ipam-state`. On remonte ici d'un étage, vers le control plane.
+
+## Les Pods : une plage, découpée par nœud
+
+```bash
+$ kubectl -n kube-system get pod kube-controller-manager-controlplane -o yaml | grep -E 'cidr'
+⟪à relever : lignes --allocate-node-cidrs=true, --cluster-cidr=10.244.0.0/16 (et --service-cluster-ip-range si présent) ; script exp6.sh⟫
+$ kubectl -n kube-system get pod kube-apiserver-controlplane -o yaml | grep service-cluster-ip-range
+⟪à relever : - --service-cluster-ip-range=10.96.0.0/16⟫
+```
+
+`kubeadm init` a transmis `podSubnet` au **kube-controller-manager** sous la forme de deux options :
+
+- `--cluster-cidr=10.244.0.0/16` : la plage des Pods de tout le cluster ;
+- `--allocate-node-cidrs=true` : active le contrôleur **nodeipam**, qui donne à chaque nœud, à son arrivée, un morceau de cette plage.
+
+La taille du morceau vient de `--node-cidr-mask-size`, absent ici, donc à sa valeur par défaut : **/24 en IPv4** (et /64 en IPv6). Le résultat est écrit dans `spec.podCIDR` (et `spec.podCIDRs`, la liste, utile en dual-stack) de chaque Node :
+
+```bash
+$ kubectl get nodes -o custom-columns=NOM:.metadata.name,PODCIDR:.spec.podCIDR,PODCIDRS:.spec.podCIDRs
+⟪à relever : controlplane 10.244.0.0/24, node01 10.244.1.0/24, node02 10.244.2.0/24 (vérifier l'attribution réelle)⟫
+```
+
+Fais le calcul, il dimensionne le cluster :
+
+| Réglage | Valeur | Conséquence |
+| --- | --- | --- |
+| `--cluster-cidr` | /16 | 65 536 adresses de Pods au total |
+| `--node-cidr-mask-size` | /24 | 256 adresses par nœud, dont 254 utilisables (la passerelle `.1` en prend une) |
+| nombre de nœuds possible | 2^(24−16) | **256 nœuds**, pas un de plus |
+| `maxPods` du kubelet | 110 (défaut) | au plus 110 Pods par nœud |
+
+Pourquoi 254 adresses pour 110 Pods ? Parce qu'une adresse n'est rendue que quand le Pod est réellement détruit : pendant une mise à jour progressive, les Pods en `Terminating` gardent la leur pendant que les nouveaux en prennent une. La marge d'un facteur deux évite l'épuisement pendant les pics de rotation.
+
+<Encadre type="attention" title="Le podCIDR d'un nœud ne change jamais">
+Une fois écrit, `spec.podCIDR` est **immuable** : l'API refuse toute modification. Changer `--cluster-cidr` ou `--node-cidr-mask-size` ne touche que les nœuds qui arrivent ensuite. Pour réduire le podCIDR d'un nœud existant, il faut le retirer du cluster et le faire revenir.
+</Encadre>
+
+### Quand la plage est épuisée
+
+Avec un `/16` découpé en `/24`, le 257ᵉ nœud ne reçoit rien. Il rejoint le cluster, mais le contrôleur nodeipam publie un événement et le laisse sans podCIDR :
+
+```bash
+$ kubectl get events --field-selector involvedObject.name=node257
+⟪à relever : événement CIDRNotAvailable (reproductible avec un cluster kind dont podSubnet est un /23 et 3 nœuds : le 3e nœud n'a plus de /24)⟫
+```
+
+Avec un CNI qui lit `spec.podCIDR` (comme kindnet), ce nœud ne reçoit jamais de configuration réseau : il reste `NotReady` (`container runtime network not ready: NetworkReady=false … cni plugin not initialized`), et ses Pods restent en `ContainerCreating`. Le seul remède est de planifier la plage **avant** : un `/16` en `/24` pour un cluster qui pourrait dépasser 200 nœuds est une erreur de conception, pas une panne.
+
+### Le CNI a souvent sa propre IPAM
+
+`spec.podCIDR` n'est qu'une proposition. Chaque CNI décide s'il la suit :
+
+| CNI | D'où viennent les IP des Pods |
+| --- | --- |
+| kindnet, Flannel, Calico en mode `host-local` | `spec.podCIDR` du nœud (IPAM `host-local`) |
+| Calico (par défaut) | ses propres **IPPools**, découpés en blocs de /26 attribués à la demande aux nœuds : un nœud peut avoir plusieurs blocs |
+| Cilium en mode `cluster-pool` (son défaut) | sa propre plage (`clusterPoolIPv4PodCIDRList`), découpée par le cilium-operator et rangée dans les objets **CiliumNode** |
+| Cilium en mode `kubernetes` | `spec.podCIDR`, comme kindnet |
+| AWS VPC CNI, Azure CNI | de **vraies adresses du réseau du cloud**, attachées aux interfaces de la machine : le nombre de Pods par nœud dépend alors du type de machine |
+
+Conséquence pratique : sur un cluster Calico, `kubectl get nodes -o custom-columns=…podCIDR` peut afficher une plage que **personne n'utilise**. Pour savoir d'où vient vraiment l'IP d'un Pod, il faut regarder l'IPAM du CNI (`calicoctl ipam show`, `kubectl get ciliumnodes`), pas le Node.
+
+## Les Services : une plage, gérée par l'API server
+
+La plage des ClusterIP vient de `--service-cluster-ip-range` sur l'API server (`serviceSubnet` dans kubeadm, `10.96.0.0/12` par défaut ; `10.96.0.0/16` dans tes labs). Contrairement aux Pods, **aucun contrôleur** n'attribue ces adresses : c'est l'API server lui-même, au moment où il valide la création du Service. Deux adresses sont réservées par convention :
+
+- la **première** adresse utilisable, `10.96.0.1`, va toujours au Service `kubernetes` du namespace `default` (l'API server vu depuis les Pods) ;
+- kubeadm donne la **dixième**, `10.96.0.10`, au Service `kube-dns`. Ce n'est pas une règle de Kubernetes, mais une valeur que le kubelet doit connaître (`clusterDNS` dans sa configuration), d'où son choix fixe.
+
+### Bande statique et bande dynamique
+
+Quand tu demandes une ClusterIP précise (`spec.clusterIP: 10.96.0.53`), elle peut entrer en collision avec une adresse déjà tirée au hasard pour un autre Service, et la création échoue. Pour limiter ce risque, la plage est coupée en deux bandes :
+
+- la **bande basse**, de taille `min(max(16, taille/16), 256)` adresses, est réservée en priorité aux **adresses choisies** ;
+- l'allocation **automatique** pioche d'abord dans le reste de la plage, et ne déborde dans la bande basse que si le reste est plein.
+
+Pour un `/16` : 65 536 / 16 = 4 096, plafonné à 256. Les ClusterIP automatiques évitent donc `10.96.0.0` à `10.96.0.255`, et c'est là qu'il faut choisir les adresses fixes (comme `10.96.0.10` pour le DNS). Pour un `/24` de 256 adresses, la bande basse fait 16 adresses.
+
+## ServiceCIDR et IPAddress : la plage devient un objet
+
+Jusqu'en 1.32, la plage des Services était un **masque de bits** rangé dans etcd, et la changer voulait dire redémarrer tous les API servers avec une nouvelle option, sans pouvoir l'agrandir proprement. Depuis Kubernetes 1.33, un nouvel allocateur est stable (fonctionnalité `MultiCIDRServiceAllocator`, verrouillée à activée en 1.36) : la plage est décrite par des objets **ServiceCIDR**, et chaque adresse attribuée est un objet **IPAddress**. Les deux sont dans le groupe `networking.k8s.io/v1` :
+
+```bash
+$ kubectl api-resources --api-group=networking.k8s.io
+⟪à relever : ingressclasses, ingresses, ipaddresses (ip), networkpolicies, servicecidrs (colonne APIVERSION networking.k8s.io/v1)⟫
+```
+
+Au démarrage, l'API server crée le ServiceCIDR `kubernetes` à partir de son option :
+
+```bash
+$ kubectl get servicecidrs
+⟪à relever : NAME kubernetes, CIDRS 10.96.0.0/16⟫
+$ kubectl get servicecidr kubernetes -o yaml
+⟪à relever : spec.cidrs, finalizers (networking.k8s.io/service-cidr-finalizer), status.conditions Ready⟫
+```
+
+Et chaque ClusterIP a son objet, dont le nom **est** l'adresse :
+
+```bash
+$ kubectl get ipaddresses
+⟪à relever : 10.96.0.1 → default/services/kubernetes, 10.96.0.10 → kube-system/services/kube-dns…⟫
+$ kubectl get ipaddress 10.96.0.10 -o yaml
+⟪à relever : spec.parentRef (group, resource services, namespace kube-system, name kube-dns) et le label ipaddress.kubernetes.io/managed-by⟫
+```
+
+Cette représentation change deux choses en production :
+
+1. **L'unicité est garantie par l'API** : deux Services ne peuvent pas créer le même objet `IPAddress`, puisque son nom est l'adresse. Plus besoin de verrou global sur un masque de bits.
+2. **La plage s'agrandit à chaud** : on ajoute un ServiceCIDR, et l'allocateur s'en sert dès que le premier est plein.
+
+### Expérience : agrandir la plage sans redémarrer
+
+Demande une ClusterIP hors de la plage, dans `10.97.0.0/24` :
+
+```bash
+$ kubectl create service clusterip hors-plage --tcp=80 --clusterip=10.97.0.10
+⟪à relever : le message d'erreur exact (attendu : The Service "hors-plage" is invalid: spec.clusterIPs: Invalid value: …)⟫
+$ kubectl apply -f servicecidr-extra.yaml        # spec.cidrs: [10.97.0.0/24]
+servicecidr.networking.k8s.io/extra created
+$ kubectl get servicecidrs
+⟪à relever : kubernetes 10.96.0.0/16 et extra 10.97.0.0/24⟫
+$ kubectl create service clusterip hors-plage --tcp=80 --clusterip=10.97.0.10
+service/hors-plage created
+$ kubectl get ipaddress 10.97.0.10
+⟪à relever : la ligne de l'IPAddress, PARENTREF default/services/hors-plage⟫
+```
+
+Le fichier `servicecidr-extra.yaml` tient en cinq lignes :
+
+```yaml title="servicecidr-extra.yaml"
+apiVersion: networking.k8s.io/v1
+kind: ServiceCIDR
+metadata:
+  name: extra
+spec:
+  cidrs: [10.97.0.0/24]
+```
+
+Supprime ensuite ce ServiceCIDR alors qu'une adresse y est encore attribuée : l'objet passe en suppression mais reste bloqué par son finalizer, avec une condition qui dit pourquoi.
+
+```bash
+$ kubectl delete servicecidr extra --wait=false
+servicecidr.networking.k8s.io "extra" deleted
+$ kubectl get servicecidr extra -o yaml
+⟪à relever : deletionTimestamp posé, finalizer toujours là, condition Ready=False avec sa reason et son message (attendu : des IPAddress de la plage sont encore utilisées)⟫
+$ kubectl delete svc hors-plage
+$ kubectl get servicecidr extra
+⟪à relever : Error from server (NotFound) après quelques secondes⟫
+```
+
+Dès que le dernier Service de la plage disparaît, le finalizer est retiré et le ServiceCIDR s'en va. C'est le mécanisme vu au chapitre 18 ([finalizers et ramasse-miettes](/parcours/kubernetes/api-en-profondeur/finalizers-et-gc)) appliqué au réseau.
+
+<Encadre type="attention" title="Ajouter une plage n'est pas tout">
+Le ServiceCIDR ne parle qu'à l'API server. kube-proxy, lui, n'a pas besoin de connaître la plage (il écrit une règle par ClusterIP). Mais d'autres composants peuvent l'avoir en dur : une option `--service-cluster-ip-range` du kube-controller-manager, une règle de pare-feu, une exception `noProxy`, la plage `nonMasqueradeCIDRs` d'un agent de masquerade, la configuration d'un CNI qui traite la plage des Services à part. Avant d'ajouter une plage en production, cherche qui d'autre la connaît.
+</Encadre>
+
+## Dual-stack : IPv4 et IPv6 à la fois
+
+Le **dual-stack** (stable depuis Kubernetes 1.23) donne à chaque Pod et à chaque Service une adresse IPv4 **et** une adresse IPv6. Il se décide à l'installation, à quatre endroits :
+
+| Où | Réglage |
+| --- | --- |
+| kube-controller-manager | `--cluster-cidr=10.244.0.0/16,fd00:10:244::/56`, et un `--node-cidr-mask-size-ipv4` / `-ipv6` |
+| API server | `--service-cluster-ip-range=10.96.0.0/16,fd00:10:96::/112` |
+| kubelet | une adresse de chaque famille pour le nœud (`--node-ip`) |
+| CNI | doit savoir attribuer deux adresses et router les deux familles |
+
+Ce qui change ensuite dans les objets :
+
+- un **Node** a deux `podCIDRs` ;
+- un **Pod** a deux entrées dans `status.podIPs` (`status.podIP` reste la première) ;
+- un **Service** a trois champs : `ipFamilyPolicy` (`SingleStack`, `PreferDualStack` ou `RequireDualStack`), `ipFamilies` (l'ordre des familles, la première est la « principale ») et `clusterIPs` (les adresses). `clusterIP` reste égal à la première.
+
+Sur un cluster qui n'a qu'une famille, la demande échoue proprement, ce qui te montre au passage ce que le champ attend :
+
+```bash
+$ kubectl patch svc web -p '{"spec":{"ipFamilyPolicy":"RequireDualStack"}}'
+⟪à relever : le message de refus exact sur un cluster IPv4 seul⟫
+$ kubectl get svc web -o jsonpath='{.spec.ipFamilies} {.spec.ipFamilyPolicy} {.spec.clusterIPs}'
+⟪à relever : ["IPv4"] SingleStack ["10.96.x.y"]⟫
+```
+
+Trois pièges reviennent souvent :
+
+- `ipFamilies` d'un Service existant ne peut pas être réordonné ni réduit à chaud : passer de `SingleStack` à `PreferDualStack` ajoute une famille, mais changer la famille principale impose de recréer le Service ;
+- un Service **headless** dual-stack publie des enregistrements `A` **et** `AAAA` : un client qui préfère IPv6 essaiera d'abord l'adresse IPv6 du Pod, et une application qui n'écoute que sur `0.0.0.0` (IPv4) refusera la connexion ;
+- les NetworkPolicy avec `ipBlock` doivent être écrites pour les deux familles, sinon le trafic IPv6 passe à côté de la règle.
+
+## Planifier les plages
+
+Avant d'installer un cluster, trois questions évitent la plupart des drames :
+
+1. **Combien de nœuds, combien de Pods par nœud, à cinq ans ?** Choisis `--cluster-cidr` et `--node-cidr-mask-size` en conséquence. Un `/16` en `/24` plafonne à 256 nœuds ; un `/14` en `/24` monte à 1 024.
+2. **Quelles plages sont déjà prises ?** Le réseau des nœuds, les VPN, les réseaux des autres clusters (s'ils doivent communiquer), les plages du fournisseur cloud. Un chevauchement rend des adresses injoignables, sans message d'erreur clair.
+3. **Le CNI suit-il le podCIDR ou sa propre IPAM ?** Si c'est sa propre IPAM, c'est **là** qu'il faut planifier, et la plage du kube-controller-manager devient presque décorative.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Lis les plages">
+
+```bash
+$ kubectl get nodes -o custom-columns=NOM:.metadata.name,PODCIDR:.spec.podCIDR
+$ kubectl -n kube-system get pod kube-controller-manager-controlplane -o yaml | grep -E 'cidr'
+$ kubectl get servicecidrs
+$ kubectl get ipaddresses
+```
+
+Retrouve l'adresse du Service `kubernetes` et celle de `kube-dns` dans la liste des IPAddress.
+</Etape>
+<Etape title="Agrandis la plage des Services">
+Crée un ServiceCIDR `extra` pour `10.97.0.0/24`, puis un Service avec `--clusterip=10.97.0.10`. Vérifie que l'objet IPAddress `10.97.0.10` existe et qu'il pointe vers ton Service (`parentRef`).
+</Etape>
+<Etape title="Observe la protection">
+Supprime le ServiceCIDR `extra` avec `--wait=false`, puis lis ses conditions (`kubectl get servicecidr extra -o yaml`). Supprime le Service : le ServiceCIDR disparaît.
+</Etape>
+<Etape title="Regarde l'IPAM du nœud">
+Dans l'onglet « ssh node01 » : `ls /run/cni-ipam-state/kindnet` et `cat /run/cni-ipam-state/kindnet/last_reserved_ip.0`. Compare avec `kubectl get pods -A -o wide --field-selector spec.nodeName=node01`.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+- **`Invalid value: "10.97.0.10": provided IP is not in the valid range`** : la ClusterIP demandée n'est dans aucun ServiceCIDR. Ajoute une plage, ou choisis une adresse dans la bande basse de la plage existante.
+- **`provided IP is already allocated`** : l'adresse existe déjà comme objet IPAddress. `kubectl get ipaddress <ip> -o yaml` dit à quel Service elle appartient.
+- **Un nouveau nœud `NotReady`, sans `spec.podCIDR`, avec un événement `CIDRNotAvailable`** : la plage des Pods est épuisée. Rien à réparer sur le nœud.
+- **Des Pods en `ContainerCreating` avec `failed to allocate for range 0: no IP addresses available in range set`** : l'IPAM `host-local` du nœud est pleine. Soit trop de Pods (vérifie `maxPods`), soit des fichiers d'adresses jamais libérés après un redémarrage brutal du nœud (dans `/run/cni-ipam-state` ou `/var/lib/cni/networks`).
+- **Une partie du réseau de l'entreprise injoignable depuis les Pods** : une de ses plages chevauche celle des Pods ou des Services. Le nœud croit que ces adresses sont « chez lui ».
+
+## À retenir
+
+- La plage des Pods (`--cluster-cidr`) est découpée par le contrôleur **nodeipam** du kube-controller-manager en un **podCIDR par nœud** (/24 par défaut), immuable. `/16` en `/24` = 256 nœuds maximum, 254 adresses pour 110 Pods par nœud.
+- Beaucoup de CNI (Calico, Cilium en `cluster-pool`, les CNI des clouds) ont **leur propre IPAM** : le podCIDR du Node n'est alors qu'indicatif.
+- Les ClusterIP sont attribuées par l'**API server**. La première adresse va au Service `kubernetes`, la bande basse (au plus 256 adresses) est réservée en priorité aux adresses fixes.
+- Depuis 1.33 (stable), la plage des Services est faite d'objets **ServiceCIDR**, et chaque ClusterIP est un objet **IPAddress** (`networking.k8s.io/v1`). On agrandit la plage à chaud en ajoutant un ServiceCIDR ; un finalizer empêche de supprimer une plage encore utilisée.
+- Le **dual-stack** se décide à l'installation (deux plages partout et un CNI qui suit). Un Service le demande avec `ipFamilyPolicy` et liste ses familles dans `ipFamilies`.

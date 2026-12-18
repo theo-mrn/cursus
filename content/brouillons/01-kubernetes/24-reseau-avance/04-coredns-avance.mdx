@@ -1,0 +1,294 @@
+---
+title: "CoreDNS avancé : Corefile, ndots et son coût, domaines délégués, NodeLocal DNSCache"
+description: "Le Corefile du cluster plugin par plugin, l'ordre réel d'exécution, puis le coût de ndots:5 mesuré dans les journaux de CoreDNS (glibc et musl), la course conntrack des 5 secondes, les pièges de dnsPolicy avec hostNetwork, les domaines délégués et la réécriture de noms, et NodeLocal DNSCache installé et démonté sur un vrai cluster."
+duration: 20
+---
+
+Le DNS est la dépendance que personne ne surveille, jusqu'au jour où il tombe. Quelques chiffres de production pour situer l'enjeu :
+
+- une application qui appelle `api.paiement.example.com` (3 points) depuis un Pod envoie à CoreDNS **8 requêtes** par résolution, dont 6 échouent par construction ;
+- un service à 2 000 requêtes par seconde qui résout un nom externe à chaque appel génère donc 16 000 requêtes DNS par seconde, pour un seul Pod ;
+- sur des noyaux anciens, une partie de ces requêtes se perdait au hasard, et chacune coûtait **5 secondes** d'attente à l'application.
+
+Le chapitre 6 a présenté CoreDNS, la ligne `search` et `ndots` ([Le DNS du cluster](/parcours/kubernetes/services/dns-interne)), et le chapitre 14 ses pannes classiques ([réseau en erreur](/parcours/kubernetes/depannage/reseau-en-erreur)). Cette leçon les mesure, puis montre ce qu'on change en production.
+
+## Le Corefile, plugin par plugin
+
+```bash
+$ kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}'
+⟪à relever : le Corefile complet de kubeadm 1.36 (exp4.sh, out/11-corefile.txt), et la version de l'image CoreDNS⟫
+```
+
+⟪à relever et adapter : le tableau ci-dessous suppose le Corefile habituel de kubeadm (errors, `health { lameduck 5s }`, ready, `kubernetes … { pods insecure; fallthrough in-addr.arpa ip6.arpa; ttl 30 }`, prometheus :9153, `forward . /etc/resolv.conf { max_concurrent 1000 }`, cache 30 (avec ou sans bloc disable), loop, reload, loadbalance). Corriger chaque ligne d'après la sortie réelle.⟫
+
+| Plugin | Ce qu'il fait | Ce qu'il faut en savoir |
+| --- | --- | --- |
+| `errors` | écrit les erreurs dans le journal | rien d'autre : pas les requêtes |
+| `health { lameduck 5s }` | répond sur `:8080/health` | à l'arrêt, continue de servir 5 s : le temps que le Pod sorte des endpoints |
+| `ready` | répond sur `:8181/ready` quand tous les plugins sont prêts | c'est la readiness probe du Pod |
+| `kubernetes cluster.local in-addr.arpa ip6.arpa` | répond aux noms du cluster, depuis un cache des Services et EndpointSlices (des informers) | `pods insecure` : répond à `10-244-1-5.default.pod.cluster.local` sans vérifier que le Pod existe ; `ttl 30` : durée de vie des réponses |
+| `prometheus :9153` | expose les métriques | la source de tous les chiffres de cette leçon |
+| `forward . /etc/resolv.conf` | transmet tout le reste aux serveurs du **nœud** | les Pods CoreDNS ont `dnsPolicy: Default` : ils héritent du DNS du nœud ; `max_concurrent 1000` : au-delà, `SERVFAIL` immédiat |
+| `cache 30` | garde les réponses 30 s au plus | réponses positives **et** négatives (NXDOMAIN) |
+| `loop` | détecte une boucle de transmission | arrête CoreDNS s'il se transmet ses propres requêtes |
+| `reload` | relit le Corefile quand la ConfigMap change | toutes les 30 s environ, sans redémarrage |
+| `loadbalance` | mélange l'ordre des enregistrements `A` | répartition côté client pour les Services headless |
+
+<Encadre type="attention" title="L'ordre du Corefile ne compte pas">
+Dans un bloc, l'ordre d'écriture des plugins n'a **aucun** effet. L'ordre d'exécution est fixé à la compilation de CoreDNS (le fichier `plugin.cfg` de son code source) : par exemple `log` passe avant `cache`, qui passe avant `rewrite`, qui passe avant `kubernetes`, qui passe avant `forward`. Déplacer `forward` en tête du bloc ne le fera pas passer avant `kubernetes`.
+</Encadre>
+
+Le Corefile peut contenir **plusieurs blocs** de serveur, un par zone. Pour chaque requête, CoreDNS choisit le bloc dont la zone est la plus **précise** : un bloc `corp.internal:53` attrape `ldap.corp.internal`, le bloc `.:53` attrape tout le reste. C'est la base des domaines délégués, plus bas.
+
+## ndots:5, mesuré
+
+Le `resolv.conf` d'un Pod du namespace `default` :
+
+```bash
+$ kubectl exec glibc -- cat /etc/resolv.conf
+⟪à relever : search default.svc.cluster.local svc.cluster.local cluster.local [+ suffixes du nœud éventuels], nameserver 10.96.0.10, options ndots:5 (exp4.sh, out/12-ndots.txt)⟫
+```
+
+Pour voir les requêtes, il faut le plugin `log`, absent par défaut (il écrit une ligne par requête : on ne l'active pas en permanence sur un gros cluster). Ajoute `log` dans le bloc `.:53` de la ConfigMap, puis attends le rechargement ou redémarre CoreDNS :
+
+```bash
+$ kubectl -n kube-system edit cm coredns            # ajoute « log » sous « errors »
+$ kubectl -n kube-system rollout restart deploy coredns
+```
+
+Puis une seule résolution, depuis un Pod Debian (la glibc, la bibliothèque C de la plupart des images) :
+
+```bash
+$ kubectl exec glibc -- getent ahosts kubernetes.io
+⟪à relever : la réponse de getent⟫
+$ kubectl -n kube-system logs -l k8s-app=kube-dns --since=10s | grep <IP du Pod glibc>
+⟪à relever : les lignes [INFO] <IP>:<port> - <id> "A IN kubernetes.io.default.svc.cluster.local. udp …" NXDOMAIN …, puis AAAA, pour chaque suffixe, puis le nom absolu NOERROR⟫
+```
+
+Lis ces lignes dans l'ordre. `kubernetes.io` contient **un** point, moins que `ndots:5` : la glibc l'essaie d'abord avec chaque suffixe de `search`, et seulement à la fin tel quel. Pour chaque nom candidat, elle envoie **deux** questions en parallèle, `A` (IPv4) et `AAAA` (IPv6). Le compte :
+
+```text
+requêtes = 2 × (nombre de suffixes de search + 1)
+         = 2 × (3 + 1) = 8         dont 6 NXDOMAIN inutiles
+```
+
+⟪à relever : le nombre réel, et l'adapter si le nœud ajoute des suffixes de search⟫
+
+Pour un nom **du cluster** comme `web`, la première tentative (`web.default.svc.cluster.local`) réussit : 2 requêtes. Le coût de `ndots:5` ne frappe que les noms **externes** et les noms d'autres namespaces écrits en entier sans point final.
+
+### musl n'est pas la glibc
+
+Les images Alpine (et netshoot) utilisent **musl**, une autre bibliothèque C, qui résout autrement : elle interroge tous les serveurs de `resolv.conf` en parallèle, elle ignore la plupart des options (sauf `ndots`, `attempts` et `timeout`), et elle n'avait pas de support de `search` avant sa version 1.1.13. Mesure avec le `curl` de netshoot :
+
+```bash
+$ kubectl exec client -- curl -s -o /dev/null -w '%{http_code}\n' https://kubernetes.io
+$ kubectl -n kube-system logs -l k8s-app=kube-dns --since=10s | grep <IP du Pod client>
+⟪à relever : le nombre et l'ordre des requêtes de musl pour le même nom⟫
+```
+
+Les applications en Go (qui embarquent leur propre résolveur, sauf compilation avec cgo), en Java (cache interne de la JVM, `networkaddress.cache.ttl`) ou en Node.js ont encore d'autres comportements. Mesure toujours avec **l'image réelle** de l'application.
+
+### Les trois remèdes
+
+<Etapes>
+<Etape title="Le point final dans la configuration">
+`api.paiement.example.com.` (avec le point) est un nom **absolu** : jamais complété avec `search`, 2 requêtes au lieu de 8. Gratuit, mais il faut toucher la configuration de chaque application, et certains clients HTTP envoient le point final dans l'en-tête `Host`, ce que certains serveurs refusent.
+</Etape>
+<Etape title="Baisser ndots pour le Pod">
+`spec.dnsConfig.options: [{name: ndots, value: "2"}]` : un nom avec 2 points ou plus est essayé tel quel en premier. Les noms courts du cluster (`web`, `web.autre-ns`) gardent leur complétion. Mais `web.autre-ns.svc` (2 points) part d'abord tel quel, échoue, puis seulement passe par `search` : choisis la valeur en fonction des noms que l'application utilise vraiment.
+</Etape>
+<Etape title="Résoudre moins souvent">
+Un cache dans l'application (ou un pool de connexions qui garde ses connexions), et un cache sur le nœud (NodeLocal DNSCache, plus bas). C'est le remède qui marche pour toutes les applications à la fois.
+</Etape>
+</Etapes>
+
+La métrique qui trahit le problème : la part de `NXDOMAIN` dans les réponses de CoreDNS.
+
+```bash
+$ kubectl -n kube-system port-forward deploy/coredns 9153 &
+$ curl -s localhost:9153/metrics | grep -E '^coredns_dns_responses_total'
+⟪à relever : les compteurs par rcode (NOERROR, NXDOMAIN) après les essais⟫
+```
+
+Au-delà de 50 % de `NXDOMAIN`, la plupart des requêtes de ton cluster sont des essais de suffixes.
+
+### La course conntrack des 5 secondes
+
+La glibc envoie `A` et `AAAA` **depuis le même socket UDP, au même instant**. Pour conntrack, ce sont deux premiers paquets d'un même flux (même source, même destination, mêmes ports) qui arrivent en parallèle sur deux CPU, chacun traduit par le DNAT de kube-proxy. Sur les noyaux antérieurs à 5.0 environ, l'insertion de la seconde entrée pouvait échouer : le paquet était jeté (compteur `insert_failed` de `conntrack -S`). La glibc attendait alors son `timeout` (5 s par défaut) avant de réessayer. Symptôme : des résolutions qui prennent exactement 5 s, au hasard, sous charge.
+
+Les noyaux récents résolvent la plupart de ces collisions, mais le phénomène reste instructif, et les remèdes historiques se croisent encore : l'option glibc `single-request-reopen` (une question à la fois, chacune sur un nouveau socket), ou NodeLocal DNSCache, qui évite conntrack pour le DNS.
+
+## dnsPolicy : le piège de hostNetwork
+
+Les quatre valeurs de `dnsPolicy` ont été vues au chapitre 6. Une seule surprend en production : un Pod avec `hostNetwork: true` et la politique par défaut, `ClusterFirst`, **n'utilise pas** CoreDNS. Le kubelet lui donne le `resolv.conf` du nœud, comme `Default` :
+
+```bash
+$ kubectl exec <Pod en hostNetwork> -- cat /etc/resolv.conf
+⟪à relever : le resolv.conf du nœud (nameserver du réseau Docker, pas 10.96.0.10)⟫
+```
+
+Raison : un Pod en `hostNetwork` partage le réseau du nœud, et le nœud lui-même ne sait rien de `cluster.local`. Pour qu'un tel Pod (agent de supervision, contrôleur Ingress en `hostNetwork`) résolve les Services, il faut `dnsPolicy: ClusterFirstWithHostNet`. Le lab du chapitre te le fait réparer.
+
+Deux limites du kubelet, à connaître quand on fabrique un `dnsConfig` :
+
+- au plus **3** `nameserver` (au-delà, les suivants sont ignorés) ;
+- au plus **32** suffixes de `search` (et 2 048 caractères). Au-delà, le kubelet tronque la liste et publie un événement sur le Pod : `Search Line limits were exceeded, some search paths have been omitted, the applied search line is: …`.
+
+## Domaines délégués et réécriture
+
+### Un domaine délégué (stub domain)
+
+L'entreprise a son propre DNS pour `corp.internal`. Plutôt que de le faire connaître à chaque Pod, on le déclare **une fois** dans CoreDNS, avec un bloc de serveur pour cette zone :
+
+```text title="Corefile (extrait)"
+corp.internal:53 {
+    errors
+    cache 30
+    forward . 10.96.143.20
+}
+```
+
+Tout ce qui finit par `corp.internal` va au DNS de l'entreprise ; le reste ne change pas. Expérience, avec un « DNS d'entreprise » simulé par un second CoreDNS (Service `corp-dns` du namespace `infra`) :
+
+```bash
+$ kubectl exec glibc -- getent hosts stock.corp.internal; echo "code=$?"
+⟪à relever : code=2, rien (avant)⟫
+$ kubectl -n kube-system edit cm coredns            # ajout du bloc corp.internal:53
+⟪à relever : le délai réel avant que le plugin reload prenne la modification, et la ligne « Reloading » / « plugin/reload: Running configuration SHA512 = … » du journal (exp4.sh, out/13-stub.txt)⟫
+$ kubectl exec glibc -- getent hosts stock.corp.internal
+⟪à relever : 10.10.0.42      stock.corp.internal⟫
+```
+
+Trois remarques de production :
+
+- `forward` attend des **adresses IP** : CoreDNS ne peut pas se demander à lui-même où se trouve son serveur de destination ;
+- chaque bloc a **son** cache, ses métriques (étiquette `server="dns://:53"` et `zones`) et son `forward` avec ses propres vérifications de santé (`health_check`, toutes les 0,5 s par défaut) ;
+- un domaine délégué avec `ndots:5` coûte quand même les essais de suffixes : `stock.corp.internal` passe d'abord par `stock.corp.internal.default.svc.cluster.local`. Le bloc délégué ne voit que la dernière tentative.
+
+### Réécrire un nom
+
+Le plugin `rewrite` modifie la question **avant** qu'elle soit traitée. Le cas typique est une migration : une vieille application appelle `db.legacy.local`, et la base est maintenant le Service `web.default` (dans l'expérience) :
+
+```text title="Corefile (extrait du bloc .:53)"
+rewrite name exact db.legacy.local web.default.svc.cluster.local
+```
+
+```bash
+$ kubectl exec client -- dig db.legacy.local
+⟪à relever : la section QUESTION et la section ANSWER de dig (nom demandé, nom renvoyé)⟫
+$ kubectl exec glibc -- getent hosts db.legacy.local
+⟪à relever : l'adresse renvoyée (ClusterIP de web), ou l'échec si la réponse porte l'autre nom ; décider s'il faut l'option « answer auto » et l'ajouter à la règle ci-dessus⟫
+```
+
+Le point délicat est la **réponse** : un client qui demande `db.legacy.local` attend une réponse pour `db.legacy.local`. Si la réponse parle de `web.default.svc.cluster.local`, certains résolveurs l'acceptent, d'autres la jettent. Vérifie toujours avec la bibliothèque de l'application, pas seulement avec `dig`.
+
+## NodeLocal DNSCache
+
+Tout ce qui précède a un point commun : chaque requête traverse le réseau jusqu'à un Pod CoreDNS, souvent sur un autre nœud, en UDP, avec une entrée conntrack et un DNAT. **NodeLocal DNSCache** place un cache DNS sur **chaque nœud**, que les Pods atteignent sans quitter leur machine.
+
+### L'architecture
+
+<Etapes>
+<Etape title="Un DaemonSet en hostNetwork">
+`node-local-dns` (image `registry.k8s.io/dns/k8s-dns-node-cache`, un CoreDNS spécialisé) tourne sur chaque nœud, dans le réseau du nœud.
+</Etape>
+<Etape title="Une interface factice avec deux adresses">
+Au démarrage, il crée une interface `nodelocaldns` (type *dummy*) et y pose une adresse locale, `169.254.20.10`, **et la ClusterIP de kube-dns** (`10.96.0.10`). Les Pods, qui envoient toujours à `10.96.0.10`, tombent sur le cache local : rien à changer dans le kubelet ni dans les Pods.
+</Etape>
+<Etape title="Des règles NOTRACK">
+Il ajoute des règles dans la table `raw` d'iptables : les paquets DNS vers ces deux adresses **ne passent pas par conntrack** (`-j NOTRACK`). Plus de DNAT, plus d'entrée conntrack, plus de course des 5 secondes.
+</Etape>
+<Etape title="Un Service pour remonter vers CoreDNS">
+Pour ses absences de cache dans `cluster.local`, il interroge CoreDNS par un nouveau Service, `kube-dns-upstream` (mêmes Pods que `kube-dns`, autre ClusterIP), et **en TCP** (`force_tcp`) : une connexion réutilisée au lieu d'un flux UDP par requête. Les noms externes partent directement vers le DNS du nœud.
+</Etape>
+</Etapes>
+
+### L'installer
+
+Le manifeste officiel vit dans le dépôt de Kubernetes (`cluster/addons/dns/nodelocaldns/nodelocaldns.yaml`, image `k8s-dns-node-cache:1.27.1` à la date d'écriture). Il contient des marqueurs à remplacer. Avec kube-proxy en mode iptables :
+
+```bash
+$ curl -sLO https://raw.githubusercontent.com/kubernetes/kubernetes/master/cluster/addons/dns/nodelocaldns/nodelocaldns.yaml
+$ KUBEDNS=$(kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}')
+$ sed -i "s/__PILLAR__LOCAL__DNS__/169.254.20.10/g; s/__PILLAR__DNS__DOMAIN__/cluster.local/g; s/__PILLAR__DNS__SERVER__/$KUBEDNS/g" nodelocaldns.yaml
+$ kubectl apply -f nodelocaldns.yaml
+⟪à relever : la sortie de apply (ServiceAccount, Service kube-dns-upstream, ConfigMap, DaemonSet, Service node-local-dns), et le temps jusqu'au DaemonSet prêt (exp5.sh, out/14-nodelocal.txt)⟫
+```
+
+Les deux marqueurs restants (`__PILLAR__CLUSTER__DNS__` et `__PILLAR__UPSTREAM__SERVERS__`) sont remplis par node-cache lui-même au démarrage, à partir du Service `kube-dns-upstream` et du `resolv.conf` du nœud.
+
+### Le vérifier sur le nœud
+
+```bash
+root@node02:~# ip -br addr show nodelocaldns
+⟪à relever : nodelocaldns UNKNOWN 169.254.20.10/32 10.96.0.10/32⟫
+root@node02:~# ss -lunp | grep -E ':53 '
+⟪à relever : node-cache qui écoute sur 169.254.20.10:53 et 10.96.0.10:53⟫
+root@node02:~# iptables-save -t raw | grep -E '169.254.20.10|10.96.0.10'
+⟪à relever : les règles NOTRACK en PREROUTING et OUTPUT, UDP et TCP, port 53⟫
+```
+
+Et la preuve par les journaux : trois résolutions de `web` depuis le même Pod, puis les journaux de **CoreDNS** :
+
+```bash
+$ for i in 1 2 3; do kubectl exec glibc -- getent ahosts web >/dev/null; done
+$ kubectl -n kube-system logs -l k8s-app=kube-dns --since=10s
+⟪à relever : au plus une requête par nom, en TCP, venant de l'IP du nœud (et non plus du Pod), ou plus rien du tout si le cache local répond ; le comportement réel tranche⟫
+```
+
+CoreDNS ne voit plus les Pods : il voit les **nœuds**, et beaucoup moins de requêtes. Les métriques de node-cache, sur le port 9253 de chaque nœud, donnent le taux de succès du cache :
+
+```bash
+root@node01:~# curl -s localhost:9253/metrics | grep -E '^coredns_(cache_hits_total|cache_misses_total)'
+⟪à relever : compteurs du cache local⟫
+```
+
+⟪à relever : la mémoire du DaemonSet (docker stats ou kubectl top), pour une phrase sur son coût par nœud⟫
+
+### Ses limites
+
+- **Un point de panne par nœud** : si le Pod `node-local-dns` d'un nœud s'arrête, il retire son interface et ses règles à l'arrêt, et le trafic retombe sur `kube-dns` par kube-proxy. S'il est tué brutalement (OOM), l'interface peut rester un instant, et les Pods du nœud n'ont plus de DNS jusqu'à son redémarrage. D'où sa priorité élevée (`system-node-critical`) et des limites de mémoire généreuses.
+- **Mode de kube-proxy** : la configuration ci-dessus (lier la ClusterIP de kube-dns) suppose le mode iptables. En mode IPVS, la documentation demande de n'utiliser que `169.254.20.10` et de changer `clusterDNS` dans la configuration du kubelet. ⟪à vérifier : la recommandation pour kube-proxy en mode nftables en 1.36⟫
+- **La cohérence** : un cache de plus, c'est un TTL de plus. Un Service recréé avec une nouvelle ClusterIP peut être servi à l'ancienne adresse pendant le TTL du cache local, en plus de celui de CoreDNS.
+
+<Schema src="/schemas/kubernetes/coredns-avance.png" alt="Sur node02, un Pod envoie sa requête DNS à 10.96.0.10. Elle n'est pas traduite par kube-proxy : une règle NOTRACK la livre à node-local-dns, qui écoute sur l'interface nodelocaldns (169.254.20.10 et 10.96.0.10). En cas d'absence dans le cache, node-local-dns interroge CoreDNS en TCP par le Service kube-dns-upstream, ou le DNS du nœud pour les noms externes." />
+
+## Passer à l'échelle
+
+- **Le nombre de Pods CoreDNS** : kubeadm en met 2. Sur un gros cluster, on les fait suivre la taille du cluster avec le *cluster-proportional-autoscaler* (par exemple un Pod pour 16 nœuds ou 256 cœurs), plutôt qu'avec un HPA sur le CPU, qui réagit trop tard.
+- **La mémoire** : le plugin `kubernetes` garde en mémoire tous les Services et EndpointSlices du cluster. ⟪à relever : requests et limits de CoreDNS posés par kubeadm (out/11-corefile.txt)⟫. Sur un cluster de 5 000 Services, la limite par défaut peut ne plus suffire : CoreDNS est tué en boucle (`OOMKilled`), et tout le cluster perd son DNS.
+- **`autopath`** : ce plugin fait le travail de `search` **côté serveur** : à la première question (`api.example.com.default.svc.cluster.local`), CoreDNS essaie lui-même les suffixes et répond directement avec le bon résultat. Une requête au lieu de huit, au prix d'une surveillance de **tous les Pods** (`pods verified`) pour connaître le namespace de chaque client, donc beaucoup plus de mémoire et de charge sur l'API server.
+
+## Essaie
+
+Le lab du chapitre ([un DNS lent et des noms qui ne résolvent pas](/parcours/kubernetes/reseau-avance/lab-dns-en-production)) reprend tout cela sur un cas complet. Avant, dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Active le journal et compte">
+Ajoute `log` au bloc `.:53`, redémarre CoreDNS, puis `kubectl run g --image=debian:trixie-slim -- sleep infinity`, `kubectl exec g -- getent ahosts kubernetes.io`, et compte les lignes du journal pour l'IP de `g`. Recommence avec `kubernetes.io.` (point final).
+</Etape>
+<Etape title="Change ndots">
+Crée un second Pod avec `dnsConfig.options: [{name: ndots, value: "1"}]`, refais la mesure pour `kubernetes.io`, puis pour `web` et `web.default`. Qu'est-ce qui change pour chaque nom ?
+</Etape>
+<Etape title="Installe NodeLocal DNSCache">
+Suis les commandes de la leçon, puis regarde `ip -br addr show nodelocaldns` sur un nœud et les journaux de CoreDNS pendant quelques résolutions. Démonte-le avec `kubectl delete -f nodelocaldns.yaml` et vérifie que l'interface disparaît. Retire enfin `log` du Corefile.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+- **`[FATAL] plugin/loop: Loop (127.0.0.1:xxxxx -> :53) detected for zone "."`** et CoreDNS en `CrashLoopBackOff` : le `resolv.conf` du nœud pointe vers un résolveur local (`127.0.0.53` de systemd-resolved), donc CoreDNS se transmet ses propres requêtes. Pointe le kubelet vers le vrai fichier (`resolvConf: /run/systemd/resolve/resolv.conf`), ou donne une adresse explicite à `forward`.
+- **`plugin/reload: Corefile changed but reload failed`** ⟪à relever : le message exact du plugin reload sur un Corefile invalide⟫ : la nouvelle configuration est invalide. CoreDNS **garde l'ancienne** et continue de servir : rien ne casse, mais ta modification n'est pas appliquée. Lis toujours le journal après une modification.
+- **Des résolutions qui prennent exactement 5 s, au hasard** : un paquet DNS perdu, puis le `timeout` de la glibc. Regarde `conntrack -S` (`insert_failed`) sur les nœuds, et la charge de CoreDNS (`max_concurrent`, `SERVFAIL`).
+- **`SERVFAIL` pour tous les noms externes, noms internes OK** : le `forward` de CoreDNS ne joint plus ses serveurs (pare-feu, DNS du nœud en panne). `coredns_forward_healthcheck_broken_total` le dit.
+- **Un domaine délégué qui ne répond pas** : `forward` vers un nom au lieu d'une IP, ou vers une IP que les Pods CoreDNS ne peuvent pas joindre (NetworkPolicy en sortie sur `kube-system`).
+- **Les journaux de CoreDNS énormes** : `log` oublié après un diagnostic. Sur un cluster actif, c'est des millions de lignes par heure.
+
+## À retenir
+
+- L'ordre des plugins est fixé à la compilation de CoreDNS, pas par le Corefile. Plusieurs blocs = plusieurs zones ; le bloc le plus précis l'emporte.
+- `ndots:5` : un nom externe à moins de 5 points coûte `2 × (suffixes + 1)` requêtes en glibc, presque toutes `NXDOMAIN`. Mesure-le avec le plugin `log`, ou avec la part de `NXDOMAIN` dans `coredns_dns_responses_total`.
+- Remèdes : point final, `dnsConfig` avec un `ndots` adapté, caches (application, NodeLocal DNSCache). Mesure avec l'image réelle : glibc, musl, Go et Java ne résolvent pas pareil.
+- `hostNetwork: true` + `ClusterFirst` = DNS du nœud. Il faut `ClusterFirstWithHostNet`. Le kubelet garde 3 `nameserver` et 32 suffixes au plus.
+- Domaine délégué : un bloc `zone:53 { forward . <IP> }`. Réécriture : `rewrite name exact …`, en vérifiant le nom dans la réponse.
+- **NodeLocal DNSCache** : un DaemonSet en `hostNetwork`, une interface `nodelocaldns` qui porte `169.254.20.10` et la ClusterIP de kube-dns, des règles `NOTRACK`, une remontée en TCP par `kube-dns-upstream`. Moins de latence, plus de conntrack pour le DNS, et CoreDNS ne voit plus que les nœuds.

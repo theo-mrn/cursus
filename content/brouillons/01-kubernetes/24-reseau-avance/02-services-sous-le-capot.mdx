@@ -1,0 +1,267 @@
+---
+title: "Les Services sous le capot : règles de kube-proxy, DNAT et conntrack"
+description: "Ce que kube-proxy écrit vraiment dans le noyau : l'arbre complet des chaînes iptables d'un Service, le marquage et le masquerade, le coût linéaire d'iptables, puis le même Service en nftables (verdict maps, numgen) après une bascule à chaud. La table conntrack ligne à ligne, sa taille et ses délais, l'affinité de session, et ce qui arrive aux connexions quand un endpoint disparaît."
+duration: 22
+---
+
+Trois incidents réels, trois symptômes qui n'ont l'air d'avoir aucun rapport :
+
+- après une mise à jour progressive, un collecteur de métriques en **UDP** continue d'envoyer ses datagrammes vers un Pod qui n'existe plus, pendant des minutes ;
+- sur un gros cluster (8 000 Services), un nouveau Pod met **plusieurs secondes** à recevoir du trafic après être devenu prêt, et les nœuds ont un cœur de CPU occupé en permanence par kube-proxy ;
+- aux heures de pointe, des connexions **nouvelles** échouent au hasard sur un nœud, pendant que les connexions établies continuent de marcher.
+
+Les trois s'expliquent par la même mécanique : les règles que kube-proxy écrit, et la table **conntrack** qui les court-circuite. Le chapitre 6 a montré l'aiguillage `KUBE-SERVICES` → `KUBE-SVC` → `KUBE-SEP` et le principe de conntrack ([kube-proxy](/parcours/kubernetes/services/kube-proxy)). On en fait maintenant le tour complet, chiffres compris, puis on passe le cluster en **nftables** pour comparer.
+
+## La boucle de kube-proxy, et ce qu'elle coûte
+
+kube-proxy est un contrôleur comme les autres (chapitre 18, [watch et informers](/parcours/kubernetes/api-en-profondeur/watch-et-informers)) : des informers sur les **Services** et les **EndpointSlices**, et une fonction `syncProxyRules` qui recalcule les règles. Deux réglages de sa configuration encadrent cette boucle :
+
+| Champ (`KubeProxyConfiguration`) | Défaut | Rôle |
+| --- | --- | --- |
+| `iptables.minSyncPeriod` / `nftables.minSyncPeriod` | 1 s | délai minimal entre deux synchronisations : les changements arrivés entre-temps sont **regroupés** |
+| `iptables.syncPeriod` / `nftables.syncPeriod` | 30 s | resynchronisation périodique, même sans changement, pour réparer une règle effacée à la main |
+
+⟪à relever : les valeurs réelles dans `kubectl -n kube-system get cm kube-proxy -o jsonpath='{.data.config\.conf}'` (exp1.sh, out/04-iptables.txt) ; adapter le tableau si kubeadm écrit d'autres valeurs.⟫
+
+En mode iptables, chaque synchronisation produit un texte au format `iptables-restore`, passé d'un bloc au noyau. Depuis Kubernetes 1.28, kube-proxy ne réécrit plus que les chaînes des Services qui ont changé (*synchronisation partielle*), et une resynchronisation complète a lieu périodiquement. Mais la chaîne `KUBE-SERVICES`, elle, reste une **liste** : une règle par port de Service, parcourue dans l'ordre.
+
+kube-proxy publie ses propres mesures sur le port 10249 du nœud (le même qui répond à `/proxyMode`) :
+
+```bash
+root@node02:~# curl -s localhost:10249/metrics | grep -E '^kubeproxy_(sync_proxy_rules_duration_seconds_(sum|count)|sync_proxy_rules_iptables_total|network_programming_duration_seconds_(sum|count))'
+⟪à relever : les métriques sur le cluster du lab (durée de synchronisation, nombre de règles par table, délai de programmation réseau)⟫
+```
+
+- `kubeproxy_sync_proxy_rules_duration_seconds` : la durée de chaque synchronisation. Quelques millisecondes sur un lab ; plusieurs secondes sur un cluster de dizaines de milliers de Services en iptables.
+- `kubeproxy_network_programming_duration_seconds` : le délai entre le changement d'un Pod (devenu prêt, supprimé) et l'écriture des règles sur ce nœud. C'est **le** chiffre qui compte pour les applications : tant qu'il n'est pas écoulé, le nouveau Pod ne reçoit rien et l'ancien reçoit encore des connexions. Kubernetes publie un objectif de latence (SLO) pour cette mesure : 99 % des changements programmés en moins de 30 s, sur un cluster de taille maximale.
+
+## L'arbre complet d'un Service en iptables
+
+Sur le cluster du lab, le Service `web` (ClusterIP `10.96.x.y`, port 80) a trois Pods. Toutes ses règles, dans la table `nat` :
+
+```bash
+root@node02:~# iptables-save -t nat | grep -E 'default/web[ :"]'
+⟪à relever : les règles KUBE-SERVICES, KUBE-SVC-…, KUBE-SEP-… du Service web (exp1.sh, out/04-iptables.txt)⟫
+```
+
+Et le tronc commun, qui ne dépend d'aucun Service :
+
+```bash
+root@node02:~# iptables-save -t nat | grep -E '^-A (PREROUTING|OUTPUT|POSTROUTING|KUBE-MARK-MASQ|KUBE-POSTROUTING) '
+⟪à relever : -A PREROUTING -m comment --comment "kubernetes service portals" -j KUBE-SERVICES, -A OUTPUT … -j KUBE-SERVICES, -A POSTROUTING … -j KUBE-POSTROUTING, -A KUBE-MARK-MASQ -j MARK --or-mark 0x4000, et les trois règles de KUBE-POSTROUTING (RETURN si pas de marque, MARK --xor-mark 0x4000, MASQUERADE --random-fully) ; plus les règles KIND-MASQ-AGENT éventuelles, à commenter⟫
+```
+
+On peut maintenant suivre un paquet dans l'arbre :
+
+<Etapes>
+<Etape title="Les points d'entrée : PREROUTING et OUTPUT">
+`PREROUTING` attrape les paquets qui **arrivent** sur le nœud (venus d'un Pod par sa veth, ou d'une autre machine). `OUTPUT` attrape ceux que le nœud **émet** lui-même (un processus en `hostNetwork`, le kubelet qui fait une sonde vers une ClusterIP). Les deux sautent dans `KUBE-SERVICES` : c'est pour cela qu'une ClusterIP marche aussi depuis un nœud.
+</Etape>
+<Etape title="KUBE-SERVICES : une règle par port de Service">
+Une règle par couple ClusterIP:port, puis, **tout à la fin**, une règle `KUBE-NODEPORTS` limitée aux paquets dont la destination est une adresse du nœud (`-m addrtype --dst-type LOCAL`).
+</Etape>
+<Etape title="KUBE-SVC-… : le tirage au sort">
+Une première règle **marque** pour le masquerade le trafic qui ne vient pas d'un Pod (`! -s 10.244.0.0/16`, d'où l'option `clusterCIDR` de kube-proxy). Puis une règle par endpoint, avec `-m statistic --mode random --probability p`. Pour n endpoints : 1/n, puis 1/(n−1), … puis la dernière sans condition. Chacun reçoit bien 1/n des connexions.
+</Etape>
+<Etape title="KUBE-SEP-… : le DNAT">
+Une règle marque le cas où le Pod **se joint lui-même** par le Service (`-s <IP du Pod>`) : sans masquerade, il recevrait une réponse venant de sa propre IP pour une connexion qu'il croit ouverte vers la ClusterIP, et la jetterait. On appelle ce cas le *hairpin*. Puis le `DNAT --to-destination <IP>:<targetPort>`.
+</Etape>
+<Etape title="KUBE-POSTROUTING : le masquerade, seulement si marqué">
+À la sortie, un paquet **sans** la marque `0x4000` repart tel quel. Un paquet marqué perd sa marque et reçoit un `MASQUERADE --random-fully` : sa source devient l'IP du nœud, avec un port source tiré au hasard (pour éviter les collisions de ports entre connexions traduites).
+</Etape>
+</Etapes>
+
+Les noms `KUBE-SVC-LOLE4ISW44XBNF3G` ne sont pas aléatoires : ce sont les 16 premiers caractères d'un hachage (SHA-256, encodé en base32) de `namespace/nom:port/protocole`. Un même Service garde le même nom de chaîne sur tous les nœuds et d'une synchronisation à l'autre, ce qui permet de comparer deux nœuds.
+
+### Le coût linéaire, mesuré
+
+La table `nat` n'est parcourue que pour le **premier paquet** de chaque connexion (les suivants sont traduits par conntrack, on y revient). Mais ce premier paquet parcourt `KUBE-SERVICES` **règle par règle**, jusqu'à trouver la sienne. Avec 10 000 Services de 2 ports, c'est jusqu'à 20 000 comparaisons par nouvelle connexion, sur chaque nœud. Et chaque synchronisation complète réécrit des centaines de milliers de lignes.
+
+Les compteurs d'iptables le montrent, et ils comptent des **connexions**, pas des paquets :
+
+```bash
+root@node02:~# iptables -t nat -L KUBE-SVC-<hash> -n -v
+⟪à relever : compteurs pkts/bytes par règle KUBE-SEP après 6 curl ; montrer que pkts = nombre de connexions, pas de paquets⟫
+root@node02:~# iptables-save | wc -l
+⟪à relever : nombre de lignes total sur le nœud du lab⟫
+```
+
+## La même chose en nftables
+
+**nftables** est le successeur d'iptables dans le noyau. Le mode `nftables` de kube-proxy est stable depuis Kubernetes 1.33, et IPVS est obsolète depuis 1.35 : c'est la direction pour les années qui viennent. Il demande un noyau récent (5.13 ou plus) ; le binaire `nft` est fourni par l'image de kube-proxy.
+
+### Basculer le cluster
+
+Le mode se règle dans la ConfigMap `kube-proxy`, champ `mode`. kube-proxy ne relit pas sa configuration à chaud : il faut redémarrer ses Pods.
+
+```bash
+$ kubectl -n kube-system edit cm kube-proxy        # mode: "" devient mode: nftables
+$ kubectl -n kube-system rollout restart ds kube-proxy
+$ kubectl -n kube-system rollout status ds kube-proxy
+root@node02:~# curl -s localhost:10249/proxyMode
+⟪à relever : nftables (exp3.sh, out/10-nftables.txt)⟫
+root@node02:~# iptables-save | grep -c KUBE
+⟪à relever : le nombre de règles KUBE restantes après la bascule (nettoyage des règles iptables par kube-proxy au démarrage, ou non : à vérifier)⟫
+$ kubectl -n kube-system logs -l k8s-app=kube-proxy --tail=200 | grep -iE 'nftables|proxier'
+⟪à relever : les lignes « Using nftables Proxier » et voisines⟫
+```
+
+Pendant la bascule, chaque nœud passe quelques secondes avec les anciennes règles et sans les nouvelles, ou l'inverse. Les connexions établies survivent (conntrack garde leur traduction) ; de nouvelles connexions peuvent échouer le temps du redémarrage. En production, on bascule nœud par nœud, ou on profite d'un renouvellement des nœuds.
+
+### Lire la table kube-proxy
+
+kube-proxy écrit tout dans **une table à lui**, `ip kube-proxy` (et `ip6 kube-proxy` en IPv6), sans toucher aux tables des autres programmes :
+
+```bash
+root@node02:~# nft list tables
+⟪à relever : la liste des tables (table ip kube-proxy, table ip6 kube-proxy, celles de kindnet pour les NetworkPolicy, les tables iptables-nft éventuelles)⟫
+root@node02:~# nft list chain ip kube-proxy services
+⟪à relever : la chaîne services (vmap sur ip daddr . meta l4proto . th dport @service-ips, puis les nodeports)⟫
+root@node02:~# nft list map ip kube-proxy service-ips
+⟪à relever : la map service-ips, une ligne par port de Service, verdict goto service-<hash>-default/web/tcp/…⟫
+```
+
+La différence fondamentale tient en un mot : **map**. Au lieu d'une liste parcourue règle par règle, `service-ips` est une table de hachage indexée par le triplet `adresse . protocole . port`. Un paquet trouve son Service en **une** recherche, qu'il y ait 10 Services ou 50 000. Et une mise à jour ajoute ou retire des éléments de la map, sans réécrire le reste.
+
+La chaîne d'un Service et celle d'un endpoint :
+
+```bash
+root@node02:~# nft list chain ip kube-proxy 'service-<hash>-default/web/tcp/'
+⟪à relever : la règle de marquage pour le trafic hors Pods, puis numgen random mod 3 vmap { 0 : goto endpoint-…, 1 : goto endpoint-…, 2 : goto endpoint-… }⟫
+root@node02:~# nft list chain ip kube-proxy 'endpoint-<hash>-default/web/tcp/__10.244.1.5/80'
+⟪à relever : ip saddr 10.244.1.5 jump mark-for-masquerade, puis meta l4proto tcp dnat to 10.244.1.5:80⟫
+```
+
+Le tirage au sort devient `numgen random mod 3` : un nombre de 0 à 2, et une map qui envoie chaque valeur vers un endpoint. Plus de cascade de probabilités. Le reste est la traduction fidèle du mode iptables : marquage du hairpin, DNAT, et une chaîne `masquerading` en `POSTROUTING` pour les paquets marqués.
+
+⟪à relever : nft list map ip kube-proxy no-endpoint-services, et la règle qui rejette un Service sans endpoint, pour l'encadré ci-dessous⟫
+
+### Les différences qui piquent
+
+| Comportement | iptables | nftables |
+| --- | --- | --- |
+| recherche du Service | liste linéaire | map (hachage) |
+| tirage au sort | probabilités en cascade | `numgen random mod n` |
+| NodePort sur `127.0.0.1` | accepté (`route_localnet=1`) | **refusé** : les NodePorts ne répondent que sur les adresses du nœud |
+| adresses qui répondent aux NodePorts | toutes (`nodePortAddresses` vide) | par défaut, seulement l'adresse **principale** du nœud |
+| règles écrites par d'autres outils | mêlées aux chaînes de kube-proxy | séparées (table à part) |
+
+Les deux lignes du milieu cassent des habitudes : un script de supervision qui teste `curl localhost:30080` sur chaque nœud échoue après la bascule ; un nœud à plusieurs interfaces ne sert plus les NodePorts que sur l'une d'elles. Le réglage `nodePortAddresses` de la configuration de kube-proxy permet de lister les plages voulues.
+
+<Encadre type="attention" title="Une règle iptables posée à la main s'applique toujours">
+iptables (dans sa version `iptables-nft`, celle des distributions récentes) et kube-proxy en mode nftables écrivent dans le même cadre, netfilter. Tous les crochets sont évalués : une règle `DROP` posée par un autre outil dans `FORWARD` jette le paquet, que kube-proxy l'ait accepté ou non. Après la bascule, `nft list ruleset` montre **tout** (les tables d'iptables-nft comprises) ; `iptables-save` ne montre que les tables d'iptables.
+</Encadre>
+
+## conntrack, en détail
+
+La table **conntrack** retient chaque connexion vue par le nœud, avec les deux sens attendus. Sur le nœud du **client**, une connexion vers un Service montre la traduction :
+
+```bash
+root@node02:~# conntrack -L -d <ClusterIP de web>
+⟪à relever : 6 entrées tcp … src=10.244.2.4 dst=<ClusterIP> sport=… dport=80 src=10.244.1.x dst=10.244.2.4 sport=80 dport=… [ASSURED] mark=0 use=1 (exp1.sh, out/04-iptables.txt)⟫
+```
+
+Une entrée se lit en deux moitiés :
+
+- **l'aller d'origine** : `src=10.244.2.4 dst=<ClusterIP> sport=… dport=80`, le paquet tel que le Pod l'a envoyé ;
+- **le retour attendu** : `src=10.244.1.x dst=10.244.2.4 sport=80 dport=…`. Sa source est l'IP **du Pod choisi** : c'est l'endroit où lire, après coup, à quel endpoint une connexion a été envoyée. Pour une connexion masquée, la destination du retour serait l'IP du nœud au lieu de celle du client.
+
+Les marqueurs : `[ASSURED]` (du trafic a été vu dans les deux sens, l'entrée est protégée contre l'éviction anticipée), `[UNREPLIED]` (aucune réponse encore : typique d'un SYN vers un endpoint injoignable), l'état TCP (`ESTABLISHED`, `TIME_WAIT`…) et le nombre de secondes avant expiration.
+
+### Taille et délais : les chiffres
+
+```bash
+root@node02:~# sysctl net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_tcp_timeout_established net.netfilter.nf_conntrack_tcp_timeout_time_wait net.netfilter.nf_conntrack_udp_timeout net.netfilter.nf_conntrack_udp_timeout_stream
+⟪à relever : valeurs sur le nœud du lab (out/04-iptables.txt). Attention : le cluster du lab règle conntrack.maxPerCore à 0, donc nf_conntrack_max n'est pas celui que kube-proxy aurait posé.⟫
+root@node02:~# conntrack -S | head -3
+⟪à relever : compteurs par CPU (found, invalid, insert_failed, drop, early_drop…)⟫
+```
+
+Par défaut, kube-proxy règle lui-même plusieurs de ces valeurs au démarrage (section `conntrack` de sa configuration) :
+
+| Réglage kube-proxy | Défaut | Effet |
+| --- | --- | --- |
+| `conntrack.maxPerCore` | 32 768 | `nf_conntrack_max` = 32 768 × nombre de CPU… |
+| `conntrack.min` | 131 072 | … avec ce minimum |
+| `conntrack.tcpEstablishedTimeout` | 24 h | durée de vie d'une connexion établie **inactive** |
+| `conntrack.tcpCloseWaitTimeout` | 1 h | durée de vie en `CLOSE_WAIT` |
+
+Les labs de ce cours mettent `maxPerCore: 0` (« ne touche à rien ») : les nœuds y sont des conteneurs qui partagent le noyau de la machine, et kube-proxy n'a pas le droit d'en changer les réglages globaux.
+
+Quand la table est pleine, le noyau **jette** le premier paquet des nouvelles connexions et l'écrit dans son journal : `nf_conntrack: nf_conntrack: table full, dropping packet`. Les connexions établies continuent ; les nouvelles échouent au hasard. C'est le troisième incident du début de leçon. Les causes classiques : un nœud qui sert de passerelle à beaucoup de clients courts (NodePort très sollicité), un `tcpEstablishedTimeout` de 24 h avec des clients qui disparaissent sans fermer, ou un scan. La métrique à surveiller : `nf_conntrack_count / nf_conntrack_max` (node-exporter l'expose).
+
+## L'affinité de session, vue du noyau
+
+`sessionAffinity: ClientIP` (chapitre 6, [Services particuliers](/parcours/kubernetes/services/services-particuliers)) ne repose pas sur conntrack mais sur une liste d'adresses récentes, tenue par le noyau :
+
+```bash
+$ kubectl patch svc web -p '{"spec":{"sessionAffinity":"ClientIP"}}'
+root@node02:~# iptables-save -t nat | grep -E 'default/web[ :"]' | grep -E 'recent|KUBE-SVC'
+⟪à relever : les règles -m recent --name KUBE-SEP-… --rcheck --seconds 10800 --reap en tête de KUBE-SVC, et -m recent --set dans les KUBE-SEP (exp2.sh, out/05-affinity.txt)⟫
+```
+
+Le module `recent` retient, par endpoint, les adresses sources qui y ont été envoyées. Les règles `--rcheck --seconds 10800` passent **avant** le tirage au sort : une source vue il y a moins de 3 heures (le `timeoutSeconds` par défaut) retourne directement au même endpoint. Conséquence peu connue : cette liste est **propre à chaque nœud**. Un client dont le trafic entre par deux nœuds différents (NodePort derrière un load balancer, sans `externalTrafficPolicy: Local`) peut avoir une affinité différente sur chacun.
+
+⟪à relever : l'équivalent en nftables (`set affinity-…` avec timeout, et `update @… { ip saddr }`) une fois le cluster basculé, pour une phrase de comparaison⟫
+
+## Quand un endpoint disparaît
+
+### En UDP : kube-proxy nettoie
+
+UDP n'a ni ouverture ni fermeture : conntrack garde une entrée tant que des datagrammes passent (avec `nf_conntrack_udp_timeout_stream`, 120 s par défaut, dès qu'il y a eu un échange dans les deux sens). Un client qui envoie toujours depuis le **même port source** (un agent de métriques, un client syslog, un résolveur DNS qui garde son socket) garderait donc son entrée indéfiniment, et continuerait d'envoyer vers un Pod supprimé.
+
+kube-proxy le sait : quand un endpoint UDP disparaît, il **supprime lui-même** les entrées conntrack qui pointent vers lui. L'expérience, avec un Service UDP `udp` à deux Pods et un client qui envoie toujours depuis le port 40000 :
+
+```bash
+$ kubectl exec client -- sh -c "echo hi | socat -T1 - UDP:udp:5353,sourceport=40000"
+root@node02:~# conntrack -L -p udp --dport 5353
+⟪à relever : l'entrée udp avec sport=40000, dst=<ClusterIP udp>, retour depuis le Pod A (exp2.sh, out/06-udp-conntrack.txt)⟫
+root@node02:~# conntrack -E -p udp --dport 5353          # dans un autre onglet : les événements en direct
+$ kubectl delete pod <Pod A>
+⟪à relever : l'événement [DESTROY] émis à la suppression de l'endpoint, puis [NEW] vers le Pod B au datagramme suivant⟫
+```
+
+### En TCP : rien n'est nettoyé, et c'est voulu
+
+Pour TCP, kube-proxy ne supprime **pas** les entrées. Une connexion TCP a une fin explicite :
+
+- si le Pod s'arrête proprement, son application (ou le noyau, à la mort du processus) ferme ses connexions : le client reçoit un `FIN` ou un `RST`, et rouvre une connexion, qui passe par le tirage au sort et tombe sur un Pod vivant ;
+- pendant l'arrêt, l'EndpointSlice garde le Pod avec `serving: true, terminating: true` : kube-proxy ne lui envoie plus de **nouvelles** connexions, mais les connexions établies continuent jusqu'à leur fin. C'est ce qui rend possible un arrêt gracieux (chapitre 10, [hooks et arrêt](/parcours/kubernetes/sante/hooks-et-arret)).
+
+Le cas dangereux est la disparition **brutale** : nœud éteint, réseau coupé. Aucun `FIN` ne revient. Le client envoie, retransmet, et attend. Sous Linux, une connexion qui n'obtient plus d'accusé de réception abandonne après `net.ipv4.tcp_retries2` = 15 retransmissions, soit environ **15 minutes**. Une connexion inactive (un pool de connexions à une base) ne s'en aperçoit même pas avant de s'en servir. D'où trois règles de production : des **délais** côté client (connexion, lecture), des **keepalives TCP** sur les connexions longues, et une durée de vie maximale pour les connexions d'un pool.
+
+## Essaie
+
+Dans le lab du chapitre ([suivre un paquet de bout en bout](/parcours/kubernetes/reseau-avance/lab-tracer-un-paquet)), les dernières questions te font basculer le cluster en nftables. Avant, dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Compte les connexions par endpoint">
+Crée `web` (3 Pods whoami) et son Service, lance 30 `curl` depuis un Pod client, puis sur le nœud du client : `iptables -t nat -L KUBE-SVC-<hash> -n -v`. La somme des compteurs vaut-elle 30 ? Compare avec le nombre de paquets réellement échangés (`conntrack -L -d <ClusterIP>` montre chaque connexion).
+</Etape>
+<Etape title="Retrouve l'endpoint d'une connexion">
+Dans le Pod client : `curl -s http://web/?wait=20s &` (whoami attend 20 s avant de répondre). Sur son nœud, `conntrack -L -d <ClusterIP>` : la moitié « retour » de l'entrée `ESTABLISHED` donne l'IP du Pod choisi.
+</Etape>
+<Etape title="Bascule en nftables">
+Passe `mode: nftables` dans la ConfigMap, redémarre le DaemonSet, puis `nft list map ip kube-proxy service-ips` et `nft list chain ip kube-proxy 'service-…-default/web/tcp/'`. Fais passer `web` à 5 réplicas : seule la map de la chaîne du Service change. Vérifie que `curl localhost:<nodePort>` ne marche plus sur le nœud, mais `curl <IP du nœud>:<nodePort>` oui.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+- **`nf_conntrack: table full, dropping packet`** dans `dmesg` : la table conntrack est pleine. Nouvelles connexions perdues au hasard. Mesure `nf_conntrack_count`, cherche qui ouvre autant de connexions (`conntrack -L | awk '{print $5}' | sort | uniq -c | sort -rn | head`), et augmente `maxPerCore` si le volume est légitime.
+- **`conntrack v1.4.x (conntrack-tools): Operation failed: such conntrack doesn't exist`** : `conntrack -D` sur une entrée déjà expirée. Sans gravité.
+- **Un Pod reçoit encore du trafic plusieurs secondes après sa suppression** : délai de programmation de kube-proxy (regarde `kubeproxy_network_programming_duration_seconds`), ou kube-proxy en panne sur ce nœud. Sur un gros cluster en iptables, c'est le signal pour passer en nftables.
+- **Après la bascule en nftables, un NodePort ne répond plus** sur `127.0.0.1` ou sur une interface secondaire : comportement normal du mode nftables. Règle `nodePortAddresses`.
+- **`Error: Could not process rule: No such file or directory`** en tapant `nft list chain ip kube-proxy service-…` : le nom de chaîne contient des `/`. Mets-le entre apostrophes, copié depuis `nft list table ip kube-proxy`.
+- **Le mode nftables refuse de démarrer** sur un nœud ancien : le journal de kube-proxy indique que le noyau est trop vieux pour les fonctions utilisées. Il faut un noyau 5.13 ou plus.
+- **Supprimer des règles de kube-proxy « pour tester »** : elles reviennent à la prochaine synchronisation (au plus `syncPeriod`, 30 s). Pour simuler une panne, arrête plutôt kube-proxy sur le nœud.
+
+## À retenir
+
+- kube-proxy est un contrôleur : informers sur Services et EndpointSlices, synchronisation regroupée (`minSyncPeriod` 1 s) et périodique (`syncPeriod` 30 s). Son délai réel se lit dans `kubeproxy_network_programming_duration_seconds`.
+- En **iptables** : `PREROUTING`/`OUTPUT` → `KUBE-SERVICES` (liste linéaire, `KUBE-NODEPORTS` en dernier) → `KUBE-SVC` (probabilités 1/n, 1/(n−1)…) → `KUBE-SEP` (DNAT). La marque `0x4000` (`KUBE-MARK-MASQ`) déclenche un `MASQUERADE` en `KUBE-POSTROUTING` : trafic externe et hairpin seulement.
+- La table `nat` ne voit que le **premier paquet** d'une connexion : ses compteurs comptent des connexions, et tout le reste du flux est traduit par conntrack.
+- En **nftables** (stable depuis 1.33) : une table `ip kube-proxy` à part, des **maps** (`service-ips`) au lieu de listes, `numgen random mod n` pour le tirage. NodePorts : plus de `localhost`, adresse principale du nœud par défaut.
+- Une entrée **conntrack** se lit en deux moitiés ; la source du retour donne l'endpoint choisi. Table pleine = nouvelles connexions jetées.
+- `sessionAffinity: ClientIP` utilise le module `recent`, **par nœud**, 3 h par défaut.
+- Endpoint supprimé : kube-proxy **efface les entrées conntrack UDP** ; en TCP, il compte sur la fermeture de la connexion. Une disparition brutale laisse le client retransmettre jusqu'à ~15 min : délais et keepalives côté client.

@@ -1,0 +1,217 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# boutique : Deployment app (debian, glibc) qui résout stock.corp.internal et postgres toutes les 5 s ;
+#            Service postgres (sans Pod : seule sa ClusterIP compte pour le DNS).
+# infra    : corp-dns, le « DNS de l'entreprise » (CoreDNS qui sert la zone corp.internal).
+# default  : un Pod sonde (debian) pour les vérifications, et collecteur (hostNetwork, dnsPolicy par défaut).
+# CoreDNS du cluster : Corefile d'origine (pas de log, pas de domaine délégué).
+
+cluster:
+  workers: 1
+
+setup: |
+  IMG=$(kubectl -n kube-system get deploy coredns -o jsonpath='{.spec.template.spec.containers[0].image}')
+  kubectl create namespace infra >/dev/null
+  kubectl create namespace boutique >/dev/null
+  kubectl apply -f - >/dev/null <<YAML
+  apiVersion: v1
+  kind: ConfigMap
+  metadata: {name: corp-dns, namespace: infra}
+  data:
+    Corefile: |
+      corp.internal:53 {
+          errors
+          hosts {
+              10.10.0.42 stock.corp.internal
+              10.10.0.43 ldap.corp.internal
+          }
+      }
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: corp-dns, namespace: infra}
+  spec:
+    selector: {matchLabels: {app: corp-dns}}
+    template:
+      metadata: {labels: {app: corp-dns}}
+      spec:
+        containers:
+          - name: coredns
+            image: $IMG
+            args: ["-conf", "/etc/coredns/Corefile"]
+            volumeMounts: [{name: corefile, mountPath: /etc/coredns}]
+        volumes: [{name: corefile, configMap: {name: corp-dns}}]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: {name: corp-dns, namespace: infra}
+  spec:
+    selector: {app: corp-dns}
+    ports:
+      - {name: dns, port: 53, protocol: UDP}
+      - {name: dns-tcp, port: 53, protocol: TCP}
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: {name: postgres, namespace: boutique}
+  spec:
+    ports: [{port: 5432}]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: app, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: app}}
+    template:
+      metadata: {labels: {app: app}}
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: app
+            image: debian:trixie-slim
+            command: ["sh", "-c", "while true; do getent ahosts stock.corp.internal >/dev/null; getent ahosts postgres >/dev/null; sleep 5; done"]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: {name: sonde, namespace: default}
+  spec:
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: sonde
+        image: debian:trixie-slim
+        command: ["sleep", "infinity"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: collecteur, namespace: default}
+  spec:
+    selector: {matchLabels: {app: collecteur}}
+    template:
+      metadata: {labels: {app: collecteur}}
+      spec:
+        hostNetwork: true
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: collecteur
+            image: debian:trixie-slim
+            command: ["sh", "-c", "while true; do getent hosts postgres.boutique.svc.cluster.local || echo \"\$(date +%T) postgres.boutique introuvable\"; sleep 10; done"]
+  YAML
+  kubectl -n infra rollout status deploy/corp-dns --timeout=150s >/dev/null
+  kubectl -n boutique rollout status deploy/app --timeout=150s >/dev/null
+  kubectl rollout status deploy/collecteur --timeout=150s >/dev/null
+  kubectl wait --for=condition=Ready pod/sonde --timeout=150s >/dev/null
+
+tasks:
+  - title: "Active la journalisation des requêtes de CoreDNS (le plugin log), pour tout ce que reçoit le bloc principal du Corefile. Les vérifications envoient une requête depuis le Pod sonde et la cherchent dans les journaux des Pods CoreDNS."
+    hint: "Piste : le Corefile est dans la ConfigMap coredns de kube-system, et le plugin reload le relit tout seul (compte jusqu'à 45 s). Méthode : ajoute une ligne log dans le bloc .:53, par exemple juste après errors. Contrôle : kubectl -n kube-system logs -l k8s-app=kube-dns --tail=5 doit afficher des lignes [INFO] 10.244.… \"A IN …\". Pour ne pas attendre : kubectl -n kube-system rollout restart deploy/coredns."
+    solution: |
+      kubectl -n kube-system edit cm coredns     # ajoute « log » sous « errors » dans le bloc .:53
+      kubectl -n kube-system rollout restart deploy/coredns
+      kubectl -n kube-system rollout status deploy/coredns
+      kubectl -n kube-system logs -l k8s-app=kube-dns --tail=5
+    solve: |
+      kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' | sed 's/^    errors$/    errors\n    log/' > /tmp/Corefile
+      kubectl -n kube-system create cm coredns --from-file=Corefile=/tmp/Corefile --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n kube-system rollout restart deploy/coredns
+      kubectl -n kube-system rollout status deploy/coredns --timeout=120s
+    check: |
+      kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' | awk '/^\.:53/{b=1} b && /^ *log( |$)/{f=1} /^}/{b=0} END{exit !f}'
+      N="verif-$RANDOM.cursus.test"
+      kubectl exec sonde -- getent hosts "$N" >/dev/null 2>&1 || true
+      sleep 2
+      grep -q "\"A IN $N" <<<"$(kubectl -n kube-system logs -l k8s-app=kube-dns --tail=500 --max-log-requests=10)"
+
+  - type: input
+    title: "Le Pod app (namespace boutique) résout stock.corp.internal toutes les 5 secondes, avec getent ahosts (la bibliothèque C standard). Combien de requêtes DNS CoreDNS reçoit-il pour UNE seule de ces résolutions ? Compte-les dans les journaux, ne les devine pas."
+    hint: "Piste : filtre les journaux de CoreDNS sur l'IP du Pod app et sur stock.corp.internal. Méthode : kubectl -n kube-system logs -l k8s-app=kube-dns --since=6s | grep <IP de app> | grep stock.corp.internal. Lis les noms demandés et les types (A, AAAA). Raisonnement : combien de suffixes dans la ligne search du /etc/resolv.conf du Pod, plus le nom tel quel, fois deux types ?"
+    answer_cmd: |
+      P=$(kubectl -n boutique get pods -l app=app -o jsonpath='{.items[0].metadata.name}')
+      S=$(kubectl -n boutique exec "$P" -- sh -c "grep '^search' /etc/resolv.conf | wc -w")
+      echo $(( S * 2 ))
+    solution: |
+      kubectl -n boutique get pods -o wide                # IP du Pod app
+      kubectl -n boutique exec deploy/app -- cat /etc/resolv.conf
+      kubectl -n kube-system logs -l k8s-app=kube-dns --since=6s | grep <IP de app> | grep stock.corp.internal
+      # stock.corp.internal.boutique.svc.cluster.local. A et AAAA, puis .svc.cluster.local., .cluster.local., …
+      # puis enfin stock.corp.internal. : (suffixes de search + 1) × 2 requêtes, toutes NXDOMAIN.
+
+  - title: "Les noms en corp.internal sont servis par le DNS de l'entreprise, déployé ici comme Service corp-dns du namespace infra. Fais-les résoudre par tous les Pods du cluster, sans toucher aux Pods : stock.corp.internal doit donner 10.10.0.42."
+    hint: "Piste : un domaine délégué (stub domain) se déclare dans le Corefile de CoreDNS, pas dans les Pods. Méthode : un nouveau bloc de serveur pour la zone corp.internal:53, avec un plugin forward vers l'adresse du DNS de l'entreprise. Attention : forward attend une adresse IP, pas un nom (CoreDNS ne peut pas se demander à lui-même où est corp-dns). Commande : kubectl -n infra get svc corp-dns pour la ClusterIP."
+    solution: |
+      kubectl -n infra get svc corp-dns          # ClusterIP, par exemple 10.96.143.20
+      kubectl -n kube-system edit cm coredns
+      # ajoute, après le bloc .:53 :
+      # corp.internal:53 {
+      #     errors
+      #     log          # chaque bloc a ses propres plugins : le log du bloc .:53 ne vaut pas ici
+      #     cache 30
+      #     forward . 10.96.143.20
+      # }
+      kubectl -n kube-system rollout restart deploy/coredns
+      kubectl exec sonde -- getent hosts stock.corp.internal
+    solve: |
+      IP=$(kubectl -n infra get svc corp-dns -o jsonpath='{.spec.clusterIP}')
+      kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' > /tmp/Corefile
+      printf 'corp.internal:53 {\n    errors\n    log\n    cache 30\n    forward . %s\n}\n' "$IP" >> /tmp/Corefile
+      kubectl -n kube-system create cm coredns --from-file=Corefile=/tmp/Corefile --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n kube-system rollout restart deploy/coredns
+      kubectl -n kube-system rollout status deploy/coredns --timeout=120s
+    check: |
+      test "$(kubectl exec sonde -- getent ahostsv4 stock.corp.internal | awk 'NR==1{print $1}')" = 10.10.0.42
+      grep -q . <<<"$(kubectl get pods -n infra -l app=corp-dns -o name)"
+
+  - title: "Chaque résolution de stock.corp.internal par app coûte encore plusieurs requêtes inutiles. Sans modifier l'image ni la commande d'app, fais en sorte que ce nom parte directement tel quel (au plus 2 requêtes : A et AAAA), tout en gardant la résolution du nom court postgres."
+    hint: "Piste : c'est l'option ndots du resolv.conf qui décide si un nom est d'abord essayé avec les suffixes de search. Méthode : stock.corp.internal contient 2 points ; avec ndots inférieur ou égal à 2, il est essayé tel quel en premier. Le resolv.conf d'un Pod se règle dans spec.template.spec.dnsConfig.options du Deployment. Contrôle : relis les journaux de CoreDNS pour la nouvelle IP du Pod."
+    solution: |
+      kubectl -n boutique patch deploy app -p '{"spec":{"template":{"spec":{"dnsConfig":{"options":[{"name":"ndots","value":"2"}]}}}}}'
+      kubectl -n boutique rollout status deploy/app
+      kubectl -n boutique exec deploy/app -- cat /etc/resolv.conf      # options ndots:2
+      kubectl -n kube-system logs -l k8s-app=kube-dns --since=6s | grep <nouvelle IP de app>
+      # stock.corp.internal. A et AAAA (NOERROR), postgres.boutique.svc.cluster.local. toujours résolu
+    solve: |
+      kubectl -n boutique patch deploy app -p '{"spec":{"template":{"spec":{"dnsConfig":{"options":[{"name":"ndots","value":"2"}]}}}}}'
+      kubectl -n boutique rollout status deploy/app
+    check: |
+      kubectl -n boutique rollout status deploy/app --timeout=5s >/dev/null
+      P=$(kubectl -n boutique get pods -l app=app --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      test -n "$P"
+      kubectl -n boutique exec "$P" -- getent ahostsv4 postgres >/dev/null
+      IP=$(kubectl -n boutique get pod "$P" -o jsonpath='{.status.podIP}')
+      kubectl -n boutique exec "$P" -- getent ahosts stock.corp.internal >/dev/null
+      sleep 2
+      L=$(kubectl -n kube-system logs -l k8s-app=kube-dns --since=12s --max-log-requests=10 | grep " $IP:" | grep 'stock\.corp\.internal\.' || true)
+      grep -q '"A IN stock\.corp\.internal\. ' <<<"$L"
+      ! grep -q 'stock\.corp\.internal\.[a-z]' <<<"$L"
+
+  - title: "Le Deployment collecteur (namespace default) tourne avec hostNetwork: true. Ses journaux disent qu'il ne trouve pas postgres.boutique.svc.cluster.local, alors que tous les autres Pods y arrivent. Répare-le sans retirer hostNetwork."
+    hint: "Piste : compare le /etc/resolv.conf de collecteur avec celui de sonde. Méthode : avec hostNetwork, la politique DNS par défaut (ClusterFirst) se comporte comme Default : le Pod hérite du DNS du nœud. Il existe une valeur de dnsPolicy faite exactement pour ce cas."
+    solution: |
+      kubectl logs deploy/collecteur --tail=3
+      kubectl exec deploy/collecteur -- cat /etc/resolv.conf     # le DNS du nœud, pas 10.96.0.10
+      kubectl patch deploy collecteur -p '{"spec":{"template":{"spec":{"dnsPolicy":"ClusterFirstWithHostNet"}}}}'
+      kubectl rollout status deploy/collecteur
+      kubectl exec deploy/collecteur -- getent hosts postgres.boutique.svc.cluster.local
+    check: |
+      test "$(kubectl get deploy collecteur -o jsonpath='{.spec.template.spec.hostNetwork}')" = true
+      kubectl rollout status deploy/collecteur --timeout=5s >/dev/null
+      P=$(kubectl get pods -l app=collecteur --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+      PG=$(kubectl -n boutique get svc postgres -o jsonpath='{.spec.clusterIP}')
+      test "$(kubectl exec "$P" -- getent ahostsv4 postgres.boutique.svc.cluster.local | awk 'NR==1{print $1}')" = "$PG"
+
+  - title: "Une vieille application, qu'on ne peut pas reconfigurer, appelle sa base sous le nom db.legacy.local. Fais résoudre ce nom, pour tous les Pods du cluster, vers la ClusterIP du Service postgres du namespace boutique."
+    hint: "Piste : CoreDNS peut réécrire la question avant de la traiter. Méthode : le plugin rewrite, dans le bloc .:53, en réécriture exacte du nom. Vérifie aussi que la réponse porte bien le nom demandé : un client qui demande db.legacy.local refuse une réponse pour un autre nom. Commande : rewrite name exact db.legacy.local postgres.boutique.svc.cluster.local, puis getent hosts db.legacy.local depuis sonde."
+    solution: |
+      kubectl -n kube-system edit cm coredns
+      # dans le bloc .:53, par exemple sous « log » :
+      #     rewrite name exact db.legacy.local postgres.boutique.svc.cluster.local
+      kubectl -n kube-system rollout restart deploy/coredns
+      kubectl exec sonde -- getent hosts db.legacy.local
+      kubectl -n boutique get svc postgres     # même adresse
+    solve: |
+      kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' | sed 's/^    errors$/    errors\n    rewrite name exact db.legacy.local postgres.boutique.svc.cluster.local/' > /tmp/Corefile
+      kubectl -n kube-system create cm coredns --from-file=Corefile=/tmp/Corefile --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n kube-system rollout restart deploy/coredns
+      kubectl -n kube-system rollout status deploy/coredns --timeout=120s
+    check: |
+      PG=$(kubectl -n boutique get svc postgres -o jsonpath='{.spec.clusterIP}')
+      test "$(kubectl exec sonde -- getent ahostsv4 db.legacy.local | awk 'NR==1{print $1}')" = "$PG"

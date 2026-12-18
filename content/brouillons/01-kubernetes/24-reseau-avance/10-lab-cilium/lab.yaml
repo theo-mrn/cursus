@@ -1,0 +1,315 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Le remplacement de kindnet et de kube-proxy par Cilium dans le setup doit encore être
+# prouvé (temps < 5 min, mémoire) : voir le script cil.sh du compte rendu. S'il échoue, ce lab est
+# remplacé par un autre lab réseau (voir le compte rendu).
+#
+# Préparation :
+# 1. kindnet et kube-proxy supprimés ; sur chaque nœud (Pods privilégiés jetables, nsenter) :
+#    config CNI de kindnet retirée, règles KUBE-* retirées, routes de kindnet vers les podCIDR retirées.
+# 2. Cilium 1.20.5 (Helm, version figée) : kubeProxyReplacement, tunnel VXLAN, IPAM kubernetes,
+#    1 opérateur, Hubble Relay. Commande hubble 1.20.5 installée sur le poste (/usr/local/bin).
+# 3. CoreDNS et local-path recréés pour passer sous Cilium.
+# 4. boutique : api (2 Pods whoami, port 80), front (curl) qui appelle en boucle GET /produits et,
+#    en base64 pour ne pas se lire dans le manifeste, un DELETE /admin/export ; intrus (curl) qui
+#    appelle GET /produits en boucle ; Service ailleurs (whoami) pour la question sur la sortie.
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl create namespace cursus-lab >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl -n kube-system delete ds kindnet kube-proxy --wait=true >/dev/null
+  kubectl -n kube-system delete cm kube-proxy >/dev/null
+  for n in controlplane node01; do
+    kubectl apply -f - >/dev/null <<EOF
+  apiVersion: v1
+  kind: Pod
+  metadata: {name: prep-$n, namespace: cursus-lab}
+  spec:
+    nodeName: $n
+    hostNetwork: true
+    hostPID: true
+    restartPolicy: Never
+    tolerations: [{operator: Exists}]
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext: {privileged: true}
+        command: ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c"]
+        args:
+          - |
+            rm -f /etc/cni/net.d/10-kindnet.conflist
+            iptables-save | grep -v KUBE | iptables-restore
+            ip route | grep -E '^10\.244\.[0-9]+\.0/24 via' | while read r; do ip route del \$r; done
+  EOF
+  done
+  kubectl -n cursus-lab wait --for=jsonpath='{.status.phase}'=Succeeded pod/prep-controlplane pod/prep-node01 --timeout=90s >/dev/null
+  kubectl -n cursus-lab delete pod prep-controlplane prep-node01 --now >/dev/null
+  helm repo add cilium https://helm.cilium.io >/dev/null
+  helm install cilium cilium/cilium --version 1.20.5 -n kube-system \
+    --set kubeProxyReplacement=true --set k8sServiceHost=controlplane --set k8sServicePort=6443 \
+    --set ipam.mode=kubernetes --set routingMode=tunnel --set tunnelProtocol=vxlan \
+    --set operator.replicas=1 --set hubble.relay.enabled=true >/dev/null
+  A=$(case $(uname -m) in aarch64|arm64) echo arm64 ;; *) echo amd64 ;; esac)
+  curl -sfL https://github.com/cilium/hubble/releases/download/v1.20.5/hubble-linux-$A.tar.gz | tar -xz -C /usr/local/bin hubble
+  kubectl -n kube-system rollout status ds/cilium --timeout=240s >/dev/null
+  kubectl -n kube-system delete pod -l k8s-app=kube-dns >/dev/null
+  kubectl -n local-path-storage delete pod --all >/dev/null
+  kubectl create namespace boutique >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: api, namespace: boutique}
+  spec:
+    replicas: 2
+    selector: {matchLabels: {app: api}}
+    template:
+      metadata: {labels: {app: api}}
+      spec:
+        containers: [{name: whoami, image: "traefik/whoami:v1.11.0"}]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: {name: api, namespace: boutique}
+  spec:
+    selector: {app: api}
+    ports: [{port: 80}]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: ailleurs, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: ailleurs}}
+    template:
+      metadata: {labels: {app: ailleurs}}
+      spec:
+        containers: [{name: whoami, image: "traefik/whoami:v1.11.0"}]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: {name: ailleurs, namespace: boutique}
+  spec:
+    selector: {app: ailleurs}
+    ports: [{port: 80}]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: front, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: front}}
+    template:
+      metadata: {labels: {app: front}}
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: front
+            image: curlimages/curl:8.17.0
+            command: ["sh", "-c", "P=$(echo L2FkbWluL2V4cG9ydA== | base64 -d); while true; do curl -s -o /dev/null -m 2 http://api/produits; curl -s -o /dev/null -m 2 -X DELETE http://api$P; sleep 3; done"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: intrus, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: intrus}}
+    template:
+      metadata: {labels: {app: intrus}}
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: intrus
+            image: curlimages/curl:8.17.0
+            command: ["sh", "-c", "while true; do curl -s -o /dev/null -m 2 http://api/produits; sleep 3; done"]
+  YAML
+  kubectl -n kube-system rollout status deploy/coredns deploy/hubble-relay deploy/cilium-operator --timeout=180s >/dev/null
+  kubectl -n boutique rollout status deploy/api deploy/ailleurs deploy/front deploy/intrus --timeout=120s >/dev/null
+  kubectl -n boutique exec deploy/front -- curl -s -m 5 -o /dev/null http://api/produits
+
+tasks:
+  - type: choice
+    title: "Dans ce cluster, quel composant traduit la ClusterIP d'un Service en adresse de Pod ?"
+    hint: "Piste : liste les DaemonSets de kube-system. Méthode : demande l'état d'un agent Cilium (kubectl -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg status) et lis la ligne KubeProxyReplacement. Contrôle, sur un nœud : iptables-save | grep -c KUBE."
+    options:
+      - "Cilium, avec des programmes eBPF et des maps : kube-proxy n'est pas installé"
+      - "kube-proxy en mode iptables"
+      - "kube-proxy en mode nftables"
+      - "kindnet, avec des routes vers chaque ClusterIP"
+    answer: "Cilium, avec des programmes eBPF et des maps : kube-proxy n'est pas installé"
+    solution: |
+      kubectl -n kube-system get ds                 # cilium, cilium-envoy : pas de kube-proxy ni de kindnet
+      kubectl -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg status | grep -i kubeproxy
+      kubectl -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg service list
+
+  - type: choice
+    title: "Capture sur la veth du Pod front (côté nœud) pendant qu'il appelle http://api. Quelle destination porte le premier paquet (SYN) de chaque connexion ?"
+    hint: "Piste : trouve le nœud de front (kubectl -n boutique get pods -o wide), puis l'autre bout de son eth0 (cat /sys/class/net/eth0/iflink dans le Pod, ip -o link | grep \"^N:\" sur le nœud). Méthode : tcpdump -ni <veth> -c 6 'tcp[tcpflags] & tcp-syn != 0' sur ce nœud. Les veth de Cilium s'appellent lxc…. Si tcpdump manque : kubectl debug node/<nœud> -it --profile=netadmin --image=nicolaka/netshoot:v0.17."
+    options:
+      - "L'IP d'un Pod api : la traduction a eu lieu au connect(), avant qu'un paquet existe"
+      - "La ClusterIP du Service api : la traduction a lieu plus loin, sur eth0"
+      - "L'IP du nœud qui héberge un Pod api"
+      - "169.254.20.10, l'adresse du proxy Envoy local"
+    answer: "L'IP d'un Pod api : la traduction a eu lieu au connect(), avant qu'un paquet existe"
+    solution: |
+      kubectl -n boutique get pods -o wide; kubectl -n boutique get svc api
+      kubectl -n boutique exec deploy/front -- cat /sys/class/net/eth0/iflink
+      kubectl debug node/node01 -it --profile=netadmin --image=nicolaka/netshoot:v0.17
+      # dans le Pod de débogage :
+      ip -o link | grep "^<numéro>:"                 # lxc…
+      tcpdump -ni lxc… -c 6 'tcp[tcpflags] & tcp-syn != 0'
+      # 10.244.x.y.<port> > <IP d'un Pod api>.80 : Flags [S] — jamais la ClusterIP
+    solve: kubectl -n boutique get pods -o wide
+
+  - title: "Dans boutique, l'api ne doit plus accepter que des lectures du catalogue venant de front : GET sur /produits et tout ce qui est en dessous. Un POST de front doit être refusé par une réponse HTTP 403, et intrus ne doit plus rien joindre du tout sur api."
+    hint: "Piste : une NetworkPolicy ne sait pas parler de méthode HTTP ; une CiliumNetworkPolicy (cilium.io/v2), si. Méthode : endpointSelector sur app=api, une règle ingress fromEndpoints app=front, et dans toPorts (port 80, TCP) un bloc rules.http avec method et path (path est une expression régulière). Contrôle : kubectl -n boutique exec deploy/front -- curl -s -w '%{http_code}' -X POST http://api/produits."
+    solution: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata:
+        name: api-lecture-seule
+        namespace: boutique
+      spec:
+        endpointSelector:
+          matchLabels:
+            app: api
+        ingress:
+          - fromEndpoints:
+              - matchLabels:
+                  app: front
+            toPorts:
+              - ports:
+                  - port: "80"
+                    protocol: TCP
+                rules:
+                  http:
+                    - method: GET
+                      path: "/produits.*"
+      EOF
+      kubectl -n boutique exec deploy/front -- curl -s -o /dev/null -w '%{http_code}\n' http://api/produits/42   # 200
+      kubectl -n boutique exec deploy/front -- curl -s -w '\n%{http_code}\n' -X POST http://api/produits       # Access denied, 403
+      kubectl -n boutique exec deploy/intrus -- curl -s -m 3 http://api/produits; echo "code=$?"               # code=28
+    solve: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata:
+        name: api-lecture-seule
+        namespace: boutique
+      spec:
+        endpointSelector:
+          matchLabels:
+            app: api
+        ingress:
+          - fromEndpoints:
+              - matchLabels:
+                  app: front
+            toPorts:
+              - ports:
+                  - port: "80"
+                    protocol: TCP
+                rules:
+                  http:
+                    - method: GET
+                      path: "/produits.*"
+      EOF
+    check: |
+      F="kubectl -n boutique exec deploy/front --"
+      test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/produits)" = 200
+      test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/produits/42)" = 200
+      test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST http://api/produits)" = 403
+      test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/admin)" = 403
+      ! kubectl -n boutique exec deploy/intrus -- curl -s -m 3 -o /dev/null http://api/produits
+
+  - type: input
+    title: "En plus de ses lectures, front tente régulièrement une autre requête sur api, que ta politique refuse désormais. Avec Hubble, trouve le chemin (path) de cette requête."
+    hint: "Piste : depuis ta politique, le port 80 d'api passe par Envoy, et Hubble voit chaque requête HTTP. Méthode : kubectl -n kube-system port-forward svc/hubble-relay 4245:80 & puis hubble observe. Filtres utiles : -n boutique, --from-pod boutique/front (ou --pod), -t l7, --verdict DROPPED, --http-method. Réponds avec le chemin seul, en commençant par /."
+    answer: "/admin/export"
+    solution: |
+      kubectl -n kube-system port-forward svc/hubble-relay 4245:80 >/dev/null &
+      hubble observe -n boutique -t l7 --last 20 | grep -v GET
+      # … boutique/front-… -> boutique/api-… http-request DROPPED (HTTP/1.1 DELETE http://api/admin/export)
+    solve: hubble version || true
+
+  - type: choice
+    title: "Les requêtes d'intrus vers api sont jetées. Que dit Hubble de ces flux ?"
+    hint: "Piste : ces flux n'arrivent jamais à Envoy : c'est le programme eBPF qui les jette. Méthode : hubble observe -n boutique --from-pod boutique/intrus --verdict DROPPED --last 5 (le port-forward vers hubble-relay doit tourner). Lis la raison entre parenthèses."
+    options:
+      - "DROPPED (Policy denied) : un SYN TCP jeté en couche 3/4"
+      - "DROPPED (HTTP 403) : une requête refusée par Envoy"
+      - "DROPPED (Stale or unroutable IP)"
+      - "FORWARDED : Hubble ne voit pas les flux jetés"
+    answer: "DROPPED (Policy denied) : un SYN TCP jeté en couche 3/4"
+    solution: |
+      kubectl -n kube-system port-forward svc/hubble-relay 4245:80 >/dev/null &
+      hubble observe -n boutique --from-pod boutique/intrus --verdict DROPPED --last 5
+      # boutique/intrus-… :xxxxx -> boutique/api-…:80 Policy denied DROPPED (TCP Flags: SYN)
+    solve: hubble version || true
+
+  - title: "Durcis la sortie de front : il ne doit plus pouvoir joindre que l'api (et le DNS du cluster, dont il a besoin pour trouver api par son nom). Le Service ailleurs, comme tout le reste, doit devenir injoignable depuis front ; ses lectures sur api doivent continuer de marcher."
+    hint: "Piste : une politique de sortie (egress) qui sélectionne front ferme tout ce qu'elle n'autorise pas, DNS compris. Méthode : une CiliumNetworkPolicy sur app=front avec deux règles egress : toEndpoints app=api (port 80), et toEndpoints vers les Pods CoreDNS (labels k8s:io.kubernetes.pod.namespace: kube-system et k8s-app: kube-dns), port 53 en UDP et TCP. Contrôle : curl http://ailleurs doit échouer, curl http://api/produits doit répondre 200."
+    solution: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata:
+        name: front-sortie
+        namespace: boutique
+      spec:
+        endpointSelector:
+          matchLabels:
+            app: front
+        egress:
+          - toEndpoints:
+              - matchLabels:
+                  app: api
+            toPorts:
+              - ports:
+                  - port: "80"
+                    protocol: TCP
+          - toEndpoints:
+              - matchLabels:
+                  k8s:io.kubernetes.pod.namespace: kube-system
+                  k8s-app: kube-dns
+            toPorts:
+              - ports:
+                  - port: "53"
+                    protocol: ANY
+      EOF
+      kubectl -n boutique exec deploy/front -- curl -s -o /dev/null -w '%{http_code}\n' http://api/produits    # 200
+      kubectl -n boutique exec deploy/front -- curl -s -m 3 http://ailleurs; echo "code=$?"                   # code=28
+    solve: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: cilium.io/v2
+      kind: CiliumNetworkPolicy
+      metadata:
+        name: front-sortie
+        namespace: boutique
+      spec:
+        endpointSelector:
+          matchLabels:
+            app: front
+        egress:
+          - toEndpoints:
+              - matchLabels:
+                  app: api
+            toPorts:
+              - ports:
+                  - port: "80"
+                    protocol: TCP
+          - toEndpoints:
+              - matchLabels:
+                  k8s:io.kubernetes.pod.namespace: kube-system
+                  k8s-app: kube-dns
+            toPorts:
+              - ports:
+                  - port: "53"
+                    protocol: ANY
+      EOF
+    check: |
+      F="kubectl -n boutique exec deploy/front --"
+      test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/produits)" = 200
+      if $F curl -s -m 3 -o /dev/null http://ailleurs; then exit 1; fi
+      if $F curl -s -m 3 -o /dev/null http://ailleurs.boutique.svc.cluster.local; then exit 1; fi
+      if $F curl -sk -m 3 -o /dev/null https://kubernetes.default.svc; then exit 1; fi
+      kubectl -n boutique exec deploy/intrus -- curl -s -m 5 -o /dev/null http://ailleurs

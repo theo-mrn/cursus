@@ -1,0 +1,212 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# - web    : 3 Pods whoami sur node01, Service ClusterIP web.
+# - client : Pod netshoot sur node02 (d'où l'on teste) ; batch : Pod netshoot sur node02 qui garde
+#            une connexion longue ouverte vers web (curl /?wait=24h), pour la question conntrack.
+# - Panne  : sur node01, une règle FORWARD jette le trafic de client vers UN des Pods web
+#            (une requête sur trois reste bloquée). Les uid des Pods web sont notés pour interdire
+#            de « réparer » en recréant les Pods.
+# - cursus-lab/outils : DaemonSet netshoot privilégié (hostNetwork, hostPID) qui sert aux réponses
+#   et aux vérifications, et précharge netshoot sur les nœuds pour kubectl debug.
+# Les « solve » agissent sur les nœuds par ce DaemonSet (nsenter dans le nœud).
+
+cluster:
+  workers: 2
+
+setup: |
+  kubectl create namespace cursus-lab >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  mkdir -p /etc/cursus-lab
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata: {name: outils, namespace: cursus-lab}
+  spec:
+    selector: {matchLabels: {app: outils}}
+    template:
+      metadata: {labels: {app: outils}}
+      spec:
+        hostNetwork: true
+        hostPID: true
+        terminationGracePeriodSeconds: 1
+        tolerations: [{operator: Exists}]
+        containers:
+          - name: outils
+            image: nicolaka/netshoot:v0.17
+            command: ["sleep", "infinity"]
+            securityContext: {privileged: true}
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: web}
+  spec:
+    replicas: 3
+    selector: {matchLabels: {app: web}}
+    template:
+      metadata: {labels: {app: web}}
+      spec:
+        nodeSelector: {kubernetes.io/hostname: node01}
+        containers:
+          - name: whoami
+            image: traefik/whoami:v1.11.0
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: {name: web}
+  spec:
+    selector: {app: web}
+    ports: [{port: 80}]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: {name: client, labels: {app: client}}
+  spec:
+    nodeName: node02
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: client
+        image: nicolaka/netshoot:v0.17
+        command: ["sleep", "infinity"]
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata: {name: batch, labels: {app: batch}}
+  spec:
+    nodeName: node02
+    terminationGracePeriodSeconds: 1
+    containers:
+      - name: batch
+        image: nicolaka/netshoot:v0.17
+        command: ["sh", "-c", "sleep 3; while true; do curl -s -o /dev/null http://web/?wait=24h; sleep 1; done"]
+  YAML
+  kubectl -n cursus-lab rollout status ds/outils --timeout=240s >/dev/null
+  kubectl rollout status deploy/web --timeout=120s >/dev/null
+  kubectl wait --for=condition=Ready pod/client pod/batch --timeout=120s >/dev/null
+  kubectl get pods -l app=web -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}' | sort > /etc/cursus-lab/web-uids
+  # La panne : un des Pods web devient injoignable depuis client, et seulement depuis lui.
+  CIP=$(kubectl get pod client -o jsonpath='{.status.podIP}')
+  WIP=$(kubectl get pods -l app=web -o jsonpath='{.items[1].status.podIP}')
+  O=$(kubectl -n cursus-lab get pods -l app=outils --field-selector spec.nodeName=node01 -o jsonpath='{.items[0].metadata.name}')
+  kubectl -n cursus-lab exec "$O" -- nsenter -t 1 -n -- iptables -I FORWARD 1 -s "$CIP" -d "$WIP" -p tcp --dport 80 -j DROP
+  sleep 5
+
+tasks:
+  - type: input
+    title: "Dans le Pod client, l'interface eth0 est une moitié de paire veth. Quel est le nom de l'autre moitié, sur node02 ?"
+    hint: "Piste : le Pod connaît l'index de l'interface d'en face. Méthode : kubectl exec client -- cat /sys/class/net/eth0/iflink donne ce numéro. Commande, dans l'onglet ssh node02 : ip -o link | grep \"^<numéro>:\". Le nom s'arrête avant le @."
+    answer_cmd: |
+      N=$(kubectl exec client -- cat /sys/class/net/eth0/iflink | tr -d '\r')
+      O=$(kubectl -n cursus-lab get pods -l app=outils --field-selector spec.nodeName=node02 -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n cursus-lab exec "$O" -- ip -o link | awk -F': ' -v n="$N" '$1 == n { split($2, a, "@"); print a[1] }'
+    solution: |
+      kubectl exec client -- cat /sys/class/net/eth0/iflink       # par exemple 7
+      # Dans l'onglet ssh node02 :
+      ip -o link | grep "^7:"                                      # 7: veth1a2b3c4d@if2: …
+    solve: kubectl exec client -- cat /sys/class/net/eth0/iflink
+
+  - type: input
+    title: "Comment s'appelle le namespace réseau du Pod client, tel que le liste ip netns list sur node02 ?"
+    hint: "Piste : le namespace réseau appartient au sandbox du Pod. Méthode : crictl pods --name client donne l'identifiant du sandbox, crictl inspectp <id> donne le chemin de son namespace réseau. Commande : crictl inspectp $(crictl pods --name client -q) | grep netns. Réponds avec le nom seul (cni-…), sans le chemin."
+    answer_cmd: |
+      O=$(kubectl -n cursus-lab get pods -l app=outils --field-selector spec.nodeName=node02 -o jsonpath='{.items[0].metadata.name}')
+      kubectl -n cursus-lab exec "$O" -- nsenter -t 1 -m -- sh -c 'crictl inspectp $(crictl pods --name client --state ready -q | head -1)' | grep -o 'cni-[0-9a-f]\{8\}-[0-9a-f-]*' | head -1
+    solution: |
+      # Dans l'onglet ssh node02 :
+      crictl pods --name client
+      crictl inspectp $(crictl pods --name client -q) | grep netns     # /var/run/netns/cni-…
+      ip netns list
+      ip netns exec cni-… ip -br addr                                 # l'IP de client : c'est bien lui
+    solve: kubectl get pod client -o wide
+
+  - type: choice
+    title: "Capture sur l'interface eth0 de node01 pendant que client appelle http://web (plusieurs fois). Que portent les paquets de client qui arrivent sur node01 ?"
+    hint: "Piste : sur node01, tcpdump n'est peut-être pas installé ; apporte-le avec kubectl debug node/node01 -it --profile=netadmin --image=nicolaka/netshoot:v0.17. Méthode : tcpdump -ni eth0 tcp port 80, puis dans un autre onglet kubectl exec client -- curl -s http://web. Compare avec kubectl get svc web et kubectl get pods -o wide."
+    options:
+      - "Source : l'IP du Pod client. Destination : l'IP d'un Pod web"
+      - "Source : l'IP du Pod client. Destination : la ClusterIP du Service web"
+      - "Source : l'IP de node02. Destination : l'IP d'un Pod web"
+      - "Source : l'IP de node02. Destination : la ClusterIP du Service web"
+    answer: "Source : l'IP du Pod client. Destination : l'IP d'un Pod web"
+    solution: |
+      kubectl debug node/node01 -it --profile=netadmin --image=nicolaka/netshoot:v0.17
+      # dans le Pod de débogage :
+      tcpdump -ni eth0 -c 6 tcp port 80
+      # dans un autre onglet :
+      kubectl exec client -- curl -s http://web
+      # 10.244.2.x.<port> > 10.244.1.y.80 : le DNAT a eu lieu sur node02, et pas de SNAT entre Pods.
+      kubectl get pods | grep node-debugger        # puis kubectl delete pod node-debugger-node01-…
+    solve: kubectl get svc web
+
+  - title: "L'équipe signale qu'environ une requête sur trois de client vers http://web reste bloquée. Trouve la cause sur les nœuds et répare-la, sans supprimer ni recréer aucun Pod."
+    hint: "Piste : boucle de 10 curl -s -m 2 depuis client, en affichant le Hostname : un des trois Pods web ne répond jamais. Méthode : capture sur eth0 de node01 (le SYN arrive-t-il ?), puis sur la veth de ce Pod (repart-il ?). S'il arrive sur eth0 mais pas sur la veth, il est jeté en FORWARD. Commande, dans l'onglet ssh node01 : iptables -L FORWARD -n -v --line-numbers (regarde la règle dont le compteur grossit), puis iptables -D FORWARD <numéro>."
+    solution: |
+      for i in $(seq 1 10); do kubectl exec client -- curl -s -m 2 http://web | grep Hostname || echo "bloqué"; done
+      kubectl get pods -l app=web -o wide          # quelle IP ne répond jamais ?
+      # Dans l'onglet ssh node01 :
+      iptables -L FORWARD -n -v --line-numbers
+      # 1  …  DROP  tcp  --  *  *  10.244.2.x  10.244.1.y  tcp dpt:80
+      iptables -D FORWARD 1
+    solve: |
+      O=$(kubectl -n cursus-lab get pods -l app=outils --field-selector spec.nodeName=node01 -o jsonpath='{.items[0].metadata.name}')
+      CIP=$(kubectl get pod client -o jsonpath='{.status.podIP}')
+      kubectl -n cursus-lab exec "$O" -- nsenter -t 1 -n -- sh -c "while iptables -S FORWARD | grep -q -- '-s $CIP/32'; do iptables -S FORWARD | grep -- '-s $CIP/32' | head -1 | sed 's/^-A /-D /' | xargs iptables; done"
+    check: |
+      test "$(kubectl get pods -l app=web -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}' | sort)" = "$(cat /etc/cursus-lab/web-uids)"
+      for i in $(seq 1 15); do kubectl exec client -- curl -s -m 2 -o /dev/null http://web; done
+
+  - type: input
+    title: "Le Pod batch (sur node02) garde une connexion HTTP ouverte en permanence vers le Service web. Vers quelle IP de Pod cette connexion a-t-elle été envoyée ? Trouve-la dans la table conntrack de node02."
+    hint: "Piste : une entrée conntrack décrit l'aller tel que le Pod l'a envoyé, puis le retour attendu. Méthode : sur node02, conntrack -L -p tcp -s <IP de batch> -d <ClusterIP de web>, et ne garde que l'état ESTABLISHED. Lis la source de la seconde moitié de la ligne. Si conntrack n'est pas installé sur le nœud, apporte-le avec kubectl debug node/node02 --profile=netadmin --image=nicolaka/netshoot:v0.17."
+    answer_cmd: |
+      O=$(kubectl -n cursus-lab get pods -l app=outils --field-selector spec.nodeName=node02 -o jsonpath='{.items[0].metadata.name}')
+      B=$(kubectl get pod batch -o jsonpath='{.status.podIP}')
+      S=$(kubectl get svc web -o jsonpath='{.spec.clusterIP}')
+      kubectl -n cursus-lab exec "$O" -- conntrack -L -p tcp -s "$B" -d "$S" 2>/dev/null | grep ESTABLISHED | head -1 | grep -o 'src=[0-9.]*' | sed -n 2p | cut -d= -f2
+    solution: |
+      kubectl get pod batch -o wide; kubectl get svc web
+      # Dans l'onglet ssh node02 (ou un Pod kubectl debug node/node02 --profile=netadmin) :
+      conntrack -L -p tcp -s <IP de batch> -d <ClusterIP de web> | grep ESTABLISHED
+      # tcp 6 86397 ESTABLISHED src=10.244.2.x dst=10.96.a.b sport=… dport=80 src=10.244.1.y dst=10.244.2.x sport=80 …
+      # La réponse est la source du retour : 10.244.1.y
+    solve: kubectl get pod batch -o wide
+
+  - title: "L'appli de client garde une session en mémoire : chaque client doit toujours retomber sur le même Pod web, pendant 10 minutes après sa dernière requête. Configure-le, sans toucher aux Pods."
+    hint: "Piste : c'est un réglage du Service, appliqué par kube-proxy sur chaque nœud. Méthode : spec.sessionAffinity et spec.sessionAffinityConfig.clientIP.timeoutSeconds (en secondes). Contrôle : 10 requêtes depuis client donnent toutes le même Hostname ; sur node02, iptables-save -t nat | grep recent montre la règle et sa durée."
+    solution: |
+      kubectl patch svc web -p '{"spec":{"sessionAffinity":"ClientIP","sessionAffinityConfig":{"clientIP":{"timeoutSeconds":600}}}}'
+      for i in $(seq 1 10); do kubectl exec client -- curl -s -m 2 http://web | grep Hostname; done
+      # Dans l'onglet ssh node02 :
+      iptables-save -t nat | grep 'default/web' | grep recent      # --rcheck --seconds 600 --reap
+    solve: |
+      kubectl patch svc web -p '{"spec":{"sessionAffinity":"ClientIP","sessionAffinityConfig":{"clientIP":{"timeoutSeconds":600}}}}'
+    check: |
+      test "$(kubectl get svc web -o jsonpath='{.spec.sessionAffinity}')" = ClientIP
+      test "$(kubectl get svc web -o jsonpath='{.spec.sessionAffinityConfig.clientIP.timeoutSeconds}')" = 600
+      sleep 2
+      N=$(for i in $(seq 1 8); do kubectl exec client -- curl -s -m 2 http://web | grep '^Hostname'; done | sort -u | wc -l)
+      test "$N" -eq 1
+
+  - title: "Passe kube-proxy en mode nftables sur tous les nœuds du cluster. Le Service web doit continuer de répondre à client, et les règles iptables du Service ne doivent plus être utilisées."
+    hint: "Piste : le mode se règle dans la configuration de kube-proxy, rangée dans une ConfigMap de kube-system, et kube-proxy ne la relit qu'à son démarrage. Méthode : champ mode de la ConfigMap kube-proxy, puis redémarrage du DaemonSet. Contrôle, sur un nœud : curl -s localhost:10249/proxyMode, puis nft list table ip kube-proxy | grep default/web."
+    solution: |
+      kubectl -n kube-system edit cm kube-proxy          # mode: "" devient mode: nftables
+      kubectl -n kube-system rollout restart ds kube-proxy
+      kubectl -n kube-system rollout status ds kube-proxy
+      # Dans l'onglet ssh node02 :
+      curl -s localhost:10249/proxyMode                  # nftables
+      nft list chain ip kube-proxy services
+      iptables-save -t nat | grep -c 'KUBE-SVC'
+      kubectl exec client -- curl -s -m 2 http://web | grep Hostname
+    solve: |
+      kubectl -n kube-system get cm kube-proxy -o yaml | sed 's/^    mode: .*/    mode: nftables/' | kubectl apply -f -
+      kubectl -n kube-system rollout restart ds kube-proxy
+      kubectl -n kube-system rollout status ds kube-proxy --timeout=120s
+    check: |
+      kubectl -n kube-system rollout status ds kube-proxy --timeout=5s >/dev/null
+      for n in controlplane node01 node02; do
+        O=$(kubectl -n cursus-lab get pods -l app=outils --field-selector spec.nodeName=$n -o jsonpath='{.items[0].metadata.name}')
+        test "$(kubectl -n cursus-lab exec "$O" -- curl -s -m 3 127.0.0.1:10249/proxyMode)" = nftables
+        grep -q 'default/web' <<<"$(kubectl -n cursus-lab exec "$O" -- nft list table ip kube-proxy)"
+        test "$(kubectl -n cursus-lab exec "$O" -- iptables-save -t nat | grep -c 'default/web' || true)" -eq 0
+      done
+      for i in 1 2 3; do kubectl exec client -- curl -s -m 2 -o /dev/null http://web; done
