@@ -1,0 +1,251 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation :
+# - commande velero v1.19.0 téléchargée sur le poste (/usr/local/bin) ;
+# - versitygw v1.12.0 (Apache 2.0) dans stockage-objet, sur un PVC local-path ; bucket velero = dossier /data/velero ;
+#   MinIO n'est pas utilisé : dépôt archivé, plus d'images publiées ;
+# - velero install (plugin AWS v1.15.0, s3ForcePathStyle, sans VolumeSnapshotLocation, node-agent) ;
+# - namespace boutique : Deployment nginx (volume pages → PVC data, local-path en volumeType local), ConfigMap reglages, Secret paiement.
+
+cluster:
+  workers: 1
+
+setup: |
+  A=$(dpkg --print-architecture)
+  curl -sfL https://github.com/vmware-tanzu/velero/releases/download/v1.19.0/velero-v1.19.0-linux-$A.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 velero-v1.19.0-linux-$A/velero
+  velero completion bash > /usr/share/bash-completion/completions/velero
+  printf '[default]\naws_access_key_id = velero\naws_secret_access_key = velero-secret-123\n' > /root/.credentials-velero
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: stockage-objet
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: s3-data
+    namespace: stockage-objet
+  spec:
+    accessModes: [ReadWriteOnce]
+    resources:
+      requests:
+        storage: 5Gi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: s3
+    namespace: stockage-objet
+  spec:
+    replicas: 1
+    strategy:
+      type: Recreate
+    selector:
+      matchLabels:
+        app: s3
+    template:
+      metadata:
+        labels:
+          app: s3
+      spec:
+        initContainers:
+          - name: bucket
+            image: busybox:1.37
+            command: ["mkdir", "-p", "/data/velero"]
+            volumeMounts:
+              - name: data
+                mountPath: /data
+        containers:
+          - name: versitygw
+            image: versity/versitygw:v1.12.0
+            args: ["--port", ":7070", "posix", "/data"]
+            env:
+              - name: ROOT_ACCESS_KEY
+                value: velero
+              - name: ROOT_SECRET_KEY
+                value: velero-secret-123
+            ports:
+              - containerPort: 7070
+            volumeMounts:
+              - name: data
+                mountPath: /data
+        volumes:
+          - name: data
+            persistentVolumeClaim:
+              claimName: s3-data
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: s3
+    namespace: stockage-objet
+  spec:
+    selector:
+      app: s3
+    ports:
+      - port: 7070
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: boutique
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: reglages
+    namespace: boutique
+  data:
+    devise: EUR
+    tva: "20"
+  ---
+  apiVersion: v1
+  kind: Secret
+  metadata:
+    name: paiement
+    namespace: boutique
+  stringData:
+    cle-api: sk_test_lab_cursus
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: data
+    namespace: boutique
+    annotations:
+      # local-path crée un volume hostPath par défaut, que Velero refuse de copier (fs-backup) : on demande un volume local.
+      volumeType: local
+  spec:
+    accessModes: [ReadWriteOnce]
+    resources:
+      requests:
+        storage: 1Gi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: boutique
+    namespace: boutique
+  spec:
+    replicas: 1
+    strategy:
+      type: Recreate
+    selector:
+      matchLabels:
+        app: boutique
+    template:
+      metadata:
+        labels:
+          app: boutique
+      spec:
+        containers:
+          - name: nginx
+            image: nginx:1.29
+            envFrom:
+              - configMapRef:
+                  name: reglages
+            volumeMounts:
+              - name: pages
+                mountPath: /usr/share/nginx/html
+        volumes:
+          - name: pages
+            persistentVolumeClaim:
+              claimName: data
+  YAML
+  kubectl -n stockage-objet rollout status deploy/s3 --timeout=180s
+  velero install --provider aws --plugins velero/velero-plugin-for-aws:v1.15.0 --image velero/velero:v1.19.0 \
+    --bucket velero --secret-file /root/.credentials-velero \
+    --backup-location-config region=us-east-1,s3ForcePathStyle=true,s3Url=http://s3.stockage-objet.svc:7070 \
+    --use-volume-snapshots=false --use-node-agent --wait >/dev/null
+  kubectl -n velero rollout status daemonset/node-agent --timeout=180s
+  kubectl -n boutique rollout status deploy/boutique --timeout=180s
+  kubectl -n boutique exec deploy/boutique -- sh -c '
+    cd /usr/share/nginx/html
+    echo "<h1>Boutique</h1><p>Catalogue du 12 décembre : 128 produits.</p>" > index.html
+    mkdir -p produits
+    for i in $(seq 1 128); do echo "<h2>Produit $i</h2>" > produits/$i.html; done
+  '
+  for i in $(seq 1 60); do [ "$(kubectl -n velero get bsl default -o jsonpath='{.status.phase}')" = Available ] && break; sleep 2; done
+
+tasks:
+  - type: input
+    title: "Dans quel bucket l'emplacement de sauvegarde « default » écrit-il, et est-il joignable ? Donne le nom du bucket."
+    hint: "velero backup-location get : colonnes BUCKET/PREFIX et PHASE. Le détail : kubectl -n velero get backupstoragelocation default -o yaml."
+    answer_cmd: kubectl -n velero get backupstoragelocation default -o jsonpath='{.spec.objectStorage.bucket}'
+    solution: |
+      velero backup-location get
+      # default   aws   velero   Available   … : bucket velero, joignable (phase Available)
+
+  - title: "Sauvegarde le namespace boutique dans « boutique-1 », avec le contenu du volume data (local-path : pas de snapshot possible)."
+    hint: "Sans option, seuls les objets sont sauvegardés. Pour la copie de fichiers par le node-agent, il y a une option de velero backup create (cherche fs-backup dans --help). Vérifie ensuite kubectl -n velero get podvolumebackups."
+    solution: |
+      velero backup create boutique-1 --include-namespaces boutique --default-volumes-to-fs-backup --wait
+      velero backup describe boutique-1 --details
+      kubectl -n velero get podvolumebackups -l velero.io/backup-name=boutique-1
+    check: |
+      test "$(kubectl -n velero get backup boutique-1 -o jsonpath='{.status.phase}')" = "Completed"
+      grep -q boutique <<<"$(kubectl -n velero get backup boutique-1 -o jsonpath='{.spec.includedNamespaces}')"
+      # le volume a vraiment été copié par le node-agent
+      test "$(kubectl -n velero get podvolumebackups -l velero.io/backup-name=boutique-1 -o jsonpath='{range .items[*]}{.spec.volume}={.status.phase}{"\n"}{end}' | grep -c '^pages=Completed$')" -ge 1
+
+  - title: "Avant chaque copie du volume, Velero doit exécuter dans le conteneur nginx un hook qui vide les tampons (sync) et écrit l'heure dans /usr/share/nginx/html/.velero-pre. Pose-le de façon durable (il doit survivre à la recréation des Pods), puis fais la sauvegarde « boutique-2 », volume compris."
+    hint: "Des annotations pre.hook.backup.velero.io/container et pre.hook.backup.velero.io/command dans le modèle de Pod du Deployment (spec.template.metadata.annotations), pas sur le Pod actuel. La commande est un tableau JSON : [\"/bin/sh\", \"-c\", \"sync && date > …\"]. Le résultat des hooks est dans le status de la sauvegarde (hookStatus)."
+    solution: |
+      kubectl -n boutique patch deploy boutique --type merge -p '{"spec":{"template":{"metadata":{"annotations":{
+        "pre.hook.backup.velero.io/container":"nginx",
+        "pre.hook.backup.velero.io/command":"[\"/bin/sh\", \"-c\", \"sync && date > /usr/share/nginx/html/.velero-pre\"]",
+        "pre.hook.backup.velero.io/on-error":"Fail",
+        "pre.hook.backup.velero.io/timeout":"30s"}}}}}'
+      kubectl -n boutique rollout status deploy/boutique --timeout=120s
+      velero backup create boutique-2 --include-namespaces boutique --default-volumes-to-fs-backup --wait
+      kubectl -n velero get backup boutique-2 -o jsonpath='{.status.hookStatus}{"\n"}'
+    check: |
+      test -n "$(kubectl -n boutique get deploy boutique -o jsonpath='{.spec.template.metadata.annotations.pre\.hook\.backup\.velero\.io/command}')"
+      test "$(kubectl -n velero get backup boutique-2 -o jsonpath='{.status.phase}')" = "Completed"
+      test "$(kubectl -n velero get backup boutique-2 -o jsonpath='{.status.hookStatus.hooksAttempted}')" -ge 1
+      test "$(kubectl -n velero get backup boutique-2 -o jsonpath='{.status.hookStatus.hooksFailed}')" = "" -o "$(kubectl -n velero get backup boutique-2 -o jsonpath='{.status.hookStatus.hooksFailed}')" = "0"
+      kubectl -n boutique exec deploy/boutique -- test -s /usr/share/nginx/html/.velero-pre
+      test "$(kubectl -n velero get podvolumebackups -l velero.io/backup-name=boutique-2 -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | grep -c Completed)" -ge 1
+
+  - title: "Catastrophe : supprime le namespace boutique (attends qu'il ait disparu), puis restaure-le depuis boutique-2. Le site doit resservir le catalogue, avec ses 128 produits, sa ConfigMap et son Secret."
+    hint: "kubectl delete namespace boutique --wait, puis velero restore create --from-backup boutique-2 --wait. Pendant la restauration, regarde les init containers du Pod restauré : restore-wait attend que le node-agent ait recopié les fichiers."
+    solution: |
+      kubectl delete namespace boutique --wait --timeout=180s
+      velero restore create boutique-retour --from-backup boutique-2 --wait
+      velero restore describe boutique-retour --details
+      kubectl -n boutique rollout status deploy/boutique --timeout=180s
+      kubectl -n boutique exec deploy/boutique -- cat /usr/share/nginx/html/index.html
+    check: |
+      r=$(kubectl -n velero get restores -o jsonpath='{range .items[?(@.spec.backupName=="boutique-2")]}{.status.phase}{"\n"}{end}')
+      grep -q '^Completed$' <<<"$r"
+      kubectl -n boutique rollout status deploy/boutique --timeout=5s >/dev/null
+      kubectl -n boutique exec deploy/boutique -- grep -q "128 produits" /usr/share/nginx/html/index.html
+      test "$(kubectl -n boutique exec deploy/boutique -- sh -c 'ls /usr/share/nginx/html/produits | wc -l')" = "128"
+      test "$(kubectl -n boutique get configmap reglages -o jsonpath='{.data.devise}')" = "EUR"
+      kubectl -n boutique get secret paiement >/dev/null
+
+  - title: "Une sauvegarde qu'on n'a jamais restaurée n'en est pas une. Sans toucher à boutique, restaure boutique-1 dans un namespace « boutique-verif » et vérifie que le site y sert son catalogue."
+    hint: "velero restore create a une option pour renommer les namespaces au passage (cherche mapping dans --help)."
+    solution: |
+      velero restore create verif-boutique-1 --from-backup boutique-1 --namespace-mappings boutique:boutique-verif --wait
+      kubectl -n boutique-verif rollout status deploy/boutique --timeout=180s
+      kubectl -n boutique-verif exec deploy/boutique -- cat /usr/share/nginx/html/index.html
+    check: |
+      kubectl -n boutique-verif rollout status deploy/boutique --timeout=5s >/dev/null
+      kubectl -n boutique-verif exec deploy/boutique -- grep -q "128 produits" /usr/share/nginx/html/index.html
+      test "$(kubectl -n boutique-verif exec deploy/boutique -- sh -c 'ls /usr/share/nginx/html/produits | wc -l')" = "128"
+      # la production n'a pas bougé
+      kubectl -n boutique exec deploy/boutique -- grep -q "128 produits" /usr/share/nginx/html/index.html
+
+  - title: "Planifie la protection : une sauvegarde « boutique-nuit » du namespace boutique chaque nuit à 2 h 30, volume compris, gardée 14 jours."
+    hint: "velero schedule create, avec --schedule (format cron), --ttl (en heures : 14 jours = 336h) et les mêmes options de contenu que tes sauvegardes. Lis l'objet créé : kubectl -n velero get schedule boutique-nuit -o yaml."
+    solution: |
+      velero schedule create boutique-nuit --schedule="30 2 * * *" --include-namespaces boutique --default-volumes-to-fs-backup --ttl 336h0m0s
+      kubectl -n velero get schedule boutique-nuit -o yaml
+    check: |
+      test "$(kubectl -n velero get schedule boutique-nuit -o jsonpath='{.spec.schedule}')" = "30 2 * * *"
+      grep -q '"boutique"' <<<"$(kubectl -n velero get schedule boutique-nuit -o jsonpath='{.spec.template.includedNamespaces}')"
+      test "$(kubectl -n velero get schedule boutique-nuit -o jsonpath='{.spec.template.defaultVolumesToFsBackup}')" = "true"
+      test "$(kubectl -n velero get schedule boutique-nuit -o jsonpath='{.spec.template.ttl}')" = "336h0m0s"
+      test "$(kubectl -n velero get schedule boutique-nuit -o jsonpath='{.status.phase}')" = "Enabled"

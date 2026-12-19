@@ -1,0 +1,280 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# Préparation : external-snapshotter v8.7.1 (6 CRD, dont les snapshots de groupe, et snapshot-controller),
+# RBAC des sidecars, puis csi-driver-host-path v1.19.0 (StatefulSet csi-hostpathplugin, namespace default,
+# image du pilote v1.19.0, sidecar csi-snapshotter v8.7.1, --enable-attach et --enable-controller-modify-volume).
+# Classe csi-hostpath-sc en Immediate (le pilote ne tourne que sur node01 : la topologie suffit), PVC data 1Gi,
+# Deployment boutique (nginx) qui sert data, avec un catalogue « d'origine ».
+# /root/migration.sh abîme index.html et supprime produits/, et note l'heure dans /root/.migration-lancee.
+
+cluster:
+  workers: 1
+
+setup: |
+  SNAP=https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.7.1
+  HP=https://raw.githubusercontent.com/kubernetes-csi/csi-driver-host-path/v1.19.0/deploy/kubernetes-1.35/hostpath
+  for crd in snapshot.storage.k8s.io_volumesnapshotclasses snapshot.storage.k8s.io_volumesnapshotcontents snapshot.storage.k8s.io_volumesnapshots groupsnapshot.storage.k8s.io_volumegroupsnapshotclasses groupsnapshot.storage.k8s.io_volumegroupsnapshotcontents groupsnapshot.storage.k8s.io_volumegroupsnapshots; do
+    kubectl apply -f $SNAP/client/config/crd/$crd.yaml >/dev/null
+  done
+  kubectl apply -f $SNAP/deploy/kubernetes/snapshot-controller/rbac-snapshot-controller.yaml >/dev/null
+  curl -sfL $SNAP/deploy/kubernetes/snapshot-controller/setup-snapshot-controller.yaml | sed 's#snapshot-controller:v8.6.0#snapshot-controller:v8.7.1#' | kubectl apply -f - >/dev/null
+  kubectl apply -f https://raw.githubusercontent.com/kubernetes-csi/external-provisioner/v6.4.0/deploy/kubernetes/rbac.yaml \
+    -f https://raw.githubusercontent.com/kubernetes-csi/external-attacher/v4.13.0/deploy/kubernetes/rbac.yaml \
+    -f https://raw.githubusercontent.com/kubernetes-csi/external-resizer/v2.3.0/deploy/kubernetes/rbac.yaml \
+    -f $SNAP/deploy/kubernetes/csi-snapshotter/rbac-csi-snapshotter.yaml >/dev/null
+  kubectl apply -f $HP/csi-hostpath-driverinfo.yaml >/dev/null
+  curl -sfL $HP/csi-hostpath-plugin.yaml \
+    | sed -e 's#hostpathplugin:v1.18.0#hostpathplugin:v1.19.0#' -e 's#csi-snapshotter:v8.7.0#csi-snapshotter:v8.7.1#' \
+          -e 's|# end hostpath args|- "--enable-attach=true"\n            - "--enable-controller-modify-volume=true"\n            # end hostpath args|' \
+    | kubectl apply -f - >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: csi-hostpath-sc
+  provisioner: hostpath.csi.k8s.io
+  reclaimPolicy: Delete
+  volumeBindingMode: Immediate
+  allowVolumeExpansion: true
+  ---
+  apiVersion: v1
+  kind: PersistentVolumeClaim
+  metadata:
+    name: data
+  spec:
+    storageClassName: csi-hostpath-sc
+    accessModes: [ReadWriteOnce]
+    resources:
+      requests:
+        storage: 1Gi
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: boutique
+  spec:
+    replicas: 1
+    strategy:
+      type: Recreate
+    selector:
+      matchLabels:
+        app: boutique
+    template:
+      metadata:
+        labels:
+          app: boutique
+      spec:
+        containers:
+          - name: nginx
+            image: nginx:1.29
+            volumeMounts:
+              - name: pages
+                mountPath: /usr/share/nginx/html
+        volumes:
+          - name: pages
+            persistentVolumeClaim:
+              claimName: data
+  YAML
+  kubectl -n kube-system rollout status deploy/snapshot-controller --timeout=180s
+  kubectl rollout status statefulset/csi-hostpathplugin --timeout=180s
+  kubectl rollout status deploy/boutique --timeout=180s
+  kubectl exec deploy/boutique -- sh -c '
+    cd /usr/share/nginx/html
+    echo "<h1>Boutique</h1><p>Bienvenue : catalogue d'"'"'origine, 3 produits.</p>" > index.html
+    mkdir -p produits
+    for p in theiere tasse plateau; do echo "<h2>$p</h2>" > produits/$p.html; done
+  '
+
+tasks:
+  - type: choice
+    title: "Quand tu demanderas un snapshot, quel composant appellera CreateSnapshot sur le socket du pilote ?"
+    hint: "Liste les conteneurs du Pod du pilote : kubectl get pod csi-hostpathplugin-0 -o jsonpath='{.spec.containers[*].name}'. Qui surveille les VolumeSnapshotContent, et qui surveille les VolumeSnapshot ?"
+    options:
+      - le sidecar csi-snapshotter, dans le Pod du pilote
+      - le Deployment snapshot-controller, dans kube-system
+      - le sidecar csi-provisioner, dans le Pod du pilote
+      - le kubelet du nœud qui porte le volume
+    answer: le sidecar csi-snapshotter, dans le Pod du pilote
+    solve: "true"
+    solution: |
+      kubectl get pod csi-hostpathplugin-0 -o jsonpath='{.spec.containers[*].name}'
+      # snapshot-controller transforme un VolumeSnapshot en VolumeSnapshotContent (et les lie) ;
+      # le sidecar csi-snapshotter voit le contenu et appelle CreateSnapshot sur /csi/csi.sock.
+
+  - title: "Crée une VolumeSnapshotClass « snap-retain » pour ce pilote : les photos doivent survivre à la suppression de leur VolumeSnapshot, et elle doit servir par défaut quand un snapshot ne précise pas de classe."
+    hint: "Le nom du pilote : kubectl get csidriver. Deux champs à la racine (driver, deletionPolicy) et une annotation snapshot.storage.kubernetes.io/is-default-class. kubectl explain volumesnapshotclass."
+    solution: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: snapshot.storage.k8s.io/v1
+      kind: VolumeSnapshotClass
+      metadata:
+        name: snap-retain
+        annotations:
+          snapshot.storage.kubernetes.io/is-default-class: "true"
+      driver: hostpath.csi.k8s.io
+      deletionPolicy: Retain
+      YAML
+    check: |
+      test "$(kubectl get volumesnapshotclass snap-retain -o jsonpath='{.driver}')" = "hostpath.csi.k8s.io"
+      test "$(kubectl get volumesnapshotclass snap-retain -o jsonpath='{.deletionPolicy}')" = "Retain"
+      test "$(kubectl get volumesnapshotclass snap-retain -o jsonpath='{.metadata.annotations.snapshot\.storage\.kubernetes\.io/is-default-class}')" = "true"
+      # une seule classe par défaut pour ce pilote, sinon les snapshots sans classe sont refusés
+      n=$(kubectl get volumesnapshotclass -o json | jq '[.items[] | select(.driver=="hostpath.csi.k8s.io" and .metadata.annotations["snapshot.storage.kubernetes.io/is-default-class"]=="true")] | length')
+      test "$n" = "1"
+
+  - title: "Prends un snapshot « avant-migration » du PVC data, sans préciser de classe. Quand il est prêt à servir, et seulement alors, lance sh /root/migration.sh."
+    hint: "Un VolumeSnapshot avec spec.source.persistentVolumeClaimName. Attends READYTOUSE true dans kubectl get volumesnapshot, puis vérifie que son VolumeSnapshotContent est bien en Retain (la classe par défaut a été appliquée). Ensuite seulement : sh /root/migration.sh."
+    solution: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: snapshot.storage.k8s.io/v1
+      kind: VolumeSnapshot
+      metadata:
+        name: avant-migration
+      spec:
+        source:
+          persistentVolumeClaimName: data
+      YAML
+      kubectl wait volumesnapshot/avant-migration --for=jsonpath='{.status.readyToUse}'=true --timeout=120s
+      kubectl get volumesnapshot,volumesnapshotcontent
+      sh /root/migration.sh
+    check: |
+      test "$(kubectl get volumesnapshot avant-migration -o jsonpath='{.status.readyToUse}')" = "true"
+      test "$(kubectl get volumesnapshot avant-migration -o jsonpath='{.spec.source.persistentVolumeClaimName}')" = "data"
+      c=$(kubectl get volumesnapshot avant-migration -o jsonpath='{.status.boundVolumeSnapshotContentName}')
+      test "$(kubectl get volumesnapshotcontent "$c" -o jsonpath='{.spec.deletionPolicy}')" = "Retain"
+      # la photo a été prise AVANT la migration
+      test -f /root/.migration-lancee
+      t=$(date -d "$(kubectl get volumesnapshot avant-migration -o jsonpath='{.status.creationTime}')" +%s)
+      test "$t" -le "$(cat /root/.migration-lancee)"
+      grep -q "migration du catalogue interrompue" <<<"$(kubectl exec deploy/boutique -- cat /usr/share/nginx/html/index.html)"
+
+  - title: "La migration a cassé le site. Remets en ligne le catalogue d'avant : un nouveau PVC « data-restauree » rempli depuis le snapshot, servi par le Deployment boutique. Garde le PVC data abîmé pour l'enquête."
+    hint: "Un PVC de classe csi-hostpath-sc, d'au moins la taille du snapshot (RESTORESIZE), avec spec.dataSource (apiGroup snapshot.storage.k8s.io, kind VolumeSnapshot). Puis change le claimName du volume pages dans le Deployment (kubectl edit, ou kubectl patch --type json)."
+    solution: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data-restauree
+      spec:
+        storageClassName: csi-hostpath-sc
+        dataSource:
+          apiGroup: snapshot.storage.k8s.io
+          kind: VolumeSnapshot
+          name: avant-migration
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+      kubectl patch deploy boutique --type json -p '[{"op":"replace","path":"/spec/template/spec/volumes/0/persistentVolumeClaim/claimName","value":"data-restauree"}]'
+      kubectl rollout status deploy/boutique --timeout=120s
+      kubectl exec deploy/boutique -- cat /usr/share/nginx/html/index.html
+    check: |
+      test "$(kubectl get pvc data-restauree -o jsonpath='{.spec.dataSource.kind}/{.spec.dataSource.name}')" = "VolumeSnapshot/avant-migration"
+      test "$(kubectl get deploy boutique -o jsonpath='{.spec.template.spec.volumes[?(@.name=="pages")].persistentVolumeClaim.claimName}')" = "data-restauree"
+      kubectl get pvc data >/dev/null
+      kubectl rollout status deploy/boutique --timeout=5s >/dev/null
+      grep -q "catalogue d'origine" <<<"$(kubectl exec deploy/boutique -- cat /usr/share/nginx/html/index.html)"
+      kubectl exec deploy/boutique -- test -f /usr/share/nginx/html/produits/theiere.html
+
+  - title: "L'équipe recette veut une copie du site restauré qu'elle pourra modifier sans risque : clone data-restauree en un PVC « data-recette », et monte-le sur /data dans un Pod « recette » (busybox:1.37, sleep 3600)."
+    hint: "Un clone est un PVC dont la dataSource est un autre PVC (kind PersistentVolumeClaim, sans apiGroup), dans la même classe et le même namespace, au moins aussi grand."
+    solution: |
+      kubectl apply -f - <<'YAML'
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data-recette
+      spec:
+        storageClassName: csi-hostpath-sc
+        dataSource:
+          kind: PersistentVolumeClaim
+          name: data-restauree
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+      ---
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: recette
+      spec:
+        containers:
+          - name: recette
+            image: busybox:1.37
+            command: ["sleep", "3600"]
+            volumeMounts:
+              - name: data
+                mountPath: /data
+        volumes:
+          - name: data
+            persistentVolumeClaim:
+              claimName: data-recette
+      YAML
+      kubectl wait pod/recette --for=condition=Ready --timeout=120s
+    check: |
+      test "$(kubectl get pvc data-recette -o jsonpath='{.spec.dataSource.kind}/{.spec.dataSource.name}')" = "PersistentVolumeClaim/data-restauree"
+      kubectl exec recette -- grep -q "catalogue d'origine" /data/index.html
+      # une copie indépendante : ce qu'on écrit dans la recette n'apparaît pas en production
+      kubectl exec recette -- sh -c 'echo recette > /data/.independance'
+      ! kubectl exec deploy/boutique -- test -f /usr/share/nginx/html/.independance
+
+  - title: "Le namespace « archives » doit pouvoir restaurer la photo avant-migration, sans reprendre de snapshot (le PVC data a changé depuis). Crée-y un VolumeSnapshot « avant-migration » qui désigne la même photo, puis un PVC « data » restauré depuis lui."
+    hint: "Un VolumeSnapshot ne peut pas désigner un snapshot d'un autre namespace : il faut écrire toi-même un VolumeSnapshotContent pré-provisionné. Récupère le status.snapshotHandle du contenu existant, mets-le dans spec.source.snapshotHandle d'un nouveau contenu (driver, deletionPolicy Retain, volumeSnapshotRef vers archives/avant-migration), puis un VolumeSnapshot avec spec.source.volumeSnapshotContentName."
+    solution: |
+      C=$(kubectl get volumesnapshot avant-migration -o jsonpath='{.status.boundVolumeSnapshotContentName}')
+      H=$(kubectl get volumesnapshotcontent $C -o jsonpath='{.status.snapshotHandle}')
+      echo "photo : $H"
+      kubectl create namespace archives --dry-run=client -o yaml | kubectl apply -f -
+      kubectl apply -f - <<YAML
+      apiVersion: snapshot.storage.k8s.io/v1
+      kind: VolumeSnapshotContent
+      metadata:
+        name: archives-avant-migration
+      spec:
+        driver: hostpath.csi.k8s.io
+        deletionPolicy: Retain
+        source:
+          snapshotHandle: $H
+        volumeSnapshotRef:
+          name: avant-migration
+          namespace: archives
+      ---
+      apiVersion: snapshot.storage.k8s.io/v1
+      kind: VolumeSnapshot
+      metadata:
+        name: avant-migration
+        namespace: archives
+      spec:
+        source:
+          volumeSnapshotContentName: archives-avant-migration
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data
+        namespace: archives
+      spec:
+        storageClassName: csi-hostpath-sc
+        dataSource:
+          apiGroup: snapshot.storage.k8s.io
+          kind: VolumeSnapshot
+          name: avant-migration
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+      YAML
+      kubectl -n archives get volumesnapshot,pvc
+    check: |
+      orig=$(kubectl get volumesnapshot avant-migration -o jsonpath='{.status.boundVolumeSnapshotContentName}')
+      h=$(kubectl get volumesnapshotcontent "$orig" -o jsonpath='{.status.snapshotHandle}')
+      test -n "$h"
+      test "$(kubectl -n archives get volumesnapshot avant-migration -o jsonpath='{.status.readyToUse}')" = "true"
+      c=$(kubectl -n archives get volumesnapshot avant-migration -o jsonpath='{.status.boundVolumeSnapshotContentName}')
+      test "$c" != "$orig"
+      test "$(kubectl get volumesnapshotcontent "$c" -o jsonpath='{.status.snapshotHandle}')" = "$h"
+      test "$(kubectl -n archives get pvc data -o jsonpath='{.spec.dataSource.kind}/{.spec.dataSource.name}')" = "VolumeSnapshot/avant-migration"
+      test "$(kubectl -n archives get pvc data -o jsonpath='{.status.phase}')" = "Bound"

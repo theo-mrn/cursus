@@ -1,0 +1,372 @@
+---
+title: "VolumeSnapshot et VolumeSnapshotClass : sauvegarder, restaurer, cloner"
+description: "Les deux contrôleurs des snapshots et leur liaison, VolumeSnapshotClass et deletionPolicy, la restauration par dataSource, le clone de PVC, dataSource ou dataSourceRef, le snapshot pré-provisionné pour réimporter une photo, les finalizers qui protègent, la cohérence (crash-consistent, application-consistent, fsfreeze), et les VolumeGroupSnapshots, GA en Kubernetes 1.36."
+duration: 18
+---
+
+Mardi, 22 h : une migration de schéma doit renommer une colonne dans une table de 40 Gio. Le plan de repli tient en une ligne : « si ça se passe mal, on revient à l'état d'avant ». Mais « l'état d'avant », c'est quoi, concrètement ? Un `pg_dump` met quarante minutes à se faire et autant à se restaurer. Un **snapshot** du volume se prend en quelques secondes et se restaure en un nouveau PVC.
+
+Le chapitre 8 a présenté les trois objets ([« Agrandir un volume, CSI et snapshots »](/parcours/kubernetes/stockage/agrandir-et-sauvegarder)). Cette leçon les fait fonctionner pour de vrai, avec le pilote hostpath de la leçon précédente, et s'attarde sur ce qui pose problème en production : qui supprime quoi, comment réimporter une photo, et surtout **ce que contient vraiment** un snapshot pris pendant que l'application écrit.
+
+## Deux contrôleurs, deux objets, une liaison
+
+Le modèle copie celui des PVC et des PV :
+
+| Demande (namespacée) | Réalisation (globale) | Classe |
+| --- | --- | --- |
+| `PersistentVolumeClaim` | `PersistentVolume` | `StorageClass` |
+| `VolumeSnapshot` | `VolumeSnapshotContent` | `VolumeSnapshotClass` |
+
+Et comme pour les volumes, deux programmes se partagent le travail :
+
+- le **`snapshot-controller`** (un Deployment unique, dans `kube-system`) surveille les `VolumeSnapshot`. Pour chacun, il crée un `VolumeSnapshotContent` nommé `snapcontent-<uid du VolumeSnapshot>`, puis **lie** les deux objets dans les deux sens, comme le contrôleur de PV lie un PVC à un PV ;
+- le sidecar **`csi-snapshotter`** du pilote surveille les `VolumeSnapshotContent` de **son** pilote. Il appelle `CreateSnapshot` avec le `volumeHandle` du PV source, et écrit le résultat dans le status du contenu : `snapshotHandle` (l'identifiant côté stockage), `creationTime`, `restoreSize`, `readyToUse`.
+
+Ces API ne font pas partie de Kubernetes : ce sont des **CRD** (groupe `snapshot.storage.k8s.io/v1`, GA depuis Kubernetes 1.20), livrées par le projet external-snapshotter, comme le contrôleur. Sur un cluster managé, elles sont en général installées avec le pilote CSI du fournisseur ; sur un cluster kubeadm, c'est à toi de le faire (leçon précédente).
+
+### La classe
+
+```yaml title="snapclass.yaml"
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: csi-hostpath-snapclass
+  annotations:
+    snapshot.storage.kubernetes.io/is-default-class: "true"   # facultatif
+driver: hostpath.csi.k8s.io
+deletionPolicy: Delete
+# parameters: {}     # propres au pilote (sur AWS : tagSpecification_1, etc.)
+```
+
+Contrairement à une StorageClass, une VolumeSnapshotClass n'est pas désignée par un nom de provisioner mais par **`driver`**, et `deletionPolicy` est **obligatoire** (`Delete` ou `Retain`). L'annotation de classe par défaut fonctionne **par pilote** : un VolumeSnapshot sans classe reçoit la classe par défaut du pilote de son PVC source. S'il y en a deux pour le même pilote, la demande est refusée.
+
+### Prendre le snapshot
+
+```yaml title="snap.yaml"
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: avant-migration
+spec:
+  volumeSnapshotClassName: csi-hostpath-snapclass
+  source:
+    persistentVolumeClaimName: data
+```
+
+```bash
+$ kubectl apply -f snap.yaml
+volumesnapshot.snapshot.storage.k8s.io/avant-migration created
+$ kubectl get volumesnapshot,volumesnapshotcontent
+⟪à relever : le VolumeSnapshot (READYTOUSE true, SOURCEPVC data, RESTORESIZE 1Gi, SNAPSHOTCLASS, SNAPSHOTCONTENT snapcontent-…, CREATIONTIME) et le VolumeSnapshotContent (DELETIONPOLICY Delete, DRIVER, VOLUMESNAPSHOT avant-migration)⟫
+```
+
+Les logs racontent les deux temps :
+
+```bash
+$ kubectl -n kube-system logs deploy/snapshot-controller | grep avant-migration | head -5
+⟪à relever : création du contenu snapcontent-…, puis liaison⟫
+$ kubectl logs csi-hostpathplugin-0 -c csi-snapshotter | grep -E "CreateSnapshot" -A2 | head -8
+⟪à relever : GRPC call /csi.v1.Controller/CreateSnapshot, source_volume_id, name snapshot-<uid>, réponse snapshot_id, ready_to_use⟫
+```
+
+Et sur le nœud du pilote, la photo elle-même :
+
+```bash
+$ ls -l /var/lib/csi-hostpath-data/
+⟪à relever : le dossier du volume et le fichier <snapshot_id>.snap⟫
+$ tar tzf /var/lib/csi-hostpath-data/<snapshot_id>.snap | head
+⟪à relever⟫
+```
+
+Chez hostpath, un snapshot est une **archive tar compressée** du dossier du volume. Retiens-le pour la partie sur la cohérence.
+
+### Ce que valent `readyToUse` et `creationTime`
+
+Deux champs distincts, et la différence compte :
+
+- **`creationTime`** : l'instant de la **photo**. Pour un stockage en mode bloc (EBS, Persistent Disk, Ceph RBD, LVM), c'est un point dans le temps net : les écritures postérieures n'y sont pas ;
+- **`readyToUse: true`** : la photo est **utilisable pour restaurer**. Sur AWS, un snapshot EBS est pris instantanément, puis **copié** vers S3 en arrière-plan : plusieurs minutes, parfois une heure pour un gros volume. Pendant ce temps, `creationTime` est rempli mais `readyToUse` reste `false`.
+
+L'application peut reprendre ses écritures dès que `creationTime` est posé. C'est ce que font les outils de sauvegarde sérieux (Velero, leçon 5, et les opérateurs de bases de données) : ils dégèlent l'application au moment de la photo, pas à la fin de l'envoi.
+
+## Restaurer : un nouveau PVC
+
+On ne « remet » jamais un snapshot dans un volume existant. On crée un **nouveau PVC** dont la source est le snapshot :
+
+```yaml title="restaure.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-restauree
+spec:
+  storageClassName: csi-hostpath-sc
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: avant-migration
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+L'external-provisioner voit la source, résout le `snapshotHandle` en passant par le VolumeSnapshot et son contenu, et appelle `CreateVolume` avec un champ `volume_content_source` :
+
+```bash
+$ kubectl logs csi-hostpathplugin-0 -c csi-provisioner | grep -A3 "CreateVolume" | grep -i "content_source"
+⟪à relever : volume_content_source avec snapshot_id⟫
+```
+
+Les règles, et leurs messages :
+
+- la **taille** demandée doit être au moins le `restoreSize` du snapshot ⟪à relever : le message exact avec 500Mi⟫ ;
+- la classe doit désigner **le même pilote** que le snapshot : un pilote ne sait pas lire les photos d'un autre ⟪à relever : PVC de classe standard (local-path) depuis le snapshot⟫ ;
+- le snapshot doit être dans **le même namespace** que le PVC (voir plus bas pour les exceptions).
+
+Pour « revenir en arrière » sur une application, on bascule donc son Deployment ou son StatefulSet vers le nouveau PVC. Pour un StatefulSet, dont les noms de PVC sont imposés (`data-db-0`), il faut supprimer l'ancien PVC et en recréer un **du même nom** avec la `dataSource`, StatefulSet arrêté. C'est exactement ce que font Velero et les opérateurs à ta place.
+
+## Cloner un PVC
+
+Même mécanique, sans passer par un snapshot : la source est un **PVC**.
+
+```yaml title="clone.yaml"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-test
+spec:
+  storageClassName: csi-hostpath-sc
+  dataSource:
+    kind: PersistentVolumeClaim
+    name: data
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+Le pilote doit annoncer `CLONE_VOLUME`. Le clone est dans le même namespace et le même pilote que la source, et au moins aussi grand. Selon le stockage, un clone est une copie complète (hostpath copie le dossier ; un disque cloud passe souvent par un snapshot interne) ou une copie à l'écriture quasi instantanée (Ceph RBD, ZFS, NetApp) qui garde un lien avec la source : chez ces derniers, la source ne peut parfois pas être supprimée tant que des clones en dépendent.
+
+Pendant l'opération, la source est protégée par un finalizer :
+
+```bash
+$ kubectl get pvc data -o jsonpath='{.metadata.finalizers}{"\n"}'
+⟪à relever pendant un clone ou un snapshot : snapshot.storage.kubernetes.io/pvc-as-source-protection en plus de kubernetes.io/pvc-protection⟫
+```
+
+## dataSource ou dataSourceRef
+
+Le PVC a deux champs pour sa source, et la différence est un piège classique :
+
+| | `dataSource` | `dataSourceRef` |
+| --- | --- | --- |
+| sources acceptées | `PersistentVolumeClaim` et `VolumeSnapshot` seulement | n'importe quel objet : PVC, VolumeSnapshot, ou une ressource personnalisée lue par un **populator** (*volume populator*, GA depuis Kubernetes 1.33) |
+| source non autorisée | **effacée en silence** par l'API server : le PVC est créé **vide** | gardée : une valeur interdite est refusée par l'API server, et une ressource que personne ne sait lire laisse le PVC `Pending` |
+| autre namespace | non | champ `namespace`, derrière la fonctionnalité alpha `CrossNamespaceVolumeDataSource` |
+
+Si tu remplis un seul des deux (et pas de `namespace`), l'API server **recopie** la valeur dans l'autre champ. Si tu remplis les deux, ils doivent être identiques.
+
+Le cas de la ligne du milieu est celui qui coûte cher : une restauration écrite avec `dataSource` vers une source non autorisée donne un volume **vide et Bound**, que l'application initialise comme une base neuve. Avec `dataSourceRef`, la même erreur est refusée ou laisse le PVC `Pending`, ce qui se voit. ⟪à relever : essayer dataSource avec kind ConfigMap (core, interdit) et kind VolumeSnapshotX, puis dataSourceRef avec les mêmes, et noter le comportement exact⟫
+
+<Encadre type="info" title="Restaurer depuis un autre namespace">
+`CrossNamespaceVolumeDataSource` est alpha depuis Kubernetes 1.26 et l'est toujours en 1.36 : elle demande la feature gate sur l'API server et le kube-controller-manager, une option de l'external-provisioner, et un objet `ReferenceGrant` (de Gateway API) dans le namespace source. ⟪à relever : kubernetes_feature_enabled{name="CrossNamespaceVolumeDataSource"} dans kubectl get --raw /metrics⟫ En pratique, on passe par un snapshot pré-provisionné, juste après.
+</Encadre>
+
+## deletionPolicy, finalizers et snapshot pré-provisionné
+
+### Qui supprime quoi
+
+`deletionPolicy` est copiée de la classe dans chaque `VolumeSnapshotContent` au moment de sa création :
+
+- **`Delete`** : supprimer le VolumeSnapshot supprime le contenu, qui appelle `DeleteSnapshot` : la photo disparaît côté stockage ;
+- **`Retain`** : supprimer le VolumeSnapshot laisse le contenu et la photo. Le contenu garde sa référence vers un VolumeSnapshot qui n'existe plus.
+
+```bash
+$ kubectl patch volumesnapshotcontent snapcontent-<uid> --type merge -p '{"spec":{"deletionPolicy":"Retain"}}'
+⟪à relever⟫
+$ kubectl delete volumesnapshot avant-migration
+$ kubectl get volumesnapshotcontent
+⟪à relever : le contenu reste, READYTOUSE true, VOLUMESNAPSHOT avant-migration⟫
+```
+
+Comme pour un PV, la politique se change **sur le contenu existant** ; changer la classe ne touche que les futurs snapshots. Pour des snapshots qui servent de sauvegarde, `Retain` évite qu'un `kubectl delete ns` emporte les photos avec les applications.
+
+Les finalizers qui protègent ces objets :
+
+| Finalizer | Sur | Empêche |
+| --- | --- | --- |
+| `snapshot.storage.kubernetes.io/volumesnapshot-as-source-protection` | VolumeSnapshot | la suppression pendant qu'un PVC est en cours de restauration depuis lui |
+| `snapshot.storage.kubernetes.io/volumesnapshot-bound-protection` | VolumeSnapshot | la suppression du VolumeSnapshot tant qu'il est lié à un contenu en `Delete` |
+| `snapshot.storage.kubernetes.io/volumesnapshotcontent-bound-protection` | VolumeSnapshotContent | la suppression d'un contenu encore lié |
+| `snapshot.storage.kubernetes.io/pvc-as-source-protection` | PVC | la suppression d'un PVC pendant qu'on le photographie |
+
+### Réimporter une photo : le snapshot pré-provisionné
+
+Le contenu est resté, mais il n'y a plus de VolumeSnapshot pour restaurer. Ou bien : la photo vient d'un autre cluster, ou d'un autre namespace. On fait alors comme avec un PV fait main : on écrit **soi-même** le contenu, avec le `snapshotHandle`, et un VolumeSnapshot qui le désigne par son nom.
+
+```yaml title="preprovisionne.yaml"
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotContent
+metadata:
+  name: import-avant-migration
+spec:
+  driver: hostpath.csi.k8s.io
+  deletionPolicy: Retain
+  source:
+    snapshotHandle: ⟪à relever : le snapshotHandle réel⟫   # l'identifiant côté stockage
+  volumeSnapshotRef:                  # réservé à ce VolumeSnapshot, dans ce namespace
+    name: avant-migration
+    namespace: recette
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: avant-migration
+  namespace: recette
+spec:
+  source:
+    volumeSnapshotContentName: import-avant-migration
+```
+
+```bash
+$ kubectl apply -f preprovisionne.yaml
+$ kubectl -n recette get volumesnapshot
+⟪à relever : READYTOUSE true, SOURCEPVC vide, SNAPSHOTCONTENT import-avant-migration⟫
+```
+
+Le sidecar ne crée rien : il voit `source.snapshotHandle`, interroge le pilote (`ListSnapshots` avec cet identifiant) pour vérifier que la photo existe et récupérer sa taille, puis passe `readyToUse` à `true`. Le namespace `recette` peut maintenant restaurer un PVC depuis `avant-migration`. Voilà la manière honnête de « déplacer » un snapshot d'un namespace à un autre : **deux** contenus pointent vers la même photo, chacun en `Retain`, sinon le premier supprimé effacerait la photo de l'autre.
+
+<Encadre type="attention" title="Le volumeSnapshotRef est une réservation">
+Un contenu pré-provisionné ne se lie qu'au VolumeSnapshot nommé dans `volumeSnapshotRef`, dans **ce** namespace. Une faute de frappe dans l'un des deux noms, et le VolumeSnapshot reste sans contenu, sans erreur bruyante : ⟪à relever : le message de status.error ou l'event⟫. C'est le même mécanisme que le `claimRef` d'un PV.
+</Encadre>
+
+## Ce que contient vraiment un snapshot
+
+Le snapshot photographie un **volume**. Il ne sait rien de l'application qui écrit dedans. Trois niveaux de cohérence :
+
+| Niveau | Ce que contient la photo | Comment l'obtenir |
+| --- | --- | --- |
+| **incohérent** (« flou ») | des fichiers copiés à des instants différents, pendant les écritures | une copie fichier par fichier d'un volume vivant : `tar`, `rsync`, et… le snapshot du pilote hostpath |
+| **crash-consistent** | l'état exact du disque à un instant T, comme après une coupure de courant | un vrai snapshot en mode bloc (EBS, Persistent Disk, Ceph RBD, LVM) : toutes les écritures acquittées avant T, aucune après |
+| **application-consistent** | un état que l'application considère propre : transactions finies, tampons vidés | prévenir l'application **avant** la photo, la relâcher **après** |
+
+Une base comme PostgreSQL est **conçue** pour survivre à une coupure de courant : au redémarrage, elle rejoue son journal (WAL) et retrouve un état cohérent. Une photo crash-consistent lui suffit donc, **à une condition** : que les données et le journal soient photographiés au même instant. S'ils sont sur deux volumes, deux snapshots séparés pris à 200 ms d'écart peuvent donner un journal plus ancien que les données : la restauration échoue, ou pire, réussit avec des données corrompues.
+
+La photo floue, elle, ne vaut rien pour une base. Démonstration avec hostpath : un Pod ajoute une ligne numérotée par milliseconde à un fichier, et on prend un snapshot en pleine écriture.
+
+```bash
+$ kubectl exec ecrivain -- sh -c 'tail -c 60 /data/journal.txt'
+⟪à relever⟫
+$ kubectl apply -f snap-pendant.yaml
+⟪à relever : restaurer, monter, et montrer la fin du fichier restauré, éventuellement une ligne coupée⟫
+```
+
+### Prévenir l'application
+
+Deux familles de moyens :
+
+- **geler le système de fichiers** : `fsfreeze --freeze /data` bloque toute nouvelle écriture et vide les tampons sur le disque, `fsfreeze --unfreeze /data` relâche. Entre les deux, la photo est au moins crash-consistent, même avec plusieurs fichiers. Il faut un conteneur privilégié (ou `CAP_SYS_ADMIN`), un point de montage **dédié** (geler `/var` du nœud gèlerait tout le nœud), et ne jamais oublier le dégel : une commande de dégel qui échoue laisse l'application bloquée sur chaque `write()`. C'est l'exemple officiel des **hooks** de Velero (leçon 5) ;
+- **demander à l'application** : `CHECKPOINT` puis `pg_backup_start()` / `pg_backup_stop()` pour PostgreSQL, `FLUSH TABLES WITH READ LOCK` pour MySQL. Le piège : ces deux-là doivent rester dans **la même session** de la base pendant toute la photo, ce qu'une commande lancée par `kubectl exec` ne sait pas faire. C'est pour ça que les opérateurs de bases de données implémentent eux-mêmes leurs sauvegardes par snapshot (CloudNativePG le fait, en « online » par défaut : [chapitre 20](/parcours/kubernetes/operateurs/utiliser-des-operateurs)).
+
+## Plusieurs volumes au même instant : VolumeGroupSnapshot
+
+Le problème des données et du journal sur deux volumes a une réponse dans l'API : le **snapshot de groupe**. Un objet `VolumeGroupSnapshot` sélectionne des PVC par label et demande au pilote **un seul** appel, `CreateVolumeGroupSnapshot`, qui photographie tous les volumes au même instant (si le stockage le permet).
+
+Sa maturité a changé avec cette version, vérifions-la plutôt que de la supposer :
+
+- la fonctionnalité (KEP 3476) passe **GA en Kubernetes 1.36** ;
+- l'API est une CRD d'external-snapshotter : en v8.7.1, le groupe `groupsnapshot.storage.k8s.io` sert les versions `v1beta1`, `v1beta2` et **`v1`** (la version de stockage est encore `v1beta2`, ce qui est normal juste après une promotion) ;
+- la feature gate `CSIVolumeGroupSnapshot` du contrôleur et du sidecar est activée par défaut depuis v8.7.0 ;
+- côté pilote, il faut le service **GroupController** : hostpath l'implémente, les grands pilotes cloud pas forcément.
+
+```bash
+$ kubectl api-resources --api-group=groupsnapshot.storage.k8s.io
+⟪à relever⟫
+$ kubectl get crd volumegroupsnapshots.groupsnapshot.storage.k8s.io -o jsonpath='{range .spec.versions[*]}{.name} served={.served} storage={.storage}{"\n"}{end}'
+⟪à relever : v1 served=true storage=false, v1beta1 …, v1beta2 … storage=true⟫
+```
+
+```yaml title="groupe.yaml"
+apiVersion: groupsnapshot.storage.k8s.io/v1
+kind: VolumeGroupSnapshotClass
+metadata:
+  name: csi-hostpath-groupsnapclass
+driver: hostpath.csi.k8s.io
+deletionPolicy: Delete
+---
+apiVersion: groupsnapshot.storage.k8s.io/v1
+kind: VolumeGroupSnapshot
+metadata:
+  name: bdd-avant-migration
+spec:
+  volumeGroupSnapshotClassName: csi-hostpath-groupsnapclass
+  source:
+    selector:
+      matchLabels:
+        app: bdd        # les PVC data et wal portent ce label
+```
+
+```bash
+$ kubectl apply -f groupe.yaml
+$ kubectl get volumegroupsnapshot,volumesnapshot
+⟪à relever : le groupe READYTOUSE true, et un VolumeSnapshot par PVC, créé par le contrôleur⟫
+```
+
+Le contrôleur crée un `VolumeGroupSnapshotContent` et, pour chaque volume, un `VolumeSnapshot` et son contenu, possédés par le groupe. On **restaure** volume par volume, avec ces VolumeSnapshot ordinaires et une `dataSource` : il n'existe pas de « restauration de groupe ».
+
+## Production : ce qu'un snapshot coûte et ne protège pas
+
+- **Où est la photo ?** Sur EBS, dans S3 de la même région, de façon incrémentale ; sur Ceph RBD ou LVM, **sur le même stockage** que le volume. Une panne du stockage emporte alors le volume et ses snapshots. Un snapshot n'est une sauvegarde qu'une fois **copié ailleurs** (leçon 5).
+- **Restaurer n'est pas instantané.** Un volume EBS restauré charge ses blocs depuis S3 **à la première lecture** : une base restaurée est lente pendant des minutes ou des heures, tant que ses blocs ne sont pas tous lus (sauf à payer l'option *Fast Snapshot Restore*). Mesure ton temps de reprise réel, pas le temps de `kubectl apply`.
+- **Combien ?** Les fournisseurs limitent le nombre de snapshots par volume et par compte, et les facturent au volume stocké. Des snapshots horaires gardés indéfiniment finissent par coûter plus que les volumes.
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `error: the server doesn't have a resource type "volumesnapshots"` | les CRD d'external-snapshotter ne sont pas installées |
+| VolumeSnapshot sans status, aucun event | le `snapshot-controller` ne tourne pas |
+| `READYTOUSE false` qui dure, contenu créé, rien dans les logs du pilote | le sidecar `csi-snapshotter` manque, ou le `driver` de la classe ne correspond pas au pilote du PV ⟪à relever : status.error exact⟫ |
+| ⟪à relever : message quand aucune classe par défaut n'existe pour le pilote⟫ | ni `volumeSnapshotClassName` ni classe par défaut pour ce pilote |
+| PVC restauré `Pending`, ⟪à relever : message de taille inférieure à restoreSize⟫ | la taille demandée est plus petite que `restoreSize` |
+| PVC restauré **vide** et `Bound`, sans `dataSource` dans `kubectl get -o yaml` | `dataSource` vers une source non autorisée, effacée par l'API server : utilise `dataSourceRef` |
+| VolumeSnapshot impossible à supprimer, `Terminating` | un finalizer : une restauration en cours en dépend, ou le contenu est encore lié |
+
+## Essaie
+
+Dans le lab [« Snapshot, restauration et clone »](/parcours/kubernetes/stockage-avance/lab-snapshots), ou dans un cluster où tu as installé le pilote (leçon précédente).
+
+<Etapes>
+<Etape title="Photographier">
+Crée la VolumeSnapshotClass et un VolumeSnapshot du PVC `data`. Lis `kubectl get volumesnapshot,volumesnapshotcontent`, puis les logs du `snapshot-controller` et du conteneur `csi-snapshotter`.
+
+**À observer :** le contenu `snapcontent-<uid>`, `readyToUse: true`, et l'appel `CreateSnapshot`.
+</Etape>
+<Etape title="Restaurer et cloner">
+Écris un fichier dans `data`, prends un snapshot, modifie le fichier, puis crée `data-restauree` depuis le snapshot et `data-test` comme clone de `data`. Monte les deux dans un Pod.
+
+**À observer :** l'ancien contenu dans la restauration, le nouveau dans le clone.
+</Etape>
+<Etape title="Garder la photo">
+Passe le contenu en `Retain`, supprime le VolumeSnapshot, puis réimporte la photo dans un autre namespace avec un contenu pré-provisionné.
+
+**À observer :** `readyToUse: true` sans aucun appel `CreateSnapshot` dans les logs.
+</Etape>
+<Etape title="Le piège de dataSource">
+Crée un PVC avec `dataSource.kind: VolumeSnapshotX`, puis le même avec `dataSourceRef`.
+
+**À observer :** ce que devient le champ `dataSource` une fois le PVC créé (`kubectl get pvc -o yaml`), et la différence avec `dataSourceRef`.
+</Etape>
+</Etapes>
+
+<Schema src="/schemas/kubernetes/snapshots-et-clones.png" alt="Un PVC data dans le namespace app. Un VolumeSnapshot avant-migration, créé dans le même namespace, est lié par le snapshot-controller à un VolumeSnapshotContent global, que le sidecar csi-snapshotter réalise par CreateSnapshot : la photo côté stockage. Un nouveau PVC data-restauree a pour dataSource le VolumeSnapshot. Dans le namespace recette, un VolumeSnapshotContent pré-provisionné pointe vers la même photo par son snapshotHandle, en Retain." />
+
+## À retenir
+
+- `VolumeSnapshot` (demande, namespacée) → `VolumeSnapshotContent` (réalisation, globale), selon une `VolumeSnapshotClass` désignée par son **driver**. Le `snapshot-controller` lie, le sidecar `csi-snapshotter` appelle `CreateSnapshot`.
+- `creationTime` = l'instant de la photo ; `readyToUse` = restaurable. L'application peut reprendre dès `creationTime`.
+- On restaure dans un **nouveau PVC** (`dataSource` vers le snapshot), de taille ≥ `restoreSize`, même pilote, même namespace. Un **clone** prend un PVC comme source.
+- `dataSourceRef` est le champ sûr : une source non gérée laisse le PVC `Pending` au lieu de le créer vide.
+- `deletionPolicy` se fige dans le contenu ; `Retain` protège les photos d'un `delete` en cascade. Un contenu **pré-provisionné** (`snapshotHandle` + `volumeSnapshotRef`) réimporte une photo, dans un autre namespace ou un autre cluster.
+- Un snapshot en mode bloc est **crash-consistent** ; une copie de fichiers d'un volume vivant ne l'est pas. Pour l'application, il faut la prévenir (fsfreeze, hooks, sauvegarde gérée par un opérateur). Plusieurs volumes au même instant : **VolumeGroupSnapshot**, GA en 1.36 (`groupsnapshot.storage.k8s.io/v1`).
+- Un snapshot sur le même stockage n'est pas une sauvegarde.
