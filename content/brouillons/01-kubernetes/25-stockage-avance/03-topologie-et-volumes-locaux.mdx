@@ -1,0 +1,326 @@
+---
+title: "Topologie du stockage, volumes locaux, volumes éphémères génériques"
+description: "Comment le scheduler et le provisioner se mettent d'accord sur l'endroit d'un volume : clés de topologie, accessibility_requirements, allowedTopologies, capacité par nœud. Le PV local et ce qui arrive quand son nœud meurt, minute par minute. Les volumes éphémères génériques et CSI inline, et VolumeAttributesClass, GA depuis 1.34."
+duration: 18
+---
+
+Un disque cloud n'existe que dans **une** zone de disponibilité ; un SSD NVMe local n'existe que dans **une** machine. Le stockage a donc une **topologie** : un ensemble d'endroits d'où il est joignable. Et cette topologie entre en conflit avec la liberté du scheduler, qui aimerait placer un Pod n'importe où.
+
+Au chapitre 8, tu as vu la réponse simple : `WaitForFirstConsumer` attend que le Pod soit placé avant de créer le volume ([« StorageClass et provisionnement dynamique »](/parcours/kubernetes/stockage/storageclass)). Cette leçon regarde **comment** les deux composants se mettent d'accord, puis ce qui se passe quand l'endroit disparaît : un nœud qui meurt avec ses volumes locaux. C'est la panne qui rend les bases de données sur Kubernetes difficiles (leçon suivante).
+
+## La topologie vue par CSI
+
+Tout part du `NodeGetInfo` vu à la [leçon 1](/parcours/kubernetes/stockage-avance/csi-en-profondeur) : chaque plugin de nœud déclare son **segment** de topologie, sous forme de paires clé-valeur. Le kubelet les pose en **labels** sur le nœud et inscrit les clés dans le CSINode.
+
+| Pilote | Clé de topologie | Valeur |
+| --- | --- | --- |
+| hostpath | `topology.hostpath.csi/node` | le nom du nœud |
+| AWS EBS | `topology.ebs.csi.aws.com/zone` (et la clé standard `topology.kubernetes.io/zone`) | `eu-west-3a` |
+| un stockage réseau joignable de partout | aucune | |
+
+Pour créer un volume, l'external-provisioner envoie à `CreateVolume` un champ `accessibility_requirements` à deux listes :
+
+- **`requisite`** : les segments **acceptables**. Le volume doit être joignable depuis l'un d'eux ;
+- **`preferred`** : l'ordre de préférence. Le pilote prend le premier qu'il peut servir.
+
+Le contenu dépend du mode de liaison :
+
+| | `Immediate` | `WaitForFirstConsumer` |
+| --- | --- | --- |
+| `requisite` | tous les segments des nœuds qui ont le pilote (ou ceux de `allowedTopologies`) | idem |
+| `preferred` | un ordre **arbitraire** | le segment du **nœud choisi par le scheduler** en premier |
+| conséquence | le volume peut atterrir dans une zone où le Pod ne pourra pas aller | le volume est créé là où le Pod va |
+
+Le pilote répond avec `accessible_topology`, et le provisioner la recopie dans la `nodeAffinity` du PV. Avec hostpath et la classe `Immediate` de la leçon 1 :
+
+```bash
+$ kubectl get pv <pv> -o jsonpath='{.spec.nodeAffinity}{"\n"}'
+⟪à relever : required.nodeSelectorTerms[0].matchExpressions [{key: topology.hostpath.csi/node, operator: In, values: [node01]}]⟫
+$ kubectl logs csi-hostpathplugin-0 -c csi-provisioner | grep -m1 accessibility_requirements
+⟪à relever : requisite et preferred dans la requête CreateVolume⟫
+```
+
+### Le dialogue avec le scheduler
+
+Pour un PVC en `WaitForFirstConsumer`, le plugin **VolumeBinding** du scheduler fait trois choses :
+
+1. au **filtrage**, il écarte les nœuds incompatibles : un PV déjà lié dont la `nodeAffinity` exclut le nœud, une classe dont les `allowedTopologies` excluent le nœud, ou un pilote qui publie sa capacité (`CSIStorageCapacity`) et n'a plus assez de place sur ce segment ;
+2. une fois le nœud choisi, il écrit l'annotation **`volume.kubernetes.io/selected-node`** sur le PVC ;
+3. il attend que le PVC soit lié (jusqu'à 10 minutes, `bindTimeoutSeconds` de sa configuration). Si le provisionnement échoue, le provisioner **retire** l'annotation, et le Pod repasse par le scheduler, qui peut choisir un autre nœud.
+
+C'est ce retour en arrière qui rend `WaitForFirstConsumer` robuste : un volume impossible à créer dans une zone pleine n'immobilise pas le Pod pour toujours.
+
+<Encadre type="info" title="CSIStorageCapacity">
+Un pilote dont le CSIDriver a `storageCapacity: true` publie, par l'external-provisioner, des objets `CSIStorageCapacity` (API `storage.k8s.io/v1`, GA depuis Kubernetes 1.24) : « sur tel segment, pour telle classe, il reste tant ». Le scheduler les lit au filtrage. Sans eux, un stockage local plein est découvert **après** le choix du nœud, par un `ProvisioningFailed`, et le Pod fait des allers-retours entre scheduler et provisioner.
+</Encadre>
+
+## allowedTopologies : restreindre une classe
+
+`allowedTopologies` limite les endroits où une classe peut créer des volumes. Le cas typique : une classe « données sensibles » réservée à deux zones, ou des disques rapides qui n'existent que sur certains nœuds.
+
+L'expérience se fait avec local-path, sur un cluster à deux workers. On simule deux zones avec le label standard :
+
+```bash
+$ kubectl label node node01 topology.kubernetes.io/zone=zone-a
+$ kubectl label node node02 topology.kubernetes.io/zone=zone-b
+```
+
+```yaml title="zone-b.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-zone-b
+provisioner: rancher.io/local-path
+volumeBindingMode: WaitForFirstConsumer
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: topology.kubernetes.io/zone
+        values: [zone-b]
+```
+
+Un PVC de cette classe et un Pod sans aucune règle de placement :
+
+```bash
+$ kubectl get pod,pvc -o wide
+⟪à relever : le Pod sur node02, le PVC Bound, plusieurs essais pour montrer que ce n'est pas le hasard⟫
+```
+
+Le Pod va sur `node02`, alors qu'il ne demande rien : c'est la **classe de son volume** qui l'y envoie. Ajoute maintenant au Pod un `nodeSelector` vers `zone-a` :
+
+```bash
+$ kubectl describe pod en-zone-a | tail -3
+⟪à relever : FailedScheduling, … node(s) didn't find available persistent volumes to bind ou did not have enough free storage / didn't match …⟫
+```
+
+Une contradiction entre le placement du Pod et la topologie de son stockage ne se résout jamais d'elle-même : le Pod reste `Pending`.
+
+### Le piège des StatefulSets multi-zones
+
+Un StatefulSet de trois réplicas, des volumes zonaux, `WaitForFirstConsumer` : chaque `data-db-N` est créé dans la zone où `db-N` a été placé la première fois, puis **attaché à cette zone pour toujours** par la `nodeAffinity` de son PV. Si la zone `a` tombe, `db-0` ne peut pas être recréé ailleurs :
+
+```text
+0/5 nodes are available: 2 node(s) had volume node affinity conflict, 3 node(s) …
+```
+
+Ce n'est pas un bug : un disque zonal ne traverse pas les zones. La disponibilité d'une application **à état** sur plusieurs zones ne vient donc jamais du stockage, mais de la **réplication par l'application** (une instance par zone, chacune avec son volume). Pour que le scheduler place bien une instance par zone dès le départ, on combine `WaitForFirstConsumer` et une contrainte de répartition (`topologySpreadConstraints` sur `topology.kubernetes.io/zone`, [chapitre 9](/parcours/kubernetes/scheduling/affinite-entre-pods)) : sans elle, deux réplicas peuvent atterrir dans la même zone, et leurs volumes avec eux.
+
+## Le PersistentVolume local
+
+Un volume **`local`** désigne un disque ou un dossier d'un nœud, comme `hostPath`, mais avec deux différences qui changent tout :
+
+- la **`nodeAffinity` est obligatoire** : le scheduler sait où est le volume, et y envoie le Pod ;
+- il passe par un PV et un PVC : il a un cycle de vie, une politique de récupération, et le scheduler le prend en compte **avant** de placer le Pod.
+
+```yaml title="pv-local.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-nvme
+provisioner: kubernetes.io/no-provisioner     # pas de provisionnement dynamique
+volumeBindingMode: WaitForFirstConsumer
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: nvme-node01
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-nvme
+  local:
+    path: /mnt/disques/nvme0               # doit exister sur le nœud
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [node01]
+```
+
+`kubernetes.io/no-provisioner` signale à Kubernetes que personne ne crée ces volumes : ils sont préparés par un administrateur, ou par le **local-static-provisioner** du projet sig-storage, un DaemonSet qui découvre les disques montés dans un dossier (par exemple `/mnt/disques/*`) et crée un PV par disque. `WaitForFirstConsumer` est indispensable : en `Immediate`, le PVC serait lié au premier PV venu, sur un nœud que le scheduler devrait ensuite subir.
+
+Pourquoi s'embêter avec des volumes locaux ? **La performance.** Un SSD NVMe local répond en quelques dizaines de microsecondes et tient des centaines de milliers d'IOPS ; un disque réseau répond en une à quelques millisecondes, avec des IOPS facturées (leçon suivante). Les bases distribuées qui répliquent elles-mêmes leurs données (Cassandra, Kafka, CockroachDB, Elasticsearch) en profitent : elles n'ont pas besoin que le stockage survive au nœud.
+
+### Quand le nœud meurt
+
+C'est là que tout se joue. Un StatefulSet `db` de deux réplicas, chacun sur un PV local, et on **arrête** brutalement le conteneur du nœud `node01` (l'équivalent d'une coupure de courant). On relève l'état toutes les 10 secondes :
+
+⟪à relever : tableau temps / état du nœud / taints / Pod db-0 / PVC, sur un cluster kind à deux workers, docker stop du worker, jusqu'à 6 minutes⟫
+
+| Temps | Nœud `node01` | Pod `db-0` | Ce qui se passe |
+| --- | --- | --- | --- |
+| 0 s | Ready | Running | arrêt du nœud |
+| ⟪à relever⟫ | NotReady | Running (affiché) | le kubelet n'envoie plus de Lease ; après `node-monitor-grace-period`, le contrôleur de nœuds passe le nœud en `Unknown` et pose la taint `node.kubernetes.io/unreachable:NoExecute` |
+| ⟪à relever⟫ | NotReady | Terminating | les Pods tolèrent cette taint **300 s** par défaut (`tolerationSeconds` ajoutée par l'admission `DefaultTolerationSeconds`) ; ensuite, ils sont supprimés… |
+| ensuite | NotReady | Terminating, **pour toujours** | … mais la suppression attend la confirmation du kubelet, qui ne répondra jamais |
+
+Et le StatefulSet ne recrée pas `db-0` : il garantit **au plus un** Pod par identité, et un Pod `Terminating` compte toujours. C'est voulu : si le nœud n'était que **coupé du réseau**, l'ancien `db-0` tournerait peut-être encore, et deux `db-0` écriraient chacun de leur côté.
+
+Si on force la suppression (`kubectl delete pod db-0 --force --grace-period=0`), le StatefulSet recrée `db-0`… qui reste `Pending` :
+
+```bash
+$ kubectl describe pod db-0 | tail -2
+⟪à relever : FailedScheduling … 1 node(s) had volume node affinity conflict, …⟫
+```
+
+Son PVC est lié à un PV qui n'existe que sur `node01`. Les seules sorties :
+
+1. **attendre** le retour du nœud (redémarrage, réparation) : les données sont intactes ;
+2. **abandonner** ces données : supprimer le PVC `data-db-0` (et le Pod, qui le retient par le finalizer `kubernetes.io/pvc-protection`). Le StatefulSet recrée le PVC, un nouveau volume est créé sur un nœud vivant, et l'application doit **reconstruire** ce réplica depuis les autres. C'est sûr seulement si l'application réplique ses données et qu'un autre réplica est à jour.
+
+Aucune de ces décisions ne peut être prise par Kubernetes : il ne sait pas si le nœud reviendra, ni si les autres réplicas sont à jour. C'est exactement le travail d'un opérateur de base de données (CloudNativePG supprime et reconstruit lui-même l'instance perdue quand on le lui permet), ou d'un humain d'astreinte.
+
+<Encadre type="info" title="Volumes réseau : la taint out-of-service">
+Avec un volume **réseau** (EBS, Ceph), le volume pourrait suivre le Pod sur un autre nœud, mais il est encore **attaché** au nœud mort : le contrôleur attach/detach attend que le kubelet confirme le démontage, et ne détache de force qu'après 6 minutes (`maxWaitForUnmountDuration`). Quand tu **sais** que le nœud est vraiment éteint, la fonctionnalité *non-graceful node shutdown* (GA depuis Kubernetes 1.28) raccourcit tout : `kubectl taint node node01 node.kubernetes.io/out-of-service=nodeshutdown:NoExecute` supprime de force ses Pods et détache immédiatement ses volumes. C'est toi qui portes la garantie que le nœud ne tourne plus : poser cette taint sur un nœud seulement isolé du réseau, c'est risquer deux écrivains sur le même disque. Elle ne sert à rien pour un volume local : il n'y a rien à détacher, les données sont dans la machine morte.
+</Encadre>
+
+## Les volumes éphémères génériques
+
+Un `emptyDir` vit sur le disque du nœud, sans limite de taille réelle autre que le disque, et sans aucune fonction de stockage. Un **volume éphémère générique** (GA depuis Kubernetes 1.23) donne à un Pod un volume **fourni par une StorageClass**, qui naît et meurt avec lui :
+
+```yaml title="ephemere.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: calcul
+spec:
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      volumeMounts:
+        - name: scratch
+          mountPath: /scratch
+  volumes:
+    - name: scratch
+      ephemeral:
+        volumeClaimTemplate:
+          spec:
+            storageClassName: csi-hostpath-sc
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 1Gi
+```
+
+Ce qui se passe : un contrôleur du kube-controller-manager (*ephemeral volume controller*) crée un **vrai PVC** nommé `<pod>-<volume>`, ici `calcul-scratch`, avec une `ownerReference` vers le Pod.
+
+```bash
+$ kubectl get pvc calcul-scratch -o jsonpath='{.metadata.ownerReferences}{"\n"}'
+⟪à relever⟫
+$ kubectl delete pod calcul
+$ kubectl get pvc calcul-scratch
+⟪à relever : NotFound, quelques secondes après⟫
+```
+
+Le garbage collector (chapitre 18, [« ownerReferences, garbage collector… »](/parcours/kubernetes/api-en-profondeur/finalizers-et-gc)) supprime le PVC avec le Pod, et la `reclaimPolicy` de la classe fait le reste. Tout ce que sait faire la classe s'applique : taille réelle, snapshots, `WaitForFirstConsumer`, quotas de namespace (le PVC compte dans `requests.storage`).
+
+Les pièges :
+
+- le nom est **déterministe** : si un PVC `calcul-scratch` existe déjà sans appartenir au Pod, le Pod ne démarre pas ⟪à relever : le message exact, « PVC … was not created for the pod »⟫ ;
+- celui qui peut créer des Pods peut créer des PVC par ce biais, **sans** avoir le droit RBAC de créer des PVC : les quotas sont la seule limite.
+
+## Les volumes CSI inline
+
+Autre forme d'éphémère : déclarer un volume **CSI directement dans le Pod**, sans PVC ni PV.
+
+```yaml
+  volumes:
+    - name: secrets
+      csi:
+        driver: secrets-store.csi.k8s.io
+        readOnly: true
+        volumeAttributes:
+          secretProviderClass: coffre-app
+```
+
+Le pilote doit l'accepter (`volumeLifecycleModes: [Ephemeral]` dans son CSIDriver, comme hostpath). Il n'y a ni `CreateVolume` ni attachement : le kubelet appelle directement `NodePublishVolume` avec les `volumeAttributes` et l'indication `csi.storage.k8s.io/ephemeral: "true"`. C'est le modèle des pilotes qui **fabriquent** un contenu pour le Pod : le Secrets Store CSI Driver (des secrets lus dans Vault ou un coffre cloud), le csi-driver de cert-manager (un certificat par Pod).
+
+<Encadre type="attention" title="Le pilote inline est exposé à tous les auteurs de Pods">
+Les volumes `csi` font partie des types autorisés par le niveau `restricted` de Pod Security. N'importe quel auteur de Pod peut donc passer **n'importe quels** `volumeAttributes` à un pilote qui accepte le mode `Ephemeral`. Un pilote de stockage classique ne doit jamais l'activer sans contrôle : quelqu'un pourrait demander un volume de 10 Tio, ou le volume d'un autre. Les pilotes conçus pour ce mode valident eux-mêmes ce qu'on leur demande.
+</Encadre>
+
+## VolumeAttributesClass : changer un volume en place
+
+Dernier attribut de topologie au sens large : les **performances**. Sur la plupart des clouds, on peut changer les IOPS ou le débit d'un disque **sans le recréer** (gp3 : de 3 000 à 80 000 IOPS). Avant, Kubernetes n'avait aucun moyen de le demander : les paramètres de la StorageClass sont figés à la création.
+
+**VolumeAttributesClass** (API `storage.k8s.io/v1`, GA depuis Kubernetes 1.34) décrit un jeu de paramètres modifiables :
+
+```bash
+$ kubectl api-resources --api-group=storage.k8s.io
+⟪à relever : volumeattributesclasses, SHORTNAMES vac, APIVERSION storage.k8s.io/v1⟫
+```
+
+```yaml title="vac.yaml"
+apiVersion: storage.k8s.io/v1
+kind: VolumeAttributesClass
+metadata:
+  name: rapide
+driverName: hostpath.csi.k8s.io
+parameters:
+  iops: "8000"          # sur AWS EBS : iops, throughput, type…
+```
+
+Un PVC la désigne par `volumeAttributesClassName`. À la création, ses paramètres sont passés à `CreateVolume` (champ `mutable_parameters`) ; sur un PVC **existant**, changer le nom déclenche `ControllerModifyVolume`, appelé par… l'**external-resizer**, qui gère aussi les modifications. Le pilote hostpath l'accepte avec `--enable-controller-modify-volume=true`, l'option ajoutée à l'installation.
+
+```bash
+$ kubectl patch pvc data -p '{"spec":{"volumeAttributesClassName":"rapide"}}'
+⟪à relever⟫
+$ kubectl get pvc data -o jsonpath='{.status.currentVolumeAttributesClassName} {.status.modifyVolumeStatus}{"\n"}'
+⟪à relever : rapide, et modifyVolumeStatus vide une fois terminé⟫
+$ kubectl logs csi-hostpathplugin-0 -c csi-resizer | grep -i modify | head -3
+⟪à relever : l'appel ControllerModifyVolume⟫
+```
+
+Pendant la modification, `status.modifyVolumeStatus` indique `InProgress`, ou `Infeasible` si le pilote refuse (paramètre inconnu, valeur hors limites) : le PVC garde alors son ancienne classe d'attributs, et tu peux revenir à la précédente. Une VolumeAttributesClass est **immuable** et ne peut pas être supprimée tant qu'un PVC l'utilise. Les fournisseurs limitent aussi la fréquence des modifications (sur AWS, il faut attendre plusieurs heures entre deux modifications d'un même disque) : ce n'est pas un réglage qu'on ajuste à la minute.
+
+⟪à relever : vérifier si csi-resizer v2.3.0 active VolumeAttributesClass sans feature gate ; sinon ajouter --feature-gates=VolumeAttributesClass=true au script d'installation et le dire ici⟫
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| `had volume node affinity conflict` | le PV est lié à un autre endroit (nœud, zone) que les nœuds possibles pour le Pod |
+| `didn't find available persistent volumes to bind` | aucun PV local libre ne convient sur ce nœud (taille, classe, mode d'accès) |
+| `node(s) did not have enough free storage` | la capacité publiée (`CSIStorageCapacity`) est insuffisante sur ce segment |
+| Pod `Terminating` sur un nœud `NotReady`, sans fin | le kubelet ne peut pas confirmer ; le StatefulSet attend. Réparer le nœud, ou décider (`out-of-service`, ou abandon du volume local) |
+| `Multi-Attach error for volume … Volume is already exclusively attached to one node` | un volume RWO réseau est encore attaché au nœud mort : attendre le détachement forcé, ou `out-of-service` |
+| PVC éphémère « was not created for the pod » | un PVC du même nom `<pod>-<volume>` existe déjà |
+
+## Essaie
+
+Dans un playground à deux workers (`/playgrounds/kubernetes`), avec local-path.
+
+<Etapes>
+<Etape title="Deux zones">
+Pose les labels `topology.kubernetes.io/zone=zone-a` et `zone-b` sur `node01` et `node02`, crée la classe `local-zone-b`, un PVC et un Pod sans règle de placement. Recommence trois fois.
+
+**À observer :** le Pod va toujours sur `node02`, et le PV porte une `nodeAffinity` vers `node02`.
+</Etape>
+<Etape title="Le conflit">
+Ajoute au Pod un `nodeSelector` vers `zone-a`, avec un nouveau PVC de la même classe.
+
+**À observer :** `Pending`, et le message du scheduler.
+</Etape>
+<Etape title="Un volume qui suit le Pod">
+Crée le Pod `calcul` avec un volume éphémère générique de classe `standard`. Lis le PVC créé, ses `ownerReferences`, puis supprime le Pod.
+
+**À observer :** le PVC `calcul-scratch` disparaît avec le Pod, et son PV aussi.
+</Etape>
+<Etape title="Le nœud qui meurt (à lire)">
+Un playground ne permet pas d'arrêter un nœud brutalement. Relis le tableau « Quand le nœud meurt », puis dans un StatefulSet sur local-path, observe la `nodeAffinity` des PV : c'est elle qui empêchera tout déplacement.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Un pilote déclare sa **topologie** par `NodeGetInfo` ; elle devient des labels de nœud. `CreateVolume` reçoit `requisite` et `preferred`, et le PV reçoit une `nodeAffinity` tirée de la réponse.
+- En `WaitForFirstConsumer`, le scheduler choisit le nœud (annotation `selected-node`), puis le volume est créé dans son segment ; en cas d'échec, le Pod est replanifié.
+- `allowedTopologies` restreint une classe ; la classe d'un volume peut suffire à envoyer un Pod sur un nœud. `CSIStorageCapacity` évite de choisir un nœud plein.
+- Un PV **local** est rapide et attaché pour toujours à un nœud. Quand le nœud meurt, le Pod reste `Terminating`, le StatefulSet attend, et la seule issue sans le nœud est d'**abandonner** le volume et de reconstruire depuis la réplication de l'application.
+- La taint `node.kubernetes.io/out-of-service` (GA 1.28) libère Pods et volumes **réseau** d'un nœud qu'on sait éteint ; elle ne sauve pas un volume local.
+- Volume **éphémère générique** : un vrai PVC `<pod>-<volume>` possédé par le Pod. Volume **CSI inline** : pas de PVC, `NodePublishVolume` seul, pour des pilotes conçus pour ça.
+- **VolumeAttributesClass** (GA 1.34) change les performances d'un volume existant par `ControllerModifyVolume`, via l'external-resizer.

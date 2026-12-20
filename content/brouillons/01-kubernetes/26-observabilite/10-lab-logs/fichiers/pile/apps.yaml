@@ -1,0 +1,114 @@
+# Les applis du lab. paiement : JSON (niveau, msg, commande, banque, raison, duree_ms). front : logfmt (accès HTTP).
+# audit : sur le control plane. (Le Job export-compta est lancé une seule fois par la préparation du lab.)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: boutique
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paiement
+  namespace: boutique
+data:
+  paiement.sh: |
+    #!/bin/sh
+    sleep 5
+    echo "{\"niveau\":\"warn\",\"msg\":\"paiement lent\",\"commande\":\"C-$((90000 + RANDOM % 9999))\",\"banque\":\"B2\",\"duree_ms\":$((8000 + RANDOM % 1000))}"
+    n=0
+    while true; do
+      n=$((n + 1))
+      c="C-$((10000 + RANDOM % 79999))"
+      b="B$((RANDOM % 3 + 1))"
+      d=$((40 + RANDOM % 400))
+      if [ $((n % 25)) -eq 0 ]; then
+        echo "{\"niveau\":\"error\",\"msg\":\"paiement refusé\",\"commande\":\"$c\",\"banque\":\"$b\",\"raison\":\"timeout banque\",\"duree_ms\":5003}"
+      elif [ $((n % 40)) -eq 0 ]; then
+        echo "{\"niveau\":\"error\",\"msg\":\"paiement refusé\",\"commande\":\"$c\",\"banque\":\"$b\",\"raison\":\"carte expirée\",\"duree_ms\":$d}"
+      else
+        echo "{\"niveau\":\"info\",\"msg\":\"paiement accepté\",\"commande\":\"$c\",\"banque\":\"$b\",\"duree_ms\":$d}"
+      fi
+      sleep 0.5
+    done
+  front.sh: |
+    #!/bin/sh
+    while true; do
+      for r in /panier /produits /panier /commande; do
+        echo "methode=GET route=$r statut=200 duree_ms=$((5 + RANDOM % 60))"
+        echo "methode=GET route=/healthz statut=200 duree_ms=1"
+        sleep 0.5
+      done
+    done
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: paiement
+  namespace: boutique
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: paiement}
+  template:
+    metadata:
+      labels: {app: paiement}
+    spec:
+      containers:
+        - name: paiement
+          image: busybox:1.37
+          command: [sh, /app/paiement.sh]
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {memory: 32Mi}
+          volumeMounts: [{name: app, mountPath: /app}]
+      volumes:
+        - name: app
+          configMap: {name: paiement}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: front
+  namespace: boutique
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: front}
+  template:
+    metadata:
+      labels: {app: front}
+    spec:
+      containers:
+        - name: front
+          image: busybox:1.37
+          command: [sh, /app/front.sh]
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {memory: 32Mi}
+          volumeMounts: [{name: app, mountPath: /app}]
+      volumes:
+        - name: app
+          configMap: {name: paiement}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: securite
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: audit
+  namespace: securite
+  labels: {app: audit}
+spec:
+  nodeSelector: {node-role.kubernetes.io/control-plane: ""}
+  tolerations:
+    - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+  containers:
+    - name: audit
+      image: busybox:1.37
+      command: [sh, -c, 'while true; do echo "audit: connexion admin depuis 10.0.$((RANDOM % 4)).$((RANDOM % 250))"; sleep 2; done']
+      resources:
+        requests: {cpu: 5m, memory: 8Mi}
+        limits: {memory: 16Mi}

@@ -1,0 +1,284 @@
+---
+title: "Des bases de données sur Kubernetes : quorum, sauvegardes, bascule, ce qui est vraiment difficile"
+description: "Ce que Kubernetes garantit à une base et ce qu'il ne garantit pas, le quorum et ses chiffres, réplication synchrone ou asynchrone (RPO), la bascule et le fencing, les sauvegardes continues et la restauration à un instant (PITR), le stockage vu par une base (fsync, IOPS, fsGroupChangePolicy, /dev/shm), le placement, et quand ne pas le faire."
+duration: 20
+---
+
+« Peut-on faire tourner une base de données sur Kubernetes ? » La question revient sans cesse, et la réponse honnête n'est ni oui ni non. Installer PostgreSQL dans un StatefulSet prend cinq minutes ([chapitre 11](/parcours/kubernetes/workloads/statefulsets-et-stockage)). Un opérateur comme CloudNativePG fait la bascule en deux secondes ([chapitre 20](/parcours/kubernetes/operateurs/utiliser-des-operateurs)). Ce qui est difficile n'est pas là. C'est de **savoir ce que tu perds** dans chaque panne, combien de temps la reprise prend, et de l'avoir **vérifié** avant la panne.
+
+Cette leçon rassemble ce qu'un ingénieur senior regarde avant de dire oui : les garanties réelles de Kubernetes, le quorum, la réplication et ses compromis, la bascule et le risque de deux primaires, les sauvegardes qui se restaurent, et le stockage vu par une base. Les exemples prennent PostgreSQL, mais les questions sont les mêmes pour MySQL, MongoDB ou Kafka.
+
+## Ce que Kubernetes garantit, et ce qu'il ne garantit pas
+
+Kubernetes apporte à une base trois garanties utiles :
+
+- une **identité stable** par réplica (`db-0`, `db-1`), avec son nom DNS et **son** volume ;
+- **au plus un** Pod par identité : le StatefulSet ne crée pas `db-0` tant que l'ancien n'est pas confirmé supprimé (leçon précédente, « Quand le nœud meurt ») ;
+- pour un volume réseau en `ReadWriteOnce`, **un seul nœud** à la fois : le VolumeAttachment l'impose ([leçon 1](/parcours/kubernetes/stockage-avance/csi-en-profondeur)). `ReadWriteOncePod` va plus loin : un seul **Pod**.
+
+Et il ne fait rien de ce qui suit, qui est pourtant l'essentiel :
+
+| Ce qu'il faut | Qui le fait |
+| --- | --- |
+| copier les données d'un réplica à l'autre | la base (réplication en continu de PostgreSQL, Group Replication de MySQL…) |
+| décider quel réplica est le primaire | la base elle-même (consensus), ou un outil externe (Patroni, un opérateur) |
+| empêcher deux primaires en même temps | le même outil, avec l'aide du stockage ou d'un verrou |
+| sauvegarder et restaurer de façon cohérente | les outils de la base, éventuellement pilotés par un opérateur |
+| vérifier qu'une sauvegarde se restaure | toi |
+
+Un StatefulSet de trois Pods PostgreSQL, ce sont **trois bases indépendantes** qui ne se connaissent pas, tant que tu n'as pas configuré la réplication.
+
+## Le quorum
+
+Les systèmes qui élisent eux-mêmes leur primaire (etcd, Consul, ZooKeeper, CockroachDB, MongoDB, Kafka en mode KRaft) utilisent un algorithme de **consensus** (Raft, Paxos ou une variante). Règle unique : une décision n'est prise que si une **majorité stricte** des membres l'accepte. Avec `n` membres, le quorum vaut `⌊n/2⌋ + 1` :
+
+| Membres | Quorum | Pannes tolérées |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 2 | 2 | **0** |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+| 7 | 4 | 3 |
+
+Trois conséquences pratiques :
+
+- **un nombre pair ne sert à rien** : 4 membres tolèrent autant de pannes que 3, et 2 en tolèrent **moins** que 1 (la perte de l'un ou l'autre bloque tout). C'est pour ça que les etcd des control planes sont en 3 ou 5 ([chapitre 15](/parcours/kubernetes/administration/anatomie-d-un-cluster)) ;
+- **la répartition compte autant que le nombre** : 3 membres dans 2 zones, c'est 2 dans l'une ; si cette zone tombe, le quorum est perdu. Pour survivre à la perte d'une zone, il faut **3 zones** ;
+- **la minorité s'arrête** : lors d'une coupure réseau, le côté minoritaire refuse les écritures. C'est le prix de la cohérence, et c'est ce qui empêche deux primaires.
+
+PostgreSQL et MySQL classique n'ont **pas** de consensus intégré : un primaire, des réplicas, et rien qui décide seul d'une promotion. Il faut un arbitre externe, qui lui doit avoir un quorum. **Patroni** utilise un magasin à consensus (etcd, Consul, ou l'API Kubernetes) ; **CloudNativePG** utilise l'API Kubernetes elle-même, à travers l'opérateur et un Lease. Dans les deux cas, l'etcd du cluster devient le quorum de ta base : un control plane qui perd son quorum, et plus aucune bascule n'est possible.
+
+## Réplication : synchrone ou asynchrone
+
+Un primaire PostgreSQL envoie son journal (le WAL, *write-ahead log*) aux réplicas. La question est : **quand** répond-il « validé » au client ?
+
+| Mode | Le commit attend | RPO (données perdues si le primaire meurt) | Coût |
+| --- | --- | --- | --- |
+| asynchrone (défaut) | l'écriture du WAL sur **son** disque | les dernières transactions pas encore envoyées : de quelques millisecondes à beaucoup plus si le réplica est en retard | aucun |
+| synchrone | en plus, l'accusé d'**un** réplica (ou de N) | **zéro** transaction validée perdue | chaque commit paie un aller-retour réseau et l'écriture sur le réplica |
+
+Le **RPO** (*Recovery Point Objective*) est la quantité de données qu'on accepte de perdre ; le **RTO** (*Recovery Time Objective*), le temps qu'on accepte pour repartir. Ce sont les deux chiffres à fixer avec le métier avant tout choix technique.
+
+Dans PostgreSQL, le synchrone se règle par `synchronous_standby_names` ; dans CloudNativePG, par un bloc du Cluster :
+
+```yaml
+spec:
+  instances: 3
+  postgresql:
+    synchronous:
+      method: any          # ANY 1 (bdd-2, bdd-3) : le premier qui répond suffit
+      number: 1
+      dataDurability: required
+```
+
+Le piège est dans la dernière ligne. Avec `required`, si **aucun** réplica synchrone ne répond (les deux sont en panne ou en reconstruction), le primaire **bloque toutes les écritures** : la durabilité passe avant la disponibilité. Avec `preferred`, l'opérateur retire les réplicas absents de la liste, et les écritures continuent en asynchrone : la disponibilité passe avant. Il n'y a pas de troisième voie : c'est le théorème CAP appliqué à ta base. Et c'est pour ça qu'on met **trois** instances en synchrone `ANY 1` : une panne d'un réplica ne bloque rien.
+
+Le coût en latence se mesure. Un commit synchrone dans la même zone ajoute un aller-retour (une à quelques centaines de microsecondes) et un `fsync` sur le réplica ; entre deux zones, de l'ordre d'une milliseconde ; entre deux régions, des dizaines. Une appli qui fait mille petites transactions par requête le sentira.
+
+## Bascule et fencing
+
+La bascule (*failover*), c'est promouvoir un réplica quand le primaire disparaît. La faire vite est facile. La faire **sans deux primaires** est difficile.
+
+Le scénario dangereux n'est pas la panne franche, c'est la **partition réseau** : le primaire `bdd-1` tourne toujours, mais l'opérateur ne le voit plus. L'opérateur promeut `bdd-2`. Si des clients parlent encore à `bdd-1` (ceux qui sont du même côté de la coupure), ils écrivent sur un primaire qui n'en est plus un : c'est le **split-brain**, et ces écritures-là seront perdues ou à réconcilier à la main.
+
+La parade s'appelle le **fencing** (« mettre une clôture ») : s'assurer que l'ancien primaire **ne peut plus** accepter d'écritures avant d'en promouvoir un autre. Les moyens, du plus fiable au moins fiable :
+
+1. **par le stockage** : un volume réseau RWO ne peut être attaché qu'à un nœud. Tant que l'ancien primaire le garde, personne d'autre ne l'a. Mais ce n'est vrai que si le nouveau primaire utiliserait **le même volume**, ce qui n'est pas le cas avec la réplication (chaque instance a son volume) ;
+2. **par l'arrêt du nœud** : un système externe éteint la machine (STONITH, « shoot the other node in the head »), puis seulement on promeut. C'est ce que tu affirmes en posant la taint `out-of-service` (leçon précédente) ;
+3. **par auto-rétrogradation** : le primaire doit renouveler régulièrement un verrou (un Lease) ; s'il n'y arrive plus, il s'arrête lui-même **avant** que le verrou n'expire pour les autres. Cela suppose des horloges qui avancent au même rythme et un délai bien choisi ;
+4. **par le routage** : le Service `bdd-rw` ne sélectionne plus l'ancien primaire. Utile, mais insuffisant : un client qui a déjà une connexion ouverte, ou qui est du même côté de la coupure que l'ancien primaire, continue à lui parler.
+
+Les opérateurs sérieux combinent plusieurs de ces moyens, et documentent ce qu'ils garantissent. **C'est la page à lire avant d'en choisir un.**
+
+### Le temps de bascule réel
+
+Additionne les délais du chemin le plus lent, pas du plus rapide. Avec un StatefulSet seul et un volume réseau, sans opérateur, la perte d'un nœud donne : nœud `NotReady` après `node-monitor-grace-period` (⟪à relever : délai mesuré à la leçon 3⟫), éviction après 300 s, puis un Pod `Terminating` qui ne finit jamais, et un détachement forcé du volume au bout de 6 minutes **une fois** le Pod supprimé. Sans intervention humaine, il n'y a **pas** de bascule. Avec un opérateur qui surveille ses instances lui-même, quelques secondes à quelques dizaines de secondes. Avec un service managé (RDS Multi-AZ, Cloud SQL HA), une à deux minutes, documentées et testées par le fournisseur.
+
+## Sauvegardes : ce qui se restaure
+
+Trois familles, à ne pas confondre :
+
+| Méthode | Ce que c'est | Restauration | RPO typique |
+| --- | --- | --- | --- |
+| **logique** (`pg_dump`) | un export SQL | lente (on rejoue tout, index compris), mais portable entre versions | l'heure du dump |
+| **snapshot de volume** ([leçon 2](/parcours/kubernetes/stockage-avance/snapshots-et-clones)) | une photo du disque | rapide (nouveau PVC), mais même pilote, et cohérence à garantir | l'heure du snapshot |
+| **physique continue** : sauvegarde de base + **archivage du WAL** | une copie des fichiers, puis chaque segment de journal envoyé vers un stockage objet | à **n'importe quel instant** entre la sauvegarde de base et le dernier WAL archivé | quelques minutes, ou moins |
+
+La troisième permet la **restauration à un instant** (PITR, *Point-In-Time Recovery*) : « remets la base telle qu'elle était à 21 h 58, juste avant la mauvaise migration ». C'est la seule qui répond à l'erreur humaine (un `DELETE` sans `WHERE`), parce que les réplicas, eux, ont fidèlement recopié l'erreur en quelques millisecondes. **La réplication n'est pas une sauvegarde.**
+
+Dans CloudNativePG, l'archivage du WAL et les sauvegardes de base passent par le **plugin Barman Cloud** vers un stockage objet (S3 ou compatible) ; le support intégré à l'opérateur est déprécié depuis la 1.26 et retiré en 1.32. Les sauvegardes par **snapshot de volume** sont aussi possibles, avec une VolumeSnapshotClass : l'opérateur les prend « à chaud » par défaut, entre `pg_backup_start` et `pg_backup_stop` (la cohérence applicative de la leçon 2). Une restauration à un instant se demande dans un **nouveau** Cluster :
+
+```yaml
+spec:
+  bootstrap:
+    recovery:
+      source: bdd-origine
+      recoveryTarget:
+        targetTime: "2026-12-12 21:58:00+01"
+```
+
+Le RPO réel dépend de la fréquence d'envoi du WAL : un segment part quand il est plein (16 Mio) ou au bout d'`archive_timeout` (5 minutes par défaut dans CloudNativePG, d'où son « RPO ≤ 5 minutes »). Le RTO dépend de la taille de la sauvegarde de base et du volume de WAL à rejouer : une base de 500 Gio avec une sauvegarde de base hebdomadaire peut mettre des heures à revenir. **Mesure-le** : programme une restauration complète dans un namespace de test, chaque mois, et chronomètre-la. Une sauvegarde jamais restaurée est une hypothèse.
+
+## Le stockage vu par une base
+
+### fsync, la vraie mesure
+
+Une base garantit la durabilité en appelant `fsync()` (ou `fdatasync()`) sur son journal à **chaque** commit : elle attend que le disque confirme. La performance d'une base transactionnelle dépend donc moins du débit (Mo/s) que de la **latence d'un fsync**. PostgreSQL fournit l'outil pour la mesurer, `pg_test_fsync`, livré dans l'image officielle :
+
+```bash
+$ kubectl run fsync --rm -it --image=postgres:18 --overrides='…' -- /usr/lib/postgresql/18/bin/pg_test_fsync -f /data/test -s 3
+⟪à relever : pg_test_fsync sur un volume local-path du lab (sections « Compare file sync methods using one 8kB write », lignes fdatasync et fsync, en ops/sec et usecs/op)⟫
+```
+
+⟪à relever : le Pod complet utilisé (volume local-path monté sur /data), à écrire en fichier plutôt qu'en --overrides⟫
+
+Ordres de grandeur, pour lire ce résultat :
+
+| Stockage | Latence d'un fsync | Commits par seconde (un client) |
+| --- | --- | --- |
+| SSD NVMe local de serveur, avec cache protégé | quelques dizaines de µs | des dizaines de milliers |
+| disque réseau cloud (gp3, Persistent Disk) | 0,5 à 2 ms | de 500 à 2 000 |
+| stockage réseau répliqué (Ceph, Longhorn) | 1 à 5 ms, plus sous charge | quelques centaines |
+| disque d'un portable dans une VM | très variable : le résultat du lab n'est **pas** représentatif | |
+
+Un client n'a jamais plus de commits par seconde que l'inverse de la latence d'un fsync. Plusieurs clients en parallèle partagent les fsync (*group commit*), mais la latence de chaque transaction reste au moins celle d'un fsync.
+
+### Les IOPS facturées
+
+Sur un cloud, les IOPS (opérations d'entrée-sortie par seconde) sont **un paramètre du disque**, pas une propriété du matériel. Un disque AWS gp3 offre 3 000 IOPS et 125 Mio/s inclus, et jusqu'à 80 000 IOPS et 2 000 Mio/s en payant. Une base qui dépasse son plafond n'échoue pas : elle **attend**, et la latence de chaque requête monte. Le symptôme typique est une base lente sans CPU ni mémoire saturés, avec un `iowait` élevé sur le nœud. VolumeAttributesClass (leçon précédente) permet de relever le plafond sans recréer le disque.
+
+### fsGroup et le chown qui dure dix minutes
+
+Une image de base de données tourne avec un utilisateur non root (PostgreSQL : uid 999 dans l'image officielle, 26 dans celles de CloudNativePG). Pour qu'il puisse écrire dans le volume, on pose un `fsGroup` dans le `securityContext` du Pod ([chapitre 13](/parcours/kubernetes/securite/security-context)) : le kubelet change alors le groupe propriétaire de **chaque fichier** du volume au montage, récursivement, si le pilote le permet (`fsGroupPolicy`, leçon 1).
+
+Sur un volume de 500 Gio avec des millions de fichiers, ce `chown` récursif prend des minutes, à **chaque** démarrage du Pod, pendant lesquelles le Pod est bloqué en `ContainerCreating`. La parade, GA depuis Kubernetes 1.23 :
+
+```yaml
+spec:
+  securityContext:
+    fsGroup: 999
+    fsGroupChangePolicy: OnRootMismatch   # défaut : Always
+```
+
+Avec `OnRootMismatch`, le kubelet ne regarde que la **racine** du volume : si elle a déjà le bon groupe et les bons droits, il ne descend pas. Mesure sur le lab, avec un volume de 200 000 petits fichiers :
+
+⟪à relever : temps entre la création du Pod et Running, avec Always puis OnRootMismatch, sur un volume local-path de 200 000 fichiers (attention : local-path est un hostPath, vérifier que fsGroup s'y applique ; sinon faire la mesure avec le pilote hostpath, fsGroupPolicy File)⟫
+
+| Politique | Démarrage du Pod |
+| --- | --- |
+| `Always` | ⟪à relever⟫ |
+| `OnRootMismatch` | ⟪à relever⟫ |
+
+Si l'application crée elle-même des fichiers avec le mauvais groupe sous une racine correcte, `OnRootMismatch` ne les corrige pas : c'est rare avec une base, qui écrit tout avec le même utilisateur.
+
+### /dev/shm, la panne qui n'arrive qu'en charge
+
+PostgreSQL utilise de la mémoire partagée POSIX dans `/dev/shm` pour ses requêtes parallèles. Dans un conteneur, `/dev/shm` est un tmpfs de **64 Mio** par défaut. La base démarre, tout va bien, puis une grosse requête analytique échoue :
+
+```text
+ERROR:  could not resize shared memory segment "/PostgreSQL.1076189734" to 134217728 bytes: No space left on device
+```
+
+⟪à relever : reproduire avec postgres:18 et une requête parallèle sur une grosse table, pour confirmer le message exact⟫
+
+La correction : monter un `emptyDir` en mémoire sur `/dev/shm`.
+
+```yaml
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi        # compte dans la mémoire du conteneur
+```
+
+Les opérateurs le font tous ; un StatefulSet écrit à la main, presque jamais. C'est l'exemple type de la connaissance spécifique à une base que Kubernetes ne te donne pas.
+
+### CPU et mémoire
+
+Deux rappels du [chapitre 22](/parcours/kubernetes/performance/cpu-throttling) qui comptent double pour une base : une **limite CPU** provoque du throttling, et une base throttlée garde ses verrous plus longtemps, ce qui ralentit **toutes** les autres transactions ; et le **cache de pages** du noyau, que PostgreSQL utilise massivement, compte dans la mémoire du conteneur (il est récupérable, mais un `memory.max` trop serré le réduit et fait chuter les performances). En pratique : des requests CPU généreuses, pas de limite CPU, une limite mémoire égale à la request (classe QoS `Guaranteed` si on met aussi le CPU, ou au moins `Burstable` stable), et `shared_buffers` autour d'un quart de cette mémoire.
+
+## Placer les instances
+
+Trois instances sur le même nœud, c'est une seule panne pour tout perdre. Les règles minimales :
+
+```yaml
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: bdd
+              topologyKey: kubernetes.io/hostname       # jamais deux sur un nœud
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone      # réparties entre zones
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: bdd
+```
+
+Et un **PodDisruptionBudget** `maxUnavailable: 1` ([chapitre 15](/parcours/kubernetes/administration/pod-disruption-budgets)) pour qu'une vidange de nœuds n'arrête pas deux instances à la fois. Attention au cas limite : une anti-affinité `required` sur le nom d'hôte avec 3 instances et 3 nœuds ne laisse **aucune** place pour reconstruire une instance pendant la maintenance d'un nœud. Prévois un nœud de plus que d'instances.
+
+Avec des volumes zonaux, souviens-toi de la leçon précédente : chaque instance reste dans sa zone pour toujours. La répartition se décide **à la création**.
+
+## Quand ne pas le faire
+
+Faire tourner une base sur Kubernetes est raisonnable quand **toutes** ces conditions sont réunies :
+
+- un opérateur mature, de niveau 3 au moins (sauvegardes, restaurations, bascules), que l'équipe a lu et testé ([chapitre 20](/parcours/kubernetes/operateurs/utiliser-des-operateurs)) ;
+- un stockage dont tu connais la latence de fsync, les IOPS, le comportement en panne et la politique de snapshot ;
+- des sauvegardes continues hors du cluster, et une restauration chronométrée régulièrement ;
+- des personnes qui connaissent **la base** (PostgreSQL, MySQL), pas seulement Kubernetes, et une astreinte.
+
+Il vaut mieux **ne pas** le faire quand :
+
+- un service managé existe chez ton fournisseur et que le coût n'est pas le problème : RDS, Cloud SQL ou Azure Database font la bascule, les sauvegardes et le PITR, testés à une échelle que tu n'atteindras pas ;
+- la base est énorme (plusieurs Tio) ou très sollicitée en écriture : chaque reconstruction de réplica copie tout, et chaque restauration prend des heures ;
+- le cluster lui-même est fragile, partagé, ou souvent recréé : la base hérite de chaque incident du cluster ;
+- personne ne sait répondre à « que perd-on si le primaire meurt maintenant ? ».
+
+À l'inverse, pour les environnements de développement et de test, les bases éphémères par branche, ou les systèmes conçus pour être répartis (Cassandra, Kafka, CockroachDB, avec des volumes locaux), Kubernetes est un très bon choix.
+
+## Essaie
+
+Dans un playground.
+
+<Etapes>
+<Etape title="Mesurer un fsync">
+Crée un PVC local-path et un Pod `postgres:18` qui le monte sur `/data` avec la commande `sleep 3600`. Lance `/usr/lib/postgresql/18/bin/pg_test_fsync -f /data/test -s 2` dans le Pod.
+
+**À observer :** la latence d'un `fdatasync` en microsecondes, et ce qu'elle implique en commits par seconde. Compare avec `-f /tmp/test` (la couche du conteneur).
+</Etape>
+<Etape title="Le chown récursif">
+Dans un Pod qui monte un PVC, crée 100 000 fichiers (`for i in $(seq 100000); do : > /data/f$i; done`). Recrée le Pod avec `fsGroup: 2000`, puis avec `fsGroupChangePolicy: OnRootMismatch`, et compare le temps jusqu'à `Running`.
+</Etape>
+<Etape title="Le quorum à la main">
+Pour 3, 4 et 5 membres répartis sur 2 zones (le plus équilibré possible), calcule ce qui survit à la perte de la plus grosse zone.
+
+**À observer :** aucune de ces configurations ne survit ; il faut 3 zones.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| écritures bloquées, CPU au repos, aucun message d'erreur | réplication synchrone `required` et plus aucun réplica synchrone disponible |
+| des transactions validées absentes après une bascule | réplication asynchrone : le RPO n'était pas zéro |
+| deux instances se disent primaires | split-brain : le fencing a échoué ; arrête l'ancien primaire avant tout |
+| `could not resize shared memory segment … No space left on device` | `/dev/shm` de 64 Mio : monter un `emptyDir` en mémoire |
+| Pod de base en `ContainerCreating` pendant des minutes après un redémarrage | `chown` récursif de `fsGroup` : `fsGroupChangePolicy: OnRootMismatch` |
+| latence en hausse, `iowait` élevé, CPU libre | plafond d'IOPS ou de débit du disque atteint |
+| une instance ne peut pas être reconstruite pendant une maintenance | anti-affinité `required` avec autant de nœuds que d'instances |
+
+## À retenir
+
+- Kubernetes donne une **identité**, **un volume** et **au plus un Pod** par réplica. Réplication, élection, fencing et sauvegardes viennent de la base ou d'un opérateur.
+- Quorum = `⌊n/2⌋ + 1` : 3 ou 5 membres, jamais 2 ou 4, et **3 zones** pour survivre à la perte d'une zone.
+- Asynchrone : RPO > 0. Synchrone : RPO nul, latence en plus, et un choix explicite entre **bloquer** les écritures (`required`) et **dégrader** la durabilité (`preferred`).
+- Une bascule rapide est facile ; une bascule **sans deux primaires** demande du **fencing**. Lis ce que garantit ton opérateur.
+- Sauvegarde de base + **archivage du WAL** = restauration à n'importe quel instant (PITR), la seule défense contre l'erreur humaine. La réplication n'est pas une sauvegarde. Chronomètre tes restaurations.
+- Une base vit de la **latence de fsync** et des **IOPS** ; mesure-les (`pg_test_fsync`). Pense à `fsGroupChangePolicy: OnRootMismatch`, à `/dev/shm`, et à ne pas limiter le CPU.
+- Anti-affinité par nœud, répartition par zone, PDB, et un nœud de marge. Sans opérateur mature, stockage connu, sauvegardes testées et compétences sur la base : un service managé.

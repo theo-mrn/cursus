@@ -1,0 +1,265 @@
+---
+title: "Traces distribuées et OpenTelemetry Collector"
+description: "Trace, span et contexte, la propagation W3C traceparent d'un service à l'autre, le SDK OpenTelemetry, le Collector (receivers, processors, exporters, pipelines) en agent ou en passerelle, l'échantillonnage en tête et en queue avec son coût, et la corrélation avec les métriques et les logs. Démo réelle avec deux services, le Collector et Jaeger."
+duration: 18
+---
+
+La p99 de la page « commande » est passée de 300 ms à 2,4 s. Les métriques RED le disent ; elles ne disent pas **où**. La requête traverse l'Ingress, le service `commandes`, qui appelle `stock`, `paiement` et `fidelite`, dont l'un appelle une banque externe. Chaque service a ses logs, mais rien ne relie la ligne de `paiement` à la requête lente de `commandes` : ils n'ont en commun que l'heure, à quelques millisecondes près, au milieu de milliers d'autres requêtes.
+
+Une **trace** est ce lien : l'arbre des opérations d'**une** requête, de service en service, avec le temps passé dans chacune. Cette leçon montre comment l'identifiant d'une requête voyage d'un Pod à l'autre (la propagation W3C), comment les services produisent leurs morceaux de trace (le SDK OpenTelemetry), comment on les collecte et on les trie (le Collector), et pourquoi on n'en garde qu'une petite partie (l'échantillonnage).
+
+## Le modèle : trace, span, contexte
+
+| Terme | Ce que c'est |
+| --- | --- |
+| **trace** | toutes les opérations d'une requête, identifiées par un **trace_id** de 16 octets (32 caractères hexadécimaux) |
+| **span** | une opération : un nom, un début, une durée, un **span_id** de 8 octets, l'identifiant de son **parent**, un **statut** (`OK`, `ERROR`, `UNSET`), des **attributs** (`http.route`, `http.response.status_code`…) et des **événements** horodatés (une exception) |
+| **kind** | le rôle du span : `SERVER` (je reçois), `CLIENT` (j'appelle), `INTERNAL`, `PRODUCER`, `CONSUMER` |
+| **resource** | qui a produit le span : `service.name`, `k8s.pod.name`, `k8s.namespace.name`… commun à tous les spans d'un processus |
+| **contexte** | ce qui doit voyager pour que le service suivant rattache ses spans : trace_id, span_id du parent, décision d'échantillonnage |
+
+Une requête vers `commandes` qui appelle `stock` produit au moins trois spans : `commandes` SERVER (la racine), `commandes` CLIENT (l'appel sortant), `stock` SERVER (enfant du CLIENT). L'écart entre le CLIENT et le SERVER qu'il appelle, c'est le **réseau et la file d'attente** : DNS, connexion, mesh, Pod saturé qui n'a pas encore accepté la requête. C'est souvent là que se cache la latence.
+
+## La propagation : l'en-tête traceparent
+
+Pour que `stock` sache qu'il travaille pour la trace de `commandes`, le contexte voyage **dans la requête**. Le standard est la recommandation **W3C Trace Context**, avec un en-tête HTTP :
+
+```text
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             │  │                                │                │
+             │  trace-id (16 octets)             parent-id        flags : 01 = échantillonnée
+             version                             (span de l'appelant)
+```
+
+Un second en-tête, `tracestate`, transporte des données propres à un fournisseur, et `baggage` des paires clé-valeur applicatives (`client.niveau=premium`) que tous les services en aval peuvent lire. Chaque service qui reçoit `traceparent` crée son span SERVER avec ce `trace-id` et ce parent, puis **réécrit** l'en-tête avec son propre span_id avant d'appeler le suivant.
+
+Le maillon faible est toujours le même : **un seul** service qui ne propage pas (un vieux proxy, un appel fait avec un client HTTP non instrumenté, un passage par une file de messages sans en-têtes) coupe la trace en deux, et l'on voit deux traces sans lien.
+
+## Le SDK OpenTelemetry
+
+**OpenTelemetry** (OTel), projet de la CNCF né de la fusion d'OpenTracing et d'OpenCensus, fournit pour chaque langage une API, un SDK, des bibliothèques d'instrumentation automatique (HTTP, gRPC, bases de données) et un protocole d'export, **OTLP** (gRPC sur le port 4317, HTTP sur le port 4318). Le même protocole transporte traces, métriques et logs.
+
+En Python, l'essentiel tient en quelques lignes :
+
+```python title="commandes.py (extrait)"
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.propagate import inject
+import requests
+
+provider = TracerProvider(
+    resource=Resource.create({"service.name": "commandes"}),
+    sampler=ParentBased(TraceIdRatioBased(0.1)),     # 10 % des nouvelles traces
+)
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))  # lit OTEL_EXPORTER_OTLP_ENDPOINT
+trace.set_tracer_provider(provider)
+tracer = trace.get_tracer("boutique.commandes")
+
+def reserver(commande):
+    with tracer.start_as_current_span("reserver-stock", kind=trace.SpanKind.CLIENT) as span:
+        span.set_attribute("commande.articles", len(commande.articles))
+        entetes = {}
+        inject(entetes)                                # ajoute traceparent (et baggage)
+        r = requests.post("http://stock:8080/reserver", json=commande.articles, headers=entetes, timeout=2)
+        if r.status_code >= 500:
+            span.set_status(trace.Status(trace.StatusCode.ERROR, f"stock {r.status_code}"))
+        return r
+```
+
+- `BatchSpanProcessor` envoie les spans par lots, en arrière-plan : l'appli n'attend jamais le réseau. Si le Collector est injoignable, la file se remplit puis les spans sont **jetés**, sans bloquer l'appli.
+- En pratique on écrit rarement `inject` à la main : l'instrumentation automatique de `requests`, de Flask ou de gRPC le fait. Le SDK se configure aussi entièrement par **variables d'environnement**, ce qui convient bien à Kubernetes :
+
+| Variable | Exemple |
+| --- | --- |
+| `OTEL_SERVICE_NAME` | `commandes` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://otel-collector.traces:4318` |
+| `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` | `parentbased_traceidratio` / `0.1` |
+| `OTEL_PROPAGATORS` | `tracecontext,baggage` |
+| `OTEL_RESOURCE_ATTRIBUTES` | `k8s.pod.name=$(POD_NAME),deployment.environment=prod` |
+
+L'**OpenTelemetry Operator** va plus loin : une ressource `Instrumentation` et une annotation sur le Pod (`instrumentation.opentelemetry.io/inject-java: "true"`) suffisent pour qu'un webhook de mutation (chapitre 21) injecte l'agent d'instrumentation automatique et ces variables, sans toucher à l'image.
+
+## Le Collector
+
+### Receivers, processors, exporters
+
+Les services pourraient envoyer leurs spans directement à Jaeger ou Tempo. On place presque toujours entre eux un **OpenTelemetry Collector** : il découple les applis du stockage (changer de fournisseur ne touche aucun service), enrichit, filtre, échantillonne, et absorbe les pics.
+
+```yaml title="otel-collector, config.yaml"
+receivers:
+  otlp:
+    protocols:
+      grpc: {endpoint: 0.0.0.0:4317}
+      http: {endpoint: 0.0.0.0:4318}
+processors:
+  memory_limiter:                    # en premier : refuser plutôt que d'être OOMKilled
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  k8sattributes:                     # ajoute k8s.pod.name, k8s.namespace.name… d'après l'IP de l'émetteur
+    extract:
+      metadata: [k8s.namespace.name, k8s.pod.name, k8s.node.name, k8s.deployment.name]
+  tail_sampling:
+    decision_wait: 10s
+    policies:
+      - {name: erreurs, type: status_code, status_code: {status_codes: [ERROR]}}
+      - {name: lentes, type: latency, latency: {threshold_ms: 500}}
+      - {name: echantillon, type: probabilistic, probabilistic: {sampling_percentage: 10}}
+  batch: {}
+exporters:
+  otlp/jaeger:
+    endpoint: jaeger.traces.svc:4317
+    tls: {insecure: true}
+  debug:
+    verbosity: basic
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, k8sattributes, tail_sampling, batch]
+      exporters: [otlp/jaeger, debug]
+```
+
+| Bloc | Rôle | Exemples |
+| --- | --- | --- |
+| **receivers** | recevoir ou aller chercher des données | `otlp`, `prometheus` (scrape), `filelog` (fichiers de logs), `k8s_events` |
+| **processors** | transformer, dans l'ordre de la liste | `memory_limiter`, `k8sattributes`, `filter`, `transform`, `tail_sampling`, `batch` |
+| **exporters** | envoyer | `otlp`, `otlphttp`, `prometheusremotewrite`, `debug` |
+| **connectors** | relier deux pipelines | `spanmetrics` : produire des métriques RED à partir des spans |
+| **pipelines** | assembler, par signal (`traces`, `metrics`, `logs`) | |
+
+Un composant **déclaré mais absent de `service.pipelines`** n'est pas démarré : c'est l'erreur de configuration la plus courante, et elle ne produit aucun message. `k8sattributes` a besoin de lire les Pods, les namespaces et les ReplicaSets : sans ce ClusterRole, il logue des `forbidden` et n'ajoute rien.
+
+Le Collector existe en deux distributions : `otelcol` (le cœur) et `otelcol-contrib`, qui contient les composants communautaires. `tail_sampling` et `k8sattributes` ne sont que dans **contrib** (ici `otel/opentelemetry-collector-contrib:0.167.0`). En production, on construit souvent sa propre distribution avec seulement les composants utiles (`ocb`, le *builder*).
+
+### Agent ou passerelle
+
+| Mode | Déploiement | Rôle |
+| --- | --- | --- |
+| **agent** | DaemonSet, un par nœud | proche des applis : reçoit en local, ajoute les attributs du nœud, tamponne |
+| **passerelle** (*gateway*) | Deployment, plusieurs réplicas derrière un Service | point central : échantillonnage en queue, routage vers les stockages, secrets des fournisseurs |
+
+On combine souvent les deux : agents → passerelle → stockage.
+
+## La démo
+
+Deux instances de podinfo 7.0.0, instrumentées avec OpenTelemetry : `frontend` appelle `backend` sur `/echo`, et `backend` ajoute un délai aléatoire de 10 à 800 ms et une erreur une fois sur trois (`--random-delay`, `--random-error`). Toutes deux envoient leurs spans en OTLP au Collector, qui les transmet à **Jaeger** v2.23.0 (stockage en mémoire). L'ensemble est dans le namespace `traces`.
+
+```bash
+$ kubectl -n traces get pods
+⟪à relever : jaeger, otel-collector, frontend, backend⟫
+⟪à relever : mémoire de chaque Pod (Collector contrib, Jaeger en mémoire, podinfo)⟫
+```
+
+Envoie une requête avec **ton** `traceparent`, en choisissant toi-même le trace_id :
+
+```bash
+$ kubectl -n traces run client --rm -i --restart=Never --image=busybox:1.37 -- wget -qO- --header 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' --post-data 'bonjour' http://frontend:9898/echo
+⟪à relever : le graphe d'appels JSON (hostname, body, backends[status])⟫
+```
+
+Puis demande cette trace à Jaeger, par son API :
+
+```bash
+$ J=/api/v1/namespaces/traces/services/jaeger:16686/proxy
+$ kubectl get --raw "$J/api/traces/4bf92f3577b34da6a3ce929d0e0e4736" | jq -r '.data[0] as $t | $t.spans[] | "\($t.processes[.processID].serviceName)\t\(.operationName)\t\(.duration/1000)ms\t\(.references[0].spanID // "racine")"'
+⟪à relever : les spans frontend (SERVER, CLIENT) et backend (SERVER), leurs durées, et le parent du premier : 00f067aa0ba902b7⟫
+```
+
+Trois choses à lire dans ce résultat :
+
+1. Le trace_id est **le tien** : frontend a repris le contexte reçu au lieu d'en créer un.
+2. Le parent du span racine de frontend est `00f067aa0ba902b7`, le span_id que tu as envoyé : pour Jaeger, ce parent n'existe pas (c'était ton `wget`), d'où un avertissement « invalid parent span » dans l'interface. ⟪à relever : formulation exacte dans l'API⟫
+3. L'écart entre le span CLIENT de frontend et le span SERVER de backend.
+
+Le Collector, avec l'exporter `debug`, résume ce qu'il transmet :
+
+```bash
+$ kubectl -n traces logs deploy/otel-collector --tail=5
+⟪à relever : lignes « Traces … resource spans … spans » de l'exporter debug⟫
+```
+
+Et les logs de podinfo portent le même identifiant, ce qui permet de passer d'une trace aux logs de la requête :
+
+```bash
+$ kubectl -n traces logs deploy/backend | grep 4bf92f3577b34da6a3ce929d0e0e4736
+⟪à relever : la ligne de log de la requête, avec trace_id et span_id⟫
+```
+
+## L'échantillonnage
+
+Garder toutes les traces coûte cher : à 2 000 requêtes par seconde et 10 spans de 1 Kio par requête, c'est 20 Mio/s, **1,7 To par jour**. On en garde une partie. Deux familles :
+
+### En tête (head sampling)
+
+La décision est prise **au début** de la trace, par le premier service, avant de savoir comment la requête va se passer : « je garde 10 % des traces » (`TraceIdRatioBased(0.1)`, qui décide d'après le trace_id lui-même, de façon déterministe). La décision voyage dans le **flag** `01` de `traceparent`, et `ParentBased` dit aux services suivants de la **respecter**. Sans `ParentBased`, chaque service tirerait au sort de son côté et on obtiendrait des traces à trous.
+
+- **Pour** : aucun coût, rien n'est produit pour les 90 % non échantillonnées.
+- **Contre** : on jette au hasard. Une erreur sur 10 000 requêtes a 90 % de chances de ne laisser aucune trace.
+
+### En queue (tail sampling)
+
+Le Collector **attend** que la trace soit complète (`decision_wait`), puis décide en la voyant entière : garder toutes les traces en **erreur**, toutes celles de plus de 500 ms, et 10 % des autres. C'est la config de la démo :
+
+```bash
+$ kubectl -n traces run charge --rm -i --restart=Never --image=busybox:1.37 -- sh -c 'for i in $(seq 1 200); do wget -qO- --post-data x http://frontend:9898/echo >/dev/null 2>&1; done'
+$ kubectl get --raw "$J/api/traces?service=frontend&limit=1000&lookback=1h" | jq '.data | length'
+⟪à relever : nombre de traces gardées sur 200 (attendu : les ~1/3 en erreur, les lentes > 500 ms, et 10 % du reste)⟫
+```
+
+Le calcul attendu : une requête sur trois est en erreur ; le délai est uniforme entre 10 et 800 ms, donc 300 / 790 ≈ 38 % dépassent 500 ms ; 10 % du reste est tiré au sort. La part gardée vaut 1 − (2/3 × 0,62 × 0,9) ≈ **63 %**, soit environ 126 traces sur 200. ⟪à relever : comparer avec le compte réel⟫
+
+Le prix :
+
+- **La mémoire.** Toutes les traces de la fenêtre `decision_wait` sont gardées en mémoire. À 500 traces par seconde, 30 s d'attente (le défaut) et 10 spans de 1 Kio : 500 × 30 × 10 × 1 Kio ≈ **150 Mio**, plus le plafond `num_traces` (50 000 par défaut) au-delà duquel les plus anciennes sont décidées de force.
+- **Le routage.** Tous les spans d'une trace doivent arriver au **même** Collector, sinon chacun décide sur une trace incomplète. Avec plusieurs réplicas de passerelle, on place devant eux une couche de Collectors avec l'exporter `loadbalancing` et `routing_key: traceID`, qui envoie chaque trace toujours vers le même réplica.
+- **Les spans tardifs.** Un span qui arrive après la décision suit la décision déjà prise, s'il est encore en cache ; sinon il est traité comme une nouvelle trace.
+
+En pratique : en tête pour réduire le volume brut à la source quand il est énorme, en queue dans la passerelle pour garder ce qui compte.
+
+## Relier les trois signaux
+
+Les traces prennent toute leur valeur quand on passe d'un signal à l'autre sans chercher :
+
+- **Des métriques vers les traces** : les **exemplars**. Un histogramme exposé en OpenMetrics peut attacher à un seau le trace_id d'une requête qui y est tombée. podinfo le fait ; Prometheus les garde si on active `exemplar-storage` (`enableFeatures: [exemplar-storage]` dans l'objet `Prometheus`) ⟪à vérifier : statut du flag exemplar-storage dans Prometheus 3.17⟫, et `/api/v1/query_exemplars` les renvoie : depuis le point rouge du graphique de p99, on ouvre la trace lente.
+- **Des logs vers les traces** : un `trace_id` dans chaque ligne de log (podinfo le fait), extrait en structured metadata dans Loki ; Grafana en fait un lien vers la trace.
+- **Des traces vers les métriques** : le connecteur `spanmetrics` du Collector calcule des métriques RED (débit, erreurs, durées) pour chaque service et chaque opération, à partir des spans **avant** échantillonnage.
+
+## Essaie
+
+Avec la démo de cette leçon (manifeste `traces.yaml` dans le [lab Logs](/parcours/kubernetes/observabilite/lab-logs), dossier `/root/bonus`) :
+
+<Etapes>
+<Etape title="Ton trace_id">
+Envoie une requête avec un `traceparent` que tu as fabriqué, et retrouve la trace dans Jaeger par son identifiant. Combien de spans ? Quel est le parent du premier ?
+</Etape>
+<Etape title="Couper la propagation">
+Change le flag de `01` en `00` dans ton `traceparent`. Que devient la trace, et pourquoi ? (Les services respectent la décision « non échantillonnée » de l'appelant.)
+</Etape>
+<Etape title="Le pipeline oublié">
+Retire `tail_sampling` de la liste `processors` du pipeline, mais laisse sa définition. Redémarre le Collector et compte à nouveau les traces gardées sur 200 requêtes.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Symptôme | Cause |
+| --- | --- |
+| deux traces séparées au lieu d'une | un maillon ne propage pas `traceparent` (client HTTP non instrumenté, proxy, file de messages) |
+| traces à trous, certains services absents | échantillonnage en tête sans `ParentBased` : chaque service décide seul |
+| aucune trace, aucune erreur | appli qui exporte en gRPC (4317) vers le port HTTP (4318) ou l'inverse, ou composant déclaré mais absent du pipeline |
+| le Collector OOMKilled sous la charge | pas de `memory_limiter` en tête des processors, ou `decision_wait` trop long |
+| traces en erreur jetées malgré la politique | plusieurs réplicas de passerelle sans `loadbalancing` par traceID |
+| spans sans `k8s.pod.name` | `k8sattributes` sans droits sur les Pods, ou trafic qui passe par un proxy (l'IP source n'est plus celle du Pod) |
+
+## À retenir
+
+- Une **trace** est un arbre de **spans** liés par un trace_id ; l'écart entre un span CLIENT et le span SERVER qu'il appelle, c'est le réseau et la file d'attente.
+- Le contexte voyage dans l'en-tête **W3C `traceparent`** : `00-<trace-id 32 hex>-<span parent 16 hex>-<flags>`. Un seul maillon qui ne le propage pas coupe la trace.
+- Le SDK OTel exporte en **OTLP** (4317 gRPC, 4318 HTTP), par lots, et se configure par variables `OTEL_*`.
+- Le **Collector** : receivers → processors (`memory_limiter` en premier, `batch` en dernier) → exporters, assemblés dans `service.pipelines`. Agent en DaemonSet, passerelle en Deployment.
+- Échantillonnage **en tête** : gratuit mais aveugle, décision propagée par le flag. **En queue** : garde les erreurs et les lentes, coûte de la mémoire et exige le routage par trace_id.

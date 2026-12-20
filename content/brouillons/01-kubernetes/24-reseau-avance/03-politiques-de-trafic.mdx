@@ -1,0 +1,197 @@
+---
+title: "externalTrafficPolicy, internalTrafficPolicy, IP source, trafficDistribution"
+description: "Garder l'adresse du client et éviter le saut de trop avec externalTrafficPolicy: Local, le health check node port et ce qu'en fait un load balancer ; garder le trafic sur le nœud avec internalTrafficPolicy ; préférer le même nœud ou la même zone avec trafficDistribution et les hints des EndpointSlices. Les règles écrites par kube-proxy pour chacun, et les pannes qu'ils provoquent."
+duration: 18
+---
+
+Trois demandes qu'une équipe plateforme reçoit tôt ou tard :
+
+- la sécurité veut **l'adresse réelle des clients** dans les journaux du site et dans le limiteur de débit, et elle ne voit que des adresses de nœuds ;
+- la finance découvre une ligne « transfert inter-zones » sur la facture du cloud : une bonne partie des appels entre microservices traverse les zones de disponibilité, et chaque Go se paie (chez AWS, par exemple, 0,01 $ par Go dans **chaque** sens, au tarif public) ;
+- l'équipe observabilité déploie un agent par nœud (DaemonSet) et veut que chaque Pod parle à l'agent **de son nœud**, pas à celui d'à côté.
+
+Trois champs du Service répondent à ces demandes. Ils ne changent rien à l'API qu'appellent les applications ; ils changent les **règles** que kube-proxy écrit sur chaque nœud. Le chapitre 6 a présenté `externalTrafficPolicy` en une page ([NodePort et LoadBalancer](/parcours/kubernetes/services/nodeport-loadbalancer)) ; voici le mécanisme complet et ses compromis.
+
+| Champ | S'applique à | Valeurs |
+| --- | --- | --- |
+| `externalTrafficPolicy` | trafic venu de l'extérieur : NodePort, LoadBalancer, externalIPs | `Cluster` (défaut), `Local` |
+| `internalTrafficPolicy` | trafic vers la ClusterIP | `Cluster` (défaut), `Local` |
+| `trafficDistribution` | les deux, tant que la politique correspondante est `Cluster` | `PreferSameZone`, `PreferSameNode` (et `PreferClose`, ancien nom de `PreferSameZone`) |
+
+## externalTrafficPolicy: Cluster, et pourquoi il masque la source
+
+Avec `Cluster`, **chaque** nœud accepte le trafic d'un NodePort et peut l'envoyer vers **n'importe quel** Pod, y compris sur un autre nœud. Le problème est au retour : si le nœud d'entrée transmettait le paquet sans toucher à sa source, le Pod répondrait **directement** au client, depuis une autre machine que celle que le client a contactée. Le client, qui attend une réponse de `node02:30080`, recevrait un paquet de `10.244.1.5:80` et le jetterait.
+
+kube-proxy impose donc le retour par le même nœud, avec un **SNAT** : la source devient l'IP du nœud d'entrée (la marque `0x4000` et le `MASQUERADE` de la leçon précédente). L'expérience, avec un client hors du cluster (un conteneur sur le réseau des nœuds) :
+
+```bash
+$ kubectl expose deploy web --name=web-ext --type=NodePort --port=80
+$ curl -s http://<IP de node02>:<nodePort> | grep -E 'Hostname|RemoteAddr'
+⟪à relever : Hostname: web-… (un Pod de node01) et RemoteAddr: <IP de node02>:<port> (exp2.sh, out/07-etp.txt). Le client externe est un `docker run --network kind curlimages/curl` : préciser son adresse.⟫
+```
+
+Le Pod voit l'adresse de **node02**. Il n'a aucun moyen de connaître celle du client. Le prix : deux sauts (client → node02 → node01) et la perte de la source. L'avantage : tous les nœuds répondent, et les Pods reçoivent une part égale du trafic.
+
+## externalTrafficPolicy: Local
+
+```bash
+$ kubectl patch svc web-ext -p '{"spec":{"externalTrafficPolicy":"Local"}}'
+$ kubectl get svc web-ext -o jsonpath='{.spec.healthCheckNodePort}'
+⟪à relever : le port attribué⟫
+```
+
+Avec `Local`, un nœud n'envoie le trafic externe qu'à **ses propres** Pods. Plus besoin de SNAT : le Pod répond par le nœud qui l'héberge, celui que le client a contacté.
+
+```bash
+$ curl -s http://<IP de node01>:<nodePort> | grep -E 'Hostname|RemoteAddr'
+⟪à relever : RemoteAddr = l'adresse du client externe⟫
+$ curl -s -m 3 http://<IP de node02>:<nodePort>; echo "code=$?"
+⟪à relever : rien, puis code=28 (délai dépassé) : node02 n'a aucun Pod web⟫
+```
+
+node02 n'a aucun Pod `web` : il **jette** le paquet. Les règles le disent :
+
+```bash
+root@node02:~# iptables-save -t nat | grep 'default/web-ext'
+⟪à relever : chaîne KUBE-EXT-… qui envoie le trafic des Pods vers KUBE-SVC (règle « pod traffic … redirected »), puis vers KUBE-SVL-… ; et la règle DROP « has no local endpoints » (table filter ou nat, à vérifier) ⟫
+root@node01:~# iptables-save -t nat | grep 'default/web-ext'
+⟪à relever : KUBE-SVL-… avec seulement les endpoints locaux, sans KUBE-MARK-MASQ pour le trafic externe⟫
+```
+
+Une nouvelle chaîne apparaît : `KUBE-SVL-…` (*service local*), la liste des endpoints **du nœud**. Remarque aussi la règle pour le trafic venu **des Pods** : un Pod du cluster qui appelle le NodePort ou l'IP du load balancer n'est pas soumis à `Local`, il est renvoyé vers la chaîne normale du Service (`KUBE-SVC`), qui connaît tous les endpoints. Sans cette exception, un Pod de node02 qui appelle l'adresse publique du site tomberait dans le trou.
+
+### Le health check node port
+
+Un load balancer devant les nœuds doit savoir lesquels ont des Pods, sinon il enverrait une partie du trafic dans le vide. Pour cela, un Service `Local` de type LoadBalancer ou NodePort reçoit un second port, `spec.healthCheckNodePort`, sur lequel **kube-proxy lui-même** répond en HTTP, sur chaque nœud :
+
+```bash
+$ curl -si http://<IP de node01>:<healthCheckNodePort>
+⟪à relever : HTTP/1.1 200 OK, en-têtes, corps JSON {"service":{"namespace":"default","name":"web-ext"},"localEndpoints":3,"serviceProxyHealthy":true}⟫
+$ curl -si http://<IP de node02>:<healthCheckNodePort>
+⟪à relever : HTTP/1.1 503 Service Unavailable, localEndpoints 0⟫
+```
+
+Le contrôleur du cloud (cloud-controller-manager, ou le contrôleur du load balancer) configure la sonde du load balancer sur ce port. Les nœuds qui répondent `503` sortent du pool. Le compromis se lit dans les chiffres :
+
+- **le déséquilibre** : le load balancer répartit **par nœud**, pas par Pod. Un nœud avec 1 Pod reçoit autant que son voisin qui en a 5 ; ce Pod-là encaisse cinq fois plus. On corrige avec des contraintes d'étalement (`topologySpreadConstraints`, chapitre 9) ou un DaemonSet ;
+- **les transitions** : la sonde d'un load balancer passe typiquement toutes les 5 à 10 s, et il faut 2 ou 3 échecs pour retirer un nœud. Quand le dernier Pod d'un nœud s'arrête, le nœud continue de recevoir du trafic pendant 10 à 30 s. kube-proxy limite la casse : s'il n'y a plus d'endpoint **prêt** sur le nœud, il utilise ceux qui sont en cours d'arrêt mais encore `serving` (comportement stable depuis 1.28). D'où l'importance d'un `preStop` qui laisse quelques secondes au load balancer pour réagir (chapitre 10).
+
+<Encadre type="info" title="Et pour externalTrafficPolicy: Cluster ?">
+Tous les nœuds répondent, donc pas de port dédié par Service. Mais un nœud en cours de suppression (vidé par l'autoscaler de nœuds, par exemple) ne devrait plus recevoir de trafic. kube-proxy expose `/healthz` sur le port **10256** de chaque nœud ; depuis le KEP 3836 (stable en 1.31 ⟪à vérifier⟫), il y répond `503` quand le nœud est en train d'être supprimé ou porte la taint `ToBeDeletedByClusterAutoscaler`. Les contrôleurs de load balancer récents s'en servent comme sonde pour les Services `Cluster`.
+</Encadre>
+
+### Les autres façons de garder la source
+
+`Local` n'est pas la seule solution, et pas toujours la meilleure :
+
+| Solution | Comment | Limite |
+| --- | --- | --- |
+| `externalTrafficPolicy: Local` | pas de SNAT, pas de second saut | déséquilibre par nœud, dépend des sondes du load balancer |
+| **PROXY protocol** | le load balancer ajoute un en-tête avec l'adresse du client au début de la connexion TCP | l'application (ou le contrôleur Ingress) doit le comprendre |
+| en-tête **`X-Forwarded-For`** | ajouté par un proxy HTTP (Ingress, Gateway) | HTTP seulement, et l'en-tête se falsifie : ne lui faire confiance que s'il vient d'un proxy connu |
+| load balancer qui vise les **Pods** directement | les IP des Pods sont routables depuis le load balancer (AWS « IP target mode », GKE NEG) | dépend du fournisseur et du CNI |
+
+En pratique, le site public passe souvent par un contrôleur Ingress ou Gateway exposé en `Local` (pour qu'il voie l'adresse du client), qui la transmet aux applications par `X-Forwarded-For`.
+
+## internalTrafficPolicy: Local
+
+`internalTrafficPolicy` fait la même chose pour la **ClusterIP** : avec `Local`, un Pod qui appelle le Service n'atteint que les endpoints de **son** nœud. C'est la réponse à la troisième demande, l'agent par nœud.
+
+```bash
+$ kubectl expose deploy web --name=web-local --port=80
+$ kubectl patch svc web-local -p '{"spec":{"internalTrafficPolicy":"Local"}}'
+$ kubectl exec client -- curl -s -m 3 http://web-local
+⟪à relever : rien, délai dépassé (client est sur node02, sans Pod web) (exp2.sh, out/08-itp.txt)⟫
+root@node02:~# iptables-save | grep 'default/web-local'
+⟪à relever : la règle « has no local endpoints » (DROP) dans la table filter⟫
+```
+
+Le piège est là : **il n'y a pas de repli**. S'il n'y a pas d'endpoint local, le trafic est jeté, même si dix Pods tournent ailleurs. Ce n'est donc raisonnable que pour un Service dont les Pods sont **sur chaque nœud** (un DaemonSet), et en acceptant que le Service soit indisponible pour les Pods d'un nœud pendant que son agent redémarre. Les clients doivent supporter ces quelques secondes (réessais, tampon local).
+
+## trafficDistribution : une préférence, pas une obligation
+
+`trafficDistribution` répond à la deuxième demande, le coût et la latence inter-zones, sans le défaut de `Local` : c'est une **préférence**. kube-proxy envoie le trafic aux endpoints « proches » s'il y en a, et à tous les autres sinon. Le champ est stable depuis Kubernetes 1.33, et la valeur `PreferSameNode` depuis 1.35. Ce que dit le cluster du lab :
+
+```bash
+$ kubectl explain service.spec.trafficDistribution
+⟪à relever : la description complète du champ en 1.36, avec les valeurs PreferSameZone, PreferSameNode et le statut de PreferClose (exp2.sh, out/09-td.txt)⟫
+```
+
+### Le mécanisme : des indices dans l'EndpointSlice
+
+Le champ ne parle pas à kube-proxy directement. C'est le **contrôleur des EndpointSlices** (dans le kube-controller-manager) qui le lit, et qui ajoute à chaque endpoint des **indices** (*hints*) : « cet endpoint est destiné aux nœuds de telle zone », ou « … à tel nœud ». Un Service `echo` à 4 Pods répartis sur node01 et node02, avec `PreferSameNode` :
+
+```bash
+$ kubectl get endpointslices -l kubernetes.io/service-name=echo -o yaml
+⟪à relever : les endpoints avec nodeName et hints.forNodes (et forZones éventuel)⟫
+$ for i in $(seq 1 8); do kubectl exec client -- curl -s http://echo | grep Hostname; done
+⟪à relever : 8 réponses, toutes de Pods de node02⟫
+root@node02:~# iptables-save -t nat | grep 'default/echo' | grep -v MARK-MASQ
+⟪à relever : la chaîne KUBE-SVC-… de node02 ne contient que les 2 endpoints de node02⟫
+```
+
+Sur chaque nœud, kube-proxy ne garde que les endpoints dont l'indice le désigne (son nom, ou sa zone, lue dans le label `topology.kubernetes.io/zone` du Node). Si **aucun** endpoint n'a d'indice pour lui, il les garde tous : c'est le repli qui manque à `internalTrafficPolicy: Local`.
+
+### PreferSameZone sans zones
+
+Les nœuds du lab n'ont pas de label de zone. Essaie `PreferSameZone` :
+
+```bash
+$ kubectl patch svc echo -p '{"spec":{"trafficDistribution":"PreferSameZone"}}'
+$ kubectl get endpointslices -l kubernetes.io/service-name=echo -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]} {.nodeName} {.zone} {.hints}{"\n"}{end}'
+⟪à relever : endpoints sans zone, et sans hints (vérifier) ⟫
+$ kubectl get nodes -L topology.kubernetes.io/zone
+⟪à relever : colonne ZONE vide⟫
+```
+
+Sans zone, le contrôleur ne peut rien calculer : pas d'indice, donc distribution normale sur tout le cluster. Aucun message d'erreur, aucun événement ; le champ est simplement sans effet. Sur un cluster cloud, les nœuds reçoivent ce label automatiquement ; sur un cluster sur machines physiques, c'est à toi de le poser.
+
+### Le risque de la préférence
+
+`trafficDistribution` ne regarde pas la **capacité** : si une zone a 10 clients et 1 Pod, et une autre 1 client et 10 Pods, le Pod seul encaisse le trafic de ses 10 clients. L'ancien mécanisme, l'annotation `service.kubernetes.io/topology-mode: Auto` (*Topology Aware Routing*), répartissait les endpoints entre zones en proportion des CPU des nœuds, avec des garde-fous qui désactivaient les indices en cas de déséquilibre. Il existe toujours, mais il est plus difficile à prévoir. Avec `trafficDistribution`, la règle est simple et la responsabilité aussi : étale les Pods par zone (`topologySpreadConstraints` sur `topology.kubernetes.io/zone`), et dimensionne chaque zone pour son propre trafic.
+
+## Combiner les trois
+
+| Besoin | Réglage | Ce que tu acceptes |
+| --- | --- | --- |
+| l'adresse du client, pour un Service exposé | `externalTrafficPolicy: Local` | déséquilibre par nœud, transitions de 10 à 30 s au rythme des sondes |
+| parler à l'agent de son nœud | `internalTrafficPolicy: Local` + DaemonSet | aucun repli si l'agent du nœud est absent |
+| rester dans sa zone quand c'est possible | `trafficDistribution: PreferSameZone` + Pods étalés par zone | une zone sous-dimensionnée sature au lieu de déborder |
+| rester sur son nœud quand c'est possible | `trafficDistribution: PreferSameNode` | même chose, à l'échelle du nœud |
+
+Une politique `Local` l'emporte sur `trafficDistribution` : si `internalTrafficPolicy` vaut `Local`, les indices sont ignorés pour la ClusterIP.
+
+## Essaie
+
+Dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Perds puis retrouve l'adresse du client">
+Crée `web` (whoami, 2 Pods sur node01 grâce à un `nodeSelector`) et un Service NodePort. Depuis le poste (qui est hors du cluster), `curl http://node02:<nodePort>` : lis `RemoteAddr`. Passe en `Local` et recommence sur node01, puis sur node02.
+</Etape>
+<Etape title="Interroge kube-proxy comme un load balancer">
+`curl -si http://node01:<healthCheckNodePort>` puis la même chose sur node02. Fais passer `web` à 0 réplica et relance : les deux nœuds répondent 503.
+</Etape>
+<Etape title="Préfère le nœud">
+Crée un Deployment de 4 Pods étalés sur les deux workers et un Service avec `trafficDistribution: PreferSameNode`. Lis les `hints` de son EndpointSlice, puis appelle-le 10 fois depuis un Pod de node01 : quels Pods répondent ? Supprime les Pods de node01 (scale, ou `nodeSelector`) et recommence : le trafic part sur node02, sans erreur.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+- **Un NodePort `Local` qui ne répond que sur certains nœuds** : normal, seuls les nœuds qui ont un Pod prêt répondent. Si un client externe vise un nœud fixe, il doit viser un nœud qui a un Pod, ou passer par un load balancer qui lit le health check.
+- **`healthCheckNodePort` bloqué par le pare-feu** : le load balancer considère tous les nœuds en panne, et le Service est entièrement indisponible alors que tout est vert dans Kubernetes. Le port (dans la plage des NodePorts, 30000-32767) doit être ouvert depuis les sondes du load balancer.
+- **Des erreurs 502/503 pendant chaque mise à jour** d'un Service `Local` : le dernier Pod d'un nœud part avant que le load balancer ait retiré le nœud. Ajoute un `preStop` (quelques secondes de `sleep`) et un `maxSurge` qui crée le nouveau Pod avant de supprimer l'ancien.
+- **`The Service "x" is invalid: spec.externalTrafficPolicy: Invalid value: "Local": may only be set for externally-accessible services`** : `Local` n'a de sens que pour NodePort et LoadBalancer. Pour une ClusterIP, c'est `internalTrafficPolicy`.
+- **`trafficDistribution` sans effet** : nœuds sans label de zone (pour `PreferSameZone`), `internalTrafficPolicy: Local` qui l'emporte, ou un nœud qui n'a aucun endpoint « proche » (repli normal). Vérifie toujours les `hints` de l'EndpointSlice : ce sont eux qui décident. ⟪à relever : le message de l'API pour une valeur inconnue (`kubectl patch svc echo -p '{"spec":{"trafficDistribution":"PreferSameRack"}}'`), à ajouter comme erreur fréquente⟫
+- **Un DaemonSet derrière `internalTrafficPolicy: Local`, et des erreurs au déploiement** : pendant la mise à jour du DaemonSet, chaque nœud passe quelques secondes sans agent. Prévois des réessais côté client, ou `maxSurge` sur le DaemonSet (le nouveau Pod démarre avant que l'ancien s'arrête).
+
+## À retenir
+
+- `externalTrafficPolicy: Cluster` : tous les nœuds répondent, SNAT obligatoire (le retour doit repasser par le nœud d'entrée), adresse du client perdue, deux sauts possibles.
+- `externalTrafficPolicy: Local` : seulement les Pods du nœud, pas de SNAT, adresse du client conservée ; chaîne `KUBE-SVL`, DROP sur les nœuds sans Pod. Les Pods du cluster qui appellent l'adresse externe sont renvoyés vers tous les endpoints.
+- Le **health check node port** est servi par kube-proxy : `200` avec `localEndpoints`, ou `503`. Le load balancer s'en sert pour exclure les nœuds sans Pod. Répartition par nœud, pas par Pod.
+- `internalTrafficPolicy: Local` : la ClusterIP ne mène qu'aux Pods du nœud, **sans repli**. Pour des agents en DaemonSet.
+- `trafficDistribution` (`PreferSameZone`, `PreferSameNode`) : une préférence, avec repli. Le contrôleur des EndpointSlices écrit des **hints** (`forZones`, `forNodes`), kube-proxy filtre. Sans label de zone, `PreferSameZone` ne fait rien. La capacité de chaque zone reste ton problème.
+
+<Schema src="/schemas/kubernetes/politiques-de-trafic.png" alt="Deux nœuds et un client externe 203.0.113.7. À gauche, externalTrafficPolicy Cluster : le client contacte node02, qui n'a pas de Pod web ; node02 remplace la source par sa propre adresse (SNAT) et transmet au Pod de node01, qui voit 172.19.0.3. À droite, externalTrafficPolicy Local : node02 répond 503 au health check et sort du pool, node01 répond 200 ; le trafic arrive directement sur node01 et le Pod voit l'adresse réelle du client." />

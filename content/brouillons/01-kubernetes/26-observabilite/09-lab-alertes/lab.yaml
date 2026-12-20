@@ -1,0 +1,273 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   durée du setup, mémoire, délai PrometheusRule → règle chargée (Secret de règles généré par l'operator, volume
+#   mis à jour par le kubelet, config-reloader) et délai Secret Alertmanager → configuration rechargée. Les solve
+#   attendent ce chargement (au plus 85 s) pour que le check dispose de ses 2 minutes pour l'alerte elle-même.
+#
+# Pile (versions figées le 12/12/2026) : Prometheus Operator v0.95.2, Prometheus v3.17.0, Alertmanager v0.35.1,
+# kube-state-metrics v2.21.0, podinfo 7.0.0, python:3.15.3-alpine pour le faux service de notification « recepteur »
+# (une ligne « POST <chemin> <status> <alertnames> <JSON> » par webhook reçu).
+# Piège de la question 1 : le Prometheus ne charge que les PrometheusRules qui portent le label role: alertes.
+# Le trafic : sur 20 requêtes, 2 en 5xx, 1 en 404, 1 lente : taux 5xx / valides = 2/19 ≈ 10,5 %, au-dessus des seuils
+# de 5 % (question 2) et de 14,4 × 0,5 % = 7,2 % (question 4). worker plante toutes les ~20 s (CrashLoopBackOff).
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/prom.sh <<'EOF'
+  # Fonctions des vérifications du lab.
+  PROM=/api/v1/namespaces/monitoring/services/prometheus:9090/proxy
+  AM=/api/v1/namespaces/monitoring/services/alertmanager:9093/proxy
+  prom_get() { kubectl get --raw "$PROM/api/v1/$1"; }
+  prom_query() { kubectl get --raw "$PROM/api/v1/query?query=$(jq -rn --arg q "$1" '$q|@uri')"; }
+  # regle <nom> : la règle (JSON) telle que Prometheus l'a chargée, ou rien.
+  regle() { prom_get rules | jq -c --arg n "$1" '[.data.groups[].rules[] | select(.name == $n)][0] // empty'; }
+  # attendre_regle <nom> : jusqu'à 85 s, le temps que l'operator et config-reloader fassent charger la règle.
+  attendre_regle() { for i in $(seq 1 28); do [ -n "$(regle "$1")" ] && return 0; sleep 3; done; return 0; }
+  # attendre_am <motif> : jusqu'à 85 s, le temps qu'Alertmanager recharge une configuration contenant ce motif.
+  attendre_am() { for i in $(seq 1 28); do grep -q -- "$1" <<<"$(kubectl get --raw "$AM/api/v2/status" | jq -r '.config.original')" && return 0; sleep 3; done; return 0; }
+  # alertes_am '<filtre>' : les alertes vues par Alertmanager, ex. alertes_am 'alertname="PodRedemarre"'.
+  alertes_am() { kubectl get --raw "$AM/api/v2/alerts?filter=$(jq -rn --arg f "$1" '$f|@uri')"; }
+  EOF
+  kubectl create namespace monitoring >/dev/null
+  curl -sSfL https://github.com/prometheus-operator/prometheus-operator/releases/download/v0.95.2/bundle.yaml \
+    | sed 's/^  namespace: default$/  namespace: monitoring/' | kubectl apply --server-side -f - >/dev/null
+  for f in cluster-role-binding cluster-role deployment service-account service; do
+    curl -sSfL https://raw.githubusercontent.com/kubernetes/kube-state-metrics/v2.21.0/examples/standard/$f.yaml; echo "---"
+  done | kubectl apply -f - >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/prometheuses.monitoring.coreos.com crd/alertmanagers.monitoring.coreos.com crd/prometheusrules.monitoring.coreos.com crd/podmonitors.monitoring.coreos.com --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n monitoring rollout status deployment/prometheus-operator --timeout=150s >/dev/null
+  kubectl -n monitoring create secret generic alertmanager-main --from-file=alertmanager.yaml=/root/alertmanager/alertmanager.yaml --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl apply -f /root/pile/prometheus.yaml >/dev/null
+  kubectl apply -f /root/pile/boutique.yaml >/dev/null
+  kubectl apply -f /root/alertes/api.yaml >/dev/null
+  until kubectl -n monitoring get pod prometheus-main-0 alertmanager-main-0 >/dev/null 2>&1; do sleep 2; done
+  kubectl -n monitoring wait --for=condition=Ready pod/prometheus-main-0 pod/alertmanager-main-0 --timeout=150s >/dev/null
+  kubectl -n monitoring rollout status deployment/recepteur --timeout=120s >/dev/null
+  kubectl -n boutique rollout status deployment/api --timeout=120s >/dev/null
+
+tasks:
+  - title: "L'équipe paiement a livré la PrometheusRule « api » (namespace boutique, fichier /root/alertes/api.yaml). Elle existe dans le cluster, mais Prometheus ne l'a jamais chargée : aucune de ses règles n'apparaît dans /api/v1/rules. Trouve pourquoi et fais-la charger."
+    hint: |
+      Piste : un Prometheus géré par l'operator ne charge pas toutes les PrometheusRules du cluster.
+      Méthode : kubectl -n monitoring get prometheus main -o yaml, et lis ruleSelector et ruleNamespaceSelector. Compare avec les labels de la PrometheusRule.
+      Commande : ajoute le label attendu dans metadata.labels de /root/alertes/api.yaml, puis kubectl apply. Compte jusqu'à une minute avant le chargement.
+    solution: |
+      kubectl -n monitoring get prometheus main -o jsonpath='{.spec.ruleSelector}'      # {"matchLabels":{"role":"alertes"}}
+      kubectl -n boutique get prometheusrule api --show-labels                          # aucun label
+      kubectl -n boutique label prometheusrule api role=alertes                         # ou dans metadata.labels du fichier
+      kubectl get --raw /api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/rules | jq -r '.data.groups[].rules[].name'
+    solve: |
+      kubectl -n boutique label prometheusrule api role=alertes --overwrite
+      . /usr/local/lib/cursus/prom.sh; attendre_regle ApiSansMetriques
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      test -n "$(regle ApiSansMetriques)"
+
+  - title: "Ajoute à cette PrometheusRule une alerte ApiErreursServeur : plus de 5 % de réponses 5xx (sur toutes les réponses, en 5 minutes) dans le namespace boutique, pendant 1 minute. Une alerte par namespace (avec le label namespace), le label severity: page, et une annotation summary qui donne le pourcentage. Elle doit sonner."
+    hint: |
+      Piste : une règle d'alerte = expr, for, labels, annotations. Chaque série du résultat devient une alerte : garde le label namespace dans l'agrégation.
+      Méthode : sum by (namespace) (rate(…{status=~"5.."}[5m])) / sum by (namespace) (rate(…[5m])) > 0.05, for: 1m, et {{ $value | humanizePercentage }} dans summary.
+      Commande : après kubectl apply, suis l'état avec kubectl get --raw …/api/v1/alerts | jq '.data.alerts[] | {alertname: .labels.alertname, state}' : pending, puis firing.
+    solution: |
+      # Ajouter sous rules: dans /root/alertes/api.yaml (en gardant le label role: alertes) :
+      #   - alert: ApiErreursServeur
+      #     expr: |
+      #         sum by (namespace) (rate(http_requests_total{namespace="boutique", status=~"5.."}[5m]))
+      #       /
+      #         sum by (namespace) (rate(http_requests_total{namespace="boutique"}[5m]))
+      #       > 0.05
+      #     for: 1m
+      #     labels:
+      #       severity: page
+      #     annotations:
+      #       summary: "{{ $labels.namespace }} : {{ $value | humanizePercentage }} de réponses 5xx"
+      kubectl apply -f /root/alertes/api.yaml
+    solve: |
+      kubectl -n boutique patch prometheusrule api --type=json -p '[{"op":"add","path":"/spec/groups/0/rules/-","value":{"alert":"ApiErreursServeur","expr":"sum by (namespace) (rate(http_requests_total{namespace=\"boutique\", status=~\"5..\"}[5m])) / sum by (namespace) (rate(http_requests_total{namespace=\"boutique\"}[5m])) > 0.05","for":"1m","labels":{"severity":"page"},"annotations":{"summary":"{{ $labels.namespace }} : {{ $value | humanizePercentage }} de réponses 5xx"}}}]'
+      . /usr/local/lib/cursus/prom.sh; attendre_regle ApiErreursServeur
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      r=$(regle ApiErreursServeur)
+      test "$(echo "$r" | jq -r '.duration')" = "60"
+      test "$(echo "$r" | jq -r '.labels.severity')" = "page"
+      echo "$r" | jq -e '(.annotations.summary // "") | length > 0' >/dev/null
+      prom_get alerts | jq -e '[.data.alerts[] | select(.labels.alertname == "ApiErreursServeur" and .labels.namespace == "boutique" and .state == "firing")] | length > 0' >/dev/null
+
+  - title: "Ajoute une alerte PodRedemarre, sans attente (pas de for) : un conteneur qui a redémarré plus de 2 fois en 15 minutes, avec le label severity: warning. Elle doit garder les labels namespace, pod et container, et sonner pour worker, et pour lui seul."
+    hint: |
+      Piste : kube-state-metrics compte les redémarrages de chaque conteneur dans un counter.
+      Méthode : increase(kube_pod_container_status_restarts_total[15m]) > 2. Ne l'agrège pas : chaque conteneur doit rester une alerte distincte.
+      Commande : teste l'expression d'abord : kubectl get --raw "…/api/v1/query?query=…" ou une règle d'essai.
+    solution: |
+      # Dans /root/alertes/api.yaml, sous rules: :
+      #   - alert: PodRedemarre
+      #     expr: increase(kube_pod_container_status_restarts_total[15m]) > 2
+      #     labels:
+      #       severity: warning
+      #     annotations:
+      #       summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) a redémarré {{ $value | humanize }} fois en 15 min"
+      kubectl apply -f /root/alertes/api.yaml
+    solve: |
+      kubectl -n boutique patch prometheusrule api --type=json -p '[{"op":"add","path":"/spec/groups/0/rules/-","value":{"alert":"PodRedemarre","expr":"increase(kube_pod_container_status_restarts_total[15m]) > 2","labels":{"severity":"warning"},"annotations":{"summary":"{{ $labels.pod }} a redémarré {{ $value | humanize }} fois en 15 min"}}}]'
+      . /usr/local/lib/cursus/prom.sh; attendre_regle PodRedemarre
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      r=$(regle PodRedemarre)
+      test "$(echo "$r" | jq -r '.duration')" = "0"
+      test "$(echo "$r" | jq -r '.labels.severity')" = "warning"
+      prom_get alerts | jq -e '[.data.alerts[] | select(.labels.alertname == "PodRedemarre" and .state == "firing")] as $a
+        | ($a | length > 0) and ($a | all(.labels.namespace == "boutique" and (.labels.pod | startswith("worker-")) and .labels.container == "worker"))' >/dev/null
+
+  - title: "Le SLO de disponibilité de l'API est de 99,5 % sur 30 jours (requêtes valides = toutes sauf les 4xx). Crée une PrometheusRule « slo-api » dans boutique avec deux règles d'enregistrement, slo:api_erreurs:ratio_rate5m et slo:api_erreurs:ratio_rate1h (taux 5xx / valides sur 5 min et sur 1 h), et une alerte ApiBudgetRapide, severity: page, qui sonne quand le budget se consomme 14,4 fois trop vite sur les deux fenêtres à la fois."
+    hint: |
+      Piste : burn rate = taux d'erreurs / (1 − SLO). Le seuil vaut donc 14,4 × 0,005.
+      Méthode : chaque règle d'enregistrement est un rapport sum(rate(…5xx…)) / sum(rate(…status!~"4.."…)) ; l'alerte combine les deux séries avec and. N'oublie pas le label qu'exige le Prometheus.
+      Commande : vérifie les séries enregistrées avec la requête slo:api_erreurs:ratio_rate5m (≈ 0,105), puis l'état de l'alerte.
+    solution: |
+      cat > /root/alertes/slo-api.yaml <<'EOF'
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: slo-api
+        namespace: boutique
+        labels: {role: alertes}
+      spec:
+        groups:
+          - name: slo-api
+            rules:
+              - record: slo:api_erreurs:ratio_rate5m
+                expr: sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[5m])) / sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[5m]))
+              - record: slo:api_erreurs:ratio_rate1h
+                expr: sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[1h])) / sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[1h]))
+              - alert: ApiBudgetRapide
+                expr: slo:api_erreurs:ratio_rate1h > (14.4 * 0.005) and slo:api_erreurs:ratio_rate5m > (14.4 * 0.005)
+                labels: {severity: page}
+                annotations:
+                  summary: "API : {{ $value | humanizePercentage }} d'erreurs sur 1 h, budget consommé à plus de 14,4×"
+      EOF
+      kubectl apply -f /root/alertes/slo-api.yaml
+    solve: |
+      mkdir -p /root/alertes
+      cat > /root/alertes/slo-api.yaml <<'EOF'
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: slo-api
+        namespace: boutique
+        labels: {role: alertes}
+      spec:
+        groups:
+          - name: slo-api
+            rules:
+              - record: slo:api_erreurs:ratio_rate5m
+                expr: sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[5m])) / sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[5m]))
+              - record: slo:api_erreurs:ratio_rate1h
+                expr: sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[1h])) / sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[1h]))
+              - alert: ApiBudgetRapide
+                expr: slo:api_erreurs:ratio_rate1h > (14.4 * 0.005) and slo:api_erreurs:ratio_rate5m > (14.4 * 0.005)
+                labels: {severity: page}
+                annotations:
+                  summary: "API : {{ $value | humanizePercentage }} d'erreurs sur 1 h"
+      EOF
+      kubectl apply -f /root/alertes/slo-api.yaml
+      . /usr/local/lib/cursus/prom.sh; attendre_regle ApiBudgetRapide
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      v5=$(prom_query 'slo:api_erreurs:ratio_rate5m' | jq -r '.data.result[0].value[1] // empty')
+      r5=$(prom_query 'sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[5m])) / sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[5m]))' | jq -r '.data.result[0].value[1] // empty')
+      v1=$(prom_query 'slo:api_erreurs:ratio_rate1h' | jq -r '.data.result[0].value[1] // empty')
+      r1=$(prom_query 'sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[1h])) / sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[1h]))' | jq -r '.data.result[0].value[1] // empty')
+      jq -en --arg a "$v5" --arg b "$r5" --arg c "$v1" --arg d "$r1" '[$a, $b, $c, $d] | all(length > 0) and (map(tonumber) as [$x, $y, $z, $w] | (($x - $y) | fabs) < 0.2 * $y and (($z - $w) | fabs) < 0.2 * $w)' >/dev/null
+      test "$(regle ApiBudgetRapide | jq -r '.labels.severity')" = "page"
+      regle ApiBudgetRapide | jq -e '.query | test("14\\.4|0\\.072")' >/dev/null
+      prom_get alerts | jq -e '[.data.alerts[] | select(.labels.alertname == "ApiBudgetRapide" and .state == "firing")] | length > 0' >/dev/null
+
+  - title: "Les alertes severity: page doivent réveiller l'astreinte : route-les vers le receiver astreinte (déjà déclaré dans /root/alertmanager/alertmanager.yaml), les autres restent sur equipe. Valide quand le faux service de notification a reçu sur /astreinte au moins une alerte page, et aucune alerte warning."
+    hint: |
+      Piste : l'arbre route d'Alertmanager descend dans la première sous-route dont les matchers correspondent.
+      Méthode : ajoute sous route: une liste routes: avec matchers: [severity="page"] et receiver: astreinte. Vérifie le fichier avec amtool check-config, puis remplace le Secret alertmanager-main (commande en tête du fichier).
+      Commande : kubectl -n monitoring logs deploy/recepteur -f, et attends : rechargement (jusqu'à une minute), puis group_wait (30 s).
+    solution: |
+      # Dans /root/alertmanager/alertmanager.yaml, sous route: :
+      #   routes:
+      #     - matchers: [severity="page"]
+      #       receiver: astreinte
+      kubectl -n monitoring exec -i alertmanager-main-0 -c alertmanager -- amtool check-config /dev/stdin < /root/alertmanager/alertmanager.yaml
+      kubectl -n monitoring create secret generic alertmanager-main --from-file=alertmanager.yaml=/root/alertmanager/alertmanager.yaml --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n monitoring logs deploy/recepteur -f      # POST /astreinte firing ApiErreursServeur …
+    solve: |
+      cat > /root/alertmanager/alertmanager.yaml <<'EOF'
+      route:
+        receiver: equipe
+        group_by: [alertname, namespace]
+        group_wait: 30s
+        group_interval: 5m
+        repeat_interval: 4h
+        routes:
+          - matchers: [severity="page"]
+            receiver: astreinte
+      receivers:
+        - name: equipe
+          webhook_configs:
+            - url: http://recepteur.monitoring.svc:8080/equipe
+        - name: astreinte
+          webhook_configs:
+            - url: http://recepteur.monitoring.svc:8080/astreinte
+              send_resolved: true
+      EOF
+      kubectl -n monitoring create secret generic alertmanager-main --from-file=alertmanager.yaml=/root/alertmanager/alertmanager.yaml --dry-run=client -o yaml | kubectl apply -f -
+      . /usr/local/lib/cursus/prom.sh; attendre_am 'severity'
+    check: |
+      journal=$(kubectl -n monitoring logs deploy/recepteur --tail=-1)
+      grep -qE 'ApiErreursServeur|ApiBudgetRapide' <<<"$(echo "$journal" | grep -E '^POST /astreinte firing ')"
+      ! grep -q 'PodRedemarre' <<<"$(echo "$journal" | grep -E '^POST /astreinte ')"
+
+  - title: "La base de worker est en migration pour deux heures : pose un silence sur l'alerte PodRedemarre, pour 2 heures, avec ton nom et un commentaire. Alertmanager doit la voir supprimée (suppressed) par ce silence."
+    hint: |
+      Piste : amtool est dans le conteneur alertmanager du Pod alertmanager-main-0.
+      Méthode : amtool --alertmanager.url=http://localhost:9093 silence add <matchers> --duration=… --author=… --comment=….
+      Commande : kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool --alertmanager.url=http://localhost:9093 silence query, puis alert query --silenced.
+    solution: |
+      kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool --alertmanager.url=http://localhost:9093 silence add alertname=PodRedemarre namespace=boutique --duration=2h --author=astreinte --comment="migration de la base de worker"
+      kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool --alertmanager.url=http://localhost:9093 alert query --silenced
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      kubectl get --raw "$AM/api/v2/silences" | jq -e '[.[] | select(.status.state == "active")
+        | select(any(.matchers[]; .name == "alertname" and .value == "PodRedemarre" and (.isRegex | not)))
+        | select((.endsAt | sub("\\.[0-9]+"; "") | fromdateiso8601) - now > 6600)] | length > 0' >/dev/null
+      alertes_am 'alertname="PodRedemarre"' | jq -e 'length > 0 and all(.status.state == "suppressed" and (.status.silencedBy | length > 0))' >/dev/null
+
+  - title: "Quand ApiBudgetRapide sonne, ApiErreursServeur sur le même namespace n'apporte rien : ajoute une règle d'inhibition dans Alertmanager pour que ApiErreursServeur soit inhibée tant que ApiBudgetRapide est active dans le même namespace, sans toucher à ApiBudgetRapide."
+    hint: |
+      Piste : inhibit_rules, avec source_matchers, target_matchers et equal.
+      Méthode : source = ApiBudgetRapide, cible = ApiErreursServeur, equal: [namespace]. Mais ApiBudgetRapide a-t-elle un label namespace ? Regarde ses labels dans /api/v1/alerts : avec un sum sans by, aucun.
+      Commande : ajoute le label manquant à ApiBudgetRapide (labels: {namespace: boutique}) ou conserve-le dans ses expressions, puis remplace le Secret et vérifie avec amtool alert query --inhibited.
+    solution: |
+      # 1. Donner un label namespace à ApiBudgetRapide (sinon equal: [namespace] compare deux valeurs différentes : "" et "boutique") :
+      #    dans /root/alertes/slo-api.yaml, labels: {severity: page, namespace: boutique}, puis kubectl apply -f /root/alertes/slo-api.yaml
+      # 2. Dans /root/alertmanager/alertmanager.yaml :
+      #    inhibit_rules:
+      #      - source_matchers: [alertname="ApiBudgetRapide"]
+      #        target_matchers: [alertname="ApiErreursServeur"]
+      #        equal: [namespace]
+      kubectl -n monitoring create secret generic alertmanager-main --from-file=alertmanager.yaml=/root/alertmanager/alertmanager.yaml --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool --alertmanager.url=http://localhost:9093 alert query --inhibited
+    solve: |
+      kubectl -n boutique patch prometheusrule slo-api --type=json -p '[{"op":"add","path":"/spec/groups/0/rules/2/labels/namespace","value":"boutique"}]'
+      cat >> /root/alertmanager/alertmanager.yaml <<'EOF'
+      inhibit_rules:
+        - source_matchers: [alertname="ApiBudgetRapide"]
+          target_matchers: [alertname="ApiErreursServeur"]
+          equal: [namespace]
+      EOF
+      kubectl -n monitoring create secret generic alertmanager-main --from-file=alertmanager.yaml=/root/alertmanager/alertmanager.yaml --dry-run=client -o yaml | kubectl apply -f -
+      . /usr/local/lib/cursus/prom.sh; attendre_am 'inhibit_rules'
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      alertes_am 'alertname="ApiErreursServeur"' | jq -e 'length > 0 and all(.status.state == "suppressed" and (.status.inhibitedBy | length > 0))' >/dev/null
+      alertes_am 'alertname="ApiBudgetRapide"' | jq -e 'length > 0 and all(.status.state == "active")' >/dev/null

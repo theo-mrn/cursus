@@ -1,0 +1,350 @@
+---
+title: "CSI en profondeur : contrôleur, plugin de nœud, sidecars, VolumeAttachment, CSINode"
+description: "Démonter un vrai pilote CSI, csi-driver-host-path : les trois services gRPC, les six sidecars et ce que chacun surveille, les objets CSIDriver, CSINode et VolumeAttachment, le socket sur le nœud, puis la séquence réelle CreateVolume, ControllerPublish, NodeStage, NodePublish lue dans les logs, et les pannes typiques."
+duration: 20
+video: /videos/kubernetes/csi-du-pvc-au-conteneur.mp4
+---
+
+Au chapitre 8, tu as vu qu'un pilote CSI se compose d'un contrôleur et d'un plugin par nœud ([« Agrandir un volume, CSI et snapshots »](/parcours/kubernetes/stockage/agrandir-et-sauvegarder)), et que le cluster des labs n'en a aucun : local-path n'est qu'un provisioner externe qui fabrique des PV `hostPath`. Cette leçon installe un **vrai** pilote CSI et le démonte pièce par pièce.
+
+Pourquoi est-ce utile, alors que tu n'écriras sans doute jamais de pilote ? Parce que tous les incidents de stockage en production se lisent avec ce modèle. Un PVC qui reste `Pending`, un Pod bloqué en `ContainerCreating` sur `FailedAttachVolume`, un volume qui ne se détache pas après la mort d'un nœud, un agrandissement qui ne finit jamais : à chaque fois, la question est « **quel composant** devait faire **quel appel**, et pourquoi ne l'a-t-il pas fait ? ». À la fin de cette leçon, tu sauras répondre en lisant les bons logs.
+
+## Le contrat : trois services gRPC
+
+CSI (*Container Storage Interface*) est une spécification indépendante de Kubernetes : Nomad et d'autres orchestrateurs l'utilisent aussi. Un pilote CSI est un **serveur gRPC** qui écoute sur un socket Unix (en général `csi.sock`) et implémente trois services :
+
+| Service | Où il tourne | Appels principaux |
+| --- | --- | --- |
+| **Identity** | partout | `GetPluginInfo` (nom du pilote), `GetPluginCapabilities`, `Probe` |
+| **Controller** | une ou deux instances dans le cluster | `CreateVolume`, `DeleteVolume`, `ControllerPublishVolume` (attacher à un nœud), `ControllerUnpublishVolume`, `ControllerExpandVolume`, `CreateSnapshot`, `DeleteSnapshot`, `ControllerModifyVolume` |
+| **Node** | sur chaque nœud | `NodeStageVolume`, `NodePublishVolume`, `NodeUnpublishVolume`, `NodeUnstageVolume`, `NodeExpandVolume`, `NodeGetInfo`, `NodeGetVolumeStats` |
+
+Un quatrième service, **GroupController**, porte les snapshots de groupe (leçon suivante).
+
+Chaque fonction est **annoncée** : le pilote répond à `ControllerGetCapabilities` et `NodeGetCapabilities` par une liste (`CREATE_DELETE_VOLUME`, `PUBLISH_UNPUBLISH_VOLUME`, `EXPAND_VOLUME`, `STAGE_UNSTAGE_VOLUME`, `CREATE_DELETE_SNAPSHOT`, `CLONE_VOLUME`, `MODIFY_VOLUME`…). Ce qui n'est pas annoncé n'est jamais appelé. C'est l'explication exacte de ce que tu as vu au chapitre 8 : une classe qui autorise l'agrandissement ne sert à rien si le pilote n'annonce pas `EXPAND_VOLUME`.
+
+### Les deux montages côté nœud
+
+Pourquoi deux appels, `NodeStageVolume` puis `NodePublishVolume` ? Parce qu'un même volume peut servir à **plusieurs Pods** sur le même nœud (plusieurs Pods d'un Deployment qui partagent un PVC `ReadWriteOnce`, par exemple : RWO limite à un **nœud**, pas à un Pod).
+
+1. **`NodeStageVolume`** prépare le volume **une fois par nœud** : il formate le disque s'il est vierge (`mkfs.ext4`), puis le monte dans un dossier global, le *staging path* : `/var/lib/kubelet/plugins/kubernetes.io/csi/<pilote>/<hash>/globalmount`.
+2. **`NodePublishVolume`** le rend visible **pour un Pod** : en général un *bind mount* du dossier global vers `/var/lib/kubelet/pods/<uid-du-pod>/volumes/kubernetes.io~csi/<nom-du-pv>/mount`.
+3. Le runtime de conteneurs (containerd) monte enfin ce dossier dans le conteneur, au `mountPath` demandé.
+
+Un pilote de stockage réseau en mode fichier (NFS) n'a souvent pas d'étape « stage » : il n'annonce pas `STAGE_UNSTAGE_VOLUME`, et le kubelet passe directement à `NodePublishVolume`.
+
+## Qui appelle quoi : les sidecars
+
+Voici la décision de conception qui structure tout CSI dans Kubernetes : **aucun composant du control plane ne parle gRPC au pilote**. Ni l'API server, ni le kube-controller-manager. Le projet *kubernetes-csi* fournit à la place des petits programmes génériques, les **sidecars**, qui tournent **dans le Pod du pilote**, partagent son socket, surveillent des objets de l'API, et les traduisent en appels gRPC :
+
+| Sidecar | Surveille | Appelle | Puis écrit |
+| --- | --- | --- | --- |
+| `external-provisioner` | les PVC dont la classe porte le nom du pilote | `CreateVolume`, `DeleteVolume` | crée le PV, ou le supprime |
+| `external-attacher` | les `VolumeAttachment` de ce pilote | `ControllerPublishVolume`, `ControllerUnpublishVolume` | `status.attached` du VolumeAttachment |
+| `external-resizer` | les PVC dont la taille demandée dépasse la capacité | `ControllerExpandVolume` | la capacité du PV, une condition sur le PVC |
+| `csi-snapshotter` | les `VolumeSnapshotContent` de ce pilote | `CreateSnapshot`, `DeleteSnapshot` | le status du VolumeSnapshotContent |
+| `node-driver-registrar` | rien : il s'annonce au kubelet au démarrage | `NodeGetInfo` (indirectement, par le kubelet) | rien lui-même |
+| `livenessprobe` | rien | `Probe` à chaque requête HTTP | une réponse `/healthz` pour la sonde du conteneur |
+
+Et côté nœud, l'appelant n'est pas un sidecar mais le **kubelet** lui-même : son plugin de volume `kubernetes.io/csi` est un client gRPC qui appelle `NodeStageVolume` et `NodePublishVolume` sur le socket du pilote.
+
+Les avantages de ce découpage : le fournisseur d'un stockage n'écrit que le serveur gRPC, les sidecars sont partagés et testés par toute la communauté, et chacun évolue à son rythme (le sidecar `external-provisioner` en est à sa version 6, sans changer Kubernetes). Le coût : beaucoup de conteneurs, et une chaîne plus longue à déboguer.
+
+Le contrôleur de snapshots (`snapshot-controller`), lui, n'est **pas** un sidecar : c'est un Deployment unique pour tout le cluster, qui transforme les `VolumeSnapshot` en `VolumeSnapshotContent`. Le sidecar `csi-snapshotter` de chaque pilote prend ensuite le relais. Tu le verras en détail à la leçon suivante.
+
+<Schema src="/schemas/kubernetes/csi-en-profondeur.png" alt="À gauche, des objets de l'API server : PVC vers PV, VolumeAttachment, PVC agrandi, VolumeSnapshotContent, CSINode. Au centre, le Pod contrôleur du pilote : external-provisioner, external-attacher, external-resizer et csi-snapshotter surveillent chacun un type d'objet et appellent le service Controller du pilote par csi.sock. À droite, sur le nœud, le kubelet appelle lui-même le service Node du pilote par csi.sock, et node-driver-registrar annonce le pilote au kubelet par le dossier plugins_registry ; le kubelet en déduit l'objet CSINode." />
+
+## Installer un vrai pilote : csi-driver-host-path
+
+**csi-driver-host-path** est le pilote d'exemple et de test du projet kubernetes-csi : il implémente presque toute la spécification (volumes, attachement, agrandissement, snapshots, clones, snapshots de groupe, modification de volume) en stockant les données dans un dossier du nœud. Les snapshots sont des archives `tar` de ce dossier. Il n'est **pas** fait pour la production (pas de réplication, un seul nœud), mais il est parfait pour voir chaque appel.
+
+Versions figées pour ce chapitre :
+
+| Composant | Version |
+| --- | --- |
+| csi-driver-host-path (image `hostpathplugin`) | v1.19.0 |
+| external-snapshotter (CRD, `snapshot-controller`, sidecar `csi-snapshotter`) | v8.7.1 |
+| `csi-provisioner` · `csi-attacher` · `csi-resizer` | v6.4.0 · v4.13.0 · v2.3.0 |
+| `csi-node-driver-registrar` · `livenessprobe` | v2.18.0 · v2.20.0 |
+
+L'installation se fait en quatre temps : les CRD de snapshots, le contrôleur de snapshots, les règles RBAC de chaque sidecar (publiées par chaque projet), puis le pilote. Le lab du chapitre ([« Snapshot, restauration et clone »](/parcours/kubernetes/stockage-avance/lab-snapshots)) le fait pour toi ; voici le cœur du script :
+
+```bash title="installer-csi.sh (extrait)"
+SNAP=https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.7.1
+HP=https://raw.githubusercontent.com/kubernetes-csi/csi-driver-host-path/v1.19.0/deploy/kubernetes-1.35/hostpath
+kubectl apply -f $SNAP/client/config/crd/snapshot.storage.k8s.io_volumesnapshots.yaml   # et les 5 autres CRD
+kubectl apply -f $SNAP/deploy/kubernetes/snapshot-controller/rbac-snapshot-controller.yaml
+kubectl apply -f $SNAP/deploy/kubernetes/snapshot-controller/setup-snapshot-controller.yaml
+kubectl apply -f https://raw.githubusercontent.com/kubernetes-csi/external-provisioner/v6.4.0/deploy/kubernetes/rbac.yaml   # idem attacher, resizer, snapshotter
+kubectl apply -f $HP/csi-hostpath-driverinfo.yaml -f $HP/csi-hostpath-plugin.yaml
+```
+
+Deux remarques sur ce dépôt :
+
+- le dossier `deploy/kubernetes-1.36` existe, mais c'est un **lien symbolique** vers `kubernetes-1.35` : `raw.githubusercontent.com` ne suit pas les liens, il faut viser le vrai dossier ;
+- on ajoute au pilote deux options désactivées par défaut : `--enable-attach=true`, pour qu'il annonce `PUBLISH_UNPUBLISH_VOLUME` (sinon l'attachement est une simple formalité, sans appel gRPC), et `--enable-controller-modify-volume=true`, qui servira pour `VolumeAttributesClass` (leçon 3).
+
+```bash
+$ time ./installer-csi.sh
+⟪à relever : sortie de rollout status et durée réelle (time) de l'installation sur le cluster de lab⟫
+```
+
+⟪à relever : mémoire, docker stats --no-stream avant et après installation, et memory.current des conteneurs du pilote ; compléter le tableau ci-dessous⟫
+
+| Quoi | Mémoire |
+| --- | --- |
+| les 7 conteneurs du Pod `csi-hostpathplugin-0` | ⟪à relever⟫ |
+| les 2 réplicas de `snapshot-controller` | ⟪à relever⟫ |
+| le nœud qui porte le pilote, avant → après | ⟪à relever⟫ |
+
+### Ce qui tourne
+
+```bash
+$ kubectl get pods -o wide -l app.kubernetes.io/part-of=csi-driver-host-path
+⟪à relever : le Pod csi-hostpathplugin-0, 7/7 Running, et son nœud⟫
+$ kubectl get pod csi-hostpathplugin-0 -o jsonpath='{range .spec.containers[*]}{.name}{"  "}{.image}{"\n"}{end}'
+⟪à relever : les 7 conteneurs et leurs images⟫
+```
+
+Sept conteneurs dans **un seul** Pod, piloté par un StatefulSet à un réplica : comme les données sont dans un dossier du nœud, le contrôleur et le plugin de nœud doivent être au même endroit. Un vrai pilote (AWS EBS, Ceph, Longhorn) sépare les deux : un **Deployment** de deux réplicas pour le contrôleur, avec les sidecars `external-*` et une élection de leader (chapitre 20), et un **DaemonSet** pour le plugin de nœud, avec `node-driver-registrar` et `livenessprobe`.
+
+Regarde les montages du conteneur `hostpath` dans le manifeste du pilote :
+
+```yaml title="csi-hostpath-plugin.yaml (extrait)"
+        - name: hostpath
+          image: registry.k8s.io/sig-storage/hostpathplugin:v1.19.0
+          args:
+            - "--drivername=hostpath.csi.k8s.io"
+            - "--endpoint=$(CSI_ENDPOINT)"          # unix:///csi/csi.sock
+            - "--nodeid=$(KUBE_NODE_NAME)"
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - mountPath: /csi                       # le socket, partagé avec les sidecars
+              name: socket-dir                      # hostPath /var/lib/kubelet/plugins/csi-hostpath
+            - mountPath: /var/lib/kubelet/pods
+              mountPropagation: Bidirectional
+              name: mountpoint-dir
+            - mountPath: /var/lib/kubelet/plugins
+              mountPropagation: Bidirectional
+              name: plugins-dir
+            - mountPath: /csi-data-dir              # les volumes et les snapshots
+              name: csi-data-dir                    # hostPath /var/lib/csi-hostpath-data/
+```
+
+Deux détails font fonctionner l'ensemble :
+
+- le socket est dans un dossier `hostPath` : le kubelet, qui tourne **sur le nœud** et pas dans un conteneur, le trouve donc à `/var/lib/kubelet/plugins/csi-hostpath/csi.sock` ;
+- `mountPropagation: Bidirectional` : les montages que le pilote fait **dans son conteneur** (sous `/var/lib/kubelet/pods`) remontent dans l'espace de montage du nœud, où containerd pourra les voir. Sans cette propagation, le pilote monterait des volumes que personne d'autre ne voit. Elle exige un conteneur `privileged`.
+
+## Les objets : CSIDriver, CSINode, VolumeAttachment
+
+### CSIDriver : comment traiter ce pilote
+
+Un objet `CSIDriver` (global, `storage.k8s.io/v1`) dit à Kubernetes **comment** se comporter avec un pilote. Il est livré par le pilote lui-même :
+
+```bash
+$ kubectl get csidriver hostpath.csi.k8s.io -o yaml
+⟪à relever : l'objet complet, avec les défauts posés par l'API server (attachRequired, requiresRepublish, storageCapacity, seLinuxMount, tokenRequests…)⟫
+```
+
+Le manifeste d'origine ne contient que `volumeLifecycleModes: [Persistent, Ephemeral]`, `podInfoOnMount: true` et `fsGroupPolicy: File` ; le reste est rempli par l'API server. Les champs qui comptent en production :
+
+| Champ | Effet |
+| --- | --- |
+| `attachRequired` (défaut `true`) | si `true`, le kube-controller-manager crée un `VolumeAttachment` et le kubelet **attend** `attached: true` avant de monter. Un pilote NFS met `false` : pas d'étape d'attachement |
+| `fsGroupPolicy` | qui applique le `fsGroup` du Pod : `ReadWriteOnceWithFSType` (défaut : le kubelet fait un `chown` récursif seulement pour un volume RWO avec un `fsType`), `File` (toujours), `None` (jamais). Leçon 4 : c'est ce `chown` qui rend les gros volumes lents à démarrer |
+| `podInfoOnMount` | le kubelet passe le nom, le namespace et l'uid du Pod à `NodePublishVolume` |
+| `volumeLifecycleModes` | `Persistent` (PV et PVC), `Ephemeral` (volume CSI déclaré directement dans le Pod, leçon 3) |
+| `storageCapacity` | si `true`, le scheduler tient compte des objets `CSIStorageCapacity` publiés par le pilote, pour ne pas choisir un nœud où il n'y a plus de place |
+| `requiresRepublish` | le kubelet rappelle `NodePublishVolume` périodiquement (pilotes de secrets qui renouvellent un jeton) |
+
+<Encadre type="attention" title="Pas d'objet CSIDriver, des défauts quand même">
+Un pilote sans objet `CSIDriver` fonctionne, avec `attachRequired: true` implicite : Kubernetes crée alors des `VolumeAttachment` pour lui. Si le pilote ne déploie pas d'external-attacher (parce qu'il n'a « rien à attacher »), personne ne les traite, ils restent `attached: false`, et les Pods attendent en `ContainerCreating` sans fin. Un pilote sans étape d'attachement doit livrer un CSIDriver avec `attachRequired: false`.
+</Encadre>
+
+### CSINode : ce que chaque nœud sait faire
+
+Au démarrage du Pod du pilote, `node-driver-registrar` crée un **second socket**, d'enregistrement, dans `/var/lib/kubelet/plugins_registry/`. Le kubelet surveille ce dossier ; il y découvre le nouveau pilote, lui demande le chemin de son vrai socket, appelle `NodeGetInfo`, et inscrit le résultat dans l'objet `CSINode` du nœud (un par nœud, même nom que le nœud) :
+
+```bash
+$ kubectl get csinode
+⟪à relever : un CSINode par nœud, DRIVERS 1 sur le nœud du pilote, 0 ailleurs⟫
+$ kubectl get csinode node01 -o yaml
+⟪à relever : spec.drivers[0] avec name, nodeID, topologyKeys [topology.hostpath.csi/node], allocatable si présent⟫
+$ kubectl get node node01 --show-labels | tr ',' '\n' | grep hostpath
+⟪à relever : le label topology.hostpath.csi/node=node01⟫
+```
+
+Trois informations tirées de `NodeGetInfo` :
+
+- **`nodeID`** : l'identifiant du nœud **pour le stockage** (sur AWS, l'id de l'instance EC2). C'est lui que l'attacher passe à `ControllerPublishVolume` ;
+- **`topologyKeys`** et le **label** correspondant posé sur le nœud : la topologie de ce stockage (leçon 3) ;
+- **`allocatable.count`** : le nombre maximal de volumes de ce pilote sur le nœud. Le scheduler le respecte (sur un cloud, il dépend du type d'instance) : au-delà, `0/3 nodes are available: 1 node(s) exceed max volume count`.
+
+### Sur le nœud : les deux sockets
+
+Dans l'onglet ssh du nœud qui porte le pilote :
+
+```bash
+$ ls -l /var/lib/kubelet/plugins_registry/ /var/lib/kubelet/plugins/csi-hostpath/
+⟪à relever : hostpath.csi.k8s.io-reg.sock et csi.sock, avec leur type « s »⟫
+$ journalctl -u kubelet | grep -i "hostpath.csi.k8s.io" | head -3
+⟪à relever : les lignes du kubelet sur l'enregistrement du pilote (Register new plugin / csi_plugin.go)⟫
+```
+
+Le kubelet peut même te servir de client gRPC improvisé : il n'en a pas besoin, mais toi, tu peux interroger le socket avec `grpcurl` (pas installé dans les labs) ou simplement lire les logs du pilote, qui trace chaque appel à `--v=5`.
+
+## La séquence réelle, du PVC au conteneur
+
+Une classe pour ce pilote, en `Immediate` pour séparer les étapes, et un PVC :
+
+```yaml title="hostpath-sc.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: csi-hostpath-sc
+provisioner: hostpath.csi.k8s.io
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+spec:
+  storageClassName: csi-hostpath-sc
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+<Etapes>
+<Etape title="1. CreateVolume (external-provisioner)">
+Le PVC est créé. L'external-provisioner le voit, vérifie que la classe porte **son** nom de pilote, et appelle `CreateVolume` avec un nom dérivé de l'uid du PVC (`pvc-<uid>`) : si l'appel échoue puis est rejoué, le pilote reconnaît le nom et ne crée pas un second volume. C'est l'**idempotence** exigée par la spécification.
+
+```bash
+$ kubectl logs csi-hostpathplugin-0 -c csi-provisioner | grep -E "CreateVolume|successfully created PV"
+⟪à relever : GRPC call: /csi.v1.Controller/CreateVolume, la requête (name, capacity_range, volume_capabilities, accessibility_requirements), la réponse (volume_id, accessible_topology), puis « successfully created PV »⟫
+$ kubectl logs csi-hostpathplugin-0 -c hostpath | grep -A2 "CreateVolume"
+⟪à relever : côté pilote, la création du dossier dans /csi-data-dir/<volume_id>⟫
+```
+
+Le PV créé porte `spec.csi.driver`, `spec.csi.volumeHandle` (l'identifiant renvoyé par le pilote) et une `nodeAffinity` tirée de `accessible_topology` :
+
+```bash
+$ kubectl get pv -o jsonpath='{.items[0].spec.csi}{"\n"}{.items[0].spec.nodeAffinity}{"\n"}'
+⟪à relever⟫
+```
+</Etape>
+<Etape title="2. VolumeAttachment et ControllerPublishVolume (external-attacher)">
+Un Pod qui monte `data` est placé sur un nœud. Le contrôleur **attach/detach** du kube-controller-manager voit qu'un volume doit être attaché à ce nœud et crée un `VolumeAttachment` :
+
+```bash
+$ kubectl get volumeattachment
+⟪à relever : NAME csi-<sha256>, ATTACHER hostpath.csi.k8s.io, PV, NODE, ATTACHED true⟫
+$ kubectl get volumeattachment -o yaml
+⟪à relever : spec.attacher, spec.nodeName, spec.source.persistentVolumeName, status.attached, status.attachmentMetadata⟫
+```
+
+Son nom est un hash de (pilote, volume, nœud) : un volume ne peut avoir qu'un VolumeAttachment par nœud. L'external-attacher appelle `ControllerPublishVolume` avec le `volumeHandle` et le `nodeID` lu dans le CSINode, puis écrit `status.attached: true` :
+
+```bash
+$ kubectl logs csi-hostpathplugin-0 -c csi-attacher | grep -E "ControllerPublishVolume|Marking as attached"
+⟪à relever⟫
+```
+
+Sur AWS, c'est cet appel qui fait l'`AttachVolume` d'EBS, celui qui prend de 5 à 30 secondes et qui échoue quand le disque est encore attaché à une autre instance.
+</Etape>
+<Etape title="3. NodeStageVolume puis NodePublishVolume (kubelet)">
+Le kubelet du nœud voit le Pod, attend `attached: true` (c'est son étape `WaitForAttach`), puis appelle le pilote :
+
+```bash
+$ kubectl logs csi-hostpathplugin-0 -c hostpath | grep -E "GRPC call: /csi.v1.Node/(NodeStage|NodePublish)Volume" -A1
+⟪à relever : les deux appels, avec staging_target_path …/globalmount et target_path /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~csi/pvc-…/mount⟫
+```
+
+Et sur le nœud, les deux montages :
+
+```bash
+$ findmnt | grep pvc-
+⟪à relever : la ligne globalmount et la ligne du Pod (bind)⟫
+```
+</Etape>
+<Etape title="4. Le conteneur">
+containerd monte le dossier du Pod dans le conteneur. Côté conteneur, rien ne trahit CSI :
+
+```bash
+$ kubectl exec app -- df -h /data
+⟪à relever⟫
+```
+</Etape>
+</Etapes>
+
+La suppression rejoue la séquence à l'envers : `NodeUnpublishVolume` à la suppression du Pod, `NodeUnstageVolume` quand plus aucun Pod du nœud n'utilise le volume, puis le VolumeAttachment est supprimé (`ControllerUnpublishVolume`), et enfin `DeleteVolume` à la suppression du PVC si la politique est `Delete`. La vidéo de cette leçon montre la séquence complète.
+
+## Quand ça casse
+
+Le modèle te donne une méthode : identifier l'étape bloquée, puis lire les logs de **l'appelant** de cette étape.
+
+| Symptôme | Étape | Où regarder |
+| --- | --- | --- |
+| PVC `Pending`, event `Waiting for a volume to be created either by the external provisioner…` | `CreateVolume` jamais appelé | l'external-provisioner tourne-t-il ? Le nom du pilote de la classe est-il exact ? |
+| PVC `Pending`, event `ProvisioningFailed … rpc error: code = …` | `CreateVolume` refusé par le pilote | le message gRPC : quota, paramètre de classe inconnu, taille trop grande |
+| Pod `ContainerCreating`, event `FailedAttachVolume … AttachVolume.Attach failed` | `ControllerPublishVolume` | `kubectl describe volumeattachment`, logs de l'external-attacher |
+| Pod `ContainerCreating`, event `FailedMount … driver name hostpath.csi.k8s.io not found in the list of registered CSI drivers` | le kubelet ne connaît pas le pilote sur ce nœud | le plugin de nœud tourne-t-il sur **ce** nœud ? `kubectl get csinode <nœud>` |
+| Pod `ContainerCreating`, `MountVolume.MountDevice failed` | `NodeStageVolume` | logs du plugin de nœud sur ce nœud (formatage, périphérique absent) |
+| Pod `ContainerCreating`, `MountVolume.SetUp failed` | `NodePublishVolume` | logs du plugin de nœud |
+| Pod `Terminating` qui ne finit pas, `UnmountVolume.TearDown failed` | `NodeUnpublishVolume` | le plugin de nœud a-t-il été supprimé avant les Pods qui l'utilisent ? |
+
+Le cas le plus instructif se provoque en une commande : arrête le pilote, puis crée un Pod qui monte un PVC déjà provisionné.
+
+```bash
+$ kubectl scale statefulset csi-hostpathplugin --replicas=0
+⟪à relever⟫
+$ kubectl apply -f app2.yaml
+$ kubectl describe pod app2 | tail -5
+⟪à relever : l'event FailedAttachVolume ou FailedMount, avec le message exact⟫
+```
+
+Remets le pilote à un réplica : le Pod démarre tout seul au prochain essai du kubelet (avec un délai qui grandit, jusqu'à 2 minutes et quelques secondes entre deux essais).
+
+<Encadre type="danger" title="Ne supprime jamais un pilote CSI avant ses volumes">
+Désinstaller un pilote (ou son DaemonSet) alors que des Pods utilisent encore ses volumes bloque tout : le kubelet ne peut plus appeler `NodeUnpublishVolume`, les Pods restent `Terminating`, les VolumeAttachment ne partent pas, et les PV en `Delete` ne sont jamais supprimés côté stockage (leurs disques continuent d'être facturés). Ordre correct : les applications, puis les PVC, puis le pilote.
+</Encadre>
+
+## Essaie
+
+Dans le lab [« Snapshot, restauration et clone »](/parcours/kubernetes/stockage-avance/lab-snapshots), où le pilote est déjà installé.
+
+<Etapes>
+<Etape title="Inventaire">
+`kubectl get csidriver,csinode`, puis `kubectl get pod csi-hostpathplugin-0 -o jsonpath='{.spec.containers[*].name}'`.
+
+**À observer :** un seul nœud a un pilote dans son CSINode ; sept conteneurs dans le Pod du pilote.
+</Etape>
+<Etape title="Suivre un volume">
+Crée la classe `csi-hostpath-sc` (en `Immediate`) et le PVC `data`. Lis les logs de `csi-provisioner`. Crée ensuite un Pod qui monte `data`, puis lis `kubectl get volumeattachment` et les logs de `csi-attacher` et de `hostpath`.
+
+**À observer :** `CreateVolume` dès la création du PVC, `ControllerPublishVolume` à l'arrivée du Pod, puis `NodeStageVolume` et `NodePublishVolume`.
+</Etape>
+<Etape title="Sur le nœud">
+Dans l'onglet ssh du nœud du pilote : `ls -l /var/lib/kubelet/plugins_registry/`, `findmnt | grep pvc-`, `ls /var/lib/csi-hostpath-data/`.
+
+**À observer :** les deux sockets, les deux montages par volume, et un dossier par volume.
+</Etape>
+<Etape title="Casser">
+Crée un PVC `data2` et attends qu'il soit `Bound`. Passe ensuite le StatefulSet du pilote à 0, crée un Pod qui monte `data2`, lis ses events, puis remets 1 réplica.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Un pilote CSI est un serveur **gRPC** sur un socket Unix, avec trois services : **Identity**, **Controller** (créer, attacher, agrandir, photographier) et **Node** (stage, publish). Il **annonce** ses capacités ; le reste n'est jamais appelé.
+- Le control plane ne parle jamais au pilote : des **sidecars** (`external-provisioner`, `external-attacher`, `external-resizer`, `csi-snapshotter`) surveillent des objets et appellent le service Controller. Côté nœud, c'est le **kubelet** qui appelle `NodeStageVolume` puis `NodePublishVolume`.
+- `node-driver-registrar` annonce le pilote au kubelet par `plugins_registry/` ; le kubelet remplit le **CSINode** (nodeID, clés de topologie, nombre maximal de volumes) et pose le label de topologie sur le nœud.
+- **CSIDriver** règle le comportement : `attachRequired`, `fsGroupPolicy`, `podInfoOnMount`, `volumeLifecycleModes`, `storageCapacity`.
+- Un **VolumeAttachment** par couple (volume, nœud), créé par le contrôleur attach/detach, réalisé par l'external-attacher ; le kubelet attend `attached: true` avant de monter.
+- Dépanner = trouver l'étape bloquée et lire les logs de **son appelant**. Un pilote se désinstalle **après** ses volumes, jamais avant.

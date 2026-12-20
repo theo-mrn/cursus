@@ -1,0 +1,283 @@
+---
+title: "Le chemin d'un paquet : veth, namespaces réseau, routes, d'un Pod à l'autre"
+description: "Descendre sur les nœuds pour suivre un paquet de bout en bout : retrouver le namespace réseau d'un Pod et la paire veth qui le relie au nœud, lire les décisions de routage, capturer avec tcpdump aux bons endroits, entrer dans un Pod sans shell avec nsenter, et savoir à quel crochet netfilter le paquet change d'adresse."
+duration: 22
+video: /videos/kubernetes/chemin-d-un-paquet.mp4
+---
+
+Un mardi matin, l'équipe paiement signale que `front` n'arrive plus à joindre `api` « une fois sur trois ». `kubectl get pods` : tout est `Running`. Les EndpointSlices listent trois Pods prêts. Le DNS répond. Les logs d'`api` ne montrent rien d'anormal, et pour cause : les requêtes perdues n'y arrivent jamais.
+
+À ce stade, la méthode de la partie 1 ([Dépanner le réseau](/parcours/kubernetes/services/depanner-le-reseau)) est épuisée : tous les objets Kubernetes sont corrects. Le problème est **sous** Kubernetes, dans le noyau d'un nœud. Pour le trouver, il faut savoir où passe un paquet, et le regarder passer à chaque étape. C'est l'objet de cette leçon.
+
+Le chapitre 6 a posé le décor ([CNI et communication](/parcours/kubernetes/services/cni-et-communication)) : une paire veth par Pod, une route par Pod sur son nœud, une route par podCIDR vers les autres nœuds, et `traceroute` pour compter les sauts. On ne revient pas dessus. On descend maintenant sur les nœuds, avec les outils du noyau.
+
+## Le décor
+
+Tout au long de la leçon, le cluster du lab compte :
+
+| Objet | Nœud | Adresse |
+| --- | --- | --- |
+| Pod `client` (image `nicolaka/netshoot`) | `node02` | `10.244.2.4` ⟪à relever⟫ |
+| Pods `web-…` (3 Pods whoami, Deployment `web`) | `node01` | `10.244.1.x` ⟪à relever⟫ |
+| Service `web` | (virtuel) | ClusterIP `10.96.x.y` ⟪à relever⟫ |
+| `node01` / `node02` | | `172.19.0.x` ⟪à relever⟫ |
+
+⟪à relever : sorties de `kubectl get pods -o wide`, `kubectl get svc web` et `kubectl get nodes -o custom-columns=NAME:.metadata.name,IP:.status.addresses[0].address,PODCIDR:.spec.podCIDR` (script exp1.sh, fichier out/02-path.txt). Remplacer toutes les adresses de la leçon par les vraies.⟫
+
+## La boîte à outils sur un nœud
+
+Sur un nœud de lab (onglet « ssh node01 »), une partie des outils est déjà là, parce que Kubernetes en a besoin pour fonctionner :
+
+⟪à relever : présence ou absence de ip, ethtool, tcpdump, nsenter, conntrack, iptables, iptables-save, nft, crictl, ss, dig, curl, bpftool sur un nœud kindest/node:v1.36.4, et versions d'iptables (mode nf_tables ou legacy) et de nft (script exp1.sh, out/01-tools.txt). Adapter la liste ci-dessous.⟫
+
+- `ip` (iproute2), `nsenter`, `crictl`, `iptables` et `nft` font partie de l'image du nœud : kube-proxy, kindnet et le kubelet en dépendent.
+- `tcpdump`, `ethtool`, `dig` n'y sont pas forcément. Sur un vrai nœud de production non plus : les images de nœuds minimales (Bottlerocket, Talos, Flatcar, les nœuds des clouds) n'embarquent presque rien, et on n'installe pas de paquets sur un nœud qu'on ne possède pas.
+
+Deux façons d'apporter des outils **sans toucher au nœud** :
+
+<Etapes>
+<Etape title="kubectl debug node, avec une image d'outils réseau">
+Le Pod de débogage d'un nœud ([Déboguer un nœud](/parcours/kubernetes/depannage/debug)) a déjà `hostNetwork`, `hostPID` et le disque du nœud dans `/host`. Il suffit de lui donner une image qui contient les outils, par exemple **netshoot** (`nicolaka/netshoot:v0.17`, environ 200 Mo : tcpdump, iproute2, conntrack, nftables, dig, curl, iperf3…), et le profil `netadmin` pour avoir le droit de capturer :
+
+```bash
+$ kubectl debug node/node02 -it --profile=netadmin --image=nicolaka/netshoot:v0.17
+```
+
+⟪à relever : le securityContext et les champs host* du Pod node-debugger créé avec --profile=netadmin (`kubectl get pod node-debugger-… -o yaml`), pour confirmer NET_ADMIN, NET_RAW, hostNetwork, hostPID.⟫
+
+Tu es dans le réseau du nœud : `ip link` montre ses interfaces, `tcpdump -i eth0` capture son trafic.
+</Etape>
+<Etape title="Un Pod privilégié, pour les labs et l'automatisation">
+Pour un script ou un agent, on écrit soi-même le Pod : `hostNetwork: true`, `hostPID: true`, `privileged: true`, et `nsenter -t 1 -n` pour exécuter une commande dans le namespace réseau du nœud (celui du processus 1, systemd). C'est ce que font les labs de ce cours depuis le chapitre 11.
+</Etape>
+</Etapes>
+
+<Encadre type="attention" title="Un Pod de débogage réseau voit tout">
+Avec `NET_RAW` sur le réseau du nœud, `tcpdump` lit **tout** le trafic qui passe par ce nœud, y compris des jetons et des mots de passe en clair entre Pods. Réserve ces droits aux administrateurs (RBAC sur `pods/ephemeralcontainers` et sur la création de Pods dans un namespace qui autorise `privileged`), et supprime le Pod `node-debugger-…` après usage.
+</Encadre>
+
+## Le namespace réseau d'un Pod
+
+Un **namespace réseau** est une copie indépendante de la pile réseau du noyau : ses propres interfaces, ses routes, ses règles netfilter, sa table conntrack, ses ports. Chaque Pod en a un, partagé par tous ses conteneurs (c'est pour cela qu'ils se joignent par `localhost`). Il est porté par le conteneur `pause` du Pod, le **sandbox**.
+
+containerd donne un nom à chaque namespace réseau qu'il crée, et l'accroche dans `/var/run/netns`. `ip netns` les liste :
+
+```bash
+root@node02:~# ip netns list
+⟪à relever : lignes cni-<uuid> (id: N), une par Pod de node02 (out/02-path.txt)⟫
+```
+
+Le lien entre un Pod et son namespace passe par le sandbox. `crictl` le donne directement :
+
+```bash
+root@node02:~# crictl pods --name client
+⟪à relever : POD ID, CREATED, STATE Ready, NAME client, NAMESPACE default⟫
+root@node02:~# crictl inspectp <POD ID> | grep -m3 -E 'netns|"pid"'
+⟪à relever : le chemin /var/run/netns/cni-… et le pid du sandbox⟫
+```
+
+Deux façons d'entrer dans ce namespace avec les outils **du nœud** :
+
+```bash
+root@node02:~# ip netns exec cni-<uuid> ip -br addr
+root@node02:~# nsenter -t <pid du sandbox> -n ip -br addr
+⟪à relever : lo UNKNOWN 127.0.0.1/8 … et eth0@ifN UP 10.244.2.4/24⟫
+```
+
+`nsenter -t <pid> -n` signifie « entre dans le namespace **réseau** (`-n`) du processus `<pid>` », et seulement celui-là : le système de fichiers reste celui du nœud, donc tu as ses outils. C'est la méthode reine pour un Pod construit sur une image **distroless** (sans shell, sans `ip`, sans rien) : tu ne touches pas au Pod, tu regardes son réseau depuis le nœud.
+
+```bash
+root@node02:~# nsenter -t <pid du sandbox> -n ss -tnp
+root@node02:~# nsenter -t <pid du sandbox> -n tcpdump -ni eth0 -c 4
+```
+
+Le premier liste les connexions TCP **du Pod** ; le second capture sur **son** `eth0`, avec le `tcpdump` du nœud (ou du Pod de débogage).
+
+<Encadre type="info" title="Le pid d'un conteneur plutôt que celui du sandbox">
+`crictl inspect <id du conteneur> | grep '"pid"'` donne le pid du processus principal d'un conteneur. Il est dans le même namespace réseau que le sandbox : pour `-n`, les deux conviennent. La différence compte pour `-m` (fichiers) ou `-p` (processus), propres à chaque conteneur.
+</Encadre>
+
+## La paire veth : retrouver l'autre bout
+
+Le Pod voit `eth0@ifN`. `N` est l'**ifindex**, le numéro de l'interface du **nœud** qui forme l'autre bout du câble virtuel. Trois façons de le lire, selon ce que tu as sous la main :
+
+```bash
+$ kubectl exec client -- cat /sys/class/net/eth0/iflink
+⟪à relever : le numéro N⟫
+root@node02:~# ip -o link | grep "^N:"
+⟪à relever : N: vethXXXXXXXX@ifM: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 … link-netns cni-…⟫
+root@node02:~# ethtool -S vethXXXXXXXX
+⟪à relever : NIC statistics: peer_ifindex: M … (ou l'absence d'ethtool sur le nœud)⟫
+```
+
+- `/sys/class/net/eth0/iflink` existe dans tous les Pods, même sans `ip` : c'est le plus universel.
+- Côté nœud, le suffixe `@ifM` est le chemin inverse : « mon autre bout est l'interface M **de l'autre namespace** », l'`eth0` du Pod, avec son numéro dans le namespace du Pod (`kubectl exec client -- cat /sys/class/net/eth0/ifindex`). Les numéros d'interface sont propres à chaque namespace : deux Pods peuvent avoir le même. ⟪à relever : valeur réelle de M et de ifindex dans le Pod⟫
+- `link-netns cni-…` donne le nom du namespace de l'autre bout. Avec `ip -d link show vethXXXXXXXX`, tu as en plus le type `veth` et ses détails.
+
+Le nom `vethXXXXXXXX` n'a rien d'aléatoire : le plugin `ptp` le calcule à partir de l'identifiant du sandbox. Mais il change à chaque recréation du Pod, comme l'ifindex. Pour faire la correspondance de tous les Pods d'un nœud d'un coup :
+
+```bash
+root@node02:~# for ns in $(ip netns list | awk '{print $1}'); do echo "$ns $(ip netns exec $ns cat /sys/class/net/eth0/iflink) $(ip netns exec $ns ip -4 -br addr show eth0 | awk '{print $3}')"; done
+⟪à relever : une ligne par Pod : namespace, ifindex côté nœud, IP⟫
+```
+
+### L'adresse de la passerelle
+
+Dans le Pod, la route par défaut passe par `10.244.2.1`. Côté nœud, **chaque** bout de veth porte cette même adresse en `/32` (chapitre 6). Comment le Pod trouve-t-il l'adresse MAC de sa passerelle ? Par ARP, comme sur un vrai réseau, et c'est le bout de veth du nœud qui répond :
+
+```bash
+$ kubectl exec client -- ip neigh
+⟪à relever : 10.244.2.1 dev eth0 lladdr <MAC> REACHABLE⟫
+root@node02:~# ip -br link show vethXXXXXXXX
+⟪à relever : la même MAC⟫
+```
+
+C'est le choix de `ptp` : **pas de pont**, du routage dès le premier saut. Même deux Pods du même nœud passent par la table de routage du nœud, donc par netfilter. Avec un CNI à pont (plugin `bridge`, Flannel), deux Pods d'un même nœud se parlent au niveau 2, à travers le pont, et netfilter ne voit ce trafic que si le module `br_netfilter` est chargé avec `net.bridge.bridge-nf-call-iptables=1`. C'est pour cela que la documentation d'installation de kubeadm demande ce réglage : sans lui, kube-proxy et les NetworkPolicy ne s'appliquent pas entre Pods d'un même nœud.
+
+## La décision de routage
+
+`ip route` montre la table ; `ip route get` montre la **décision** pour un paquet précis, ce qui évite de raisonner de tête sur des préfixes :
+
+```bash
+root@node02:~# ip route get 10.244.1.5
+⟪à relever : 10.244.1.5 via 172.19.0.x dev eth0 src 172.19.0.y uid 0⟫
+root@node02:~# ip route get 10.244.1.5 from 10.244.2.4 iif vethXXXXXXXX
+⟪à relever : 10.244.1.5 from 10.244.2.4 via 172.19.0.x dev eth0 iif vethXXXXXXXX⟫
+```
+
+La deuxième forme simule un paquet **qui arrive** du Pod `client` par sa veth : c'est exactement le cas d'un paquet transféré. Si le noyau refusait de le router, la commande le dirait (`RTNETLINK answers: Invalid cross-device link`, `Network is unreachable`…), là où un paquet réel disparaîtrait sans bruit.
+
+Deux réglages du noyau conditionnent ce transfert :
+
+```bash
+root@node02:~# sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter
+⟪à relever : net.ipv4.ip_forward = 1 et la valeur de rp_filter⟫
+```
+
+- `ip_forward = 1` : le nœud accepte de **router** des paquets qui ne lui sont pas destinés. À `0`, plus aucun Pod ne sort de son nœud ; c'est la première chose que vérifie le contrôle préalable de kubeadm.
+- `rp_filter` (*reverse path filter*) : à `1` (strict), le noyau jette un paquet si la route **de retour** vers sa source ne passe pas par l'interface d'arrivée. Avec un routage asymétrique (une route ajoutée à la main, deux interfaces vers le même réseau), des paquets disparaissent sans trace. À `2` (lâche), il suffit qu'une route existe.
+
+## Capturer : où, et ce qu'on y voit
+
+`tcpdump` lit les paquets à l'endroit précis où tu le branches. Sur un nœud, le même paquet passe par **plusieurs** interfaces, et ses adresses **changent en route** : la capture dit ce qu'il est à cet endroit-là. Lance une requête de `client` vers le Service `web`, et capture en même temps à trois endroits :
+
+```bash
+root@node02:~# tcpdump -ni vethXXXXXXXX -c 6 tcp port 80
+root@node02:~# tcpdump -ni eth0 -c 6 tcp port 80
+root@node01:~# tcpdump -ni eth0 -c 6 tcp port 80
+$ kubectl exec client -- curl -s -o /dev/null -w '%{http_code}\n' http://web
+200
+```
+
+⟪à relever : les trois captures complètes (script exp1.sh, out/03-tcpdump.txt), à coller ici avec le SYN, le SYN-ACK et l'ACK de chaque point. Attendu : sur la veth de client, `10.244.2.4.<port> > <ClusterIP>.80` et la réponse `<ClusterIP>.80 > 10.244.2.4` ; sur les eth0 de node02 et node01, `10.244.2.4.<port> > 10.244.1.x.80`, sans SNAT.⟫
+
+Lis ces trois captures côte à côte, c'est tout le mécanisme :
+
+| Où | Aller (source → destination) | Retour (source → destination) |
+| --- | --- | --- |
+| veth de `client` (node02) | `10.244.2.4` → **ClusterIP**:80 | **ClusterIP**:80 → `10.244.2.4` |
+| `eth0` de node02 | `10.244.2.4` → **IP du Pod**:80 | IP du Pod:80 → `10.244.2.4` |
+| `eth0` de node01 | `10.244.2.4` → IP du Pod:80 | IP du Pod:80 → `10.244.2.4` |
+
+- Le **DNAT** a eu lieu **entre** la veth du client et l'`eth0` de node02 : sur le nœud du client, comme l'annonçait le chapitre 6.
+- La source n'a **jamais** changé : `web` voit l'IP du Pod `client`, pas celle de node02. Pas de SNAT entre Pods.
+- Au retour, la source redevient la ClusterIP **juste avant** d'entrer dans la veth du client. Le Pod `client` ne voit jamais l'adresse du Pod qui lui a répondu : il croit parler à la ClusterIP du début à la fin.
+
+### Pourquoi la veth voit la ClusterIP
+
+Une capture sur une interface se branche **avant** netfilter pour un paquet qui entre, et **après** netfilter pour un paquet qui sort. Le paquet de `client` entre dans le nœud par sa veth : `tcpdump` le voit tel que le Pod l'a envoyé, puis netfilter le transforme. Il sort par `eth0` : `tcpdump` le voit transformé.
+
+### Les options qui servent vraiment
+
+- `-n` : pas de résolution de noms. Sans lui, tcpdump fait une requête DNS inverse par adresse, ce qui ralentit tout et ajoute du trafic DNS à ta capture.
+- `-i any` : toutes les interfaces à la fois. Les versions récentes de tcpdump précisent l'interface et le sens de chaque paquet (`vethXXXX In`, `eth0 Out`) : une seule commande montre le paquet entrer par la veth et ressortir par `eth0`, avec ses deux jeux d'adresses.
+- `-e` : les adresses MAC. Utile pour savoir à **quelle machine** un paquet a été remis.
+- `-w /tmp/c.pcap`, puis `-r /tmp/c.pcap` : enregistrer pour relire, ou ouvrir dans Wireshark (`kubectl cp` pour récupérer le fichier depuis le Pod de débogage).
+- Un filtre précis (`host 10.244.1.5 and tcp port 80`) : sur un nœud de production, une capture sans filtre sature le terminal et peut faire perdre des paquets à tcpdump lui-même (`packets dropped by kernel` à la fin).
+
+## Le trajet complet, crochet par crochet
+
+**netfilter** est le cadre du noyau où s'accrochent iptables, nftables et conntrack. Un paquet le traverse à cinq **crochets** (*hooks*) : `PREROUTING` à l'entrée, `INPUT` s'il est pour le nœud lui-même, `FORWARD` s'il est transféré, `OUTPUT` s'il est émis par le nœud, `POSTROUTING` à la sortie. Le voyage de la requête de `client`, avec ce qui se passe à chaque étape :
+
+<Etapes>
+<Etape title="Dans le Pod client">
+Le Pod résout `web` (DNS, leçon 4), ouvre un socket vers `ClusterIP:80`. Sa table de routage : tout par `10.244.2.1`. Le paquet sort par `eth0` et ressort, côté nœud, par `vethXXXXXXXX`.
+</Etape>
+<Etape title="node02, PREROUTING : conntrack, puis DNAT">
+**conntrack** voit un premier paquet (SYN) d'une connexion inconnue : il crée une entrée `NEW`. Puis la table `nat` (les règles de kube-proxy, leçon 2) tire un Pod au sort et réécrit la destination : `ClusterIP:80` devient `10.244.1.5:80`. La traduction est **notée dans l'entrée conntrack**.
+</Etape>
+<Etape title="node02, routage puis FORWARD">
+La nouvelle destination est routée : `10.244.1.0/24 via node01 dev eth0`. Le paquet passe le crochet `FORWARD`, où vivent les règles de filtrage : celles de kube-proxy (rejet des Services sans endpoint, rejet des paquets conntrack `INVALID`) et celles des **NetworkPolicy** du CNI (en sortie du Pod client).
+</Etape>
+<Etape title="node02, POSTROUTING">
+kube-proxy y applique son **masquerade** (SNAT vers l'IP du nœud) seulement aux paquets qu'il a marqués : trafic venu de l'extérieur du cluster, Pod qui se joint lui-même par son Service. Ici, rien. Le paquet part sur le réseau des nœuds, adresses inchangées.
+</Etape>
+<Etape title="node01, PREROUTING, routage, FORWARD">
+node01 a sa propre table conntrack : il crée **sa** propre entrée pour cette connexion, sans DNAT (la destination est déjà une IP de Pod). Routage : `10.244.1.5 dev vethYYYY scope host`. En `FORWARD`, les NetworkPolicy en **entrée** du Pod `web` s'appliquent.
+</Etape>
+<Etape title="Le Pod web, et le retour">
+`web` répond à `10.244.2.4`. Le retour refait le chemin à l'envers, routé normalement. Sur node02, conntrack reconnaît un paquet de **réponse** d'une connexion connue et applique la traduction inverse : la source `10.244.1.5:80` redevient `ClusterIP:80`. Aucune règle de kube-proxy n'est relue pour ce paquet ni pour les suivants de la connexion.
+</Etape>
+</Etapes>
+
+Ce découpage donne la méthode de diagnostic : capture de part et d'autre de chaque étape, et l'étape où le paquet disparaît désigne le coupable.
+
+| Le paquet est vu… | … mais pas… | Coupable probable |
+| --- | --- | --- |
+| sur la veth du client | sur `eth0` du nœud du client | règle de kube-proxy absente (Service ou port non déclaré), NetworkPolicy en sortie, `ip_forward` à 0, pas de route |
+| sur `eth0` du nœud du client | sur `eth0` du nœud du serveur | le réseau entre les nœuds : pare-feu du cloud, groupe de sécurité, MTU, route manquante |
+| sur `eth0` du nœud du serveur | sur la veth du serveur | NetworkPolicy en entrée, règle `FORWARD` ajoutée à la main, `rp_filter`, route du Pod absente (Pod recréé, veth disparue) |
+| sur la veth du serveur, avec réponse | au retour sur la veth du client | retour par un autre chemin (routage asymétrique), conntrack qui ne reconnaît pas la réponse (`INVALID`) |
+
+## Et avec une encapsulation ?
+
+kindnet route les paquets tels quels. Les CNI à **overlay** (Flannel VXLAN, Calico VXLAN ou IP-in-IP, Cilium en mode tunnel) ajoutent une étape : sur le nœud du client, le paquet du Pod est emballé dans un datagramme UDP entre les deux nœuds. Deux conséquences pour la capture :
+
+- sur `eth0`, tu ne vois plus `10.244.2.4 > 10.244.1.5` mais `172.19.0.3.<port> > 172.19.0.2.8472: VXLAN, flags [I] (0x08), vni …` suivi du paquet intérieur. Le filtre `tcp port 80` ne trouve plus rien sur `eth0` : filtre sur `udp port 8472` (VXLAN chez Flannel et Cilium ; 4789 est le port standard de l'IANA), ou capture sur l'interface du tunnel (`flannel.1`, `cilium_vxlan`), où le paquet est déballé ;
+- l'en-tête VXLAN coûte **50 octets**. Le MTU des Pods doit descendre à 1450 sur un réseau à 1500. Si un CNI se trompe de MTU, les petites requêtes passent et les grosses réponses se perdent : la connexion s'établit, le `GET` part, puis plus rien. C'est le symptôme le plus trompeur du réseau des Pods, et `tcpdump` le montre clairement (des segments de 1 500 octets retransmis en boucle, jamais acquittés).
+
+## Essaie
+
+Dans le lab du chapitre ([suivre un paquet de bout en bout](/parcours/kubernetes/reseau-avance/lab-tracer-un-paquet)), ou dans le playground [Kubernetes · 3 nœuds](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Prépare le décor">
+
+```bash
+$ kubectl create deployment web --image=traefik/whoami:v1.11.0 --replicas=3
+$ kubectl expose deployment web --port=80
+$ kubectl run client --image=nicolaka/netshoot:v0.17 -- sleep infinity
+$ kubectl get pods -o wide
+```
+
+Repère le nœud de `client` et celui d'un Pod `web` situé sur un **autre** nœud.
+</Etape>
+<Etape title="Relie le Pod à sa veth">
+`kubectl exec client -- cat /sys/class/net/eth0/iflink`, puis, dans l'onglet ssh du nœud de `client` : `ip -o link | grep "^<numéro>:"`. Vérifie avec `crictl pods --name client`, `crictl inspectp` et `ip netns list`.
+</Etape>
+<Etape title="Capture à trois endroits">
+Ouvre deux onglets ssh (le nœud du client et celui d'un Pod `web`). Lance `tcpdump -ni <veth> tcp port 80` et `tcpdump -ni eth0 tcp port 80` sur le premier, `tcpdump -ni eth0 tcp port 80` sur le second, puis `kubectl exec client -- curl -s http://web` plusieurs fois. Retrouve le point où la ClusterIP disparaît.
+</Etape>
+<Etape title="Entre dans un Pod sans shell">
+Trouve le pid du sandbox d'un Pod `web` (`crictl inspectp`), puis `nsenter -t <pid> -n ss -tn` pendant un `curl` en boucle depuis `client`. Fais le ménage : `kubectl delete deploy web; kubectl delete svc web; kubectl delete pod client`.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+- **`tcpdump: vethXXXX: No such device exists`** : le Pod a été recréé (nouvelle veth, nouveau nom) ou tu es sur le mauvais nœud. Recalcule l'ifindex à partir du Pod actuel.
+- **`tcpdump: eth0: You don't have permission to perform this capture on that device`** : le conteneur de débogage n'a pas `NET_RAW`/`NET_ADMIN`. Relance avec `--profile=netadmin`.
+- **`nsenter: cannot open /proc/<pid>/ns/net: No such file or directory`** : le pid vient d'un autre espace de processus (un pid vu par `crictl` dans un conteneur sans `hostPID`), ou le processus est mort. Dans un Pod de débogage, il faut `hostPID: true`, ce que `kubectl debug node/` fournit.
+- **Un paquet vu sur `eth0` du nœud du serveur, jamais sur la veth** : il est jeté en `FORWARD`. Liste les règles avec `iptables -S FORWARD` et `nft list ruleset | grep -B2 drop`, et pense aux NetworkPolicy (kindnet les applique avec nftables). Les compteurs de paquets (`iptables -L FORWARD -v -n`) montrent quelle règle grossit au rythme de tes essais.
+- **Une connexion qui marche une fois sur trois** : un seul des trois Pods derrière le Service est injoignable. Capture sur `eth0` du nœud du client avec `-n` : les SYN sans réponse vont tous vers la même IP de Pod.
+- **Petites requêtes OK, grosses réponses perdues** : MTU. Compare `ip link show eth0` dans le Pod, sur la veth et sur l'`eth0` du nœud, et cherche des retransmissions de gros segments dans la capture.
+- **Rien dans la capture d'un Pod, alors que l'application dit envoyer** : la résolution DNS a peut-être échoué avant (capture aussi `udp port 53`), ou l'application parle à un proxy local (sidecar de service mesh, chapitre 29) qui réécrit tout.
+
+## À retenir
+
+- Chaque Pod a un **namespace réseau** porté par son sandbox, accroché dans `/var/run/netns/cni-…`. On y entre depuis le nœud avec `ip netns exec` ou `nsenter -t <pid> -n`, en gardant les outils du nœud : c'est ainsi qu'on inspecte un Pod distroless.
+- L'autre bout de l'`eth0` d'un Pod se retrouve par l'**ifindex** : `/sys/class/net/eth0/iflink` dans le Pod, `ip -o link | grep "^N:"` sur le nœud.
+- `ip route get <dst> from <src> iif <veth>` montre la décision de routage pour un paquet transféré ; `ip_forward` doit valoir 1, et `rp_filter` strict peut jeter un retour asymétrique.
+- `tcpdump` voit un paquet entrant **avant** netfilter et un paquet sortant **après** : la veth du client voit la ClusterIP, l'`eth0` du nœud voit déjà l'IP du Pod. Pas de SNAT entre Pods.
+- Le DNAT se fait en `PREROUTING` sur le nœud du client, le filtrage (NetworkPolicy, rejets de kube-proxy) en `FORWARD`, le masquerade éventuel en `POSTROUTING`. Le retour est traduit par **conntrack**, sans relire les règles.
+- Pour un nœud sans outils : `kubectl debug node/<nœud> -it --profile=netadmin --image=nicolaka/netshoot:v0.17`, puis supprimer le Pod.

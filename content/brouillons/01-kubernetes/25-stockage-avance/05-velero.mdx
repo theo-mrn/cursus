@@ -1,0 +1,314 @@
+---
+title: "Sauvegarder des applications entières avec Velero (objets et volumes), stratégies de reprise"
+description: "Velero 1.19 démonté : le serveur, le node-agent, les plugins et les CRD, ce qui part dans le bucket, la sauvegarde des volumes par copie de fichiers (Kopia) ou par snapshots CSI, l'ordre et les pièges de la restauration, les hooks pre/post, les planifications, et un stockage objet de lab après l'arrêt de MinIO. Mémoire mesurée, et les stratégies de reprise qui en découlent."
+duration: 20
+---
+
+Un lundi matin, un `kubectl delete namespace boutique` part dans le mauvais terminal. En une minute, le namespace a disparu : Deployments, Services, ConfigMaps, Secrets, et les PVC avec leur politique `Delete`, donc les **disques**. Qu'est-ce qui permet de revenir en arrière ?
+
+- la sauvegarde d'etcd ([chapitre 15](/parcours/kubernetes/administration/sauvegarde-etcd)) restaure **tout le cluster** à l'instant de l'instantané, y compris ce que les autres équipes ont fait depuis, et **sans** le contenu des volumes ;
+- les manifestes dans Git (chapitre 28) recréent les objets, mais pas les données ;
+- les snapshots de la [leçon 2](/parcours/kubernetes/stockage-avance/snapshots-et-clones) sont partis avec le namespace s'ils étaient en `Delete`.
+
+Il manque un outil qui sauvegarde **un morceau** de cluster (un namespace, une appli, des objets choisis par label), **avec** ses volumes, **hors** du cluster, et sait le restaurer ailleurs. C'est **Velero**, projet open source de la CNCF (initialement de VMware). Cette leçon le démonte, puis le lab [« Sauvegarder un namespace et le restaurer après une catastrophe »](/parcours/kubernetes/stockage-avance/lab-velero) te fait vivre la catastrophe.
+
+## L'architecture
+
+Version figée pour ce chapitre : **Velero v1.19.0** (23 novembre 2026), avec **velero-plugin-for-aws v1.15.0** (la série 1.15 va avec Velero 1.19). Le dépôt a déménagé de `vmware-tanzu/velero` vers `velero-io/velero` avec cette version ; les images (`velero/velero`) et la commande ne changent pas.
+
+| Pièce | Forme | Rôle |
+| --- | --- | --- |
+| le **serveur** | Deployment `velero` (namespace `velero`) | des contrôleurs qui réalisent les objets `Backup`, `Restore`, `Schedule`… et parlent au stockage objet |
+| les **plugins** | images chargées par des init containers, qui copient leur binaire dans le Pod du serveur | l'accès à un fournisseur : `velero-plugin-for-aws` sait parler à **tout stockage compatible S3** |
+| le **node-agent** | DaemonSet, un Pod par nœud | lit et écrit les fichiers des volumes sur le nœud (sauvegarde par copie de fichiers, déplacement de données de snapshots) |
+| la commande `velero` | un binaire sur ton poste | crée des objets (`velero backup create` = un objet `Backup`) et lit ce qu'il y a dans le bucket |
+
+Tout est piloté par des CRD du groupe `velero.io/v1` (et `v2alpha1` pour le déplacement de données) :
+
+```bash
+$ kubectl api-resources --api-group=velero.io
+⟪à relever : la liste (backuprepositories, backups, backupstoragelocations, datadownloads, datauploads, deletebackuprequests, downloadrequests, podvolumebackups, podvolumerestores, restores, schedules, serverstatusrequests, volumesnapshotlocations)⟫
+```
+
+Les deux objets de configuration :
+
+- **`BackupStorageLocation`** (BSL) : **où** vont les sauvegardes. Un bucket S3, un préfixe, des identifiants. Velero vérifie régulièrement qu'il est joignable (`phase: Available`) ;
+- **`VolumeSnapshotLocation`** (VSL) : où prendre les snapshots **natifs** d'un fournisseur (l'API EBS directement, sans CSI). Avec CSI, on n'en a pas besoin.
+
+## Un stockage objet dans le cluster de lab
+
+Velero a besoin d'un stockage objet compatible S3. Dans le cloud, c'est S3, GCS ou Azure Blob. Pour un lab, on en fait tourner un dans le cluster.
+
+Pendant des années, le choix allait de soi : **MinIO**, et la documentation de Velero s'en sert encore comme exemple. Ce n'est plus un choix fiable :
+
+- la dernière version publiée de l'édition communautaire date d'octobre 2025 ; depuis, elle n'est plus distribuée qu'en **code source**, sans images ni binaires ;
+- le dépôt `minio/minio` est aujourd'hui **archivé**, avec la mention *« This repository is no longer maintained »*. Les alternatives qu'il propose sont les éditions AIStor, sous licence propriétaire.
+
+Une image MinIO de 2025 fonctionne encore, mais elle ne reçoit plus de correctifs de sécurité. Pour ce cours, on prend **Versity S3 Gateway** (`versitygw`), v1.12.0 du 7 décembre 2026 : un seul binaire Go, licence Apache 2.0, activement maintenu, qui sert en S3 un simple dossier POSIX. Chaque bucket est un sous-dossier, chaque objet un fichier : on peut lire le contenu d'une sauvegarde avec `ls`. Les alternatives sérieuses : SeaweedFS (plus complet, plus lourd), Garage (AGPL, pensé pour la géo-réplication), RustFS (jeune).
+
+```yaml title="s3.yaml (extrait)"
+      initContainers:
+        - name: bucket                       # un bucket = un dossier
+          image: busybox:1.37
+          command: ["mkdir", "-p", "/data/velero"]
+          volumeMounts: [{ name: data, mountPath: /data }]
+      containers:
+        - name: versitygw
+          image: versity/versitygw:v1.12.0
+          args: ["--port", ":7070", "posix", "/data"]
+          env:
+            - { name: ROOT_ACCESS_KEY, value: velero }
+            - { name: ROOT_SECRET_KEY, value: velero-secret-123 }   # un Secret en vrai
+          volumeMounts: [{ name: data, mountPath: /data }]
+```
+
+⟪à relever : vérifier que versitygw sert bien un dossier créé par mkdir comme bucket (sinon créer le bucket par l'API S3) et que le plugin AWS v1.15 n'a pas besoin de checksumAlgorithm=""⟫
+
+<Encadre type="danger" title="Un stockage objet dans le cluster ne protège de rien">
+C'est un montage **de lab**. En production, la sauvegarde doit vivre **hors** du cluster, et idéalement hors du compte et de la région : un bucket dans un autre compte cloud, avec le **verrouillage d'objets** (*Object Lock*, mode WORM) pour qu'un attaquant qui prend le contrôle du cluster ne puisse pas effacer les sauvegardes avec les identifiants de Velero.
+</Encadre>
+
+## Installer
+
+```bash
+$ velero install --provider aws --plugins velero/velero-plugin-for-aws:v1.15.0 --image velero/velero:v1.19.0 --bucket velero --secret-file ./credentials-velero --backup-location-config region=us-east-1,s3ForcePathStyle=true,s3Url=http://s3.stockage-objet.svc:7070 --use-volume-snapshots=false --use-node-agent --wait
+⟪à relever : la sortie (CRD, namespace, Deployment, DaemonSet, BackupStorageLocation…), et la durée⟫
+$ velero backup-location get
+⟪à relever : default, aws, velero, Available⟫
+```
+
+Les options qui comptent :
+
+- `s3ForcePathStyle=true` : URL `http://s3…/velero/objet` au lieu de `http://velero.s3…/objet`, indispensable hors d'AWS ;
+- `--use-volume-snapshots=false` : pas de VSL ;
+- `--use-node-agent` : le DaemonSet pour les volumes ;
+- **pas** `--default-volumes-to-fs-backup` : on choisira volume par volume.
+
+### La mémoire
+
+⟪à relever : docker stats --no-stream et kubectl top (metrics-server) ou memory.current, au repos puis pendant une sauvegarde Kopia de 200 Mio⟫
+
+| Quoi | Au repos | Pendant une sauvegarde |
+| --- | --- | --- |
+| `velero` (serveur) | ⟪à relever⟫ | ⟪à relever⟫ |
+| `node-agent`, par nœud | ⟪à relever⟫ | ⟪à relever⟫ |
+| `versitygw` | ⟪à relever⟫ | ⟪à relever⟫ |
+
+Les requests et limites par défaut de `velero install` : 500m CPU et 128 Mio demandés, 1 CPU et 512 Mio au plus pour le serveur ; rien pour le node-agent. En production, c'est le node-agent qui consomme pendant une sauvegarde de fichiers (Kopia découpe, compresse, chiffre et met en cache) : prévois-lui une limite, sinon une grosse sauvegarde peut faire pression sur la mémoire du nœud ([chapitre 22](/parcours/kubernetes/performance/pression-sur-les-noeuds)).
+
+## Ce que fait une sauvegarde
+
+```bash
+$ velero backup create boutique-1 --include-namespaces boutique --wait
+⟪à relever⟫
+$ velero backup describe boutique-1 --details
+⟪à relever : Phase Completed, la liste des ressources, et la partie volumes⟫
+```
+
+Dans l'ordre, le contrôleur de sauvegarde :
+
+1. interroge la **discovery** de l'API server ([chapitre 18](/parcours/kubernetes/api-en-profondeur/api-rest-et-discovery)) pour connaître tous les types, CRD comprises ;
+2. **liste** chaque type dans les namespaces inclus, plus les objets globaux qui s'y rattachent (les PV des PVC sauvegardés, par exemple) ;
+3. passe chaque objet aux **plugins d'action** (`BackupItemAction`), qui peuvent ajouter des objets liés, en retirer, ou déclencher la sauvegarde d'un volume ;
+4. écrit chaque objet en JSON dans une archive, et l'envoie dans le bucket avec ses métadonnées.
+
+Le contenu du bucket se lit directement, grâce à versitygw :
+
+```bash
+$ kubectl -n stockage-objet exec deploy/s3 -- find /data/velero -maxdepth 3
+⟪à relever : backups/boutique-1/ (boutique-1.tar.gz, boutique-1-logs.gz, velero-backup.json, boutique-1-resource-list.json.gz, …) et kopia/boutique/ si fs-backup⟫
+```
+
+Point important : la liste des objets se fait **type par type**, pendant plusieurs secondes ou minutes. Ce n'est **pas** une photo atomique du cluster : un objet créé pendant la sauvegarde peut y être ou non. Pour des objets déclaratifs, c'est sans conséquence ; pour des données, c'est le rôle des volumes et des hooks.
+
+## Les volumes : deux méthodes
+
+### La copie de fichiers (file system backup, Kopia)
+
+Le **node-agent** du nœud qui héberge le Pod lit les fichiers du volume **depuis le nœud** (il monte `/var/lib/kubelet/pods` en `hostPath`), et les envoie dans un **dépôt Kopia** dans le bucket : dédupliqué, compressé, chiffré. Depuis Velero 1.19, Kopia est le **seul** moteur : l'ancien, Restic, a été retiré, et les sauvegardes Restic d'avant ne sont plus restaurables.
+
+On choisit les volumes par une annotation sur le **Pod** (ou sur son modèle, dans le Deployment) :
+
+```bash
+$ kubectl -n boutique annotate pod -l app=boutique backup.velero.io/backup-volumes=data
+```
+
+Mieux : mettre l'annotation dans le modèle du Deployment, pour qu'elle survive à la recréation des Pods. Pendant la sauvegarde, un objet `PodVolumeBackup` par volume :
+
+```bash
+$ kubectl -n velero get podvolumebackups -o wide
+⟪à relever : un PodVolumeBackup Completed, avec le volume, le nœud, le nombre d'octets⟫
+```
+
+Avantages : marche avec **presque tout** stockage, même sans CSI, et la copie est hors du stockage d'origine. Limites : ce n'est pas une photo, mais une copie de fichiers **vivants** (le niveau « flou » de la leçon 2, sauf avec un hook), elle est lente sur des millions de fichiers, et elle ne voit que les volumes **montés** par un Pod qui tourne.
+
+<Encadre type="attention" title="Les volumes hostPath sont ignorés, et la sauvegarde est quand même Completed">
+Velero refuse de copier un volume **`hostPath`**. Or c'est ce que **local-path** crée par défaut derrière un PVC. La sauvegarde se termine `Completed`, sans aucun `PodVolumeBackup` : seul un *warning* le dit, dans `velero backup logs <nom>` :
+
+```text
+Volume pages in pod boutique/… is a hostPath volume which is not supported for pod volume backup, skipping
+```
+
+La parade avec local-path : demander un volume de type **`local`** ([leçon 3](/parcours/kubernetes/stockage-avance/topologie-et-volumes-locaux)), par une annotation posée **à la création** du PVC. Un PVC déjà lié garde son volume `hostPath`.
+
+```yaml
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  annotations:
+    volumeType: local
+```
+
+Pour savoir ce que tu as : `kubectl get pv <nom> -o yaml`, et cherche `spec.hostPath` ou `spec.local`. Et après chaque nouvelle sauvegarde, vérifie que `kubectl -n velero get podvolumebackups` liste bien tes volumes.
+</Encadre>
+
+### Les snapshots CSI, et le déplacement de données
+
+Pour un volume d'un pilote CSI qui sait faire des snapshots, Velero peut créer un **VolumeSnapshot** à la place (l'intégration CSI est incluse dans Velero depuis la 1.14, sans option). Il choisit la VolumeSnapshotClass du pilote qui porte le label `velero.io/csi-volumesnapshot-class: "true"`.
+
+Un snapshot seul reste **sur le stockage d'origine** : c'est rapide, mais ça ne protège pas d'une panne du stockage. D'où l'option **`--snapshot-move-data`** : Velero prend le snapshot, en restaure un volume temporaire, et le node-agent **copie** ce volume dans le dépôt Kopia du bucket (objets `DataUpload`), puis supprime le snapshot. On a la cohérence d'un snapshot **et** une copie hors du stockage. Velero 1.19 ajoute un déplacement de données **par blocs** qui ne copie que les blocs modifiés, pour les pilotes qui exposent le suivi des blocs changés (*changed block tracking*, bêta dans Kubernetes 1.36).
+
+```bash
+$ kubectl label volumesnapshotclass csi-hostpath-snapclass velero.io/csi-volumesnapshot-class=true
+$ velero backup create boutique-csi --include-namespaces boutique --snapshot-move-data --wait
+⟪à relever : Completed, et kubectl -n velero get datauploads⟫
+```
+
+| | Copie de fichiers (Kopia) | Snapshot CSI | Snapshot CSI + `--snapshot-move-data` |
+| --- | --- | --- | --- |
+| stockage requis | tout sauf `hostPath` | pilote CSI avec snapshots | pilote CSI avec snapshots |
+| cohérence | fichiers vivants (hooks conseillés) | crash-consistent (bloc) | crash-consistent (bloc) |
+| où sont les données | bucket | stockage d'origine | bucket |
+| restaurable ailleurs | oui | même pilote, même fournisseur | oui |
+
+## Les hooks : prévenir l'application
+
+Un **hook** est une commande que Velero exécute **dans un conteneur** de l'application, par l'API `exec`, juste avant (`pre`) et juste après (`post`) la sauvegarde des volumes de ce Pod. On les déclare par annotations sur le Pod :
+
+```yaml
+  template:
+    metadata:
+      annotations:
+        backup.velero.io/backup-volumes: data
+        pre.hook.backup.velero.io/container: app
+        pre.hook.backup.velero.io/command: '["/bin/sh", "-c", "sync && echo $(date +%s) > /data/.velero-pre"]'
+        pre.hook.backup.velero.io/on-error: Fail        # Fail : la sauvegarde échoue ; Continue : on ignore
+        pre.hook.backup.velero.io/timeout: 30s
+        post.hook.backup.velero.io/container: app
+        post.hook.backup.velero.io/command: '["/bin/sh", "-c", "rm -f /data/.velero-pre"]'
+```
+
+L'exemple classique de la documentation gèle le système de fichiers : `fsfreeze --freeze /data` en pre, `fsfreeze --unfreeze /data` en post, dans un conteneur privilégié dédié. Pour une base, un hook appelle son outil de sauvegarde (`pg_dump` dans un fichier du volume, par exemple) ; on a vu à la leçon 2 pourquoi `pg_backup_start`/`pg_backup_stop` ne se prêtent pas aux hooks.
+
+Les hooks exécutés se lisent dans le status de la sauvegarde :
+
+```bash
+$ kubectl -n velero get backup boutique-2 -o jsonpath='{.status.hookStatus}{"\n"}'
+⟪à relever : {"hooksAttempted":2,"hooksFailed":0} ou équivalent⟫
+```
+
+<Encadre type="attention" title="Le post hook ne part pas toujours">
+Si la sauvegarde du volume échoue ou que Velero redémarre entre les deux, le hook `post` peut ne jamais s'exécuter. Avec `fsfreeze`, l'application reste alors **gelée**. Un hook de gel doit donc avoir un garde-fou côté application (un dégel automatique après un délai), et une alerte.
+</Encadre>
+
+Il existe aussi des **hooks de restauration** : un init container ajouté au Pod restauré (`init.hook.restore.velero.io/…`), ou une commande exécutée dans le Pod une fois prêt (`post.hook.restore.velero.io/…`), par exemple pour réindexer.
+
+## Restaurer
+
+```bash
+$ kubectl delete namespace boutique
+$ velero restore create --from-backup boutique-1 --wait
+⟪à relever⟫
+$ velero restore describe <nom> --details
+⟪à relever : Phase Completed, warnings éventuels, podvolumerestores⟫
+```
+
+La restauration n'est pas un `kubectl apply` du contenu de l'archive. Velero :
+
+- restaure dans un **ordre fixe** : les CRD, les namespaces, les StorageClasses, les objets de snapshots, les PV, les PVC, les ServiceAccounts, les Secrets, les ConfigMaps, les LimitRanges, les Pods, les ReplicaSets…, pour qu'un objet trouve ses dépendances ;
+- **nettoie** chaque objet : `uid`, `resourceVersion`, `ownerReferences` des objets dont le propriétaire est restauré, `clusterIP` des Services, `nodeName` des Pods (sinon ils retourneraient sur un nœud qui n'existe peut-être plus) ;
+- **ne remplace pas** un objet qui existe déjà : il le laisse et le signale en *warning* (option `--existing-resource-policy=update` pour mettre à jour) ;
+- pour un volume sauvegardé par copie de fichiers, crée un PVC **vide**, puis ajoute au Pod restauré un init container **`restore-wait`** qui le bloque jusqu'à ce que le node-agent ait recopié les fichiers (objet `PodVolumeRestore`).
+
+```bash
+$ kubectl -n boutique get pod -l app=boutique -o jsonpath='{.items[0].spec.initContainers[*].name}{"\n"}'
+⟪à relever : restore-wait⟫
+```
+
+Et on peut restaurer **ailleurs** : `--namespace-mappings boutique:boutique-test` restaure dans un autre namespace, pour vérifier une sauvegarde sans toucher la production. Sur un autre cluster qui pointe vers le même bucket (en lecture seule : `--access-mode ReadOnly` sur la BSL), les sauvegardes apparaissent toutes seules : c'est ainsi qu'on fait une migration de cluster ou un plan de reprise.
+
+### Les pièges de la restauration
+
+- **Les objets possédés par un opérateur** : restaurer un `Cluster` CloudNativePG **et** ses Pods et PVC fait se battre Velero et l'opérateur. Pour une base gérée par un opérateur, on exclut ses objets générés, ou on utilise la restauration de l'opérateur (PITR, leçon précédente) ;
+- **Les objets globaux** : par défaut, avec `--include-namespaces`, Velero inclut les objets globaux **liés** (PV), pas les CRD ni les ClusterRoles. Une appli qui dépend d'une CRD se restaure sans elle si le cluster cible ne l'a pas ;
+- **Les identifiants** : un Secret restauré contient le mot de passe **de l'époque**. Si la base, elle, vient d'une autre sauvegarde, ils ne correspondent plus ;
+- **Les webhooks d'admission** : une politique de Kyverno ou une VAP ([chapitre 21](/parcours/kubernetes/admission/chaine-d-admission)) peut refuser des objets restaurés, ou les modifier. Lis les warnings.
+
+## Planifier
+
+```bash
+$ velero schedule create boutique-quotidien --schedule="0 3 * * *" --include-namespaces boutique --ttl 168h0m0s
+⟪à relever⟫
+```
+
+Un `Schedule` crée un `Backup` nommé `<schedule>-<horodatage>` à chaque déclenchement. Le `--ttl` (720 h, soit 30 jours, par défaut) donne sa date d'expiration ; le contrôleur de nettoyage supprime ensuite la sauvegarde, son archive dans le bucket et ses données Kopia. Supprimer un objet `Backup` avec `kubectl` ne suffit **pas** : Velero le recrée en resynchronisant depuis le bucket. On supprime avec `velero backup delete`, qui crée un `DeleteBackupRequest`.
+
+## Stratégies de reprise
+
+Velero est un outil ; la stratégie, c'est de décider **quoi** protéger contre **quoi** :
+
+| Menace | Ce qui protège |
+| --- | --- |
+| erreur humaine sur un namespace | Velero, restauration du namespace (RTO : minutes) |
+| erreur dans les données d'une base | sauvegardes continues de la base et PITR (leçon précédente) ; Velero ne voit que des fichiers |
+| perte du stockage d'un cluster | sauvegardes Velero **avec copie des volumes** (Kopia ou `--snapshot-move-data`) dans un bucket externe |
+| perte du cluster entier | Git pour les objets (GitOps, chapitre 28) + Velero pour l'état et les volumes, restaurés sur un nouveau cluster ; etcd pour reconstruire **le même** cluster |
+| rançongiciel, attaquant avec les droits du cluster | bucket dans un autre compte, **Object Lock**, identifiants de Velero en écriture seule |
+
+Et une règle par-dessus toutes les autres : **une restauration se répète**. Planifie une restauration régulière avec `--namespace-mappings` vers un namespace de test, et vérifie que l'appli y démarre avec ses données.
+
+<Schema src="/schemas/kubernetes/velero.png" alt="Velero sauvegarde le namespace boutique. Le serveur velero liste les objets par l'API server et envoie leur archive JSON dans le bucket velero d'un stockage objet compatible S3. Le node-agent du nœud lit les fichiers du volume data du Pod et les envoie dans un dépôt Kopia du même bucket. À la restauration, l'ordre est inversé : objets recréés et nettoyés, PVC vide, init container restore-wait qui attend que le node-agent ait recopié les fichiers." />
+
+## Les erreurs fréquentes
+
+| Ce que tu vois | Ce que ça veut dire |
+| --- | --- |
+| BSL `Unavailable`, `velero backup create` refusé | bucket injoignable, mauvais `s3Url`, identifiants faux, ou `s3ForcePathStyle` oublié ⟪à relever : le message exact dans velero backup-location get⟫ |
+| sauvegarde `PartiallyFailed` | des objets ou des volumes en échec : `velero backup logs <nom> \| grep -i error` |
+| volume absent de la sauvegarde, sans erreur | pas d'annotation `backup.velero.io/backup-volumes` (ou d'option par défaut), le Pod ne tournait pas, ou le volume est un `hostPath` (le défaut de local-path) : `velero backup logs <nom> \| grep -i hostpath` |
+| Pod restauré bloqué en `Init:0/1` | `restore-wait` attend le node-agent : `kubectl -n velero get podvolumerestores` |
+| restauration `Completed` avec des warnings « already exists » | les objets existaient : ils n'ont **pas** été remplacés |
+| une sauvegarde supprimée avec `kubectl delete backup` réapparaît | resynchronisation depuis le bucket : utilise `velero backup delete` |
+| `FailedValidation` sur une restauration après passage en 1.19 | une ancienne sauvegarde faite avec Restic : plus restaurable |
+
+## Essaie
+
+Dans le lab [« Sauvegarder un namespace et le restaurer après une catastrophe »](/parcours/kubernetes/stockage-avance/lab-velero), où Velero et versitygw sont installés.
+
+<Etapes>
+<Etape title="L'emplacement">
+`velero backup-location get`, puis `kubectl -n velero get bsl default -o yaml`.
+
+**À observer :** `phase: Available`, et le `s3Url` interne au cluster.
+</Etape>
+<Etape title="Une sauvegarde, lue de l'intérieur">
+Sauvegarde un namespace sans annotation de volume, puis avec. Compare `velero backup describe --details`, puis liste le bucket avec `find`.
+
+**À observer :** le dossier `kopia/` n'apparaît qu'avec l'annotation.
+</Etape>
+<Etape title="La catastrophe">
+Supprime le namespace, restaure, et regarde les init containers du Pod restauré pendant la restauration.
+
+**À observer :** `restore-wait`, puis les données revenues.
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Velero sauvegarde **une partie** d'un cluster (namespaces, labels, types) **avec ses volumes**, dans un stockage objet **hors** du cluster. etcd, lui, restaure tout le cluster, sans les volumes.
+- Architecture : un serveur (contrôleurs des CRD `velero.io`), des plugins (dont `velero-plugin-for-aws`, pour tout S3), un **node-agent** par nœud pour les volumes. Version figée : 1.19.0 + plugin 1.15.0.
+- MinIO communautaire est archivé et sans images ; pour un lab, un stockage S3 léger et maintenu (versitygw). En production, un bucket externe avec Object Lock.
+- Volumes : copie de fichiers par **Kopia** (tout stockage sauf `hostPath`, opt-in par annotation `backup.velero.io/backup-volumes`), ou **snapshots CSI**, à copier dans le bucket avec `--snapshot-move-data`. Restic est retiré en 1.19.
+- **Hooks** pre/post par annotations, exécutés dans le conteneur ; prévois le cas où le post ne part pas.
+- La restauration suit un ordre fixe, nettoie les objets, ne remplace rien d'existant, et bloque les Pods par `restore-wait` le temps de recopier les fichiers. `--namespace-mappings` pour tester sans risque.
+- Une stratégie de reprise associe chaque menace à sa protection, et se **répète**.

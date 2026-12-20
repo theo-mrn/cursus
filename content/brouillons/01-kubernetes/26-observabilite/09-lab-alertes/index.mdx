@@ -1,0 +1,28 @@
+---
+title: "Lab : écrire les alertes qui auraient réveillé l'astreinte"
+description: "Une API qui renvoie des erreurs, un worker qui plante en boucle, et une supervision qui ne dit rien. Faire charger les règles, écrire les alertes d'erreurs et de redémarrages, une alerte de taux de consommation sur un SLO de 99,5 %, puis router, faire taire et inhiber dans Alertmanager, jusqu'à la notification."
+duration: 25
+---
+
+Hier soir, l'API de paiement a renvoyé des erreurs pendant deux heures. Personne n'a été prévenu. Le post-mortem est sans appel : les règles d'alerte livrées par l'équipe n'ont jamais été chargées, et même si elles l'avaient été, rien n'était routé vers l'astreinte. Ta mission : que la prochaine fois, **le bon téléphone sonne, une seule fois**.
+
+Ce qui t'attend :
+
+- dans `monitoring` : **Prometheus** v3.17.0 et **Alertmanager** v0.35.1, gérés par **Prometheus Operator** v0.95.2 (manifestes dans `/root/pile/`), et **`recepteur`**, un faux service de notification : il écrit une ligne par webhook reçu, `POST <chemin> <status> <alertes> <JSON>` (`kubectl -n monitoring logs deploy/recepteur`) ;
+- dans `boutique` : l'**`api`** et son générateur de **`trafic`** (environ 10 % de réponses 5xx), et **`worker`**, qui plante toutes les vingt secondes ;
+- les règles de l'équipe dans `/root/alertes/api.yaml`, la configuration d'Alertmanager dans `/root/alertmanager/alertmanager.yaml`.
+
+| Pour… | Commande |
+| --- | --- |
+| les règles chargées | `kubectl get --raw /api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/rules \| jq -r '.data.groups[].rules[] \| "\(.state // "-")\t\(.name)"'` |
+| les alertes de Prometheus | `kubectl get --raw /api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/alerts \| jq '.data.alerts[] \| {alertname: .labels.alertname, state, labels}'` |
+| une requête | `kubectl get --raw "/api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/query?query=$(jq -rn --arg q 'up' '$q\|@uri')" \| jq .data.result` |
+| amtool | `kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool --alertmanager.url=http://localhost:9093 …` (`alert query`, `silence add`, `config routes test`) |
+| appliquer la config d'Alertmanager | la commande en tête de `/root/alertmanager/alertmanager.yaml` |
+| les notifications reçues | `kubectl -n monitoring logs deploy/recepteur -f` |
+
+<Encadre type="astuce" title="Patience : chaque maillon a son délai">
+Une PrometheusRule modifiée met jusqu'à une minute à être chargée (l'operator réécrit un Secret, le kubelet met à jour le volume, `config-reloader` recharge Prometheus). Puis l'alerte attend son `for`, puis Alertmanager son `group_wait` (30 s). Entre `kubectl apply` et la notification, compte **2 à 3 minutes**. Vérifie chaque maillon dans l'ordre : règle chargée, alerte `pending` puis `firing`, alerte dans Alertmanager, notification.
+</Encadre>
+
+Les leçons utiles : [Alertes et SLO](/parcours/kubernetes/observabilite/alertes-et-slo) et [PromQL pour Kubernetes](/parcours/kubernetes/observabilite/promql).

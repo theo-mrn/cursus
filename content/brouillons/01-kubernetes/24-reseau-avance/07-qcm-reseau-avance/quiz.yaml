@@ -1,0 +1,109 @@
+# Questions du quiz. « answer » : le texte exact de la bonne option, ou une liste s'il y en a plusieurs.
+questions:
+  - question: "Tu captures avec tcpdump sur la veth (côté nœud) d'un Pod client, puis sur l'eth0 de son nœud, pendant que le Pod appelle la ClusterIP d'un Service servi par un Pod d'un autre nœud. Le cluster utilise kube-proxy en mode iptables. Que vois-tu ?"
+    options:
+      - "Sur la veth, la destination est la ClusterIP ; sur eth0, c'est déjà l'IP du Pod choisi, et la source est toujours l'IP du Pod client"
+      - "Sur la veth comme sur eth0, la destination est la ClusterIP : le DNAT a lieu sur le nœud du Pod serveur"
+      - "Sur la veth, la destination est déjà l'IP du Pod choisi : le DNAT a lieu dans le namespace réseau du Pod client"
+      - "Sur eth0, la source est l'IP du nœud : kube-proxy masque toujours le trafic qui quitte un nœud"
+    answer: "Sur la veth, la destination est la ClusterIP ; sur eth0, c'est déjà l'IP du Pod choisi, et la source est toujours l'IP du Pod client"
+    explanation: "Le paquet entre dans le nœud par la veth : tcpdump le voit avant netfilter, tel que le Pod l'a envoyé. Le DNAT de kube-proxy a lieu en PREROUTING sur le nœud du client ; à la sortie par eth0, tcpdump voit le paquet transformé. Le masquerade (marque 0x4000) ne concerne que le trafic venu de l'extérieur du cluster et le hairpin : entre Pods, la source ne change pas."
+
+  - question: "Sur un nœud, iptables -t nat -L KUBE-SVC-XXXX -n -v montre 120 paquets sur la règle du premier endpoint, après une journée où ce Pod a échangé des millions de paquets. Pourquoi si peu ?"
+    options:
+      - "La table nat n'est parcourue que pour le premier paquet de chaque connexion : le compteur compte des connexions, les paquets suivants sont traduits par conntrack"
+      - "kube-proxy remet les compteurs à zéro à chaque synchronisation (toutes les 30 s)"
+      - "Les paquets suivants passent par le mode nftables, qui a ses propres compteurs"
+      - "Le compteur ne compte que les paquets du nœud lui-même (chaîne OUTPUT)"
+    answer: "La table nat n'est parcourue que pour le premier paquet de chaque connexion : le compteur compte des connexions, les paquets suivants sont traduits par conntrack"
+    explanation: "conntrack retient la traduction faite au premier paquet et l'applique au reste du flux, dans les deux sens, sans repasser par les règles nat. C'est aussi pourquoi la répartition de charge se fait par connexion : une connexion longue (gRPC, pool de connexions) reste sur le même Pod."
+
+  - question: "Un agent de métriques envoie des datagrammes UDP au Service collector, toujours depuis le même port source. Pendant une mise à jour, un Pod collector est supprimé. Sur un cluster en kube-proxy iptables, que se passe-t-il pour l'agent ?"
+    options:
+      - "kube-proxy supprime les entrées conntrack UDP qui pointent vers l'endpoint retiré ; le datagramme suivant est traduit à nouveau, vers un Pod vivant"
+      - "L'entrée conntrack reste jusqu'à l'arrêt de l'agent : il envoie dans le vide tant qu'il garde son port source"
+      - "kube-proxy supprime toutes les entrées conntrack du nœud, TCP comprises"
+      - "Rien, car UDP ne passe pas par conntrack"
+    answer: "kube-proxy supprime les entrées conntrack UDP qui pointent vers l'endpoint retiré ; le datagramme suivant est traduit à nouveau, vers un Pod vivant"
+    explanation: "UDP n'a pas de fermeture : sans intervention, l'entrée vivrait tant que des datagrammes passent (nf_conntrack_udp_timeout_stream), et l'agent enverrait vers un Pod mort. kube-proxy efface donc les entrées UDP des endpoints retirés. Pour TCP, il ne le fait pas : il compte sur la fermeture de la connexion (FIN ou RST du Pod qui s'arrête)."
+
+  - question: "Tu passes kube-proxy en mode nftables. Le lendemain, la supervision signale que curl http://localhost:30080 échoue sur tous les nœuds, alors que le NodePort marche depuis l'extérieur. Pourquoi ?"
+    options:
+      - "En mode nftables, les NodePorts ne répondent pas sur 127.0.0.1 : seulement sur les adresses du nœud, la principale par défaut"
+      - "Le mode nftables ne gère pas les NodePorts : il faut garder iptables pour eux"
+      - "kube-proxy n'a pas été redémarré sur ces nœuds"
+      - "Les NodePorts changent de port lors de la bascule"
+    answer: "En mode nftables, les NodePorts ne répondent pas sur 127.0.0.1 : seulement sur les adresses du nœud, la principale par défaut"
+    explanation: "Le mode iptables acceptait les NodePorts sur localhost grâce à route_localnet=1, un réglage risqué. Le mode nftables ne le fait pas, et nodePortAddresses vaut par défaut l'adresse principale du nœud. La supervision doit viser l'IP du nœud, ou nodePortAddresses doit lister les plages voulues."
+
+  - question: "Un Service LoadBalancer a externalTrafficPolicy: Local. Le cluster a 3 nœuds ; node01 a 4 Pods du Service, node02 en a 1, node03 aucun. Le load balancer du cloud répartit équitablement entre les nœuds sains. Que se passe-t-il ?"
+    options:
+      - "node03 répond 503 sur le healthCheckNodePort et sort du pool ; node01 et node02 reçoivent chacun la moitié du trafic, donc le Pod de node02 en encaisse autant que les 4 de node01 réunis"
+      - "Chaque Pod reçoit un cinquième du trafic, car kube-proxy rééquilibre entre les nœuds"
+      - "node03 transmet son trafic à node01, avec un SNAT"
+      - "Le load balancer lit l'EndpointSlice et vise directement les Pods"
+    answer: "node03 répond 503 sur le healthCheckNodePort et sort du pool ; node01 et node02 reçoivent chacun la moitié du trafic, donc le Pod de node02 en encaisse autant que les 4 de node01 réunis"
+    explanation: "Avec Local, chaque nœud ne sert que ses propres Pods, sans second saut ni SNAT. kube-proxy répond sur le healthCheckNodePort (200 avec localEndpoints, ou 503) et le load balancer retire les nœuds sans Pod. Mais il répartit par nœud, pas par Pod : il faut étaler les Pods (topologySpreadConstraints) ou utiliser un DaemonSet."
+
+  - question: "Un DaemonSet d'agents de logs est exposé par un Service avec internalTrafficPolicy: Local. Pendant la mise à jour du DaemonSet, l'agent de node02 redémarre pendant 8 secondes. Que se passe-t-il pour les Pods de node02 qui envoient des logs ?"
+    options:
+      - "Leurs connexions vers le Service échouent pendant ces secondes : il n'y a pas de repli vers les agents des autres nœuds"
+      - "kube-proxy les redirige vers l'agent du nœud voisin le temps du redémarrage"
+      - "Le Service bascule automatiquement en internalTrafficPolicy: Cluster"
+      - "Rien : les EndpointSlices gardent l'ancien agent jusqu'à ce que le nouveau soit prêt"
+    answer: "Leurs connexions vers le Service échouent pendant ces secondes : il n'y a pas de repli vers les agents des autres nœuds"
+    explanation: "Avec internalTrafficPolicy: Local, un nœud sans endpoint local reçoit une règle « has no local endpoints » qui jette le trafic. C'est le contrat : rester sur le nœud, quoi qu'il arrive. Les clients doivent réessayer ou tamponner ; maxSurge sur le DaemonSet réduit la fenêtre. trafficDistribution: PreferSameNode, lui, aurait un repli."
+
+  - question: "Tu mets trafficDistribution: PreferSameZone sur un Service d'un cluster sur machines physiques. Les appels continuent de traverser les salles serveurs comme avant, sans aucune erreur ni événement. Quelle est la cause la plus probable ?"
+    options:
+      - "Les nœuds n'ont pas le label topology.kubernetes.io/zone : le contrôleur des EndpointSlices ne peut écrire aucun hint, et kube-proxy garde tous les endpoints"
+      - "trafficDistribution n'est qu'en alpha en 1.36 et doit être activé par une feature gate"
+      - "PreferSameZone ne s'applique qu'aux Services LoadBalancer"
+      - "kube-proxy doit être en mode nftables pour lire les hints"
+    answer: "Les nœuds n'ont pas le label topology.kubernetes.io/zone : le contrôleur des EndpointSlices ne peut écrire aucun hint, et kube-proxy garde tous les endpoints"
+    explanation: "Le champ est stable (depuis 1.33, et PreferSameNode depuis 1.35). Il ne parle pas à kube-proxy : le contrôleur des EndpointSlices écrit des hints (forZones, forNodes) d'après les zones des nœuds, et kube-proxy filtre selon ces hints. Sans zone, pas de hint, et distribution normale. Le premier réflexe est de lire les hints de l'EndpointSlice."
+
+  - question: "Une application en image Debian (glibc), dans le namespace boutique, appelle api.partenaire.example.com (3 points) avec le resolv.conf par défaut (search boutique.svc.cluster.local svc.cluster.local cluster.local, ndots:5). Combien de requêtes reçoit CoreDNS pour une résolution, et combien répondent NXDOMAIN ?"
+    options:
+      - "8 requêtes, dont 6 NXDOMAIN"
+      - "2 requêtes, dont 0 NXDOMAIN"
+      - "4 requêtes, dont 3 NXDOMAIN"
+      - "6 requêtes, dont 6 NXDOMAIN"
+    answer: "8 requêtes, dont 6 NXDOMAIN"
+    explanation: "Le nom a moins de 5 points : la glibc essaie d'abord les 3 suffixes de search, puis le nom tel quel, et pose pour chaque nom deux questions en parallèle (A et AAAA). 2 × (3 + 1) = 8, et seules les 2 dernières aboutissent. Remèdes : point final, dnsConfig avec ndots:2 ou 3, cache local."
+
+  - question: "Tu installes NodeLocal DNSCache (kube-proxy en mode iptables, sans toucher au kubelet). Les Pods envoient toujours leurs requêtes à 10.96.0.10. Qu'est-ce qui les fait arriver au cache local plutôt qu'à CoreDNS ?"
+    options:
+      - "node-local-dns pose 10.96.0.10 (et 169.254.20.10) sur une interface factice du nœud, et des règles NOTRACK évitent conntrack et le DNAT de kube-proxy pour ces paquets"
+      - "Le kubelet réécrit le resolv.conf des Pods existants vers 169.254.20.10"
+      - "kube-proxy détecte le DaemonSet et change la cible du Service kube-dns"
+      - "CoreDNS transmet chaque requête au cache du nœud d'origine"
+    answer: "node-local-dns pose 10.96.0.10 (et 169.254.20.10) sur une interface factice du nœud, et des règles NOTRACK évitent conntrack et le DNAT de kube-proxy pour ces paquets"
+    explanation: "L'interface nodelocaldns porte la ClusterIP de kube-dns : le paquet est livré localement. Les règles NOTRACK de la table raw empêchent conntrack de suivre ces flux, donc aucun DNAT vers les Pods CoreDNS. Pour ses absences de cache dans cluster.local, node-local-dns interroge CoreDNS en TCP par le Service kube-dns-upstream."
+
+  - question: "Sur un cluster Cilium avec kubeProxyReplacement=true, tu captures sur la veth d'un Pod qui appelle la ClusterIP d'un Service. Le SYN porte directement l'IP d'un Pod backend, jamais la ClusterIP. Pourquoi ?"
+    options:
+      - "Un programme eBPF accroché à connect() choisit le backend au moment où l'application ouvre la connexion : aucun paquet ne porte la ClusterIP"
+      - "Cilium fait le DNAT dans le namespace réseau du Pod, avec iptables"
+      - "Le DNS de Cilium renvoie l'IP d'un Pod au lieu de la ClusterIP"
+      - "Envoy intercepte toutes les connexions et les réécrit"
+    answer: "Un programme eBPF accroché à connect() choisit le backend au moment où l'application ouvre la connexion : aucun paquet ne porte la ClusterIP"
+    explanation: "C'est le load balancing au niveau du socket : la traduction a lieu une fois par connexion, avant qu'un paquet existe, en lisant la map des Services remplie par l'agent. Pas de DNAT par paquet, pas de traduction inverse. Le trafic externe (NodePort, LoadBalancer) est traduit par des programmes tc, faute d'application locale à intercepter."
+
+  - question: "Une CiliumNetworkPolicy autorise front à faire GET /produits.* sur api (règle http sur le port 80). front envoie un POST /produits, et intrus (non autorisé) un GET /produits. Que reçoivent-ils ?"
+    options:
+      - "front reçoit une réponse HTTP 403 envoyée par Envoy ; la connexion d'intrus n'aboutit pas (paquets jetés, délai dépassé)"
+      - "Les deux reçoivent un 403"
+      - "Les deux attendent jusqu'au délai dépassé"
+      - "front reçoit un RST TCP ; intrus reçoit un 403"
+    answer: "front reçoit une réponse HTTP 403 envoyée par Envoy ; la connexion d'intrus n'aboutit pas (paquets jetés, délai dépassé)"
+    explanation: "front est autorisé en couche 3/4 : sa connexion est redirigée vers l'Envoy du nœud, qui lit la requête et répond 403 (Access denied) au POST. intrus n'a aucun droit : le programme eBPF jette ses paquets avant toute connexion, comme une NetworkPolicy. Hubble montre le premier comme flux L7 refusé, le second comme DROPPED (Policy denied)."
+
+  - question: "Tu ajoutes un ServiceCIDR extra (10.97.0.0/24), puis un Service avec clusterIP 10.97.0.10. Plus tard, tu supprimes le ServiceCIDR extra alors que ce Service existe encore. Que se passe-t-il ?"
+    options:
+      - "Le ServiceCIDR reste en suppression, retenu par son finalizer, tant qu'une IPAddress de la plage est utilisée ; le Service continue de marcher"
+      - "Le Service est supprimé en cascade"
+      - "Le Service reçoit une nouvelle ClusterIP dans la plage principale"
+      - "La suppression est refusée avec une erreur 409"
+    answer: "Le ServiceCIDR reste en suppression, retenu par son finalizer, tant qu'une IPAddress de la plage est utilisée ; le Service continue de marcher"
+    explanation: "Depuis le nouvel allocateur (stable en 1.33), chaque ClusterIP est un objet IPAddress, et un ServiceCIDR porte un finalizer qui n'est retiré qu'une fois sa plage vide. Le ServiceCIDR a un deletionTimestamp et une condition qui l'explique ; il disparaît dès que le dernier Service de la plage est supprimé."

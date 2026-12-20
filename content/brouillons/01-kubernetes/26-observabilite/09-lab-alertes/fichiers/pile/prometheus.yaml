@@ -1,0 +1,206 @@
+# Pile de supervision du lab : Prometheus et Alertmanager (operator v0.95.2), les ServiceMonitors, et un faux service de notification.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/metrics, services, endpoints, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - nonResourceURLs: [/metrics, /metrics/cadvisor]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: prometheus}
+subjects: [{kind: ServiceAccount, name: prometheus, namespace: monitoring}]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Prometheus
+metadata:
+  name: main
+  namespace: monitoring
+spec:
+  version: v3.17.0
+  image: quay.io/prometheus/prometheus:v3.17.0
+  replicas: 1
+  serviceAccountName: prometheus
+  serviceDiscoveryRole: EndpointSlice
+  scrapeInterval: 15s
+  evaluationInterval: 15s
+  retention: 1d
+  serviceMonitorSelector: {}
+  serviceMonitorNamespaceSelector: {}
+  podMonitorSelector: {}
+  podMonitorNamespaceSelector: {}
+  ruleSelector:
+    matchLabels: {role: alertes}
+  ruleNamespaceSelector: {}
+  alerting:
+    alertmanagers:
+      - namespace: monitoring
+        name: alertmanager-operated
+        port: web
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  selector:
+    app.kubernetes.io/name: prometheus
+    prometheus: main
+  ports:
+    - name: web
+      port: 9090
+      targetPort: web
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Alertmanager
+metadata:
+  name: main
+  namespace: monitoring
+spec:
+  version: v0.35.1
+  image: quay.io/prometheus/alertmanager:v0.35.1
+  replicas: 1
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 128Mi}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kube-state-metrics
+  namespace: monitoring
+spec:
+  namespaceSelector: {matchNames: [kube-system]}
+  selector:
+    matchLabels: {app.kubernetes.io/name: kube-state-metrics}
+  endpoints:
+    - port: http-metrics
+      honorLabels: true
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kubelet
+  namespace: monitoring
+spec:
+  namespaceSelector: {matchNames: [kube-system]}
+  selector:
+    matchLabels: {app.kubernetes.io/name: kubelet}
+  endpoints:
+    - port: https-metrics
+      scheme: https
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig: {insecureSkipVerify: true}
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_endpointslice_address_target_name]
+          targetLabel: node
+        - sourceLabels: [__metrics_path__]
+          targetLabel: metrics_path
+    - port: https-metrics
+      path: /metrics/cadvisor
+      scheme: https
+      honorLabels: true
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig: {insecureSkipVerify: true}
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_endpointslice_address_target_name]
+          targetLabel: node
+        - sourceLabels: [__metrics_path__]
+          targetLabel: metrics_path
+      metricRelabelings:
+        - sourceLabels: [__name__]
+          regex: container_(tasks_state|memory_failures_total|blkio_device_usage_total)
+          action: drop
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: monitoring
+spec:
+  selector:
+    app.kubernetes.io/name: alertmanager
+    alertmanager: main
+  ports:
+    - name: web
+      port: 9093
+      targetPort: web
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: recepteur
+  namespace: monitoring
+data:
+  recepteur.py: |
+    # Un faux service de notification : écrit une ligne par webhook reçu d'Alertmanager.
+    # Format : POST <chemin> <status> <alertname,…> <JSON complet>
+    import http.server, json
+
+    class Recepteur(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            taille = int(self.headers.get("Content-Length", 0))
+            corps = json.loads(self.rfile.read(taille) or b"{}")
+            noms = sorted({a["labels"].get("alertname", "?") for a in corps.get("alerts", [])})
+            print(f"POST {self.path} {corps.get('status')} {','.join(noms)} {json.dumps(corps, ensure_ascii=False)}", flush=True)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    http.server.ThreadingHTTPServer(("", 8080), Recepteur).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recepteur
+  namespace: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: recepteur}
+  template:
+    metadata:
+      labels: {app: recepteur}
+    spec:
+      containers:
+        - name: recepteur
+          image: python:3.15.3-alpine
+          command: [python, /app/recepteur.py]
+          ports: [{name: http, containerPort: 8080}]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts: [{name: app, mountPath: /app}]
+      volumes:
+        - name: app
+          configMap: {name: recepteur}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: recepteur
+  namespace: monitoring
+spec:
+  selector: {app: recepteur}
+  ports: [{name: http, port: 8080}]

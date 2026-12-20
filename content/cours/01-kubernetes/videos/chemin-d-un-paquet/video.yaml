@@ -1,0 +1,121 @@
+# Vidéo de l'étape reseau-avance/chemin-d-un-paquet (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/chemin-d-un-paquet
+# Fidèle à la leçon : kindnet (ptp, routage direct, pas d'overlay), kube-proxy en mode iptables,
+# client sur node02, Service web (ClusterIP 10.96.142.7) servi par un Pod de node01.
+kicker: "<b>kubernetes</b> · réseau en profondeur"
+
+scenes:
+  - title: "Le décor"
+    beats:
+      - text: "Le Pod **client**, sur node02, appelle le Service **web**."
+        hide: [tag-veth, tag-eth, tag-nosnat, tag-back, ct, recap, l-c-v2, l-v2-nf, l-nf-e2, l-wire, l-e1-nf, l-nf-v1, l-v1-w]
+        show: [tag-svc]
+        focus: [client, tag-svc]
+      - text: "Les Pods de web tournent sur **node01**, par exemple `10.244.1.5`."
+        focus: [web]
+      - text: "Chaque Pod est relié à son nœud par une **paire veth** : son `eth0` d'un côté, une `veth…` de l'autre."
+        show: [l-c-v2, l-v1-w]
+        focus: [client, veth2, web, veth1]
+
+  - title: "Sortir du Pod"
+    beats:
+      - text: "client ouvre une connexion vers la **ClusterIP** : c'est la seule adresse qu'il connaît."
+        focus: [client, pkt]
+      - text: "Le paquet sort par `eth0` et entre dans node02 par la veth."
+        focus: [client, veth2, pkt]
+        flow: [{ path: l-c-v2, at: 0.4, dur: 0.9 }]
+      - text: "Une capture sur cette veth montre la ClusterIP : tcpdump voit un paquet entrant **avant** netfilter."
+        show: [tag-veth]
+        focus: [veth2, tag-veth, pkt]
+
+  - title: "Le DNAT, sur le nœud du client"
+    beats:
+      - text: "En **PREROUTING**, conntrack voit une connexion nouvelle et crée une entrée."
+        hide: [tag-veth]
+        show: [l-v2-nf, ct]
+        focus: [nf2, ct]
+        cls: [{ id: nf2-pre, add: hot }]
+        set: [{ id: ct-body, text: "aller  2.4 → 96.142.7\nretour ?" }]
+        flow: [{ path: l-v2-nf, at: 0.3, dur: 0.7 }]
+      - text: "Les règles de **kube-proxy** tirent un Pod au sort, et réécrivent la destination : c'est le **DNAT**."
+        focus: [nf2, pkt]
+        set:
+          - { id: pkt-body, text: "src 10.244.2.4:41532\ndst <span class='amber'>10.244.1.5:80</span>", at: 1.2 }
+      - text: "conntrack note la traduction : la réponse viendra de `10.244.1.5`."
+        focus: [ct]
+        set: [{ id: ct-body, text: "aller  2.4 → 96.142.7\nretour <span class='amber'>1.5</span> → 2.4" }]
+
+  - title: "Router vers l'autre nœud"
+    beats:
+      - text: "La table de routage dit : `10.244.1.0/24 via 172.19.0.2 dev eth0`."
+        cls: [{ id: nf2-pre, remove: hot }]
+        focus: [rt2]
+      - text: "En **FORWARD**, le filtrage : NetworkPolicy en sortie, rejets de kube-proxy. Rien ne bloque."
+        cls: [{ id: nf2-fwd, add: hot }]
+        focus: [nf2]
+      - text: "En **POSTROUTING**, pas de masquerade : le paquet n'a pas été marqué. La source reste celle du Pod."
+        cls: [{ id: nf2-fwd, remove: hot }, { id: nf2-post, add: hot }]
+        focus: [nf2, pkt]
+      - text: "Il part par `eth0`, tel quel, vers **node01**. Une capture ici montre déjà l'IP du Pod."
+        cls: [{ id: nf2-post, remove: hot }]
+        show: [l-nf-e2, l-wire, tag-eth]
+        focus: [eth2, eth1, tag-eth]
+        flow:
+          - { path: l-nf-e2, at: 0.3, dur: 0.7 }
+          - { path: l-wire, at: 1.0, dur: 1.2 }
+
+  - title: "Sur node01"
+    beats:
+      - text: "node01 a sa propre table conntrack. Pas de DNAT ici : la destination est déjà une IP de Pod."
+        hide: [tag-eth]
+        show: [l-e1-nf]
+        cls: [{ id: nf1-pre, add: hot }]
+        focus: [nf1]
+        flow: [{ path: l-e1-nf, at: 0.3, dur: 0.7 }]
+      - text: "Route `10.244.1.5 dev vethb30fd17c`, puis **FORWARD** : les NetworkPolicy en entrée du Pod web."
+        cls: [{ id: nf1-pre, remove: hot }, { id: nf1-fwd, add: hot }]
+        show: [l-nf-v1]
+        focus: [rt1, nf1, veth1]
+        flow: [{ path: l-nf-v1, at: 0.6, dur: 0.6 }]
+      - text: "web reçoit le paquet, avec la source `10.244.2.4` : aucun NAT entre Pods."
+        cls: [{ id: nf1-fwd, remove: hot }]
+        show: [tag-nosnat]
+        focus: [web, tag-nosnat, pkt]
+        flow: [{ path: l-v1-w, at: 0.3, dur: 0.6 }]
+
+  - title: "Le retour, par conntrack"
+    beats:
+      - text: "web répond à `10.244.2.4`. La réponse est routée normalement jusqu'à node02."
+        hide: [tag-nosnat]
+        set:
+          - { id: pkt-title, text: "la réponse" }
+          - { id: pkt-body, text: "src 10.244.1.5:80\ndst 10.244.2.4:41532" }
+        focus: [web, pkt]
+        flow:
+          - { path: l-v1-w, at: 0.4, dur: 0.6, reverse: true }
+          - { path: l-nf-v1, at: 1.0, dur: 0.5, reverse: true }
+          - { path: l-e1-nf, at: 1.5, dur: 0.5, reverse: true }
+          - { path: l-wire, at: 2.0, dur: 1.1, reverse: true }
+      - text: "Sur node02, conntrack reconnaît une réponse attendue, et applique la traduction **inverse**."
+        cls: [{ id: nf2-pre, add: hot }]
+        focus: [nf2, ct, pkt]
+        flow: [{ path: l-nf-e2, at: 0.3, dur: 0.6, reverse: true }]
+        set:
+          - { id: pkt-body, text: "src <span class='amber'>10.96.142.7:80</span>\ndst 10.244.2.4:41532", at: 1.2 }
+      - text: "Aucune règle de kube-proxy n'est relue : ni pour ce paquet, ni pour les suivants de la connexion."
+        focus: [ct]
+      - text: "client reçoit une réponse de la ClusterIP. Il ne connaîtra jamais l'adresse du Pod."
+        cls: [{ id: nf2-pre, remove: hot }]
+        show: [tag-back]
+        focus: [client, tag-back]
+        flow:
+          - { path: l-v2-nf, at: 0.2, dur: 0.6, reverse: true }
+          - { path: l-c-v2, at: 0.8, dur: 0.6, reverse: true }
+
+  - title: En résumé
+    beats:
+      - text: "Une méthode : capturer avant et après chaque étape, et chercher où le paquet disparaît."
+        hide: [n2, n1, client, web, veth2, veth1, rt2, rt1, nf2, nf1, eth2, eth1, pkt, ct, tag-svc, tag-back, l-c-v2, l-v2-nf, l-nf-e2, l-wire, l-e1-nf, l-nf-v1, l-v1-w]
+        show: [recap]
+        hold: 9
+        focus: []

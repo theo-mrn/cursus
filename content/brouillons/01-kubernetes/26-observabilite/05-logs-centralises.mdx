@@ -1,0 +1,253 @@
+---
+title: "Logs centralisés : agents (Fluent Bit, Vector), Loki, LogQL"
+description: "Collecter /var/log/pods avec un DaemonSet (format CRI, lignes partielles, positions, rotation, contre-pression), enrichir avec les métadonnées Kubernetes, stocker dans Loki (streams, labels, structured metadata, cardinalité), et interroger avec LogQL : filtres, parseurs et requêtes métriques."
+duration: 18
+---
+
+Un mardi matin, le Job nocturne d'export comptable a échoué. Ses Pods ont été supprimés par `ttlSecondsAfterFinished`. `kubectl logs` répond `NotFound`. Sur le nœud, `/var/log/pods` ne contient plus rien : le kubelet efface les logs d'un conteneur avec lui (chapitre 14, [Les logs des conteneurs](/parcours/kubernetes/depannage/logs)). Le seul témoin de l'erreur a disparu. Et même quand les Pods existent encore, chercher « timeout banque » dans 40 Pods répartis sur 12 nœuds, avec une rotation à 10 Mio qui a déjà jeté les fichiers d'hier, n'est pas une méthode.
+
+La réponse est la **collecte** : un agent sur chaque nœud lit les fichiers de logs au fil de l'eau, y ajoute le namespace, le Pod et les labels, et les envoie vers un stockage central où ils survivent aux Pods, aux nœuds et aux rotations. Cette leçon démonte chaque étape, avec les choix de ce chapitre : **Fluent Bit** comme agent, **Loki** comme stockage, **LogQL** pour chercher.
+
+## Lire les fichiers du nœud
+
+### Ce qu'il y a sur le disque
+
+Le runtime écrit la sortie de chaque conteneur dans `/var/log/pods/<namespace>_<pod>_<uid>/<conteneur>/<redémarrage>.log`, et `/var/log/containers/` contient un lien par conteneur dont le **nom** porte le Pod, le namespace, le conteneur et l'identifiant du conteneur. C'est ce nom que l'agent analyse pour savoir à qui appartient une ligne. Chaque ligne est au **format CRI** :
+
+```text
+2026-12-12T10:41:07.123456789Z stdout F {"niveau":"error","msg":"paiement refusé","commande":"C-10519","raison":"timeout banque","duree_ms":5003}
+2026-12-12T10:41:07.200118342Z stderr P début d'une très longue ligne…
+2026-12-12T10:41:07.200118342Z stderr F …et sa fin
+```
+
+| Champ | Sens |
+| --- | --- |
+| horodatage | posé par le runtime au moment de la lecture, en nanosecondes |
+| `stdout` / `stderr` | le flux |
+| `F` / `P` | ligne **complète** ou **partielle** : containerd découpe les lignes de plus de 16 Kio en morceaux `P`, terminés par un `F` |
+| le reste | la ligne écrite par l'appli, telle quelle |
+
+Un agent qui ignore le marqueur `P` envoie une trace Java de 40 Kio en trois morceaux illisibles. Le parseur `cri` de Fluent Bit (`multiline.parser: cri`) recolle les morceaux.
+
+### Ce que doit gérer un agent
+
+Lire un fichier qui grossit semble trivial. En production, l'agent doit gérer :
+
+- **Les positions** : après un redémarrage de l'agent, reprendre là où il s'était arrêté, sans tout renvoyer ni rien perdre. Fluent Bit garde, pour chaque fichier, son inode et la position lue dans une petite base SQLite (`db`), sur un `hostPath` pour survivre au Pod.
+- **La rotation** : le kubelet renomme `0.log` quand il dépasse `containerLogMaxSize` (10 Mio par défaut) et en garde `containerLogMaxFiles` (5). L'agent suit le fichier renommé par son inode jusqu'à la fin, puis passe au nouveau. Un agent en retard de plus de 5 rotations **perd** des lignes : elles ont été effacées avant d'être lues.
+- **La contre-pression** : si Loki ralentit, les lignes s'accumulent dans l'agent. `mem_buf_limit` plafonne la mémoire : au-delà, Fluent Bit **met en pause** la lecture (`[input] tail.0 paused (mem buf overlimit)`) et reprend quand le tampon se vide. Les lignes restent dans les fichiers… tant qu'ils ne tournent pas. Pour ne pas perdre de données lors d'une longue panne du stockage, on passe le tampon sur disque (`storage.type: filesystem`).
+- **L'enrichissement** : le nom du fichier donne le namespace et le Pod, pas les labels. Le filtre `kubernetes` de Fluent Bit interroge l'API server pour chaque Pod qu'il découvre, et garde la réponse en cache. Sur 1 000 nœuds, ce sont 1 000 agents qui font des `GET pods` à chaque nouveau Pod : l'option `use_kubelet: true` interroge à la place le kubelet **local**, et soulage l'API server.
+
+### Le DaemonSet
+
+L'agent tourne en **DaemonSet**, un Pod par nœud, avec `/var/log` monté en lecture seule :
+
+```yaml title="fluent-bit.yaml (extrait de la configuration)"
+pipeline:
+  inputs:
+    - name: tail
+      tag: kube.*
+      path: /var/log/containers/*.log
+      exclude_path: /var/log/containers/fluent-bit-*.log
+      multiline.parser: cri
+      db: /var/lib/fluent-bit/tail.db
+      mem_buf_limit: 5MB
+      skip_long_lines: on
+  filters:
+    - name: kubernetes
+      match: kube.*
+      merge_log: off
+      labels: on
+      annotations: off
+  outputs:
+    - name: loki
+      match: kube.*
+      host: loki.logging.svc.cluster.local
+      port: 3100
+      labels: job=fluent-bit, namespace=$kubernetes['namespace_name'], container=$kubernetes['container_name'], app=$kubernetes['labels']['app']
+      structured_metadata: pod=$kubernetes['pod_name'], node=$kubernetes['host']
+      remove_keys: kubernetes, stream, _p, time
+      line_format: key_value
+      drop_single_key: raw          # il ne reste que la clé log : Loki reçoit la ligne telle quelle
+```
+
+Deux pièges réels :
+
+- **Les nœuds tainted.** Un DaemonSet sans tolérance ne tourne pas sur le control plane (taint `node-role.kubernetes.io/control-plane:NoSchedule`, chapitre 9). Les logs des Pods qui y tournent ne sont jamais collectés, sans aucune erreur nulle part. Un agent de logs tolère en général **tout** : `tolerations: [{operator: Exists}]`.
+- **La boucle.** L'agent lit ses propres logs ; s'il logue une erreur pour chaque ligne qu'il n'arrive pas à envoyer, il produit des lignes qu'il n'arrive pas à envoyer… D'où `exclude_path` sur ses propres fichiers.
+
+### Quel agent ?
+
+| Agent | Langage | Maintenu par | Version | Mémoire mesurée par nœud (lab) |
+| --- | --- | --- | --- | --- |
+| **Fluent Bit** | C | CNCF (projet Fluentd, diplômé) | 5.2.1 | ⟪à relever⟫ |
+| **Vector** | Rust | Datadog | 0.63.0 | ⟪à relever⟫ |
+| **Alloy** | Go | Grafana Labs | 1.22.1 | ⟪à relever⟫ |
+| Promtail | Go | Grafana Labs | **arrêté** | n'est plus maintenu depuis mars 2026 : Alloy le remplace |
+
+⟪à relever : chaque agent en DaemonSet, configuration minimale équivalente (tail de /var/log/containers, enrichissement Kubernetes, sortie Loki), mémoire au repos et sous 1 000 lignes/s, sur un nœud de lab⟫
+
+Fluent Bit est le plus léger et le plus répandu comme agent de nœud ; c'est le choix de ce chapitre. Vector a un langage de transformation (VRL) plus puissant, utile quand on retravaille beaucoup les lignes. Alloy est la voie de Grafana : un seul agent pour les logs, les métriques et les traces, au prix d'une empreinte plus grosse.
+
+## Loki : indexer les labels, pas le texte
+
+### Streams et chunks
+
+Elasticsearch indexe **chaque mot** de chaque ligne : la recherche plein texte est rapide, mais l'index pèse souvent autant que les données. **Loki** fait le pari inverse, celui de Prometheus : il n'indexe que les **labels**. Chaque combinaison unique de labels est un **stream** ; les lignes d'un stream sont compressées ensemble dans des **chunks**, stockés tels quels (sur disque dans notre installation, dans un stockage objet S3 ou GCS en production). Une requête choisit d'abord des streams par leurs labels (l'index), puis **parcourt** les lignes de ces streams (force brute, parallélisée).
+
+Conséquences directes :
+
+- Une requête est rapide si son sélecteur de labels est **étroit** (`{namespace="boutique", app="paiement"}`), lente s'il est large (`{job="fluent-bit"}` puis un filtre de texte sur tout le cluster).
+- La **cardinalité** coûte comme dans Prometheus : chaque stream a ses chunks en mémoire dans l'ingester, son entrée d'index, ses petits fichiers. Un label `pod` crée un stream par Pod et par redémarrage ; un label `commande` créerait un stream par commande, des millions de chunks d'une ligne. Loki refuse au-delà de 15 labels par stream (`max_label_names_per_series`) et plafonne le nombre de streams actifs.
+- Les valeurs à forte cardinalité utiles à la recherche (le Pod, le nœud, un `trace_id`) vont dans les **structured metadata** : attachées à chaque ligne, filtrables, mais **pas** indexées et sans créer de stream. C'est ce que fait l'option `structured_metadata` de la sortie Fluent Bit ci-dessus.
+
+| Information | Label | Structured metadata | Dans la ligne |
+| --- | --- | --- | --- |
+| namespace, app, container | oui (peu de valeurs, stables) | | |
+| pod, node | | oui | |
+| trace_id, request_id | | oui (si l'agent l'extrait) | ou ici |
+| commande, utilisateur, message | | | oui |
+
+### Le mode monolithique
+
+Loki se compose de plusieurs rôles (distributor, ingester, querier, query-frontend, compactor…) qu'on peut déployer séparément pour passer à l'échelle. Ici, un seul processus les fait tous (`-target=all`), avec un stockage local :
+
+```yaml title="loki.yaml (extrait)"
+auth_enabled: false
+common:
+  path_prefix: /loki
+  replication_factor: 1
+  ring: {kvstore: {store: inmemory}}
+  storage:
+    filesystem: {chunks_directory: /loki/chunks, rules_directory: /loki/rules}
+schema_config:
+  configs:
+    - from: "2024-01-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index: {prefix: index_, period: 24h}
+limits_config:
+  retention_period: 24h
+  allow_structured_metadata: true
+```
+
+```bash
+$ kubectl -n logging get pods -o wide
+⟪à relever : loki-…, fluent-bit-… sur chaque nœud⟫
+$ kubectl get --raw "/api/v1/namespaces/logging/pods/$(kubectl -n logging get pod -l app=loki -o jsonpath='{.items[0].metadata.name}')/proxy/metrics" | grep -E '^loki_ingester_memory_streams |^go_memstats_heap_inuse_bytes '
+⟪à relever : streams en mémoire, mémoire du tas de Loki⟫
+⟪à relever : mémoire de Loki et de Fluent Bit mesurée (docker stats / container_memory_working_set_bytes), et conclusion sur la tenue dans un cluster de lab⟫
+```
+
+`auth_enabled: false` met tout le monde dans un seul *tenant* (`fake`). En production, Loki est multi-tenant : chaque requête porte un en-tête `X-Scope-OrgID`.
+
+## LogQL
+
+LogQL ressemble volontairement à PromQL. On interroge l'API de Loki à travers l'API server, comme Prometheus :
+
+```bash
+$ L=/api/v1/namespaces/logging/services/loki:3100/proxy/loki/api/v1
+$ lq() { kubectl get --raw "$L/query_range?limit=${2:-20}&since=${3:-15m}&query=$(jq -rn --arg q "$1" '$q|@uri')"; }
+$ lq '{namespace="boutique", app="paiement"} |= "refusé"' 5 | jq -r '.data.result[] | .stream.app as $a | .values[] | "\($a)  \(.[1])"'
+⟪à relever : quelques lignes de paiement refusé⟫
+```
+
+### Les requêtes de logs
+
+Une requête commence **toujours** par un sélecteur de streams, puis enchaîne des étapes avec `|` :
+
+```text
+{namespace="boutique", app="paiement"}        sélecteur de streams (obligatoire, au moins un matcher non vide)
+  |= "refusé"                                  filtre de texte : contient
+  != "test"                                    ne contient pas
+  |~ "timeout|expir"                           regex (RE2)
+  | json                                       parseur : les champs JSON deviennent des labels
+  | raison="timeout banque"                    filtre sur un label extrait
+  | duree_ms > 3000                            comparaison numérique
+  | line_format "{{.commande}} {{.duree_ms}}ms" réécrire la ligne affichée
+```
+
+| Parseur | Pour |
+| --- | --- |
+| `json` | lignes JSON ; les champs imbriqués deviennent `parent_enfant` |
+| `logfmt` | `cle=valeur cle2="valeur 2"` |
+| `pattern "<ip> - - [<_>] \"<methode> <route> <_>\" <statut>"` | formats fixes, plus rapide qu'une regex |
+| `regexp "(?P<route>/[a-z]+)"` | le reste |
+
+L'ordre compte pour la performance : mets les filtres de **texte** (`|=`) **avant** le parseur. Ils éliminent la majorité des lignes avant le coût du parsing.
+
+### Les requêtes métriques
+
+Une fonction sur une fenêtre transforme des lignes en séries, exactement comme `rate` sur un counter :
+
+```text
+sum by (app) (count_over_time({namespace="boutique"} | json | niveau="error" [5m]))
+sum by (raison) (rate({app="paiement"} |= "refusé" | json [5m]))
+quantile_over_time(0.95, {app="paiement"} | json | unwrap duree_ms [5m]) by (banque)
+```
+
+- `count_over_time` : nombre de lignes dans la fenêtre ; `rate` : le même, par seconde ; `bytes_over_time` : le volume.
+- `unwrap champ` prend la **valeur** d'un label extrait comme nombre, pour `sum_over_time`, `avg_over_time`, `max_over_time`, `quantile_over_time`. Une ligne dont le champ n'est pas un nombre produit une erreur `__error__="SampleExtractionErr"` : filtre-la avec `| __error__=""`.
+- `by (…)` sur le résultat : comme en PromQL. Un `by (commande)` créerait autant de séries que de commandes : la cardinalité vaut aussi au moment de la requête.
+
+```bash
+$ kubectl get --raw "$L/query?query=$(jq -rn --arg q 'sum by (app) (count_over_time({namespace="boutique"} | json | niveau="error" [5m]))' '$q|@uri')" | jq -c '.data.result[] | [.metric.app, .value[1]]'
+⟪à relever⟫
+```
+
+### Expérience : l'erreur d'un Pod disparu
+
+Lance un Job qui échoue, et laisse Kubernetes le supprimer :
+
+```bash
+$ kubectl create namespace compta
+$ kubectl -n compta create job export --image=busybox:1.37 -- sh -c 'echo "export démarré"; sleep 2; echo "ERREUR export: /exports/2026-12.csv: permission refusée (uid 1000)" >&2; exit 1'
+$ kubectl -n compta patch job export -p '{"spec":{"ttlSecondsAfterFinished":20}}'
+$ sleep 60; kubectl -n compta logs job/export
+⟪à relever : error from server (NotFound): jobs.batch "export" not found⟫
+$ lq '{namespace="compta"}' 10 1h | jq -r '.data.result[].values[] | .[1]'
+⟪à relever : les deux lignes, collectées avant la suppression⟫
+```
+
+Le Job, ses Pods et leurs fichiers ont disparu ; les lignes sont dans Loki pour toute la rétention.
+
+## Essaie
+
+Dans le [lab Logs](/parcours/kubernetes/observabilite/lab-logs), où Loki et Fluent Bit sont installés :
+
+<Etapes>
+<Etape title="Voir les streams">
+`kubectl get --raw "$L/labels"`, puis `"$L/label/app/values"`. Combien de valeurs pour `app` ? Pourquoi `pod` n'apparaît-il pas dans la liste des labels ?
+</Etape>
+<Etape title="Filtrer puis parser">
+Trouve les paiements refusés pour « timeout banque » des 15 dernières minutes, et affiche seulement la commande et la durée avec `line_format`.
+</Etape>
+<Etape title="Compter">
+Écris le nombre de paiements refusés par `raison` sur 5 minutes, puis le p95 de `duree_ms` par `banque`.
+</Etape>
+<Etape title="Lire l'agent">
+`kubectl -n logging logs ds/fluent-bit | head` : repère la ligne qui annonce chaque fichier suivi (`inotify_fs_add`). Puis `kubectl -n logging get pods -o wide` : sur quels nœuds tourne-t-il ?
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Message ou symptôme | Cause |
+| --- | --- |
+| aucun log des Pods d'un nœud | l'agent ne tourne pas sur ce nœud (taint sans tolérance, `nodeSelector`) |
+| lignes coupées en morceaux | marqueur CRI `P` non géré : `multiline.parser: cri` |
+| `[input] tail.0 paused (mem buf overlimit)` ⟪à relever : message exact de Fluent Bit 5.2⟫ | le stockage ralentit, le tampon mémoire est plein ; risque de perte si les fichiers tournent avant la reprise |
+| `429 Too Many Requests … ingestion rate limit exceeded` ⟪à relever⟫ | dépassement de `ingestion_rate_mb` du tenant dans Loki |
+| `maximum active stream limit exceeded` ⟪à relever⟫ | trop de streams : un label à forte cardinalité |
+| `queries require at least one regexp or equality matcher that does not have an empty-compatible value` ⟪à relever⟫ | un sélecteur `{app=~".*"}` qui correspond à tout, refusé |
+| `max entries limit per query exceeded` ⟪à relever⟫ | `limit` au-dessus de `max_entries_limit_per_query` (5 000 par défaut) |
+| `__error__="JSONParserErr"` sur des lignes | ligne non JSON (une trace de pile, un message de démarrage) : `| __error__=""` pour les écarter |
+
+## À retenir
+
+- Les fichiers sont au format **CRI** (`horodatage flux F|P ligne`) : un agent doit recoller les lignes partielles, suivre la rotation par inode, retenir sa position, et gérer la contre-pression (`mem_buf_limit`, tampon disque).
+- L'agent est un **DaemonSet** qui doit **tolérer** tous les taints, sinon des nœuds entiers ne sont pas collectés, en silence.
+- Fluent Bit (C) est l'agent le plus léger ; Promtail n'est plus maintenu, Alloy le remplace.
+- Loki n'indexe que les **labels** : un stream par combinaison. Labels = peu de valeurs stables (namespace, app) ; Pod, nœud, identifiants = **structured metadata** ou dans la ligne.
+- LogQL : sélecteur de streams obligatoire, filtres de texte **avant** le parseur, `json`/`logfmt`/`pattern`, puis `count_over_time`, `rate`, `unwrap` + `quantile_over_time` pour des métriques tirées des logs.

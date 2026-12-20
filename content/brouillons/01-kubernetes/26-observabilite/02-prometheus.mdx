@@ -1,0 +1,351 @@
+---
+title: "Prometheus dans Kubernetes : scrape, découverte des cibles, kube-state-metrics, cAdvisor"
+description: "Le trajet d'un échantillon (découverte, relabeling, scrape, TSDB), kubernetes_sd_configs et ses labels __meta, Prometheus Operator avec ServiceMonitor et PodMonitor, qui expose quoi (kubelet, cAdvisor, kube-state-metrics, node-exporter), les cibles en échec et leurs vraies erreurs, et le coût de la cardinalité."
+duration: 22
+---
+
+metrics-server ne garde que la dernière valeur (chapitre 14, [Métriques](/parcours/kubernetes/depannage/metriques)). Pour savoir ce qui s'est passé à 3 h 12, il faut un système qui **collecte** les métriques de tout le cluster en continu, les **stocke** avec leur historique et permet de les **interroger**. Dans l'écosystème Kubernetes, ce système est presque toujours **Prometheus**, projet diplômé de la CNCF, et le format qu'il a imposé est devenu le standard de fait : le kubelet, l'API server, etcd, CoreDNS, les contrôleurs Ingress exposent tous un `/metrics` qu'il sait lire.
+
+Le défi propre à Kubernetes : les cibles **bougent sans arrêt**. Un Deployment de 30 Pods déployé dix fois par jour, c'est 300 adresses IP différentes par jour. Personne ne tient une liste de cibles à la main. Cette leçon montre comment Prometheus les **découvre** en lisant l'API, comment on choisit et renomme ce qu'il collecte, et ce que coûte chaque série.
+
+## Le trajet d'un échantillon
+
+Prometheus fonctionne en **pull** : c'est lui qui appelle chaque cible, à intervalle fixe, pour lire son `/metrics`. Une cible ne pousse rien.
+
+<Etapes>
+<Etape title="Découverte">
+Pour chaque bloc `kubernetes_sd_configs`, Prometheus ouvre un **watch** sur l'API (Pods, EndpointSlices, nœuds…, le mécanisme vu au chapitre 18). Chaque objet devient une **cible candidate**, avec un jeu de labels `__meta_kubernetes_…` qui décrivent l'objet.
+</Etape>
+<Etape title="Relabeling des cibles">
+Les règles `relabel_configs` s'appliquent à chaque candidate : garder ou jeter, construire l'adresse, choisir les labels de la cible. Tous les labels qui commencent par `__` sont ensuite **supprimés**.
+</Etape>
+<Etape title="Scrape">
+Une boucle par cible, toutes les `scrape_interval` (1 min par défaut, 15 s dans nos labs), avec un délai maximal `scrape_timeout` (10 s par défaut). Prometheus enregistre aussi, pour chaque cible, des séries automatiques : `up`, `scrape_duration_seconds`, `scrape_samples_scraped`, `scrape_series_added`.
+</Etape>
+<Etape title="Relabeling des métriques">
+Les règles `metric_relabel_configs` s'appliquent à **chaque échantillon** lu : c'est le dernier endroit pour jeter une métrique trop coûteuse avant qu'elle soit stockée.
+</Etape>
+<Etape title="Stockage (TSDB)">
+L'échantillon entre dans le **head block**, en mémoire, et dans le **WAL** (*write-ahead log*) sur disque pour survivre à un redémarrage. Toutes les 2 heures, le head est écrit en **bloc** immuable, puis les blocs sont compactés en blocs plus grands. Au-delà de la rétention (15 jours par défaut), ils sont supprimés.
+</Etape>
+<Etape title="Règles">
+Toutes les `evaluation_interval`, Prometheus évalue les règles d'enregistrement et d'alerte, et envoie les alertes actives à Alertmanager (leçon [Alertes et SLO](/parcours/kubernetes/observabilite/alertes-et-slo)).
+</Etape>
+</Etapes>
+
+<Schema src="/schemas/kubernetes/prometheus-dans-kubernetes.png" alt="Prometheus découvre ses cibles en lisant l'API Kubernetes, scrape le kubelet (avec cAdvisor), kube-state-metrics, node-exporter et les applications, stocke dans sa TSDB et envoie ses alertes à Alertmanager" />
+
+## Quelle installation ?
+
+### Ce que pèse kube-prometheus-stack
+
+La façon la plus répandue d'installer tout ça est le chart Helm **kube-prometheus-stack** (version 96.2.1, Prometheus Operator v0.95.2). Il installe l'operator, un Prometheus, un Alertmanager, Grafana, kube-state-metrics, node-exporter, et environ 25 ServiceMonitors et 150 règles d'alerte toutes prêtes.
+
+```bash
+$ helm install kps prometheus-community/kube-prometheus-stack --version 96.2.1 -n monitoring --create-namespace
+⟪à relever : sortie de helm install (raccourcie)⟫
+$ kubectl -n monitoring get pods
+⟪à relever : la liste des Pods de kube-prometheus-stack⟫
+$ docker stats --no-stream
+⟪à relever : mémoire des 3 nœuds du cluster avant et après kube-prometheus-stack, et mémoire par Pod (container_memory_working_set_bytes)⟫
+```
+
+⟪à relever : conclure avec les chiffres mesurés — mémoire totale ajoutée, nombre de séries actives (prometheus_tsdb_head_series), part de Grafana⟫
+
+Pour un cluster de production, c'est un excellent point de départ. Pour un cluster de lab à 8 Go partagés, et surtout pour **comprendre** chaque pièce, on monte la version minimale à la main.
+
+### L'installation minimale de ce chapitre
+
+| Pièce | Version | Rôle |
+| --- | --- | --- |
+| Prometheus Operator | v0.95.2 | transforme des objets `Prometheus`, `ServiceMonitor`, `PrometheusRule`… en StatefulSets et en configuration |
+| Prometheus | v3.17.0 | un seul réplica, rétention 1 jour, stockage `emptyDir` |
+| Alertmanager | v0.35.1 | un seul réplica |
+| kube-state-metrics | v2.21.0 | l'état des objets Kubernetes en métriques |
+| node-exporter | v1.13.1 | les métriques des machines, en DaemonSet |
+
+```bash
+$ kubectl create namespace monitoring
+$ curl -sSfL https://github.com/prometheus-operator/prometheus-operator/releases/download/v0.95.2/bundle.yaml | sed 's/^  namespace: default$/  namespace: monitoring/' | kubectl apply --server-side -f -
+$ kubectl apply -f prometheus.yaml
+```
+
+Le `bundle.yaml` de l'operator pèse 4,6 Mo, presque entièrement les schémas OpenAPI de ses CRD : `kubectl apply` côté client échouerait (l'annotation `last-applied-configuration` dépasse 256 Kio), d'où `--server-side` (chapitre 18, [Server-side apply](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)). Le cœur de `prometheus.yaml` :
+
+```yaml title="prometheus.yaml (extrait)"
+apiVersion: monitoring.coreos.com/v1
+kind: Prometheus
+metadata:
+  name: main
+  namespace: monitoring
+spec:
+  version: v3.17.0
+  replicas: 1
+  serviceAccountName: prometheus
+  serviceDiscoveryRole: EndpointSlice
+  scrapeInterval: 15s
+  evaluationInterval: 15s
+  retention: 1d
+  serviceMonitorSelector: {}          # tous les ServiceMonitors…
+  serviceMonitorNamespaceSelector: {} # …de tous les namespaces
+  podMonitorSelector: {}
+  podMonitorNamespaceSelector: {}
+  ruleSelector: {}
+  ruleNamespaceSelector: {}
+  alerting:
+    alertmanagers:
+      - {namespace: monitoring, name: alertmanager-operated, port: web}
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+```
+
+L'operator en tire un StatefulSet `prometheus-main` (un conteneur `prometheus` et un sidecar `config-reloader`) et un Service headless `prometheus-operated`. Le compte de service `prometheus` a besoin de lire `nodes`, `nodes/metrics`, `pods`, `services`, `endpointslices` et les URL `/metrics` et `/metrics/cadvisor`.
+
+```bash
+$ kubectl -n monitoring get pods
+⟪à relever : prometheus-operator, prometheus-main-0 (2/2), alertmanager-main-0 (2/2), node-exporter ×3⟫
+⟪à relever : mémoire mesurée de la pile minimale (docker stats et container_memory_working_set_bytes par Pod), à comparer avec kube-prometheus-stack⟫
+```
+
+Pour interroger Prometheus sans `port-forward`, on passe par le proxy de l'API server, comme pour le `/metrics` d'un Pod :
+
+```bash
+$ P=/api/v1/namespaces/monitoring/services/prometheus:9090/proxy
+$ kubectl get --raw "$P/api/v1/query?query=up" | jq -r '.data.result[] | "\(.metric.job)\t\(.metric.instance)\t\(.value[1])"'
+⟪à relever : up pour chaque cible (job, instance, 0 ou 1)⟫
+```
+
+## La découverte : kubernetes_sd_configs
+
+### À la main, sans operator
+
+Avant de laisser l'operator écrire la configuration, voici ce qu'il faut écrire soi-même. Le rôle `pod` fait de **chaque port de chaque conteneur** de chaque Pod une cible candidate :
+
+```yaml title="prometheus.yml (config écrite à la main)"
+scrape_configs:
+  - job_name: pods-annotes
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      # 1. Ne garder que les Pods qui le demandent par une annotation.
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        regex: "true"
+        action: keep
+      # 2. Et seulement le port nommé « http-metrics ».
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: http-metrics
+        action: keep
+      # 3. Le chemin, s'il est donné en annotation.
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      # 4. Des labels lisibles sur toutes les séries de la cible.
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+      # 5. Recopier les labels du Pod : app=api devient le label app.
+      - action: labelmap
+        regex: __meta_kubernetes_pod_label_(.+)
+```
+
+Les rôles disponibles et ce qu'ils produisent :
+
+| Rôle | Une cible par… | Labels utiles |
+| --- | --- | --- |
+| `node` | nœud (adresse du kubelet, port 10250) | `__meta_kubernetes_node_name`, `…_node_label_<nom>` |
+| `pod` | port déclaré de chaque conteneur (ou Pod sans port) | `…_pod_name`, `…_pod_label_<nom>`, `…_pod_annotation_<nom>`, `…_pod_container_port_name`, `…_pod_node_name`, `…_pod_phase`, `…_pod_ready` |
+| `service` | port de Service (pour des sondes « boîte noire ») | `…_service_name`, `…_service_port_name` |
+| `endpointslice` | adresse × port de chaque EndpointSlice | `…_endpointslice_port_name`, `…_endpointslice_endpoint_conditions_ready`, plus les labels du Service et du Pod |
+| `endpoints` | idem, via l'ancienne API Endpoints, dépréciée depuis Kubernetes 1.33 | idem |
+| `ingress` | règle d'Ingress | `…_ingress_host`, `…_ingress_path` |
+
+Les caractères qui ne sont pas permis dans un nom de label sont remplacés par `_` : l'annotation `prometheus.io/scrape` devient `__meta_kubernetes_pod_annotation_prometheus_io_scrape`.
+
+### Le relabeling, règle par règle
+
+Chaque règle lit les valeurs de `source_labels`, les **joint** avec `;`, applique la `regex` (ancrée des deux côtés : `api` ne correspond pas à `api-v2`), puis agit :
+
+| `action` | Effet |
+| --- | --- |
+| `replace` (défaut) | écrit `replacement` (avec `$1`, `$2`… des groupes) dans `target_label`, si la regex correspond |
+| `keep` / `drop` | garde / jette la cible (ou l'échantillon) si la regex correspond |
+| `keepequal` / `dropequal` | garde / jette si la valeur jointe est égale à celle de `target_label` |
+| `labelmap` | copie chaque label dont le **nom** correspond, renommé selon `replacement` |
+| `labeldrop` / `labelkeep` | supprime / ne garde que les labels dont le **nom** correspond |
+| `hashmod` | écrit le hash de la valeur modulo `modulus` : sert à répartir les cibles entre plusieurs Prometheus |
+| `lowercase` / `uppercase` | change la casse |
+
+Trois labels spéciaux pilotent le scrape lui-même : `__address__` (hôte:port), `__scheme__` (`http`/`https`) et `__metrics_path__`. Et deux erreurs classiques :
+
+- confondre `relabel_configs` (sur les **cibles**, avant le scrape, avec les `__meta_*`) et `metric_relabel_configs` (sur les **échantillons**, après, où les `__meta_*` n'existent plus) ;
+- oublier qu'une regex est ancrée : `regex: api` ne garde **pas** `api-7d9c-x2x4q`. Il faut `api-.*`.
+
+La page des cibles montre, pour chacune, les labels **avant** relabeling (`discoveredLabels`) et **après** (`labels`). C'est l'outil de débogage de toute règle :
+
+```bash
+$ kubectl get --raw "$P/api/v1/targets?state=active" | jq '.data.activeTargets[] | select(.labels.job=="boutique/api") | {discoveredLabels, labels, health, lastError}' | head -60
+⟪à relever : une cible api avec ses __meta_kubernetes_* (raccourcis) et ses labels finaux⟫
+```
+
+### Avec l'operator : ServiceMonitor et PodMonitor
+
+Prometheus Operator remplace ces blocs par deux ressources déclaratives, plus simples à distribuer : chaque équipe livre le **ServiceMonitor** de son appli avec son chart.
+
+```yaml title="podmonitor-api.yaml"
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: api
+  namespace: boutique
+spec:
+  selector:
+    matchLabels: {app: api}        # les Pods à scraper
+  podMetricsEndpoints:
+    - port: http-metrics           # le NOM du port du conteneur
+      interval: 15s
+```
+
+| | PodMonitor | ServiceMonitor |
+| --- | --- | --- |
+| sélectionne | des Pods, par leurs labels | des **Services**, par leurs labels, puis leurs endpoints |
+| découverte générée | rôle `pod` | rôle `endpointslice` (ou `endpoints`) |
+| port désigné par | le nom du port du **conteneur** | le nom du port du **Service** |
+| bon pour | DaemonSets, Pods sans Service, sidecars | le cas général |
+
+L'operator traduit chaque objet en un bloc `scrape_configs` complet, avec tout le relabeling vu plus haut, et l'écrit compressé dans un Secret. Tu peux le lire :
+
+```bash
+$ kubectl -n monitoring get secret prometheus-main -o jsonpath='{.data.prometheus\.yaml\.gz}' | base64 -d | gunzip | grep -A40 'job_name: podMonitor/boutique/api/0'
+⟪à relever : le bloc généré pour le PodMonitor api (kubernetes_sd_configs role pod, namespaces, relabel keep sur le label app et le port)⟫
+```
+
+Le `job` des séries vaut `<namespace>/<nom du PodMonitor>` pour un PodMonitor, et le **nom du Service** pour un ServiceMonitor ; l'operator ajoute toujours `namespace`, `pod`, `container`, et `service` et `endpoint` pour un ServiceMonitor.
+
+<Encadre type="danger" title="Le ServiceMonitor ignoré en silence">
+Un Prometheus ne lit que les ServiceMonitors qui correspondent à son `serviceMonitorSelector` **et** dont le namespace correspond à `serviceMonitorNamespaceSelector`. Un sélecteur absent (`nil`) ne sélectionne **rien** ; `{}` sélectionne **tout**. Avec kube-prometheus-stack, le sélecteur par défaut est `release: <nom de la release Helm>` : un ServiceMonitor sans ce label n'est jamais lu. Aucune erreur, aucun event : la cible n'apparaît simplement pas. C'est la panne la plus fréquente des tickets « mes métriques ne remontent pas ». Même règle pour `ruleSelector` et les PrometheusRules (tu la rencontreras dans le [lab Alertes](/parcours/kubernetes/observabilite/lab-alertes)).
+</Encadre>
+
+## Qui expose quoi
+
+Les métriques d'un cluster viennent de quatre familles de sources, et confondre leurs rôles mène à des requêtes fausses.
+
+| Source | Où | Ce qu'elle mesure | Exemples |
+| --- | --- | --- | --- |
+| **kubelet** `/metrics` | chaque nœud, port 10250 (HTTPS) | le kubelet lui-même, les volumes des Pods | `kubelet_running_pods`, `kubelet_volume_stats_available_bytes` |
+| **cAdvisor** `/metrics/cadvisor` | intégré au kubelet, même port | la consommation **réelle** de chaque conteneur, lue dans les cgroups | `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_cpu_cfs_throttled_periods_total` |
+| **kube-state-metrics** | un Deployment | l'**état déclaré** des objets, lu dans l'API : rien n'est mesuré sur les nœuds | `kube_pod_container_status_restarts_total`, `kube_pod_container_resource_limits`, `kube_node_status_condition` |
+| **node-exporter** | un DaemonSet en `hostNetwork` | la **machine** : CPU, mémoire, disques, réseau, systèmes de fichiers | `node_cpu_seconds_total`, `node_filesystem_avail_bytes` |
+
+Le kubelet expose aussi `/metrics/resource` (le petit jeu de métriques lu par metrics-server) et `/metrics/probes` (le résultat de chaque sonde). Les composants du control plane ont leur propre `/metrics` : l'API server (le Service `default/kubernetes`), le scheduler (port 10259), le controller-manager (10257), etcd (2381 en HTTP sur un cluster kubeadm).
+
+Lis ce que voit kube-state-metrics pour un Pod, puis ce que voit cAdvisor pour le même Pod :
+
+```bash
+$ kubectl get --raw "$P/api/v1/query?query=kube_pod_info{namespace=\"boutique\",pod=~\"api-.*\"}" | jq -c '.data.result[0].metric'
+⟪à relever : labels de kube_pod_info (namespace, pod, uid, node, host_ip, pod_ip, created_by_kind, created_by_name, priority_class…)⟫
+$ kubectl get --raw "$P/api/v1/query?query=container_memory_working_set_bytes{namespace=\"boutique\",pod=~\"api-.*\"}" | jq -c '.data.result[] | [.metric.container, .metric.id, .value[1]]'
+⟪à relever : une ligne par cgroup : container="" (le Pod entier), container="api", et éventuellement le conteneur pause⟫
+```
+
+Le second résultat montre un piège classique : cAdvisor exporte une série par **cgroup**, donc une pour le Pod entier (`container=""`) en plus de celle de chaque conteneur. Additionner sans filtrer compte tout **deux fois**. Toutes les requêtes sur les métriques `container_*` filtrent donc `container!=""` (et souvent `container!="POD"`).
+
+<Encadre type="info" title="kube_pod_labels est vide par défaut">
+kube-state-metrics n'exporte **aucun** label de Pod par défaut : `kube_pod_labels` n'a que `namespace`, `pod` et `uid`. Pour l'utiliser dans des jointures (« la mémoire par équipe »), il faut lister les labels voulus : `--metric-labels-allowlist=pods=[app,equipe]`. Chaque label ajouté multiplie potentiellement les séries : on ne met jamais `pods=[*]` sur un gros cluster.
+</Encadre>
+
+## Les cibles en échec, et leurs vraies erreurs
+
+`up == 0` liste les cibles qu'on n'a pas pu lire. `lastError` dit pourquoi :
+
+```bash
+$ kubectl get --raw "$P/api/v1/targets?state=active" | jq -r '.data.activeTargets[] | select(.health!="up") | "\(.scrapePool)  \(.scrapeUrl)\n    \(.lastError)"'
+```
+
+Les erreurs que tu rencontreras sur un cluster kubeadm :
+
+| `lastError` | Cause | Correction |
+| --- | --- | --- |
+| `Get "https://172.18.0.3:10250/metrics": tls: failed to verify certificate: x509: cannot validate certificate for 172.18.0.3 because it doesn't contain any IP SANs` ⟪à relever : message exact⟫ | le certificat auto-signé du kubelet, comme pour metrics-server au chapitre 14 | `tlsConfig.insecureSkipVerify: true` (lab), ou des certificats de kubelet signés par le cluster (`serverTLSBootstrap`) |
+| `server returned HTTP status 403 Forbidden` | le compte de service de Prometheus n'a pas `get` sur `nodes/metrics` | compléter le ClusterRole |
+| `server returned HTTP status 401 Unauthorized` | pas de jeton envoyé (`bearerTokenFile` ou `authorization` manquant) | ajouter l'authentification au endpoint |
+| `Get "https://172.18.0.2:10259/metrics": dial tcp 172.18.0.2:10259: connect: connection refused` ⟪à relever⟫ | kubeadm lance le scheduler et le controller-manager avec `--bind-address=127.0.0.1` : injoignables depuis un Pod | changer `--bind-address` dans le manifeste statique (chapitre 15), ou les scraper depuis le nœud |
+| `context deadline exceeded` | la cible a mis plus que `scrape_timeout` à répondre (souvent un `/metrics` énorme) | réduire ce qu'elle expose, ou augmenter le délai |
+| `sample limit exceeded` | plus d'échantillons que `sampleLimit` : **tout** le scrape est rejeté | corriger la cardinalité de la cible |
+
+### Expérience : casser le ServiceMonitor du kubelet
+
+Retire la ligne `insecureSkipVerify` du ServiceMonitor `kubelet` et observe :
+
+```bash
+$ kubectl -n monitoring patch servicemonitor kubelet --type=json -p '[{"op":"remove","path":"/spec/endpoints/1/tlsConfig/insecureSkipVerify"}]'
+$ sleep 60; kubectl get --raw "$P/api/v1/query?query=up{job=\"kubelet\"}" | jq -r '.data.result[] | "\(.metric.metrics_path) \(.metric.node) \(.value[1])"'
+⟪à relever : up=0 pour /metrics/cadvisor sur les trois nœuds, up=1 pour /metrics⟫
+```
+
+Une minute de délai : le temps que l'operator réécrive le Secret, que le kubelet du nœud de Prometheus mette à jour le volume monté, que `config-reloader` déclenche le rechargement, puis qu'un scrape échoue. Et pendant ce temps, toutes les requêtes et alertes qui utilisent `container_*` **ne renvoient plus rien**, sans erreur. C'est pourquoi la première alerte à installer est `up == 0` (et `absent()` sur les métriques critiques, leçon suivante). Remets la ligne avec `kubectl apply -f prometheus.yaml`.
+
+## La cardinalité, mesurée
+
+```bash
+$ kubectl get --raw "$P/api/v1/query?query=prometheus_tsdb_head_series" | jq -r '.data.result[0].value[1]'
+⟪à relever : nombre de séries actives de la pile minimale⟫
+$ kubectl get --raw "$P/api/v1/status/tsdb" | jq -r '.data.seriesCountByMetricName[:10][] | "\(.value)\t\(.name)"'
+⟪à relever : les 10 métriques qui ont le plus de séries⟫
+$ kubectl get --raw "$P/api/v1/query?query=process_resident_memory_bytes{job=\"prometheus-operated\"}/prometheus_tsdb_head_series" | jq -r '.data.result[0].value[1]'
+⟪à relever : octets de mémoire résidente par série active⟫
+```
+
+⟪à relever : commenter le classement — en général les histogrammes de l'API server (apiserver_request_duration_seconds_bucket, etcd_request_duration_seconds_bucket) et de cAdvisor dominent⟫
+
+Les leviers, du plus efficace au plus fin :
+
+1. **Ne pas collecter** : une cible inutile ne coûte rien si on ne la scrape pas.
+2. **Jeter à l'entrée** avec `metric_relabel_configs` (`metricRelabelings` dans un ServiceMonitor). Le ServiceMonitor `apiserver` du lab jette les seaux `apiserver_request_duration_seconds_bucket` ; celui de cAdvisor jette `container_tasks_state` et `container_memory_failures_total` :
+
+```yaml
+      metricRelabelings:
+        - sourceLabels: [__name__]
+          regex: container_(tasks_state|memory_failures_total|blkio_device_usage_total)
+          action: drop
+```
+
+3. **Retirer un label** coûteux (`labeldrop`), à condition que les séries restent distinctes sans lui : sinon Prometheus reçoit deux échantillons pour la même série et rejette les doublons.
+4. **Plafonner** : `sampleLimit` (ou `sample_limit`) rejette le scrape entier d'une cible qui dépasse la limite, `labelLimit` celui d'une cible qui a trop de labels. C'est un fusible, pas une solution : la cible devient `up == 0`.
+
+La requête qui trouve le coupable après coup, à lancer avec précaution sur un gros Prometheus (elle touche toutes les séries) :
+
+```text
+topk(10, count by (__name__, job) ({__name__=~".+"}))
+```
+
+## Essaie
+
+Dans le [lab PromQL](/parcours/kubernetes/observabilite/lab-promql), où la pile est déjà installée :
+
+<Etapes>
+<Etape title="Lister les cibles">
+Avec `/api/v1/targets`, liste chaque `scrapePool`, son nombre de cibles et leur santé. Combien de cibles a le pool du kubelet, et pourquoi deux fois le nombre de nœuds ?
+</Etape>
+<Etape title="Lire le relabeling">
+Choisis une cible `node-exporter` et compare `discoveredLabels` et `labels`. Quel `__meta_kubernetes_…` est devenu le label `node` ?
+</Etape>
+<Etape title="Lire la configuration générée">
+Décode le Secret `prometheus-main` et retrouve le bloc généré pour le PodMonitor `api`. Quelle règle garde seulement le port `http-metrics` ?
+</Etape>
+<Etape title="Classer la cardinalité">
+Avec `/api/v1/status/tsdb`, trouve les trois métriques les plus coûteuses. Viennent-elles de cAdvisor, de kube-state-metrics, ou de l'API server ?
+</Etape>
+</Etapes>
+
+## À retenir
+
+- Prometheus **tire** les métriques. Trajet d'un échantillon : découverte (watch sur l'API) → `relabel_configs` → scrape → `metric_relabel_configs` → head + WAL → blocs de 2 h → rétention.
+- `kubernetes_sd_configs` produit des cibles avec des labels `__meta_kubernetes_*`, supprimés après le relabeling. `discoveredLabels` dans `/api/v1/targets` sert à déboguer toute règle. Les regex sont ancrées.
+- L'operator traduit ServiceMonitor (Services, port du Service) et PodMonitor (Pods, port du conteneur) en configuration. Un objet que le **sélecteur** du Prometheus ne retient pas est ignoré **en silence**.
+- cAdvisor (dans le kubelet) mesure la consommation réelle ; kube-state-metrics traduit l'état des objets ; node-exporter mesure la machine. Filtre `container!=""` sur les métriques `container_*`.
+- Une cible en échec : `up == 0` et `lastError`. Sur kubeadm : x509 du kubelet, scheduler et controller-manager sur 127.0.0.1.
+- Le coût est en **séries actives**. On jette à l'entrée (`metricRelabelings`), on surveille `prometheus_tsdb_head_series` et `/api/v1/status/tsdb`.

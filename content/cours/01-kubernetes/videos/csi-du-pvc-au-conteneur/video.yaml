@@ -1,0 +1,129 @@
+# Vidéo de l'étape stockage-avance/csi-en-profondeur (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/csi-du-pvc-au-conteneur
+# Séquence du pilote csi-driver-host-path v1.19.0 avec --enable-attach : CreateVolume (external-provisioner),
+# VolumeAttachment (contrôleur attach/detach) et ControllerPublishVolume (external-attacher),
+# puis NodeStageVolume et NodePublishVolume appelés par le kubelet, et le démontage à l'envers.
+kicker: "<b>kubernetes</b> · stockage avancé"
+
+scenes:
+  - title: Un PVC, et un pilote CSI
+    beats:
+      - text: Un **PVC** de 1 Gio arrive. Sa classe désigne le pilote `hostpath.csi.k8s.io`.
+        show: [pvc]
+        hide: [pv, pod, va, call, recap, l-prov-pv, l-sched-pod, l-adc-va, l-va-att]
+        focus: [pvc]
+      - text: Aucun composant du control plane ne parle au pilote. Ce sont des **sidecars**, dans le Pod du pilote, qui surveillent l'API.
+        focus: [prov, att, drv-c]
+      - text: L'**external-provisioner** voit le PVC, et reconnaît le nom de son pilote.
+        focus: [prov, pvc]
+        flow: [{ path: l-pvc-prov, at: 0.4, reverse: true }]
+
+  - title: "1 · CreateVolume"
+    beats:
+      - text: Il appelle `CreateVolume` sur le socket du pilote, avec un nom tiré de l'uid du PVC.
+        show: [call]
+        set: [{ id: call, text: "CreateVolume  name: pvc-&lt;uid&gt;  1Gi" }]
+        focus: [prov, drv-c, sock-c]
+        flow: [{ path: l-prov-drv, at: 0.5 }]
+      - text: "Rejoué après une erreur, le même nom ne crée pas un second volume : l'appel est **idempotent**."
+        focus: [call]
+      - text: Le pilote répond avec un identifiant et sa topologie. Le provisioner crée le **PV**, et le PVC est lié.
+        show: [pv, l-prov-pv]
+        focus: [pv, pvc]
+        flow: [{ path: l-prov-pv, at: 0.3 }]
+        set: [{ id: pvc-status, text: Bound, at: 1.0 }]
+        cls: [{ id: pvc-status, remove: wait, add: ok, at: 1.0 }]
+
+  - title: "2 · Attacher au nœud"
+    beats:
+      - text: Un **Pod** qui monte ce PVC arrive. Le scheduler le place sur **node01**.
+        hide: [call]
+        show: [pod, l-sched-pod]
+        focus: [pod, sched]
+        flow: [{ path: l-sched-pod, at: 0.4 }]
+        set: [{ id: pod-node, text: "nœud : <span class=\"amber\">node01</span>", at: 1.0 }]
+      - text: Le contrôleur **attach/detach** voit un volume à attacher à node01. Il crée un **VolumeAttachment**.
+        show: [va, l-adc-va]
+        focus: [adc, va]
+        flow: [{ path: l-adc-va, at: 0.3 }]
+      - text: L'**external-attacher** le voit et appelle `ControllerPublishVolume` avec le nodeID de node01.
+        show: [call, l-va-att]
+        set: [{ id: call, text: "ControllerPublishVolume  node01" }]
+        focus: [att, drv-c, va]
+        flow: [{ path: l-va-att, at: 0.3, reverse: true }, { path: l-att-drv, at: 1.2 }]
+      - text: "Sur un cloud, c'est ici que le disque est branché à la machine. Le VolumeAttachment passe à **attached: true**."
+        focus: [va]
+        set: [{ id: va-status, text: "attached: true", at: 0.6 }]
+        cls: [{ id: va-status, remove: wait, add: ok, at: 0.6 }]
+
+  - title: "3 · Préparer le nœud"
+    beats:
+      - text: Sur node01, le **kubelet** attendait ce feu vert. Côté nœud, c'est lui qui appelle le pilote.
+        hide: [call]
+        focus: [kubelet, va]
+        set: [{ id: pod-status, text: ContainerCreating }]
+      - text: "`NodeStageVolume` : formater si besoin, puis monter le volume **une fois pour le nœud**."
+        show: [call]
+        set:
+          - { id: call, text: "NodeStageVolume  →  globalmount" }
+          - { id: m-global, text: "<span class=\"amber\">…/plugins/kubernetes.io/csi/\n  hostpath.csi.k8s.io/…/globalmount</span>", at: 1.4 }
+        focus: [kubelet, drv-n, mounts]
+        flow: [{ path: l-kubelet-drv, at: 0.4 }, { path: l-drv-mounts, at: 1.0 }]
+      - text: Un deuxième Pod du même nœud qui monterait ce volume réutiliserait ce montage.
+        focus: [mounts]
+
+  - title: "4 · Publier pour le Pod"
+    beats:
+      - text: "`NodePublishVolume` : un montage lié, dans le dossier **de ce Pod**."
+        set:
+          - { id: call, text: "NodePublishVolume  →  pods/&lt;uid&gt;/…/mount" }
+          - { id: m-pod, text: "<span class=\"amber\">…/pods/&lt;uid&gt;/volumes/\n  kubernetes.io~csi/pvc-…/mount</span>", at: 1.2 }
+        focus: [kubelet, drv-n, mounts]
+        flow: [{ path: l-kubelet-drv, at: 0.3 }, { path: l-drv-mounts, at: 0.9 }]
+      - text: Le runtime monte ce dossier dans le conteneur, sur **/data**. Le Pod démarre.
+        focus: [ctr, pod]
+        flow: [{ path: l-mounts-ctr, at: 0.3 }]
+        set: [{ id: pod-status, text: Running, at: 1.2 }]
+        cls: [{ id: pod-status, remove: wait, add: ok, at: 1.2 }]
+      - text: "Dans le conteneur, rien ne trahit CSI : un dossier, et un système de fichiers."
+        focus: [ctr]
+
+  - title: Et à l'envers
+    beats:
+      - text: "Le Pod est supprimé : `NodeUnpublishVolume`, puis `NodeUnstageVolume` quand plus aucun Pod du nœud ne s'en sert."
+        set:
+          - { id: call, text: "NodeUnpublishVolume · NodeUnstageVolume" }
+          - { id: pod-status, text: Terminating }
+          - { id: m-pod, text: "<span class=\"dim\">…/pods/&lt;uid&gt;/volumes/\n  kubernetes.io~csi/pvc-…/mount</span>", at: 1.0 }
+          - { id: m-global, text: "<span class=\"dim\">…/plugins/kubernetes.io/csi/\n  hostpath.csi.k8s.io/…/globalmount</span>", at: 2.0 }
+        cls: [{ id: pod-status, remove: ok, add: wait }]
+        focus: [kubelet, drv-n, mounts]
+      - text: Le VolumeAttachment est supprimé, et l'attacher appelle `ControllerUnpublishVolume`.
+        hide: [pod, l-sched-pod]
+        set:
+          - { id: call, text: "ControllerUnpublishVolume" }
+          - { id: va-status, text: "supprimé", at: 1.0 }
+        cls: [{ id: va-status, remove: ok, add: ko, at: 1.0 }]
+        focus: [att, va]
+      - text: Enfin, le PVC supprimé avec une politique **Delete**, le provisioner appelle `DeleteVolume`.
+        set: [{ id: call, text: "DeleteVolume" }]
+        hide: [va, l-adc-va, l-va-att]
+        focus: [prov, pv]
+      - text: "Un pilote se désinstalle **après** ses volumes : sans lui, personne ne peut faire ces appels."
+        focus: [drv-c, drv-n]
+
+  - title: En résumé
+    beats:
+      - text: "Le provisioner crée, l'attacher attache, le kubelet prépare et publie. Une panne ? Trouve l'étape, puis lis les logs de **son appelant**."
+        hide: [call, cp, sched, adc]
+        show: [pvc, pv, pod, va, recap, l-va-att]
+        focus: []
+        set:
+          - { id: pod-status, text: Running }
+          - { id: va-status, text: "attached: true" }
+          - { id: m-global, text: "<span class=\"amber\">…/plugins/kubernetes.io/csi/\n  hostpath.csi.k8s.io/…/globalmount</span>" }
+          - { id: m-pod, text: "<span class=\"amber\">…/pods/&lt;uid&gt;/volumes/\n  kubernetes.io~csi/pvc-…/mount</span>" }
+        cls:
+          - { id: pod-status, remove: wait, add: ok }
+          - { id: va-status, remove: ko, add: ok }
+        hold: 6

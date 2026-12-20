@@ -1,0 +1,340 @@
+---
+title: "PromQL pour Kubernetes : rate, agrégations, histogrammes, requêtes utiles"
+description: "Ce que calculent vraiment rate, irate et increase (extrapolation, redémarrages de compteurs), les agrégations by et without, les jointures avec kube_pod_info et kube_pod_labels (on, group_left), histogram_quantile, et les requêtes exactes pour le throttling, la mémoire face à la limit, les redémarrages, les PVC pleins et les nœuds NotReady."
+duration: 22
+---
+
+Prometheus contient maintenant des dizaines de milliers de séries. Encore faut-il savoir leur poser une question. « Quels conteneurs sont throttlés ? » « Lequel va bientôt être OOMKilled ? » « Quelle équipe consomme le plus de mémoire au-delà de ses requests ? » Chacune de ces questions tient en une requête **PromQL**, à condition de savoir exactement ce que fait chaque fonction. Beaucoup de tableaux de bord affichent des chiffres faux sans que personne ne s'en aperçoive : une moyenne de pourcentages, un `rate` sur une fenêtre trop courte, une division dont les labels ne correspondent pas et qui renvoie… rien.
+
+Toutes les requêtes de cette leçon ont été jouées sur la pile du chapitre, avec l'appli du [lab PromQL](/parcours/kubernetes/observabilite/lab-promql). Pour les lancer depuis un terminal :
+
+```bash
+$ q() { kubectl get --raw "/api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/query?query=$(jq -rn --arg q "$1" '$q|@uri')" | jq -r '.data.result[] | "\(.metric | del(.__name__) | to_entries | map("\(.key)=\(.value)") | join(","))  \(.value[1])"'; }
+$ q 'up{job="kube-state-metrics"}'
+⟪à relever⟫
+```
+
+## Les types et les sélecteurs
+
+Une expression PromQL produit l'un de ces types :
+
+| Type | Ce que c'est | Exemple |
+| --- | --- | --- |
+| **instant vector** | pour chaque série, **un** échantillon, à l'instant de l'évaluation | `container_memory_working_set_bytes` |
+| **range vector** | pour chaque série, **tous** les échantillons d'une fenêtre | `container_cpu_usage_seconds_total[5m]` |
+| **scalar** | un nombre seul | `0.95`, `scalar(...)` |
+
+Un range vector ne se dessine pas : il ne sert qu'en argument d'une fonction (`rate`, `max_over_time`…). Les **sélecteurs** filtrent par labels : `=`, `!=`, `=~` (regex, ancrée), `!~`. Le nom est un label comme un autre : `{__name__=~"kube_pod_container_status_.*"}`.
+
+Un instant vector prend, pour chaque série, le **dernier échantillon dans les 5 minutes** qui précèdent l'instant demandé (le *lookback delta*). Quand une cible disparaît (Pod supprimé), Prometheus écrit un **marqueur d'obsolescence** (*staleness marker*) et la série disparaît aussitôt des résultats. Mais si Prometheus lui-même ne peut plus scraper (`up == 0`), il n'écrit rien : la dernière valeur reste visible **jusqu'à 5 minutes**. Une jauge figée pendant 5 minutes est un signe classique de cible tombée.
+
+## rate, irate, increase
+
+### Ce que calcule rate
+
+`rate(x[5m])` renvoie le **débit moyen par seconde** d'un counter sur les 5 dernières minutes. Concrètement :
+
+1. Prendre les échantillons de la fenêtre. S'il y en a moins de deux : pas de résultat.
+2. Corriger les **redémarrages** : chaque fois que la valeur baisse, le compteur est reparti de zéro, et Prometheus ajoute la valeur d'avant la chute à tous les échantillons suivants.
+3. Calculer `(dernier − premier) / (t_dernier − t_premier)`.
+4. **Extrapoler** jusqu'aux bords de la fenêtre : le premier et le dernier échantillon ne tombent presque jamais pile sur les bords. L'extrapolation est limitée : si l'écart avec un bord dépasse 1,1 fois l'intervalle moyen entre échantillons, on n'extrapole que d'un demi-intervalle de ce côté, et jamais en dessous de zéro.
+
+Un exemple chiffré, scrape toutes les 15 s, fenêtre `[1m]`, échantillons à 3 s, 18 s, 33 s et 48 s de la fenêtre :
+
+| t (s) | 3 | 18 | 33 | 48 |
+| --- | --- | --- | --- | --- |
+| valeur | 100 | 130 | 160 | 190 |
+
+`rate` = (190 − 100) / 45 = **2 par seconde**. `increase(x[1m])` vaut `rate × 60` = **120**, alors qu'on n'a **vu** que 90 requêtes : l'extrapolation estime celles d'avant le premier échantillon et d'après le dernier. C'est pourquoi `increase` renvoie souvent des nombres **non entiers** (`increase(kube_pod_container_status_restarts_total[1h])` = 2,0689…), ce qui surprend toujours la première fois.
+
+Avec un redémarrage, valeurs 100, 130, **5**, 35 : la chute de 130 à 5 est un redémarrage, Prometheus corrige en 100, 130, 135, 165, soit un `rate` de 65 / 45 = 1,44 par seconde. Si le Pod a redémarré **deux fois** entre deux scrapes, ou si le compteur est reparti puis a dépassé son ancienne valeur avant le scrape suivant, l'information est perdue. Aucune fonction ne peut la retrouver.
+
+### irate : les deux derniers échantillons
+
+`irate(x[5m])` n'utilise que les **deux derniers** échantillons de la fenêtre : (190 − 160) / 15 = 2. La fenêtre ne sert qu'à dire jusqu'où chercher ces deux points. Résultat : une courbe très réactive et très bruitée, qui **saute** les pics situés entre deux points d'affichage d'un graphique. À réserver aux graphiques zoomés, **jamais** aux alertes ni aux règles d'enregistrement.
+
+### Quelle fenêtre ?
+
+La fenêtre doit contenir **au moins quatre intervalles de scrape**. Avec un scrape de 15 s, `[1m]` est un minimum ; `[30s]` ne contient parfois qu'un échantillon (un scrape en retard, un échantillon manqué) et la série **disparaît** du résultat. Avec un scrape d'une minute, `[1m]` ne marche jamais. Grafana calcule pour ça `$__rate_interval`, qui vaut au moins quatre fois l'intervalle de scrape.
+
+| Fonction | Résultat | Usage |
+| --- | --- | --- |
+| `rate(c[5m])` | débit moyen par seconde, extrapolé | alertes, règles, tableaux de bord |
+| `irate(c[5m])` | débit entre les deux derniers points | graphiques très zoomés seulement |
+| `increase(c[1h])` | `rate × durée` : nombre estimé d'événements | « combien de redémarrages en une heure » |
+| `delta(g[1h])` | différence d'une **jauge** sur la fenêtre | jamais sur un counter |
+| `deriv(g[1h])`, `predict_linear(g[6h], 4*3600)` | pente d'une jauge (régression linéaire), projection | « le disque sera plein dans 4 h » |
+
+<Encadre type="info" title="Les modificateurs anchored et smoothed">
+Depuis Prometheus 3.16, deux modificateurs de fenêtre sont stables : `rate(x[5m] anchored)` part du dernier échantillon **avant** la fenêtre au lieu d'extrapoler, ce qui donne des `increase` entiers quand le compteur l'est ; `smoothed` interpole la valeur aux bords de la fenêtre. ⟪à vérifier sur Prometheus 3.17 : increase(x[5m] anchored) entier sur un compteur de redémarrages⟫ Ils ne changent rien au conseil sur la taille de la fenêtre, et la plupart des règles publiées utilisent encore la forme classique : c'est celle de ce chapitre.
+</Encadre>
+
+## Agréger : by, without, et l'ordre des opérations
+
+Les opérateurs d'agrégation (`sum`, `avg`, `min`, `max`, `count`, `topk`, `bottomk`, `quantile`, `count_values`, `stddev`) réduisent un vecteur en groupes :
+
+```text
+sum by (namespace) (rate(container_cpu_usage_seconds_total{container!=""}[5m]))
+sum without (instance, pod) (rate(http_requests_total[5m]))
+```
+
+- `by (l1, l2)` : ne **garde** que ces labels.
+- `without (l1)` : garde **tous les autres**. Plus robuste quand une cible ajoute des labels (`node`, `endpoint`…) : la requête n'a pas à les connaître.
+
+La règle d'or : **`rate` d'abord, `sum` ensuite**. `rate(sum(x)[5m:])` additionne des compteurs de Pods différents, puis voit une « chute » chaque fois qu'un Pod disparaît : un faux redémarrage, et un débit faux. `sum(rate(x[5m]))` calcule le débit de chaque compteur (redémarrages corrigés), puis additionne des débits : correct.
+
+Deuxième piège : **la moyenne d'un rapport n'est pas le rapport des sommes**. Le taux d'erreurs global n'est pas `avg(taux d'erreurs par Pod)` (un Pod qui sert 2 requêtes dont 1 en erreur pèserait autant qu'un Pod qui en sert 10 000) :
+
+```text
+  sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[5m]))
+/
+  sum(rate(http_requests_total{namespace="boutique"}[5m]))
+```
+
+```bash
+$ q 'sum(rate(http_requests_total{namespace="boutique",status=~"5.."}[5m])) / sum(rate(http_requests_total{namespace="boutique"}[5m]))'
+⟪à relever : environ 0,1 avec le générateur de trafic du lab (2 requêtes sur 20 en 5xx)⟫
+```
+
+## Combiner deux vecteurs : on, ignoring, group_left
+
+### La correspondance par défaut
+
+`a / b` associe chaque série de `a` à la série de `b` qui a **exactement les mêmes labels** (sauf `__name__`). Si aucune ne correspond, la série disparaît du résultat. **Sans erreur.** C'est la cause numéro un des requêtes qui renvoient un résultat vide.
+
+Exemple : la mémoire d'un conteneur rapportée à sa limit.
+
+```text
+container_memory_working_set_bytes{container!=""}
+/
+kube_pod_container_resource_limits{resource="memory"}
+```
+
+Résultat : **vide**. Les séries de cAdvisor ont `id`, `image`, `name`, `instance`, `job`, `metrics_path`, `node`… ; celles de kube-state-metrics ont `uid`, `resource`, `unit`, un autre `instance` et un autre `job`. Aucune paire n'a les mêmes labels. On dit sur quels labels faire correspondre :
+
+```text
+  sum by (namespace, pod, container) (container_memory_working_set_bytes{container!=""})
+/ on (namespace, pod, container)
+  kube_pod_container_resource_limits{resource="memory"}
+```
+
+Le `sum by` réduit d'abord cAdvisor à une série par conteneur (et élimine les doublons éventuels pendant un redémarrage), `on (…)` fait correspondre sur ces trois labels seulement.
+
+```bash
+$ q 'sum by (namespace,pod,container) (container_memory_working_set_bytes{container!=""}) / on (namespace,pod,container) kube_pod_container_resource_limits{resource="memory"} > 0.8'
+⟪à relever : le conteneur cache (environ 110 Mio de tmpfs pour une limit de 128 Mio, soit ~0,87)⟫
+```
+
+### group_left : une jointure plusieurs-à-un
+
+Pour **enrichir** une série avec les labels d'une autre (le nœud d'un Pod, l'équipe propriétaire), on utilise les métriques « info » de kube-state-metrics, qui valent toujours 1 et ne servent qu'à porter des labels : `kube_pod_info` (nœud, IP, propriétaire), `kube_pod_labels` (les labels autorisés du Pod), `kube_node_labels`, `kube_namespace_labels`.
+
+La consommation CPU par **équipe**, alors que cAdvisor ne connaît pas les labels des Pods :
+
+```text
+  sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!=""}[5m]))
+* on (namespace, pod) group_left (label_equipe)
+  kube_pod_labels
+```
+
+- `on (namespace, pod)` : correspondre sur ces labels ;
+- `group_left` : **plusieurs** séries à gauche peuvent correspondre à **une** série à droite (ici, une par Pod de chaque côté, mais c'est la forme générale) ;
+- `(label_equipe)` : recopier ce label de la droite vers le résultat ;
+- `* … kube_pod_labels` : multiplier par 1 ne change pas la valeur.
+
+Puis on agrège par équipe :
+
+```text
+sum by (label_equipe) (
+    sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!=""}[5m]))
+  * on (namespace, pod) group_left (label_equipe) kube_pod_labels
+)
+```
+
+```bash
+$ q 'sum by (label_equipe) (sum by (namespace,pod) (rate(container_cpu_usage_seconds_total{container!=""}[5m])) * on (namespace,pod) group_left (label_equipe) kube_pod_labels)'
+⟪à relever : data (~0,2 avec calcul), paiement, et une série sans label_equipe pour les Pods sans ce label⟫
+```
+
+Le label s'appelle `label_equipe` : kube-state-metrics préfixe les labels Kubernetes par `label_` et remplace les caractères interdits (`app.kubernetes.io/name` devient `label_app_kubernetes_io_name`).
+
+### L'erreur many-to-many
+
+```text
+Error executing query: found duplicate series for the match group {namespace="boutique", pod="api-7d9c-x2x4q"} on the right hand-side of the operation: [...];many-to-many matching not allowed: matching labels must be unique on one side
+```
+
+⟪à relever : le message exact, en joignant sur (namespace, pod) avec kube_pod_container_resource_limits à droite, qui a une série par ressource et par conteneur⟫
+
+Le côté « un » d'un `group_left` doit avoir **une seule** série par groupe. Les causes réelles :
+
+- le côté droit a plusieurs séries par Pod (une par conteneur, une par ressource) : filtrer (`{resource="memory"}`) ou agréger (`max by (namespace, pod)`) avant ;
+- **deux kube-state-metrics** tournent pendant un déploiement ou une mise à jour, et chaque série existe deux fois avec des `instance` différents : la requête marche… sauf pendant les déploiements de kube-state-metrics. D'où l'habitude de réduire le côté droit avec `max by (namespace, pod, label_equipe) (kube_pod_labels)`.
+
+## Les histogrammes : histogram_quantile
+
+Le p99 de la latence de l'API :
+
+```text
+histogram_quantile(0.99,
+  sum by (le) (rate(http_request_duration_seconds_bucket{namespace="boutique"}[5m]))
+)
+```
+
+L'ordre est imposé : `rate` sur chaque seau (des counters), `sum by (le)` pour agréger les Pods **en gardant `le`** (sans lui, plus de seaux), puis `histogram_quantile`. Pour un p99 par Pod : `sum by (le, pod)`.
+
+Ce que fait la fonction : elle trouve le seau qui contient le 99ᵉ centile, puis **interpole linéairement** à l'intérieur. Avec des seaux `0.1`, `0.25`, `0.5`, `1`, si le 99ᵉ centile tombe entre 0,5 et 1 s, le résultat est une estimation quelque part dans cet intervalle, qui suppose les durées réparties uniformément. Conséquences :
+
+- la précision dépend **des bornes des seaux**, choisies dans le code de l'appli. Un SLO « 300 ms » avec des seaux 0,25 et 0,5 ne peut pas être mesuré exactement : place une borne **sur** le seuil du SLO ;
+- si le quantile tombe dans le seau `+Inf`, le résultat est la **plus haute borne finie** : un p99 qui plafonne pile à `10` signifie « au moins 10 s », pas « 10 s ».
+
+Pour un SLI de latence, on n'utilise pas de quantile du tout : on lit directement la part des requêtes sous le seuil, exacte si une borne tombe dessus.
+
+```text
+  sum(rate(http_request_duration_seconds_bucket{namespace="boutique", le="0.25"}[5m]))
+/
+  sum(rate(http_request_duration_seconds_count{namespace="boutique"}[5m]))
+```
+
+```bash
+$ q 'histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{namespace="boutique"}[5m])))'
+⟪à relever : le p99, proche de 1 s à cause des /delay/1 du générateur⟫
+$ kubectl get --raw "/api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/series?match[]=http_request_duration_seconds_bucket{namespace=\"boutique\"}" | jq -r '[.data[].le] | unique | join(" ")'
+⟪à relever : les bornes des seaux de podinfo 7.0.0⟫
+```
+
+## Les requêtes utiles, exactes
+
+Les noms de métriques ci-dessous ont été vérifiés sur la pile du chapitre (cAdvisor du kubelet 1.36, kube-state-metrics v2.21.0). ⟪à relever : confirmer chaque nom sur le cluster avec /api/v1/label/__name__/values⟫
+
+### CPU throttlé, par conteneur
+
+```text
+  sum by (namespace, pod, container) (rate(container_cpu_cfs_throttled_periods_total{container!=""}[5m]))
+/
+  sum by (namespace, pod, container) (rate(container_cpu_cfs_periods_total{container!=""}[5m]))
+> 0.25
+```
+
+La part des périodes de 100 ms **où le conteneur avait du travail** qui se sont terminées throttlées. Au-delà de quelques pour cent, la latence en souffre ; le mécanisme est détaillé au chapitre 22, [Le throttling CPU](/parcours/kubernetes/performance/cpu-throttling). Un conteneur **sans limit** de CPU n'a aucune de ces deux séries (pas de quota, pas de période comptée) : il n'apparaît pas, et c'est normal.
+
+```bash
+$ q 'sum by (namespace,pod,container) (rate(container_cpu_cfs_throttled_periods_total{container!=""}[5m])) / sum by (namespace,pod,container) (rate(container_cpu_cfs_periods_total{container!=""}[5m])) > 0.25'
+⟪à relever : le conteneur calcul (boucle infinie, limit 200m), proche de 1⟫
+```
+
+### CPU consommé face à la request
+
+```text
+  sum by (namespace, pod, container) (rate(container_cpu_usage_seconds_total{container!=""}[5m]))
+/ on (namespace, pod, container)
+  kube_pod_container_resource_requests{resource="cpu"}
+```
+
+Au-dessus de 1, le conteneur consomme plus qu'il n'a réservé : le scheduler a sous-estimé sa place.
+
+### Mémoire face à la limit
+
+```text
+  sum by (namespace, pod, container) (container_memory_working_set_bytes{container!=""})
+/ on (namespace, pod, container)
+  kube_pod_container_resource_limits{resource="memory"}
+> 0.9
+```
+
+Le **working set** (la mémoire que le noyau ne peut pas récupérer facilement) est la valeur que le noyau compare à la limit, chapitre 22, [La mémoire et l'OOM killer](/parcours/kubernetes/performance/memoire-et-oom). `container_memory_usage_bytes` inclut tout le cache de pages et dépasse souvent 90 % sans aucun danger : ne l'utilise pas pour cette alerte.
+
+### Pods qui redémarrent
+
+```text
+increase(kube_pod_container_status_restarts_total[15m]) > 0
+```
+
+et, pour savoir pourquoi, l'état actuel et la dernière fin :
+
+```text
+kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} == 1
+kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
+```
+
+```bash
+$ q 'increase(kube_pod_container_status_restarts_total{namespace="boutique"}[15m]) > 0'
+⟪à relever : le conteneur worker, avec une valeur non entière⟫
+```
+
+### PVC presque pleins
+
+```text
+  kubelet_volume_stats_available_bytes
+/
+  kubelet_volume_stats_capacity_bytes
+< 0.10
+```
+
+et la projection, plus utile qu'un seuil fixe : « plein dans moins de 4 heures au rythme des 6 dernières » :
+
+```text
+predict_linear(kubelet_volume_stats_available_bytes[6h], 4 * 3600) < 0
+```
+
+Ces séries viennent du kubelet, avec les labels `namespace` et `persistentvolumeclaim`. Elles n'existent **que** si le plugin de volume sait mesurer l'espace : les drivers CSI qui implémentent `NodeGetVolumeStats`, oui ; ⟪à relever : vérifier si le provisionneur local-path du cluster (volumes hostPath) produit kubelet_volume_stats_* pour le PVC archives — si non, l'écrire ici⟫. Une alerte « PVC plein » qui ne renvoie jamais rien n'est pas forcément une bonne nouvelle : vérifie qu'elle a des séries à surveiller, avec `count(kubelet_volume_stats_capacity_bytes)`.
+
+### Nœuds NotReady
+
+```text
+kube_node_status_condition{condition="Ready", status="true"} == 0
+```
+
+kube-state-metrics publie **trois** séries par condition, `status="true"`, `"false"` et `"unknown"`, dont une seule vaut 1. Un nœud dont le kubelet s'est tu est en `Unknown`, pas en `False` : `{status="false"} == 1` le raterait. La forme ci-dessus couvre les deux.
+
+```bash
+$ q 'kube_node_status_condition{condition="Ready",status="true"} == 0'
+⟪à relever : node02 après l'arrêt de son kubelet (lab PromQL)⟫
+```
+
+### Combien de Pods par nœud, et lesquels
+
+```text
+count by (node) (kube_pod_info)
+kube_pod_info{node="node02"}
+```
+
+## Essaie
+
+Le [lab PromQL](/parcours/kubernetes/observabilite/lab-promql) pose ces questions sur une appli qui génère du trafic, des erreurs et des pannes. Avant, entraîne-toi avec la fonction `q` :
+
+<Etapes>
+<Etape title="rate contre irate">
+Compare `rate(http_requests_total{namespace="boutique"}[1m])` et `irate(…[1m])` sur dix évaluations espacées de 5 s. Lequel varie le plus ? Que donne `rate(…[20s])` ?
+</Etape>
+<Etape title="La division vide">
+Lance la division mémoire / limit **sans** `on (…)`. Puis ajoute `on (namespace, pod, container)` sans le `sum by`. Puis la version complète. Explique chaque résultat.
+</Etape>
+<Etape title="La jointure">
+Écris la mémoire consommée par `label_equipe`. Combien de séries sans `label_equipe` ? À quels Pods correspondent-elles ?
+</Etape>
+<Etape title="Le quantile">
+Calcule le p50 et le p99 de la latence de l'appli, puis la part des requêtes servies en moins de 250 ms.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Symptôme | Cause | Correction |
+| --- | --- | --- |
+| résultat vide, sans erreur | division ou comparaison entre séries aux labels différents | `on (…)` ou `ignoring (…)`, et un `sum by` avant |
+| `many-to-many matching not allowed` | le côté « un » a plusieurs séries par groupe | filtrer ou `max by (…)` ce côté-là |
+| `vector cannot contain metrics with the same labelset` | une fonction a retiré `__name__` de séries qui ne différaient que par lui | agréger, ou garder un label distinctif |
+| un `increase` non entier | l'extrapolation de `rate` | normal ; `round()` à l'affichage, ou `anchored` |
+| une série qui disparaît d'un graphique | fenêtre de `rate` plus courte que 2 intervalles de scrape | fenêtre ≥ 4 × l'intervalle |
+| un taux d'erreurs incohérent avec les logs | moyenne de rapports au lieu du rapport des sommes | `sum(rate(erreurs)) / sum(rate(total))` |
+| un p99 qui plafonne à une valeur ronde | le quantile tombe dans le seau `+Inf` | ajouter des seaux plus hauts dans l'appli |
+| des doublons dans les sommes `container_*` | la série du Pod entier (`container=""`) | `container!=""` |
+
+## À retenir
+
+- `rate` : débit moyen par seconde, redémarrages corrigés, **extrapolé** aux bords ; `increase` = `rate` × durée (souvent non entier) ; `irate` : les deux derniers points, pour les graphiques seulement. Fenêtre ≥ 4 intervalles de scrape.
+- **`rate` d'abord, `sum` ensuite.** Un rapport global = rapport des **sommes**, jamais moyenne des rapports.
+- Une opération binaire fait correspondre **tous** les labels : `on (…)`, sinon résultat vide. `group_left (label)` recopie des labels depuis une métrique info (`kube_pod_info`, `kube_pod_labels`).
+- `histogram_quantile(q, sum by (le) (rate(x_bucket[5m])))` interpole dans un seau : la précision dépend des bornes. Pour un SLI de latence, lis directement le seau du seuil.
+- Throttling = périodes throttlées / périodes ; mémoire = **working set** / limit ; nœud NotReady = `status="true"` à 0 (couvre `Unknown`).
