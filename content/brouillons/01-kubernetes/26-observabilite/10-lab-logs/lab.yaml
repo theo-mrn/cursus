@@ -1,0 +1,191 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   durée du setup, mémoire de Loki et de Fluent Bit (docker stats), clés exactes de la sortie loki de Fluent Bit 5.2.1
+#   (structured_metadata, line_format, drop_single_key), délai d'ingestion, comportement de l'API /query de Loki 3.7.
+#
+# Pile (versions figées le 12/12/2026) : Loki 3.7.11 monolithique (stockage local), Fluent Bit 5.2.1 en DaemonSet.
+# Labels Loki : job, namespace, container, app ; pod et node en structured metadata.
+# Piège de la question 1 : le DaemonSet fluent-bit n'a aucune tolérance, il ne tourne pas sur le control plane,
+# où vit le Pod securite/audit. Question 2 : le Job compta/export-compta échoue une fois pendant la préparation,
+# puis TTL (20 s) le supprime avec ses Pods ; le numéro de ligne est tiré au hasard, la réponse est lue dans Loki.
+# Question 5 : le front écrit une ligne /healthz sur deux ; on la filtre dans l'agent (filtre grep), pas dans l'appli.
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/loki.sh <<'EOF'
+  # Fonctions des vérifications du lab : interroger Loki à travers l'API server.
+  LOKI=/api/v1/namespaces/logging/services/loki:3100/proxy/loki/api/v1
+  uri() { jq -rn --arg q "$1" '$q|@uri'; }
+  loki_query() { kubectl get --raw "$LOKI/query?query=$(uri "$1")${2:+&time=${2}000000000}"; }
+  loki_range() { kubectl get --raw "$LOKI/query_range?query=$(uri "$1")&since=${2:-1h}&limit=${3:-100}"; }
+  # loki_compare <fichier> <référence> <labels clés> [tolérance relative] : mêmes séries, mêmes valeurs, au même instant.
+  loki_compare() {
+    local t mine ref q
+    q=$(grep -v '^[[:space:]]*#' "$1" | tr '\n' ' ')
+    grep -q '[^[:space:]]' <<<"$q" || { echo "$1 ne contient pas encore de requête"; return 1; }
+    t=$(date +%s)
+    mine=$(loki_query "$q" "$t") || { echo "Loki refuse la requête de $1"; return 1; }
+    ref=$(loki_query "$2" "$t")
+    jq -en --argjson a "$mine" --argjson b "$ref" --arg keys "$3" --argjson tol "${4:-0.05}" '
+      def norm: [.data.result[] | {k: ([($keys | split(","))[] as $l | .metric[$l] // ""] | join("|")), v: (.value[1] | tonumber? // 0)}] | sort_by(.k);
+      ($a.data.resultType == "vector") and (($b | norm | length) > 0)
+      and (($a | norm | map(.k)) == ($b | norm | map(.k)))
+      and ([($a | norm), ($b | norm)] | transpose | all(((.[0].v - .[1].v) | fabs) <= ($tol * ((.[1].v | fabs) + 0.001))))
+    ' >/dev/null || { echo "le résultat de $1 ne correspond pas à ce qui est demandé"; return 1; }
+  }
+  EOF
+  cat > /usr/local/bin/logql <<'EOF'
+  #!/bin/bash
+  # logql '<requête>' [depuis] [limite]  ou  logql <fichier.logql> : interroge le Loki du lab à travers l'API server.
+  # Requête de logs : les lignes des 15 dernières minutes (ou [depuis], ex. 2h). Requête métrique : la valeur actuelle.
+  . /usr/local/lib/cursus/loki.sh
+  q=${1:?usage : logql '<requête LogQL>' [depuis] [limite]}
+  [ -f "$q" ] && q=$(grep -v '^[[:space:]]*#' "$q" | tr '\n' ' ')
+  r=$(loki_query "$q" 2>/dev/null) || r='{}'
+  if [ "$(echo "$r" | jq -r '.data.resultType // empty')" = "vector" ]; then
+    echo "$r" | jq -r '.data.result[] | "\(.metric | to_entries | map("\(.key)=\"\(.value)\"") | join(", ") | "{" + . + "}")  \(.value[1])"'
+  else
+    loki_range "$q" "${2:-15m}" "${3:-30}" | jq -r '.data.result[] | (.stream | to_entries | map(select(.key | IN("namespace","app","pod")) | "\(.key)=\(.value)") | join(" ")) as $s | .values[] | "\(.[0][0:10] | tonumber | strftime("%H:%M:%S"))  \($s)  \(.[1])"' | sort
+  fi
+  EOF
+  chmod +x /usr/local/bin/logql
+  kubectl apply -f /root/pile/loki.yaml >/dev/null
+  kubectl apply -f /root/pile/fluent-bit.yaml >/dev/null
+  kubectl apply -f /root/pile/apps.yaml >/dev/null
+  kubectl -n logging rollout status deployment/loki --timeout=180s >/dev/null
+  kubectl -n logging rollout status daemonset/fluent-bit --timeout=120s >/dev/null
+  kubectl -n boutique rollout status deployment/paiement --timeout=120s >/dev/null
+  . /usr/local/lib/cursus/loki.sh
+  until loki_query 'sum(count_over_time({namespace="boutique"}[1m]))' | jq -e '.data.result | length > 0' >/dev/null 2>&1; do sleep 3; done
+  N=$((1000 + RANDOM % 8000))
+  kubectl create namespace compta >/dev/null
+  kubectl apply -f - >/dev/null <<EOF
+  apiVersion: batch/v1
+  kind: Job
+  metadata:
+    name: export-compta
+    namespace: compta
+  spec:
+    backoffLimit: 0
+    ttlSecondsAfterFinished: 20
+    template:
+      metadata:
+        labels: {app: export-compta}
+      spec:
+        restartPolicy: Never
+        containers:
+          - name: export
+            image: busybox:1.37
+            command: [sh, -c, 'echo "export-compta : démarrage, 12000 lignes à traiter"; sleep 3; echo "ERREUR export interrompu à la ligne $N : champ montant invalide" >&2; exit 1']
+  EOF
+  until loki_range '{namespace="compta"} |= "interrompu"' 1h 5 | jq -e '.data.result | length > 0' >/dev/null 2>&1; do sleep 3; done
+  until ! kubectl -n compta get job export-compta >/dev/null 2>&1; do sleep 3; done
+
+tasks:
+  - title: "L'équipe sécurité ne trouve aucun log de son Pod audit (namespace securite) dans Loki, alors que kubectl logs en affiche. Trouve pourquoi et répare la collecte : les lignes de audit doivent arriver dans Loki."
+    hint: |
+      Piste : Fluent Bit lit les fichiers du nœud où il tourne. Où tourne audit ? Où tourne Fluent Bit ?
+      Méthode : kubectl -n securite get pod audit -o wide, puis kubectl -n logging get pods -o wide, puis kubectl describe node controlplane | grep Taints.
+      Commande : ajoute une tolérance au DaemonSet (dans /root/pile/fluent-bit.yaml, sous spec.template.spec : tolerations: [{operator: Exists}]), applique, et attends le nouveau Pod.
+    solution: |
+      kubectl -n securite get pod audit -o wide          # NODE : controlplane
+      kubectl -n logging get pods -l app=fluent-bit -o wide   # un seul Pod, sur node01
+      kubectl describe node controlplane | grep Taints   # node-role.kubernetes.io/control-plane:NoSchedule
+      # Dans /root/pile/fluent-bit.yaml, sous spec.template.spec du DaemonSet :
+      #   tolerations:
+      #     - operator: Exists
+      kubectl apply -f /root/pile/fluent-bit.yaml
+      kubectl -n logging rollout status daemonset fluent-bit
+      logql '{namespace="securite"}' 2m
+    solve: |
+      kubectl -n logging patch daemonset fluent-bit --type=json -p '[{"op":"add","path":"/spec/template/spec/tolerations","value":[{"operator":"Exists"}]}]'
+      kubectl -n logging rollout status daemonset fluent-bit --timeout=80s
+    check: |
+      . /usr/local/lib/cursus/loki.sh
+      loki_query 'sum(count_over_time({namespace="securite"}[1m]))' | jq -e '(.data.result[0].value[1] // "0" | tonumber) > 0' >/dev/null
+
+  - type: input
+    title: "Cette nuit, le Job export-compta du namespace compta a échoué, puis il a été supprimé avec ses Pods. À quel numéro de ligne l'export s'est-il interrompu ?"
+    hint: |
+      Piste : kubectl logs ne peut plus rien pour toi, ni le nœud. Loki a gardé les lignes.
+      Méthode : un sélecteur sur le namespace compta, sur la dernière heure, puis un filtre de texte.
+      Commande : logql '{namespace="compta"}' 1h
+    answer_cmd: |
+      . /usr/local/lib/cursus/loki.sh
+      loki_range '{namespace="compta"} |= "interrompu"' 6h 5 | jq -r '.data.result[0].values[0][1]' | sed -E 's/.*ligne ([0-9]+).*/\1/'
+    solution: |
+      kubectl -n compta get jobs,pods                    # rien
+      logql '{namespace="compta"}' 1h
+      # … ERREUR export interrompu à la ligne <N> : champ montant invalide
+
+  - title: "Dans /root/logql/3-refus.logql, écris la requête LogQL qui renvoie le nombre de paiements refusés, par raison (label raison), sur les 5 dernières minutes, pour l'appli paiement du namespace boutique."
+    hint: |
+      Piste : les lignes de paiement sont en JSON ; msg vaut « paiement refusé » et raison dit pourquoi.
+      Méthode : sélecteur {namespace="boutique", app="paiement"}, parseur json, filtre sur msg, puis count_over_time sur [5m] et sum by (raison).
+      Commande : logql '{app="paiement"} |= "refusé"' pour voir les lignes, puis teste ton fichier avec logql /root/logql/3-refus.logql.
+    solution: |
+      cat > /root/logql/3-refus.logql <<'EOF'
+      sum by (raison) (count_over_time({namespace="boutique", app="paiement"} | json | msg="paiement refusé" [5m]))
+      EOF
+      logql /root/logql/3-refus.logql       # carte expirée, timeout banque
+    check: |
+      . /usr/local/lib/cursus/loki.sh
+      loki_compare /root/logql/3-refus.logql 'sum by (raison) (count_over_time({namespace="boutique", app="paiement"} | json | msg="paiement refusé" [5m]))' raison
+
+  - type: input
+    title: "Un client se plaint d'un paiement interminable dans la dernière heure. Quelle commande (son identifiant, de la forme C-…) a eu la plus grande duree_ms ?"
+    hint: |
+      Piste : duree_ms est un champ JSON numérique : unwrap le transforme en valeur.
+      Méthode : max_over_time(… | json | unwrap duree_ms [1h]) by (commande), puis topk(1, …). Un by (commande) sur toutes les lignes crée des milliers de séries : filtre d'abord les lignes lentes (| duree_ms > 3000).
+      Commande : si Loki répond « maximum number of series … reached », réduis le nombre de séries avant l'agrégation.
+    answer_cmd: |
+      . /usr/local/lib/cursus/loki.sh
+      loki_query 'topk(1, max_over_time({namespace="boutique", app="paiement"} | json | duree_ms > 6000 | unwrap duree_ms | __error__="" [1h]) by (commande))' | jq -r '.data.result[0].metric.commande'
+    solution: |
+      logql 'topk(1, max_over_time({namespace="boutique", app="paiement"} | json | duree_ms > 3000 | unwrap duree_ms | __error__="" [1h]) by (commande))'
+      # ou : logql '{app="paiement"} | json | duree_ms > 6000' 1h
+
+  - title: "La moitié des lignes du front sont des /healthz, qui coûtent du stockage et ne servent à rien. Filtre-les dans Fluent Bit (pas dans l'appli) : plus aucune ligne route=/healthz ne doit arriver dans Loki, alors que le front continue de les écrire et que ses autres lignes arrivent toujours."
+    hint: |
+      Piste : un filtre de Fluent Bit peut écarter des enregistrements avant la sortie.
+      Méthode : le filtre grep, avec exclude: log route=/healthz (la clé log contient la ligne). Ajoute-le dans pipeline.filters de la ConfigMap, puis redémarre le DaemonSet.
+      Commande : kubectl apply -f /root/pile/fluent-bit.yaml && kubectl -n logging rollout restart daemonset fluent-bit, puis logql 'sum(count_over_time({app="front"} |= "healthz" [1m]))' jusqu'à 0.
+    solution: |
+      # Dans /root/pile/fluent-bit.yaml, en tête de pipeline.filters :
+      #   - name: grep
+      #     match: kube.*
+      #     exclude: log route=/healthz
+      kubectl apply -f /root/pile/fluent-bit.yaml
+      kubectl -n logging rollout restart daemonset fluent-bit
+      kubectl -n logging rollout status daemonset fluent-bit
+    solve: |
+      kubectl -n logging get configmap fluent-bit -o jsonpath='{.data.fluent-bit\.yaml}' > /tmp/fluent-bit.yaml
+      sed -i 's/^  filters:$/  filters:\n    - name: grep\n      match: kube.*\n      exclude: log route=\/healthz/' /tmp/fluent-bit.yaml
+      kubectl -n logging create configmap fluent-bit --from-file=fluent-bit.yaml=/tmp/fluent-bit.yaml --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n logging rollout restart daemonset fluent-bit
+      kubectl -n logging rollout status daemonset fluent-bit --timeout=80s
+    check: |
+      . /usr/local/lib/cursus/loki.sh
+      tout=$(loki_query 'sum(count_over_time({namespace="boutique", app="front"}[45s]))' | jq -r '.data.result[0].value[1] // "0"')
+      hz=$(loki_query 'sum(count_over_time({namespace="boutique", app="front"} |= "route=/healthz" [45s]))' | jq -r '.data.result[0].value[1] // "0"')
+      test "$tout" -gt 0
+      test "$hz" -eq 0
+      grep -q 'route=/healthz' <<<"$(kubectl -n boutique logs deploy/front --since=30s)"
+
+  - title: "Dans /root/logql/6-p95.logql, écris la requête qui renvoie le 95e centile de duree_ms des paiements acceptés, par banque (label banque), sur 5 minutes."
+    hint: |
+      Piste : quantile_over_time travaille sur des valeurs extraites des lignes.
+      Méthode : | json, filtre msg="paiement accepté", | unwrap duree_ms, puis quantile_over_time(0.95, … [5m]) by (banque). Écarte les erreurs d'extraction avec | __error__="".
+      Commande : logql /root/logql/6-p95.logql ; trois séries, B1, B2 et B3.
+    solution: |
+      cat > /root/logql/6-p95.logql <<'EOF'
+      quantile_over_time(0.95, {namespace="boutique", app="paiement"} | json | msg="paiement accepté" | unwrap duree_ms | __error__="" [5m]) by (banque)
+      EOF
+      logql /root/logql/6-p95.logql
+    check: |
+      . /usr/local/lib/cursus/loki.sh
+      loki_compare /root/logql/6-p95.logql 'quantile_over_time(0.95, {namespace="boutique", app="paiement"} | json | msg="paiement accepté" | unwrap duree_ms | __error__="" [5m]) by (banque)' banque

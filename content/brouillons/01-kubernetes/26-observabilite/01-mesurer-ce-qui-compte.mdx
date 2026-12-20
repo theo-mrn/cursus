@@ -1,0 +1,227 @@
+---
+title: "Métriques, logs, traces : ce qu'on mesure et pourquoi (RED, USE, SLI)"
+description: "Les trois signaux et ce que chacun coûte, le modèle de données d'une série temporelle (compteur, jauge, histogramme), les méthodes RED et USE, et la définition exacte d'un SLI, d'un SLO et d'un budget d'erreur, chiffres à l'appui."
+duration: 18
+---
+
+Il est 3 h 12. Le téléphone de l'astreinte sonne : « CPU du nœud node02 > 80 % ». Tu te connectes, `kubectl top` confirme, les Pods tournent, aucun event, aucun redémarrage. Tu ne sais pas si un seul client est gêné. Tu te recouches. À 9 h, le support remonte qu'un tiers des paiements échouaient depuis 2 h 40… sur un autre nœud, sans que rien ne sonne.
+
+Deux erreurs dans cette histoire, et elles sont banales : on a alerté sur une **cause possible** (un CPU chargé) au lieu d'un **symptôme** (des paiements qui échouent), et on n'avait aucun moyen de dire « depuis quand, combien, pour qui ». En partie 1, tu as diagnostiqué des pannes **à l'instant présent** : `kubectl logs`, les events, `kubectl top` (chapitre 14, [Métriques](/parcours/kubernetes/depannage/metriques)). Ce chapitre construit ce qui manque en production : un **historique**, des **requêtes** sur cet historique, et des **alertes** qui réveillent pour de bonnes raisons.
+
+Cette première leçon pose le vocabulaire et les chiffres : ce qu'on mesure, comment c'est représenté, ce que ça coûte, et comment on décide qu'un service va bien.
+
+## Trois signaux, trois coûts
+
+| Signal | Ce que c'est | Bon pour | Coût typique |
+| --- | --- | --- | --- |
+| **Métrique** | un nombre, mesuré à intervalle régulier, agrégé à la source | tendances, alertes, tableaux de bord, capacité | 1 à 2 octets par échantillon une fois compressé ; le coût est dans le **nombre de séries** |
+| **Log** | une ligne de texte par événement | le détail d'une erreur précise, l'audit | 100 à 1 000 octets par ligne, **par événement** : proportionnel au trafic |
+| **Trace** | l'arbre des opérations d'une requête, de service en service | savoir **où** passe le temps d'une requête lente | des centaines d'octets par span, dix spans par requête : on n'en garde qu'un **échantillon** |
+
+La différence fondamentale est l'**agrégation**. Une métrique `http_requests_total` coûte la même chose que ton service reçoive 10 ou 10 000 requêtes par seconde : c'est un compteur qu'on incrémente en mémoire, lu toutes les 15 secondes. Un log, lui, coûte une ligne par requête. À 2 000 requêtes par seconde et 300 octets par ligne, c'est 600 Ko/s, **52 Go par jour** pour un seul service. C'est pour ça qu'on **alerte sur des métriques**, qu'on **enquête avec des logs**, et qu'on **localise avec des traces**.
+
+<Encadre type="info" title="« Observabilité » plutôt que « supervision »">
+La supervision répond à des questions prévues à l'avance (« le disque est-il plein ? »). L'observabilité, c'est pouvoir répondre à des questions qu'on ne s'était **pas** posées, à partir des signaux déjà collectés (« pourquoi seuls les clients de la zone B voient-ils des 503 depuis le déploiement de 14 h ? »). La différence se joue dans les **labels** qu'on garde sur les métriques, les champs des logs, et la corrélation entre les trois signaux.
+</Encadre>
+
+## Le modèle de données d'une métrique
+
+### Une série temporelle
+
+Prometheus, et presque tout l'écosystème, représente une métrique comme un ensemble de **séries temporelles**. Une série est identifiée par un **nom** et un ensemble de **labels** (des paires clé-valeur), et contient une suite d'**échantillons** : un horodatage en millisecondes et une valeur flottante de 64 bits.
+
+```text
+http_requests_total{namespace="boutique", pod="api-7d9c-x2x4q", method="GET", status="500"}
+    @1797163200000  1027
+    @1797163215000  1031
+    @1797163230000  1038
+```
+
+Changer la valeur d'**un seul** label crée une **autre** série. Le nom lui-même n'est qu'un label spécial, `__name__`. Retiens dès maintenant la conséquence, on y reviendra à chaque leçon : le coût d'un système de métriques ne dépend pas du nombre de mesures, mais du **nombre de combinaisons de labels** qui existent. C'est la **cardinalité**.
+
+### Le format d'exposition
+
+Une appli instrumentée expose ses métriques en texte sur un chemin HTTP, en général `/metrics`. Voici le format, sur un exemple de compteur et d'histogramme :
+
+```text title="format d'exposition Prometheus (exemple)"
+# HELP commandes_total Commandes traitées, par résultat.
+# TYPE commandes_total counter
+commandes_total{resultat="ok"} 18234
+commandes_total{resultat="refusee"} 127
+# HELP commande_duree_secondes Durée de traitement d'une commande.
+# TYPE commande_duree_secondes histogram
+commande_duree_secondes_bucket{le="0.05"} 15020
+commande_duree_secondes_bucket{le="0.1"} 17900
+commande_duree_secondes_bucket{le="0.5"} 18300
+commande_duree_secondes_bucket{le="1"} 18355
+commande_duree_secondes_bucket{le="+Inf"} 18361
+commande_duree_secondes_sum 1287.4
+commande_duree_secondes_count 18361
+```
+
+Les quatre types :
+
+| Type | Sens | Exemple | Ce qu'on en fait |
+| --- | --- | --- | --- |
+| **counter** | ne fait que croître, repart à 0 quand le processus redémarre | requêtes servies, secondes de CPU consommées | jamais sa valeur brute : son **taux** (`rate`) |
+| **gauge** | monte et descend | mémoire utilisée, longueur d'une file, température | sa valeur, sa moyenne, son min ou son max |
+| **histogram** | des **compteurs par seau** (`le` = « inférieur ou égal à »), cumulés, plus `_sum` et `_count` | durées, tailles | des quantiles **calculés côté serveur**, agrégeables entre Pods |
+| **summary** | des quantiles **déjà calculés** par l'appli | durées | lisible tel quel, mais **impossible à agréger** entre Pods |
+
+Deux points piégeux :
+
+- Les seaux d'un histogramme sont **cumulatifs** : `le="0.5"` compte toutes les commandes de 0,5 s ou moins, y compris celles déjà comptées dans `le="0.1"`. 18 300 commandes sur 18 361 ont pris au plus 0,5 s.
+- Chaque seau est **une série**. Un histogramme de 12 seaux, multiplié par 3 méthodes, 8 routes, 5 codes de retour et 30 Pods, c'est (12 + 2) × 3 × 8 × 5 × 30 = **50 400 séries** pour une seule métrique. Les histogrammes sont la première source de cardinalité dans un cluster.
+
+<Encadre type="info" title="Les histogrammes natifs">
+Prometheus 3 sait aussi stocker des **histogrammes natifs** : un seul échantillon qui contient tous les seaux, à résolution exponentielle, au lieu d'une série par seau. Ils sont stables depuis Prometheus 3.8, mais optionnels (`scrape_native_histograms`) et l'appli doit les exposer (format protobuf). Ce chapitre utilise les histogrammes classiques, toujours majoritaires dans les exporters Kubernetes.
+</Encadre>
+
+### Expérience : un compteur lu à la main
+
+Dans le [lab PromQL](/parcours/kubernetes/observabilite/lab-promql), l'appli `api` du namespace `boutique` est un podinfo 7.0.0 qui expose ses métriques sur le port 9797. L'API server sait relayer une requête HTTP vers un Pod (le sous-chemin `proxy`, vu au chapitre 18) : pas besoin de `port-forward`.
+
+```bash
+$ POD=$(kubectl -n boutique get pod -l app=api -o jsonpath='{.items[0].metadata.name}')
+$ kubectl get --raw "/api/v1/namespaces/boutique/pods/$POD:9797/proxy/metrics" | grep -E '^# (HELP|TYPE) http_request|^http_requests_total' | head
+⟪à relever : les lignes HELP/TYPE et quelques séries http_requests_total de podinfo 7.0.0, avec leurs labels exacts⟫
+```
+
+Relève le même compteur deux fois, à 30 secondes d'intervalle :
+
+```bash
+$ kubectl get --raw "/api/v1/namespaces/boutique/pods/$POD:9797/proxy/metrics" | grep '^http_requests_total' | grep 'status="200"'
+⟪à relever : valeur v1⟫
+$ sleep 30; kubectl get --raw "/api/v1/namespaces/boutique/pods/$POD:9797/proxy/metrics" | grep '^http_requests_total' | grep 'status="200"'
+⟪à relever : valeur v2⟫
+```
+
+Le **débit** est `(v2 − v1) / 30` requêtes par seconde. C'est exactement ce que calculera la fonction `rate()` de PromQL, avec deux subtilités en plus (le redémarrage d'un compteur et l'extrapolation aux bords de la fenêtre) que tu verras dans la leçon [PromQL](/parcours/kubernetes/observabilite/promql). La valeur brute, elle, ne dit rien : 18 234 requêtes depuis quand ? Depuis le dernier démarrage du Pod, qui peut dater de deux minutes ou de trois semaines.
+
+## Que mesurer ? Deux méthodes complémentaires
+
+Une appli expose souvent des centaines de métriques. La plupart ne serviront jamais. Deux méthodes disent lesquelles regarder en premier.
+
+### RED : pour ce qui sert des requêtes
+
+Pour chaque **service** (une API, une file de messages, une base vue de ses clients) :
+
+| Lettre | Question | Métrique typique |
+| --- | --- | --- |
+| **R**ate | combien de requêtes par seconde ? | `rate(http_requests_total[5m])` |
+| **E**rrors | combien échouent ? | la part de `status=~"5.."` |
+| **D**uration | combien de temps prennent-elles ? | les quantiles de `http_request_duration_seconds` |
+
+C'est le point de vue de l'**utilisateur**. Si ces trois courbes sont normales, le service va bien, quoi que disent ses CPU.
+
+### USE : pour les ressources
+
+Pour chaque **ressource** (CPU, mémoire, disque, réseau, et aussi un pool de connexions ou une file) :
+
+| Lettre | Question | Pour le CPU d'un conteneur | Pour la mémoire d'un conteneur |
+| --- | --- | --- | --- |
+| **U**tilization | quelle part de la capacité est utilisée ? | consommation / limit (ou / request) | working set / limit |
+| **S**aturation | du travail **attend**-il ? | le throttling, l'attente CPU (PSI) | la récupération de pages, la pression mémoire (PSI) |
+| **E**rrors | des erreurs ? | rare | les OOMKilled |
+
+La **saturation** est la plus utile et la plus oubliée. Un CPU utilisé à 100 % sans aucune tâche en attente n'est pas un problème : c'est un CPU bien employé. Un conteneur à 40 % de sa limit **en moyenne** mais throttlé sur 60 % de ses périodes est, lui, un vrai problème de latence (chapitre 22, [Le throttling CPU](/parcours/kubernetes/performance/cpu-throttling)). Les compteurs **PSI** (*Pressure Stall Information*) du noyau mesurent directement cette attente, et le kubelet de Kubernetes 1.36 les expose pour chaque conteneur.
+
+Les **quatre signaux d'or** du livre SRE de Google (latence, trafic, erreurs, saturation) combinent les deux méthodes : RED côté service, plus la saturation côté ressources.
+
+### Pourquoi RED en haut, USE en bas
+
+On **alerte** sur RED (le symptôme, ce que vit l'utilisateur) et on **diagnostique** avec USE (la cause, ce qui coince). L'alerte « CPU > 80 % » de l'introduction est une alerte USE : elle sonne pour un nœud bien utilisé qui ne gêne personne, et elle ne sonne pas pour une panne de paiement qui ne consomme aucun CPU. L'alerte qu'il fallait : « plus de 1 % des paiements échouent depuis 5 minutes ».
+
+## SLI, SLO et budget d'erreur
+
+Pour transformer « le service va bien » en chiffre, on définit trois choses.
+
+### Le SLI : un rapport
+
+Un **SLI** (*Service Level Indicator*) est un rapport entre des **bons événements** et des **événements valides**, entre 0 et 1 :
+
+```text
+SLI de disponibilité = requêtes servies sans erreur serveur / requêtes valides
+SLI de latence       = requêtes servies en moins de 300 ms / requêtes valides
+```
+
+Chaque mot compte :
+
+- **valides** : on exclut ce qui n'est pas la faute du service. Un `404` sur une URL inventée, un `401` sans jeton, un client qui abandonne (`499`) ne sont pas des échecs du service. Les sondes de santé du kubelet non plus : elles gonfleraient artificiellement le nombre de succès.
+- **bons** : un `500` ou un `503` est mauvais. Une réponse `200` en 12 secondes l'est aussi, pour un SLI de latence.
+- **où on mesure** : au plus près de l'utilisateur. Les métriques de l'appli ne voient pas les requêtes perdues **avant** elle (Ingress en panne, Pod tué pendant la requête). Celles de l'Ingress ou du load balancer, si.
+
+### Le SLO : un objectif sur une fenêtre
+
+Un **SLO** (*Service Level Objective*) fixe une cible pour un SLI, sur une **fenêtre** : « 99,5 % des requêtes valides réussissent, sur 30 jours glissants ». Un **SLA** (*Agreement*) est un engagement contractuel, avec des pénalités : il est toujours plus lâche que le SLO interne.
+
+### Le budget d'erreur : ce qu'on a le droit de rater
+
+Le **budget d'erreur** est `1 − SLO`. Avec un SLO de 99,5 %, on a le droit de rater 0,5 % des requêtes. Exprimé en temps de panne totale sur 30 jours (43 200 minutes) :
+
+| SLO | Budget | Panne totale tolérée sur 30 jours |
+| --- | --- | --- |
+| 99 % | 1 % | 432 min = **7 h 12 min** |
+| 99,5 % | 0,5 % | 216 min = **3 h 36 min** |
+| 99,9 % | 0,1 % | 43,2 min = **43 min 12 s** |
+| 99,95 % | 0,05 % | 21,6 min = **21 min 36 s** |
+| 99,99 % | 0,01 % | 4,32 min = **4 min 19 s** |
+
+En requêtes : avec 10 millions de requêtes par mois et un SLO de 99,9 %, le budget est de **10 000 requêtes en échec**. Une panne de 5 minutes à 100 % d'erreurs, à 4 requêtes par seconde en moyenne, en consomme 1 200, soit 12 % du budget du mois.
+
+Le budget change la conversation : tant qu'il en reste, on déploie ; quand il est épuisé, on gèle les nouveautés et on investit dans la fiabilité. Il change aussi les **alertes** : au lieu de « le taux d'erreur dépasse 1 % », on alerte quand le budget **se consomme trop vite**. C'est l'objet de la leçon [Alertes et SLO](/parcours/kubernetes/observabilite/alertes-et-slo), avec les calculs exacts.
+
+<Encadre type="attention" title="Le piège du 100 %">
+Un SLO de 100 % est un SLO sans budget : chaque déploiement, chaque nœud redémarré, chaque éviction le viole. Rien dans Kubernetes ne garantit 100 % : un rolling update coupe des connexions, un nœud qui tombe met près d'une minute à être déclaré `NotReady`, puis ses Pods attendent 5 minutes (`tolerationSeconds: 300`) avant d'être remplacés (chapitre 14, [Dépanner un nœud](/parcours/kubernetes/depannage/depanner-un-noeud)). Choisis le SLO le plus **bas** que tes utilisateurs acceptent, pas le plus haut que tu espères tenir.
+</Encadre>
+
+## La cardinalité, le coût caché
+
+Reprends le compteur `http_requests_total{method, path, status, pod}`. Avec 5 méthodes, 20 routes, 10 codes et 30 Pods : 5 × 20 × 10 × 30 = **30 000 séries** au plus. Raisonnable. Ajoute un label `user_id` avec 100 000 utilisateurs actifs : **3 milliards** de combinaisons possibles. En pratique, seules celles qui se produisent existent, mais même 1 % de ce chiffre fait tomber un Prometheus.
+
+Pourquoi c'est si cher : Prometheus garde en mémoire, pour chaque série **active** (qui a reçu un échantillon récemment), ses labels, son index inversé et le bloc d'échantillons en cours de compression. Compte **quelques Kio de mémoire par série active**. Un million de séries actives, c'est plusieurs Gio de RAM, quel que soit le nombre d'échantillons par série. Tu mesureras le chiffre exact de ton Prometheus dans la leçon suivante.
+
+Les règles qui en découlent :
+
+- **Jamais** d'identifiant non borné en label : identifiant d'utilisateur, de commande, de requête, adresse IP du client, URL brute avec ses paramètres (`/commande/48213` au lieu de `/commande/{id}`).
+- Ces valeurs ont leur place dans les **logs** et les **traces**, qui sont faits pour ça.
+- Le label `pod` est déjà une source de **churn** : chaque déploiement crée de nouvelles valeurs, donc de nouvelles séries, et les anciennes restent dans les blocs pendant toute la rétention.
+
+## Essaie
+
+Dans le [lab PromQL](/parcours/kubernetes/observabilite/lab-promql), avant de répondre aux questions :
+
+<Etapes>
+<Etape title="Lire un /metrics brut">
+Lis les métriques d'un Pod `api` à travers l'API server, comme dans l'expérience. Repère un **counter**, un **gauge** et un **histogram** (`# TYPE`). Compte les séries de l'histogramme : `… | grep -c '^http_request_duration_seconds_bucket'`.
+</Etape>
+<Etape title="Calculer un débit à la main">
+Relève deux fois `http_requests_total` à 30 secondes d'intervalle et calcule le débit de réponses 200, puis de réponses 5xx. Quel taux d'erreurs le générateur de trafic produit-il ?
+</Etape>
+<Etape title="Classer en RED ou USE">
+Range dans RED ou USE : `container_cpu_cfs_throttled_periods_total`, `http_request_duration_seconds_bucket`, `kube_pod_container_status_restarts_total`, `container_memory_working_set_bytes`, `http_requests_total`. Lequel mesure une **saturation** ?
+</Etape>
+<Etape title="Écrire un SLI">
+L'appli répond `200`, `404`, `500` et `503`. Écris le SLI de disponibilité sous forme de rapport : quels codes au numérateur, lesquels au dénominateur ? Combien de minutes de panne totale un SLO de 99,5 % tolère-t-il sur 7 jours ? (Réponse : 0,005 × 7 × 1 440 = 50,4 minutes.)
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Erreur | Conséquence | À la place |
+| --- | --- | --- |
+| alerter sur le CPU, la mémoire, la charge | réveils inutiles, pannes réelles ratées | alerter sur RED et sur le budget d'erreur ; USE sert au diagnostic |
+| afficher la valeur brute d'un counter | une courbe qui monte toujours, et chute à chaque redémarrage | `rate()` ou `increase()` |
+| moyenner des quantiles de summary entre Pods | un chiffre faux (la moyenne de p99 n'est pas un p99) | un histogramme, agrégé avant `histogram_quantile` |
+| un label `user_id`, `request_id`, une URL brute | explosion du nombre de séries, Prometheus OOMKilled | ces valeurs vont dans les logs et les traces |
+| compter les sondes de santé dans le SLI | un SLI artificiellement bon | filtrer les routes `/healthz`, `/readyz` |
+| un SLO à 100 % | aucun budget, aucune marge pour déployer | le SLO le plus bas acceptable pour les utilisateurs |
+
+## À retenir
+
+- **Métriques** pour alerter (coût fixe, agrégé), **logs** pour le détail (coût par événement), **traces** pour localiser (échantillonnées).
+- Une série = un nom + des labels ; changer un label crée une série. Le coût est dans le **nombre de séries actives** (quelques Kio de RAM chacune), pas dans le nombre d'échantillons.
+- Counter → toujours via `rate()`. Gauge → telle quelle. Histogramme → seaux cumulatifs `le`, agrégeables. Summary → non agrégeable.
+- **RED** (rate, errors, duration) pour les services, **USE** (utilization, saturation, errors) pour les ressources. On alerte sur le symptôme (RED), on diagnostique avec la cause (USE).
+- **SLI** = bons / valides. **SLO** = cible sur une fenêtre. **Budget** = 1 − SLO : 99,9 % sur 30 jours = 43 min 12 s de panne totale.
+- Jamais d'identifiant non borné en label : il appartient aux logs et aux traces.

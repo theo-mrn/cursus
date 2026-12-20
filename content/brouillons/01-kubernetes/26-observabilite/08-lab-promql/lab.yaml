@@ -1,0 +1,198 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   durée du setup (< 5 min ?), mémoire (docker stats), délais de la question 1 (réconciliation de l'operator + rechargement),
+#   noms exacts des métriques de podinfo 7.0.0 (http_requests_total{status}, http_request_duration_seconds_bucket),
+#   working set du conteneur cache (tmpfs de 110 Mio compté dans le cgroup ?), état Unknown de node02.
+#
+# Pile (versions figées le 12/12/2026) : Prometheus Operator v0.95.2 (bundle.yaml, server-side apply), Prometheus v3.17.0,
+# kube-state-metrics v2.21.0 (--metric-labels-allowlist=pods=[app,equipe]), node-exporter v1.13.1, podinfo 7.0.0.
+# node02 est cordonné avant toute installation (seuls les DaemonSets y tournent), puis son kubelet est arrêté :
+# le nœud passe NotReady (Unknown) sans gêner le reste du lab.
+# Piège de la question 1 : le PodMonitor api désigne le port « metrics », le conteneur expose « http-metrics ».
+# Les questions 2 à 7 comparent, au même instant, la requête de l'apprenant (fichier /root/requetes/N-….promql)
+# à une requête de référence : mêmes séries (selon les labels clés) et mêmes valeurs à 5 % près.
+
+cluster:
+  workers: 2
+
+setup: |
+  cat > /usr/local/bin/promql <<'EOF'
+  #!/bin/bash
+  # promql '<requête>'  ou  promql <fichier.promql> : interroge le Prometheus du lab à travers l'API server.
+  q=${1:?usage : promql '<requête PromQL>' ou promql <fichier>}
+  [ -f "$q" ] && q=$(grep -v '^[[:space:]]*#' "$q")
+  kubectl get --raw "/api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/query?query=$(jq -rn --arg q "$q" '$q|@uri')" \
+    | jq -r '.data.resultType as $t | .data.result | if $t == "vector" then (.[] | "\(.metric | to_entries | map("\(.key)=\"\(.value)\"") | join(", ") | "{" + . + "}")  \(.value[1])") else tostring end'
+  EOF
+  chmod +x /usr/local/bin/promql
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/prom.sh <<'EOF'
+  # Fonctions des vérifications du lab : interroger Prometheus, comparer une requête à une référence.
+  PROM=/api/v1/namespaces/monitoring/services/prometheus:9090/proxy
+  prom_query() { kubectl get --raw "$PROM/api/v1/query?query=$(jq -rn --arg q "$1" '$q|@uri')${2:+&time=$2}"; }
+  # prom_compare <fichier> <référence> <labels clés, séparés par des virgules> [tolérance relative]
+  prom_compare() {
+    local t mine ref
+    t=$(date +%s)
+    grep -q '[^[:space:]]' <<<"$(grep -v '^[[:space:]]*#' "$1")" || { echo "$1 ne contient pas encore de requête"; return 1; }
+    mine=$(prom_query "$(grep -v '^[[:space:]]*#' "$1")" "$t") || { echo "Prometheus refuse la requête de $1"; return 1; }
+    ref=$(prom_query "$2" "$t")
+    jq -en --argjson a "$mine" --argjson b "$ref" --arg keys "$3" --argjson tol "${4:-0.05}" '
+      def norm: [.data.result[] | {k: ([($keys | split(","))[] as $l | .metric[$l] // ""] | join("|")), v: (.value[1] | tonumber? // 0)}] | sort_by(.k);
+      ($a.data.resultType == "vector") and (($b | norm | length) > 0)
+      and (($a | norm | map(.k)) == ($b | norm | map(.k)))
+      and ([($a | norm), ($b | norm)] | transpose | all(((.[0].v - .[1].v) | fabs) <= ($tol * ((.[1].v | fabs) + 0.001))))
+    ' >/dev/null || { echo "le résultat de $1 ne correspond pas à ce qui est demandé"; return 1; }
+  }
+  EOF
+  kubectl cordon node02 >/dev/null
+  kubectl create namespace monitoring >/dev/null
+  curl -sSfL https://github.com/prometheus-operator/prometheus-operator/releases/download/v0.95.2/bundle.yaml \
+    | sed 's/^  namespace: default$/  namespace: monitoring/' | kubectl apply --server-side -f - >/dev/null
+  for f in cluster-role-binding cluster-role deployment service-account service; do
+    curl -sSfL https://raw.githubusercontent.com/kubernetes/kube-state-metrics/v2.21.0/examples/standard/$f.yaml; echo "---"
+  done | kubectl apply -f - >/dev/null
+  kubectl -n kube-system patch deployment kube-state-metrics --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args","value":["--metric-labels-allowlist=pods=[app,equipe]"]}]' >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/prometheuses.monitoring.coreos.com crd/servicemonitors.monitoring.coreos.com crd/podmonitors.monitoring.coreos.com --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n monitoring rollout status deployment/prometheus-operator --timeout=150s >/dev/null
+  kubectl apply -f /root/pile/prometheus.yaml >/dev/null
+  kubectl apply -f /root/pile/boutique.yaml >/dev/null
+  until kubectl -n monitoring get pod prometheus-main-0 >/dev/null 2>&1; do sleep 2; done
+  kubectl -n monitoring wait --for=condition=Ready pod/prometheus-main-0 --timeout=150s >/dev/null
+  kubectl -n kube-system rollout status deployment/kube-state-metrics --timeout=90s >/dev/null
+  kubectl create namespace cursus-lab >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: arret-kubelet
+    namespace: cursus-lab
+  spec:
+    nodeName: node02
+    hostPID: true
+    restartPolicy: Never
+    tolerations: [{operator: Exists}]
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext: {privileged: true}
+        command: ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c", "systemd-run --on-active=3 systemctl stop kubelet"]
+  EOF
+  kubectl wait -n cursus-lab --for=jsonpath='{.status.phase}'=Succeeded pod/arret-kubelet --timeout=60s >/dev/null
+  kubectl delete namespace cursus-lab --wait=false >/dev/null
+  . /usr/local/lib/cursus/prom.sh
+  until prom_query 'up{job="kube-state-metrics"} == 1' | jq -e '.data.result | length > 0' >/dev/null; do sleep 3; done
+
+tasks:
+  - title: "L'appli api du namespace boutique a un PodMonitor, mais aucune de ses métriques n'arrive dans Prometheus (promql 'http_requests_total' ne renvoie rien). Trouve pourquoi et répare, sans toucher au Deployment : les 3 Pods api doivent être des cibles up."
+    hint: |
+      Piste : une cible qui n'existe pas n'est même pas « down ». Compare ce que le PodMonitor demande avec ce que le Pod expose.
+      Méthode : kubectl -n boutique get podmonitor api -o yaml, puis les ports nommés du conteneur : kubectl -n boutique get pod -l app=api -o jsonpath='{.items[0].spec.containers[0].ports}'.
+      Commande : un kubectl patch (type json) sur /spec/podMetricsEndpoints/0/port. Compte une minute avant que les cibles apparaissent.
+    solution: |
+      kubectl -n boutique get podmonitor api -o jsonpath='{.spec.podMetricsEndpoints[0].port}'   # metrics
+      kubectl -n boutique get pod -l app=api -o jsonpath='{.items[0].spec.containers[0].ports}'  # http, http-metrics
+      kubectl -n boutique patch podmonitor api --type=json -p '[{"op":"replace","path":"/spec/podMetricsEndpoints/0/port","value":"http-metrics"}]'
+      promql 'up{namespace="boutique"}'      # 3 séries à 1, environ une minute plus tard
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      test "$(prom_query 'count(up{namespace="boutique", job="boutique/api"} == 1)' | jq -r '.data.result[0].value[1] // "0"')" = "3"
+
+  - title: "Dans /root/requetes/2-throttling.promql, écris la requête qui renvoie, par namespace, pod et container, la part des périodes CPU throttlées sur les 5 dernières minutes, pour les seuls conteneurs throttlés sur plus de 25 % de leurs périodes."
+    hint: |
+      Piste : deux compteurs de cAdvisor, les périodes et les périodes throttlées. Les métriques container_* ont aussi une série par Pod entier.
+      Méthode : promql '{__name__=~"container_cpu_cfs.*"}' pour voir leurs labels ; un rate sur chacun, sum by (namespace, pod, container), puis le rapport, puis > 0.25.
+      Commande : teste avec promql requetes/2-throttling.promql avant de valider.
+    solution: |
+      cat > /root/requetes/2-throttling.promql <<'EOF'
+        sum by (namespace, pod, container) (rate(container_cpu_cfs_throttled_periods_total{container!=""}[5m]))
+      /
+        sum by (namespace, pod, container) (rate(container_cpu_cfs_periods_total{container!=""}[5m]))
+      > 0.25
+      EOF
+      promql /root/requetes/2-throttling.promql     # le conteneur calcul, proche de 1
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      prom_compare /root/requetes/2-throttling.promql 'sum by (namespace, pod, container) (rate(container_cpu_cfs_throttled_periods_total{container!=""}[5m])) / sum by (namespace, pod, container) (rate(container_cpu_cfs_periods_total{container!=""}[5m])) > 0.25' namespace,pod,container
+
+  - title: "Dans /root/requetes/3-memoire.promql, écris la requête qui renvoie le working set de chaque conteneur rapporté à sa limit de mémoire (par namespace, pod et container), pour les seuls conteneurs au-dessus de 80 % de leur limit. Qui risque l'OOMKilled ?"
+    hint: |
+      Piste : le working set vient de cAdvisor, la limit de kube-state-metrics. Leurs labels ne sont pas les mêmes : une division directe renvoie un résultat vide.
+      Méthode : réduis cAdvisor avec sum by (namespace, pod, container), puis divise avec on (namespace, pod, container) par kube_pod_container_resource_limits filtré sur la mémoire.
+      Commande : promql 'kube_pod_container_resource_limits{namespace="boutique"}' pour voir les labels du côté droit.
+    solution: |
+      cat > /root/requetes/3-memoire.promql <<'EOF'
+        sum by (namespace, pod, container) (container_memory_working_set_bytes{container!=""})
+      / on (namespace, pod, container)
+        kube_pod_container_resource_limits{resource="memory"}
+      > 0.8
+      EOF
+      promql /root/requetes/3-memoire.promql        # le conteneur cache, ~0,86 (110 Mio de tmpfs pour 128 Mio)
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      prom_compare /root/requetes/3-memoire.promql 'sum by (namespace, pod, container) (container_memory_working_set_bytes{container!=""}) / on (namespace, pod, container) kube_pod_container_resource_limits{resource="memory"} > 0.8' namespace,pod,container
+
+  - title: "La direction veut la mémoire consommée par équipe. Dans /root/requetes/4-equipes.promql, écris la requête qui renvoie le working set total (en octets) par valeur du label equipe des Pods : une série par équipe, avec le label label_equipe, sans les Pods qui n'ont pas ce label."
+    hint: |
+      Piste : cAdvisor ne connaît pas les labels des Pods ; kube-state-metrics les publie dans kube_pod_labels (ici, app et equipe sont autorisés).
+      Méthode : la mémoire par (namespace, pod), multipliée par kube_pod_labels avec on (namespace, pod) group_left (label_equipe), puis sum by (label_equipe). Écarte les Pods sans équipe avec label_equipe!="".
+      Commande : promql 'kube_pod_labels{namespace="boutique"}' ; si tu obtiens une erreur many-to-many, réduis le côté droit avec max by (namespace, pod, label_equipe).
+    solution: |
+      cat > /root/requetes/4-equipes.promql <<'EOF'
+      sum by (label_equipe) (
+          sum by (namespace, pod) (container_memory_working_set_bytes{container!=""})
+        * on (namespace, pod) group_left (label_equipe)
+          max by (namespace, pod, label_equipe) (kube_pod_labels{label_equipe!=""})
+      )
+      EOF
+      promql /root/requetes/4-equipes.promql        # data et paiement
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      prom_compare /root/requetes/4-equipes.promql 'sum by (label_equipe) (sum by (namespace, pod) (container_memory_working_set_bytes{container!=""}) * on (namespace, pod) group_left (label_equipe) max by (namespace, pod, label_equipe) (kube_pod_labels{label_equipe!=""}))' label_equipe
+
+  - title: "Dans /root/requetes/5-erreurs.promql, écris le taux d'erreurs du SLI de disponibilité de l'API, sur 5 minutes, pour tout le namespace boutique : les réponses 5xx divisées par les réponses valides (toutes, sauf les 4xx). Une seule série, sans label."
+    hint: |
+      Piste : http_requests_total porte le code de réponse dans le label status. Un 404 n'est pas une faute du service : il sort du dénominateur.
+      Méthode : sum(rate(…{status=~"5.."}[5m])) / sum(rate(…{status!~"4.."}[5m])). rate d'abord, sum ensuite.
+      Commande : promql 'sum by (status) (rate(http_requests_total{namespace="boutique"}[5m]))' pour voir la répartition.
+    solution: |
+      cat > /root/requetes/5-erreurs.promql <<'EOF'
+        sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[5m]))
+      /
+        sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[5m]))
+      EOF
+      promql /root/requetes/5-erreurs.promql        # ~0,105 : 2 réponses 5xx sur 19 valides
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      prom_compare /root/requetes/5-erreurs.promql 'sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[5m])) / sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[5m]))' "" 0.02
+
+  - title: "Dans /root/requetes/6-p99.promql, écris le 99e centile de la durée des requêtes de l'API sur 5 minutes, tous Pods confondus (une seule série)."
+    hint: |
+      Piste : l'histogramme http_request_duration_seconds a des seaux _bucket, avec le label le.
+      Méthode : rate sur les seaux, sum by (le) pour agréger les Pods en gardant le, puis histogram_quantile(0.99, …).
+      Commande : sans le dans le sum by, histogram_quantile ne renvoie rien.
+    solution: |
+      cat > /root/requetes/6-p99.promql <<'EOF'
+      histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{namespace="boutique"}[5m])))
+      EOF
+      promql /root/requetes/6-p99.promql            # proche de 1 s, à cause des /delay/1 du générateur
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      prom_compare /root/requetes/6-p99.promql 'histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{namespace="boutique"}[5m])))' ""
+
+  - title: "Un nœud ne va pas bien. Dans /root/requetes/7-noeuds.promql, écris la requête qui renvoie les nœuds qui ne sont pas Ready, quelle que soit la raison : une série par nœud, avec le label node."
+    hint: |
+      Piste : kube_node_status_condition publie trois séries par condition (status true, false, unknown), dont une seule vaut 1.
+      Méthode : regarde les trois séries de la condition Ready pour chaque nœud. Quand le kubelet se tait, le nœud n'est ni Ready=true ni Ready=false.
+      Commande : promql 'kube_node_status_condition{condition="Ready"} == 1', puis cherche la forme qui couvre false ET unknown.
+    solution: |
+      promql 'kube_node_status_condition{condition="Ready"} == 1'    # node02 : status="unknown"
+      cat > /root/requetes/7-noeuds.promql <<'EOF'
+      kube_node_status_condition{condition="Ready", status="true"} == 0
+      EOF
+      promql /root/requetes/7-noeuds.promql         # node02
+    check: |
+      . /usr/local/lib/cursus/prom.sh
+      prom_compare /root/requetes/7-noeuds.promql 'kube_node_status_condition{condition="Ready", status="true"} == 0' node

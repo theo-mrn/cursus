@@ -1,0 +1,107 @@
+# L'appli du lab : api (podinfo 7.0.0), son générateur de trafic (10 % de réponses 5xx, 5 % de 404), et worker, qui plante en boucle.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: boutique
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: boutique
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api, equipe: paiement}
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:7.0.0
+          command: [./podinfo, --port=9898, --port-metrics=9797, --level=debug]
+          ports:
+            - {name: http, containerPort: 9898}
+            - {name: http-metrics, containerPort: 9797}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: boutique
+spec:
+  selector: {app: api}
+  ports: [{name: http, port: 9898}]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: api
+  namespace: boutique
+spec:
+  selector:
+    matchLabels: {app: api}
+  podMetricsEndpoints:
+    - port: http-metrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trafic
+  namespace: boutique
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: trafic}
+  template:
+    metadata:
+      labels: {app: trafic}
+    spec:
+      containers:
+        - name: trafic
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              i=0
+              while true; do
+                i=$((i+1))
+                case $((i % 20)) in
+                  0) p=/status/500 ;;
+                  7) p=/status/503 ;;
+                  5) p=/status/404 ;;
+                  13) p=/delay/1 ;;
+                  *) p=/api/info ;;
+                esac
+                wget -q -O /dev/null -T 5 http://api:9898$p 2>/dev/null
+                sleep 0.1
+              done
+          resources:
+            requests: {cpu: 10m, memory: 8Mi}
+            limits: {memory: 32Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: boutique
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker, equipe: data}
+    spec:
+      containers:
+        - name: worker
+          image: busybox:1.37
+          command: [sh, -c, "echo démarrage; sleep 20; echo 'connexion à la base refusée' >&2; exit 1"]
+          resources:
+            requests: {cpu: 10m, memory: 8Mi}
+            limits: {memory: 32Mi}

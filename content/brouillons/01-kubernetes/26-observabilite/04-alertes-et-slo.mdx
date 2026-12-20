@@ -1,0 +1,353 @@
+---
+title: "Alertes et SLO : règles, Alertmanager, alertes sur le taux de consommation"
+description: "Règles d'enregistrement et d'alerte (for, keep_firing_for, labels, annotations), le délai réel entre une panne et une notification, Alertmanager (routage, regroupement, inhibition, silences), puis les alertes multi-fenêtres sur le taux de consommation d'un budget d'erreur, avec les calculs exacts."
+duration: 20
+video: /videos/kubernetes/trajet-d-une-alerte.mp4
+---
+
+Une alerte a deux façons d'échouer. Elle peut **ne pas sonner** : la panne de paiement de la première leçon, que personne ne voit pendant 2 h 40. Et elle peut **sonner pour rien** : le CPU à 80 % à 3 h 12, puis la même alerte le lendemain, et le surlendemain, jusqu'à ce que l'astreinte mette le téléphone en silencieux, et rate la vraie panne. La seconde est plus dangereuse que la première, parce qu'elle détruit la confiance dans **toutes** les alertes.
+
+Cette leçon construit des alertes qui réveillent seulement quand des utilisateurs sont touchés, assez tôt pour agir, et une seule fois par incident. D'abord la mécanique (règles, Alertmanager, et le délai réel entre la panne et la notification), puis la méthode qui fait référence : alerter sur le **taux de consommation du budget d'erreur** d'un SLO.
+
+## Les règles
+
+Prometheus évalue deux sortes de règles, regroupées en **groupes** évalués toutes les `evaluation_interval` (15 s dans nos labs, 1 min par défaut). Avec l'operator, elles vivent dans des objets **PrometheusRule**, que le Prometheus charge s'ils correspondent à son `ruleSelector`.
+
+### Les règles d'enregistrement
+
+Une règle d'enregistrement (*recording rule*) évalue une expression et **stocke** le résultat comme une nouvelle série. Elle sert à précalculer une requête coûteuse, ou à donner un nom stable à un calcul qu'on réutilise dans plusieurs alertes.
+
+```yaml
+- record: namespace:http_requests:rate5m
+  expr: sum by (namespace) (rate(http_requests_total[5m]))
+```
+
+La convention de nommage est `niveau:métrique:opérations` : le niveau d'agrégation (les labels qui restent), la métrique d'origine, les opérations appliquées. On lit `namespace:http_requests:rate5m` sans ouvrir le fichier.
+
+### Les règles d'alerte
+
+```yaml title="regles-api.yaml"
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: api
+  namespace: boutique
+spec:
+  groups:
+    - name: api.alertes
+      rules:
+        - alert: ApiErreursServeur
+          expr: |
+              sum by (namespace) (rate(http_requests_total{namespace="boutique", status=~"5.."}[5m]))
+            /
+              sum by (namespace) (rate(http_requests_total{namespace="boutique"}[5m]))
+            > 0.05
+          for: 2m
+          keep_firing_for: 5m
+          labels:
+            severity: page
+            equipe: paiement
+          annotations:
+            summary: "{{ $labels.namespace }} : {{ $value | humanizePercentage }} de réponses 5xx"
+            description: "Plus de 5 % des requêtes de l'API échouent depuis 2 minutes."
+            runbook_url: https://wiki.example.com/runbooks/api-erreurs
+```
+
+| Champ | Rôle |
+| --- | --- |
+| `expr` | l'expression. **Chaque série** du résultat devient une alerte distincte, avec les labels de la série |
+| `for` | durée pendant laquelle l'expression doit renvoyer la série **sans interruption** avant de passer en `firing` |
+| `keep_firing_for` | durée pendant laquelle l'alerte **reste** `firing` après que l'expression ne renvoie plus rien : évite qu'une alerte oscille entre résolue et active |
+| `labels` | ajoutés aux labels de la série ; servent au **routage** dans Alertmanager (`severity`, `equipe`) |
+| `annotations` | du texte pour l'humain, avec des modèles : `$labels`, `$value`, `humanize`, `humanizePercentage`, `humanizeDuration` |
+
+Une alerte passe par trois états : **inactive** (l'expression ne renvoie pas cette série), **pending** (elle la renvoie, depuis moins que `for`), **firing**. Prometheus écrit ces états dans une série synthétique, `ALERTS{alertname, alertstate, …}`, qu'on peut interroger comme une autre :
+
+```bash
+$ q 'ALERTS{alertstate="firing"}'
+⟪à relever : les alertes actives du lab⟫
+$ kubectl get --raw "$P/api/v1/rules?type=alert" | jq -r '.data.groups[].rules[] | "\(.state)\t\(.name)\t\(.duration)s\t\(.health)"'
+⟪à relever : état, nom, for en secondes, santé de chaque règle⟫
+```
+
+Les labels de l'alerte doivent garder ce qui identifie **le problème** : `sum by (namespace)` garde le namespace, et donc une alerte par namespace. Un `sum` sans `by` donnerait une seule alerte sans aucun label utile pour le routage ; un `sum by (pod)` donnerait une alerte par Pod, et vingt notifications pour une seule panne.
+
+<Encadre type="attention" title="Le for qui ne se déclenche jamais">
+`for` exige que l'expression renvoie la série à **chaque** évaluation. Une seule évaluation sans résultat (un scrape raté, une fenêtre `rate` trop courte, une série qui change de labels à chaque redémarrage de Pod) remet le compteur à zéro. Une alerte avec `for: 1h` sur une expression instable ne passera jamais en `firing`. Si la condition est réellement intermittente, alerte plutôt sur une fenêtre plus longue (`rate(…[1h])`) avec un `for` court.
+</Encadre>
+
+## Du problème à la notification : le vrai délai
+
+Le délai entre le début d'une panne et la sonnerie est la somme de plusieurs étapes, et chacune a un réglage. Avec la configuration du lab :
+
+| Étape | Délai | Réglage |
+| --- | --- | --- |
+| la panne apparaît dans un scrape | 0 à 15 s | `scrape_interval` |
+| la fenêtre `rate(…[5m])` dépasse le seuil | dépend du seuil : à 100 % d'erreurs et un seuil de 5 %, 5 % de la fenêtre, soit 15 s | taille de la fenêtre |
+| la règle est évaluée | 0 à 15 s | `evaluation_interval` |
+| `pending` → `firing` | 2 min | `for` |
+| Prometheus envoie l'alerte à Alertmanager | immédiat, puis toutes les minutes tant qu'elle est active | `--rules.alert.resend-delay` |
+| Alertmanager attend d'autres alertes du même groupe | 30 s | `group_wait` |
+| total | **2 min 45 s à 3 min 15 s environ** (le premier scrape qui voit 15 s d'erreurs tombe entre 15 et 30 s) | |
+
+La vidéo de cette leçon suit ce trajet pas à pas. Le réglage qui domine est `for` : c'est lui qu'on choisit en premier, en fonction de ce qui coûte le plus cher, une fausse alerte ou une minute de retard.
+
+## Alertmanager
+
+Prometheus ne notifie personne. Il envoie ses alertes actives, avec leurs labels, à **Alertmanager**, qui décide **qui** prévenir, **quand**, et **combien de fois**.
+
+```yaml title="alertmanager.yaml"
+route:
+  receiver: equipe                     # par défaut
+  group_by: [alertname, namespace]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="page"]
+      receiver: astreinte
+      group_wait: 10s
+    - matchers: [equipe="data"]
+      receiver: data
+      continue: true                   # continuer à chercher d'autres routes
+receivers:
+  - name: equipe
+    webhook_configs:
+      - url: http://recepteur.monitoring.svc:8080/equipe
+  - name: astreinte
+    webhook_configs:
+      - url: http://recepteur.monitoring.svc:8080/astreinte
+        send_resolved: true
+  - name: data
+    webhook_configs:
+      - url: http://recepteur.monitoring.svc:8080/data
+inhibit_rules:
+  - source_matchers: [alertname="NoeudNotReady"]
+    target_matchers: [severity="warning"]
+    equal: [node]
+```
+
+Avec l'operator, ce fichier est la clé `alertmanager.yaml` du Secret `alertmanager-main`, rechargé automatiquement par le sidecar `config-reloader` (après le délai de mise à jour du volume par le kubelet, jusqu'à une minute environ).
+
+### Le routage
+
+L'arbre `route` est parcouru **de haut en bas** : une alerte descend dans la **première** sous-route dont les `matchers` correspondent, puis s'arrête, sauf si cette route porte `continue: true`. Si aucune sous-route ne correspond, la route racine s'applique. Les réglages (`group_by`, les délais) sont **hérités** des parents.
+
+Ce que ça donne pour trois alertes :
+
+| Alerte (labels) | Route | Receiver |
+| --- | --- | --- |
+| `ApiErreursServeur{severity="page", equipe="paiement"}` | `severity="page"` | astreinte |
+| `PodRedemarre{severity="warning", equipe="data"}` | `equipe="data"` | data |
+| `PvcPresquePlein{severity="warning", equipe="paiement"}` | aucune | equipe (racine) |
+
+Pour vérifier un arbre sans attendre une alerte, `amtool config routes test` (dans le conteneur `alertmanager`) :
+
+```bash
+$ kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool config routes test --config.file=/etc/alertmanager/config_out/alertmanager.env.yaml severity=warning equipe=data
+⟪à relever : data⟫
+```
+
+### Le regroupement : trois délais
+
+Les alertes qui ont les mêmes valeurs pour les labels de `group_by` forment un **groupe**, et un groupe produit **une** notification qui les liste toutes. Vingt Pods en erreur dans le même namespace, avec `group_by: [alertname, namespace]` : une seule notification.
+
+| Délai | Défaut | Sens |
+| --- | --- | --- |
+| `group_wait` | 30 s | attente avant la **première** notification d'un nouveau groupe, pour y rassembler les alertes qui arrivent ensemble |
+| `group_interval` | 5 min | attente avant de notifier un groupe **déjà notifié** dont le contenu a changé (nouvelle alerte, alerte résolue) |
+| `repeat_interval` | 4 h | ré-envoi d'un groupe **inchangé** qui est toujours actif |
+
+`group_by: ['...']` (trois points) désactive le regroupement : une notification par alerte. Rarement une bonne idée.
+
+### L'inhibition
+
+Une règle d'inhibition **masque** des alertes cibles tant qu'une alerte source est active, si elles ont les mêmes valeurs pour les labels de `equal`. Avec la règle ci-dessus, quand `NoeudNotReady{node="node02"}` est active, toutes les alertes `severity="warning"` qui portent `node="node02"` sont masquées : le nœud est tombé, inutile de recevoir aussi « Pod pas prêt », « cible injoignable », « disque non mesuré » pour chacun de ses Pods.
+
+Attention au piège de `equal` : si la source ou la cible **n'a pas** le label `node`, les valeurs sont toutes deux vides et donc… égales. Une règle d'inhibition sans `equal` sur un label présent des deux côtés masque bien plus que prévu.
+
+### Les silences
+
+Un silence masque les alertes qui correspondent à ses matchers, pendant une durée donnée. On le pose pour une maintenance, ou pendant qu'on traite un incident connu :
+
+```bash
+$ kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool --alertmanager.url=http://localhost:9093 silence add alertname=PodRedemarre namespace=boutique --duration=2h --author=astreinte --comment="migration de la base"
+⟪à relever : l'identifiant du silence⟫
+$ kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool --alertmanager.url=http://localhost:9093 alert query --silenced
+⟪à relever⟫
+```
+
+Silence ou inhibition, l'alerte continue d'exister : elle a simplement l'état `suppressed` dans l'API d'Alertmanager (`/api/v2/alerts`), avec `silencedBy` ou `inhibitedBy`.
+
+### Ce que reçoit un receiver
+
+Un webhook reçoit un JSON par **groupe** :
+
+```bash
+$ kubectl -n monitoring logs deploy/recepteur --tail=1
+⟪à relever : un POST /astreinte avec version "4", status, receiver, groupLabels, commonLabels, commonAnnotations, alerts[] (labels, annotations, startsAt, fingerprint)⟫
+```
+
+## Alerter sur un SLO : le taux de consommation
+
+### Pourquoi pas un simple seuil
+
+L'alerte `ApiErreursServeur` sonne à 5 % d'erreurs pendant 2 minutes. Avec un SLO de 99,5 % sur 30 jours, est-ce le bon seuil ?
+
+- 5 % d'erreurs pendant 2 minutes consomme 0,05 × 2 = 0,1 minute-équivalent de panne, soit **0,05 %** du budget mensuel de 216 minutes. On réveille quelqu'un pour un incident négligeable.
+- 1 % d'erreurs en continu ne déclenche jamais l'alerte, mais épuise le budget de 0,5 % en **15 jours**.
+
+Il faut alerter sur la **vitesse** à laquelle le budget se consomme.
+
+### Le taux de consommation
+
+Le **taux de consommation** (*burn rate*) est le rapport entre le taux d'erreurs observé et le taux d'erreurs autorisé par le SLO :
+
+```text
+burn rate = taux d'erreurs / (1 − SLO)
+```
+
+Un burn rate de 1 épuise le budget exactement en fin de fenêtre (30 jours). Un burn rate de 10 l'épuise en 3 jours. Avec un SLO de 99,5 % (budget 0,5 %), 10 % d'erreurs = burn rate de **20** : budget épuisé en 30 / 20 = 1,5 jour.
+
+La part du budget consommée pendant une durée `d` à un burn rate `b`, sur une fenêtre de SLO de 30 jours (720 h), vaut `b × d / 720 h`. On en tire les seuils de référence du livre SRE de Google :
+
+| Sévérité | Fenêtre longue | Fenêtre courte | Burn rate | Budget consommé à ce rythme | Seuil d'erreurs (SLO 99,5 %) |
+| --- | --- | --- | --- | --- | --- |
+| page | 1 h | 5 min | **14,4** | 14,4 × 1 / 720 = **2 %** en 1 h | 7,2 % |
+| page | 6 h | 30 min | **6** | 6 × 6 / 720 = **5 %** en 6 h | 3 % |
+| ticket | 1 j | 2 h | **3** | 3 × 24 / 720 = **10 %** en 1 j | 1,5 % |
+| ticket | 3 j | 6 h | **1** | 1 × 72 / 720 = **10 %** en 3 j | 0,5 % |
+
+Le 14,4 n'est pas magique : c'est le burn rate qui consomme 2 % du budget en une heure (0,02 × 720 = 14,4). À ce rythme, le budget entier tient 720 / 14,4 = **50 heures**.
+
+### Pourquoi deux fenêtres
+
+- La **fenêtre longue** dit « ça dure assez pour compter » : une rafale de 30 secondes d'erreurs ne fait pas monter le taux d'erreurs sur une heure au-dessus de 7,2 %.
+- La **fenêtre courte** (1/12 de la longue) dit « c'est **encore** en cours ». Sans elle, après une panne de 10 minutes corrigée, le taux sur 1 h resterait au-dessus du seuil pendant près d'une heure, et l'alerte avec lui. Avec elle, l'alerte retombe environ 5 minutes après la correction.
+
+Les deux conditions doivent être vraies **en même temps** (`and`).
+
+Le délai de détection, calculé : pour une panne totale (100 % d'erreurs) d'un service jusque-là sain, le taux d'erreurs sur 1 h atteint 7,2 % après 0,072 × 60 = **4,3 minutes**, et celui sur 5 min dépasse 7,2 % après 0,072 × 5 = 22 secondes. L'alerte passe donc en `firing` environ 4 min 20 s après le début de la panne, plus le petit `for` éventuel. Pour une dégradation à 10 % d'erreurs, le taux sur 1 h atteint 7,2 % au bout de 0,72 h, soit **43 minutes**, et la paire 6 h / 30 min (seuil 3 %) au bout de 0,3 × 6 h = **1 h 48**. Plus la panne est grave, plus elle est détectée vite : c'est exactement ce qu'on veut.
+
+<Schema src="/schemas/kubernetes/taux-de-consommation.png" alt="Un taux d'erreurs de 10 % depuis 20 minutes, avec un SLO de 99,5 % : sur la fenêtre de 5 minutes il dépasse le seuil de 7,2 %, mais sur la fenêtre d'une heure il ne vaut que 3,5 % ; l'alerte ne sonne que quand les deux fenêtres dépassent le seuil" />
+
+### Les règles complètes
+
+Le SLI de l'API : la part des requêtes **valides** (tout sauf les erreurs client `4xx`) servies sans erreur serveur. On enregistre le taux d'erreurs sur chaque fenêtre utile, puis on écrit les alertes sur ces séries :
+
+```yaml title="slo-api.yaml"
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: slo-api
+  namespace: boutique
+spec:
+  groups:
+    - name: slo-api.enregistrements
+      rules:
+        - record: slo:api_erreurs:ratio_rate5m
+          expr: |
+              sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[5m]))
+            /
+              sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[5m]))
+        - record: slo:api_erreurs:ratio_rate30m
+          expr: |
+              sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[30m]))
+            /
+              sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[30m]))
+        - record: slo:api_erreurs:ratio_rate1h
+          expr: |
+              sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[1h]))
+            /
+              sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[1h]))
+        - record: slo:api_erreurs:ratio_rate6h
+          expr: |
+              sum(rate(http_requests_total{namespace="boutique", status=~"5.."}[6h]))
+            /
+              sum(rate(http_requests_total{namespace="boutique", status!~"4.."}[6h]))
+    - name: slo-api.alertes
+      rules:
+        - alert: ApiBudgetErreurConsommationRapide
+          expr: |
+              slo:api_erreurs:ratio_rate1h > (14.4 * 0.005)
+            and
+              slo:api_erreurs:ratio_rate5m > (14.4 * 0.005)
+          for: 1m
+          labels: {severity: page, slo: api-disponibilite}
+          annotations:
+            summary: "API : {{ $value | humanizePercentage }} d'erreurs sur 1 h, budget consommé à plus de 14,4× (seuil 7,2 %)"
+        - alert: ApiBudgetErreurConsommationSoutenue
+          expr: |
+              slo:api_erreurs:ratio_rate6h > (6 * 0.005)
+            and
+              slo:api_erreurs:ratio_rate30m > (6 * 0.005)
+          for: 5m
+          labels: {severity: page, slo: api-disponibilite}
+          annotations:
+            summary: "API : budget d'erreur consommé à 6× sur 6 h"
+```
+
+Deux remarques de production :
+
+- `rate(…[6h])` sur un gros service est coûteux à chaque évaluation. Les implémentations sérieuses (Sloth, Pyrra, le projet OpenSLO) génèrent ces règles et calculent les longues fenêtres à partir de règles plus courtes.
+- Dans le lab, Prometheus n'a que quelques minutes d'historique : `rate(…[1h])` porte alors sur ces quelques minutes seulement, et l'alerte rapide sonne beaucoup plus vite que dans la réalité. Garde-le en tête quand tu compares avec les calculs ci-dessus.
+
+```bash
+$ q 'slo:api_erreurs:ratio_rate5m'
+⟪à relever : environ 0,105 (2 réponses 5xx sur 19 valides)⟫
+$ q 'ALERTS{slo="api-disponibilite"}'
+⟪à relever : ApiBudgetErreurConsommationRapide pending puis firing⟫
+```
+
+### Quand la métrique disparaît
+
+Une alerte sur `rate(http_requests_total…)` ne sonne pas si **la série n'existe plus** : appli supprimée, PodMonitor cassé, cible `up == 0`. Le résultat est vide, l'alerte est inactive, tout semble vert. Deux gardes-fous :
+
+```yaml
+- alert: CibleInjoignable
+  expr: up{namespace="boutique"} == 0
+  for: 5m
+- alert: ApiSansMetriques
+  expr: absent(http_requests_total{namespace="boutique"})
+  for: 10m
+```
+
+`absent(v)` renvoie une série de valeur 1 quand `v` est vide, et rien sinon.
+
+Et on teste les règles comme du code, avec `promtool test rules` : un fichier de séries d'entrée et d'alertes attendues, joué en CI à chaque modification.
+
+## Essaie
+
+Dans le [lab Alertes](/parcours/kubernetes/observabilite/lab-alertes), avant les questions :
+
+<Etapes>
+<Etape title="Suivre une alerte de bout en bout">
+Crée une PrometheusRule d'essai `up == 1` avec `for: 30s` et `severity: info`. Mesure le temps entre `kubectl apply` et l'apparition de la règle dans `/api/v1/rules`, puis le passage `pending` → `firing`, puis l'arrivée dans les logs du receveur.
+</Etape>
+<Etape title="Calculer un seuil">
+Pour un SLO de 99,9 % sur 30 jours, quel taux d'erreurs déclenche la paire 1 h / 5 min ? (Réponse : 14,4 × 0,001 = 1,44 %.) Combien de temps faut-il, à 100 % d'erreurs, pour que le taux sur 1 h l'atteigne ? (0,0144 × 60 min = 52 s.)
+</Etape>
+<Etape title="Tester le routage">
+Avec `amtool config routes test`, vérifie vers quel receiver partent `severity=page`, `equipe=data`, et une alerte sans label.
+</Etape>
+</Etapes>
+
+## Les erreurs fréquentes
+
+| Symptôme | Cause |
+| --- | --- |
+| la PrometheusRule existe, la règle n'apparaît pas dans `/api/v1/rules` | `ruleSelector` ou `ruleNamespaceSelector` du Prometheus ne la retient pas (label `release` manquant avec kube-prometheus-stack) |
+| `health: err` sur une règle, `lastError` rempli | erreur d'évaluation : `many-to-many`, labels en double… |
+| l'alerte reste `pending` indéfiniment | l'expression perd la série par intermittence et `for` repart de zéro |
+| l'alerte est `firing` dans Prometheus, aucune notification | route qui ne correspond pas, receiver injoignable (`alertmanager_notifications_failed_total`), alerte `suppressed` par un silence ou une inhibition |
+| vingt notifications pour une panne | `group_by` trop fin, ou alerte agrégée `by (pod)` |
+| l'alerte sonne puis se résout en boucle | condition au bord du seuil : `keep_firing_for`, ou une fenêtre plus longue |
+| tout est vert pendant une panne totale | l'expression ne renvoie rien quand la métrique disparaît : `up == 0` et `absent()` |
+
+## À retenir
+
+- Règle d'alerte : chaque série du résultat est une alerte. `for` exige une condition **continue** ; `keep_firing_for` évite les oscillations ; les `labels` routent, les `annotations` expliquent.
+- Délai réel = scrape + fenêtre + évaluation + `for` + `group_wait`. Le plus grand terme est presque toujours `for`.
+- Alertmanager : routage en arbre (première route qui correspond, sauf `continue`), regroupement par `group_by` (`group_wait` 30 s, `group_interval` 5 min, `repeat_interval` 4 h), inhibition avec `equal`, silences avec `amtool`.
+- Burn rate = taux d'erreurs / (1 − SLO). Page à **14,4** (1 h et 5 min, 2 % du budget) et à **6** (6 h et 30 min, 5 %) ; ticket à 3 et à 1. Les deux fenêtres doivent dépasser le seuil ensemble.
+- Une alerte sur une métrique absente ne sonne jamais : `up == 0` et `absent()`.

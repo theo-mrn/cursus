@@ -1,0 +1,107 @@
+# Vidéo de l'étape observabilite/alertes-et-slo (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/trajet-d-une-alerte
+# Fidèle au tableau « Du problème à la notification » de la leçon : scrape_interval et evaluation_interval 15 s,
+# ApiErreursServeur = taux de 5xx sur 5 min > 5 %, for: 2m, group_by [alertname, namespace], group_wait 30 s.
+# api à ~5 requêtes/s : 15 s de panne totale = 75 réponses 500 ; 15 s sur une fenêtre de 300 s = 5 % (+ 0,2 % de fond).
+# Délai total : premier scrape avec 15 s d'erreurs entre 15 et 30 s, + 0 à 15 s d'évaluation, + 2 min, + 30 s.
+kicker: "<b>kubernetes</b> · observabilité en production"
+
+scenes:
+  - title: Une panne commence
+    beats:
+      - text: "L'**api** compte ses réponses dans `http_requests_total`, qu'elle expose sur /metrics."
+        focus: [app, metrics]
+      - text: "Prometheus lit cette page toutes les **15 secondes** : c'est le **scrape**."
+        flow: [{ path: l-scrape, at: 0.5, dur: 0.8, reverse: true }, { path: l-scrape, at: 2.2, dur: 0.8, reverse: true }]
+        focus: [metrics, scrape]
+      - text: "Chaque valeur lue devient un échantillon, rangé dans la **TSDB**."
+        flow: [{ path: l-tsdb, at: 0.4, dur: 0.6 }]
+        focus: [scrape, tsdb]
+      - text: "À t = 0, la base de données tombe : l'api renvoie **500** à toutes les requêtes."
+        show: [tag-panne, clock]
+        cls: [{ id: app, add: ko-c, at: 0.6 }]
+        set: [{ id: metrics-val, text: "http_requests_total\n  {status=\"200\"}  18 412\n  {status=\"500\"}      <span class='ko'>52</span>", at: 1.6 }]
+        focus: [app, metrics, tag-panne, clock]
+
+  - title: Prometheus le voit
+    beats:
+      - text: "Le scrape suivant passe au plus 15 s plus tard : le compteur des 500 a grimpé."
+        show: [st-scrape]
+        set:
+          - { id: metrics-val, text: "http_requests_total\n  {status=\"200\"}  18 412\n  {status=\"500\"}     <span class='ko'>112</span>", at: 0.3 }
+          - { id: clock-val, text: "t ≤ 15 s", at: 0.3 }
+        flow: [{ path: l-scrape, at: 0.8, dur: 0.8, reverse: true }, { path: l-tsdb, at: 1.7, dur: 0.6 }]
+        focus: [metrics, scrape, tsdb, clock, st-scrape]
+      - text: "La règle calcule le taux de 5xx sur les **5 dernières minutes**. Au début, la fenêtre est presque entièrement saine."
+        focus: [rule]
+      - text: "À 100 % d'erreurs, il suffit que 5 % de la fenêtre soit en panne : **15 secondes** de 300."
+        show: [st-window]
+        set:
+          - { id: rule-ratio, text: "valeur : <span class='amber'>5,2 % &gt; 5 %</span>", at: 1.2 }
+          - { id: clock-val, text: "t ≤ 30 s", at: 1.2 }
+        flow: [{ path: l-scrape, at: 0.3, dur: 0.8, reverse: true }, { path: l-tsdb, at: 1.1, dur: 0.5 }]
+        focus: [rule, clock, st-window]
+      - text: "La règle est évaluée toutes les 15 s, elle aussi : jusqu'à 15 s de plus."
+        show: [st-eval]
+        set: [{ id: clock-val, text: "t ≤ 45 s", at: 1.0 }]
+        flow: [{ path: l-rule, at: 0.4, dur: 0.6 }]
+        focus: [tsdb, rule, clock, st-eval]
+
+  - title: "pending, puis firing"
+    beats:
+      - text: "L'expression renvoie une série : l'alerte passe en **pending**."
+        set: [{ id: rule-st, text: "pending", at: 0.5 }, { id: rule-timer, text: "depuis 0 s", at: 0.5 }]
+        cls: [{ id: rule-st, add: wait, at: 0.5 }]
+        focus: [rule]
+      - text: "`for: 2m` : la condition doit rester vraie à **chaque** évaluation pendant 2 minutes."
+        show: [st-for]
+        set:
+          - { id: rule-timer, text: "depuis 45 s", at: 1.2 }
+          - { id: rule-timer, text: "depuis 1 min 30 s", at: 2.6 }
+          - { id: rule-timer, text: "depuis 2 min", at: 4.0 }
+          - { id: clock-val, text: "t ≤ 2 min 45 s", at: 4.0 }
+          - { id: metrics-val, text: "http_requests_total\n  {status=\"200\"}  18 412\n  {status=\"500\"}     <span class='ko'>862</span>", at: 4.0 }
+        flow: [{ path: l-rule, at: 0.6, dur: 0.5 }, { path: l-rule, at: 2.0, dur: 0.5 }, { path: l-rule, at: 3.4, dur: 0.5 }]
+        focus: [rule, clock, st-for]
+      - text: "Une seule évaluation sans résultat, un scrape raté par exemple, et le compteur repart de zéro."
+        show: [tag-reset]
+        focus: [rule, tag-reset]
+      - text: "Ici, la panne dure : au bout de 2 minutes, l'alerte passe en **firing**."
+        hide: [tag-reset]
+        set: [{ id: rule-st, text: "firing", at: 0.6 }, { id: rule-timer, text: "", at: 0.6 }]
+        cls: [{ id: rule-st, remove: wait, add: ko, at: 0.6 }, { id: rule, add: ko-c, at: 0.6 }]
+        focus: [rule]
+      - text: "Prometheus l'envoie à Alertmanager, puis la renvoie chaque minute tant qu'elle est active."
+        flow: [{ path: l-am, at: 0.4, dur: 0.9 }, { path: l-am, at: 2.6, dur: 0.9 }]
+        set: [{ id: am-val, text: "1 alerte reçue", at: 1.3 }]
+        focus: [rule, am]
+
+  - title: Alertmanager
+    beats:
+      - text: "Alertmanager range l'alerte dans un **groupe**, d'après ses labels `alertname` et `namespace`."
+        set: [{ id: am-val, text: "groupe ApiErreursServeur<br>namespace boutique", at: 0.6 }]
+        focus: [am]
+      - text: "Il attend `group_wait`, **30 secondes**, pour réunir dans une seule notification les alertes qui arrivent ensemble."
+        show: [st-gw]
+        set: [{ id: clock-val, text: "t ≤ 3 min 15 s", at: 2.0 }]
+        focus: [am, clock, st-gw]
+      - text: "Puis il envoie **une** notification au récepteur de l'équipe."
+        flow: [{ path: l-notif, at: 0.4, dur: 0.6 }]
+        set: [{ id: notif-val, text: "POST /equipe<br>ApiErreursServeur · firing", at: 1.0 }]
+        focus: [am, notif]
+
+  - title: Le compte
+    beats:
+      - text: "De la panne à la notification : **2\u00a0min\u00a045\u00a0s à 3\u00a0min\u00a015\u00a0s**, selon l'instant où tombent le scrape et l'évaluation."
+        set: [{ id: clock-val, text: "2 min 45 à 3 min 15", at: 0.4 }]
+        focus: [clock, st-scrape, st-window, st-eval, st-for, st-gw]
+      - text: "Le plus gros terme est `for`. On le choisit d'abord : qu'est-ce qui coûte le plus cher, une fausse alerte ou une minute de retard ?"
+        focus: [st-for]
+
+  - title: En résumé
+    beats:
+      - text: "Chaque étape ajoute son délai, et chacune a son réglage."
+        hold: 8
+        hide: [app, metrics, tag-panne, prom, scrape, tsdb, rule, am, notif, clock, st-scrape, st-window, st-eval, st-for, st-gw, l-scrape, l-tsdb, l-rule, l-am, l-notif]
+        show: [rc-1, rc-2, rc-3]
+        focus: []
