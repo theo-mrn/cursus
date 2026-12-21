@@ -1,0 +1,318 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ÉTAT : écrit pendant la panne de Docker du 12/12/2026, PAS ENCORE PASSÉ PAR lab:test.
+# À vérifier en priorité : la liste d'autorisation du « solve » de la question 5 (busybox httpd sur
+# arm64 doit démarrer et répondre avec elle), le message exact de chmod avec errnoRet 38, la mémoire.
+#
+# Préparation :
+# - namespace atelier, Deployment convertisseur (busybox httpd, 2 réplicas, un par worker par anti-affinité),
+#   sonde de disponibilité HTTP ;
+# - agent (DaemonSet cursus-lab sur tous les nœuds, hostNetwork, port 7777) : lire les profils d'un nœud,
+#   et les gestes des « solve » sur les nœuds.
+
+cluster:
+  workers: 2
+
+setup: |
+  kubectl create namespace cursus-lab >/dev/null
+  kubectl create namespace atelier >/dev/null
+  until kubectl -n atelier get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: convertisseur
+    namespace: atelier
+  spec:
+    replicas: 2
+    # un Pod par nœud et deux nœuds : pas de place pour un Pod en plus, la mise à jour remplace donc un Pod à la fois
+    strategy:
+      rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+    selector:
+      matchLabels:
+        app: convertisseur
+    template:
+      metadata:
+        labels:
+          app: convertisseur
+      spec:
+        # httpd, PID 1, ignore SIGTERM : sans ce délai court, chaque Pod mettrait 30 s à s'arrêter
+        terminationGracePeriodSeconds: 2
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchLabels:
+                    app: convertisseur
+                topologyKey: kubernetes.io/hostname
+        containers:
+          - name: web
+            image: busybox:1.37
+            command: ["sh", "-c", "mkdir -p /www && echo convertisseur > /www/index.html && exec httpd -f -p 8080 -h /www"]
+            readinessProbe:
+              httpGet:
+                path: /index.html
+                port: 8080
+              periodSeconds: 3
+  ---
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  data:
+    profils: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -- sh -c 'cd /var/lib/kubelet/seccomp/profiles 2>/dev/null && for f in *.json; do echo "== $f"; cat "$f"; echo; done' 2>&1
+    sans-chmod: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -- sh -c 'mkdir -p /var/lib/kubelet/seccomp/profiles && printf "%s\n" "{\"defaultAction\": \"SCMP_ACT_ALLOW\", \"syscalls\": [{\"names\": [\"chmod\", \"fchmod\", \"fchmodat\", \"fchmodat2\"], \"action\": \"SCMP_ACT_ERRNO\", \"errnoRet\": 1}]}" > /var/lib/kubelet/seccomp/profiles/sans-chmod.json && echo ok' 2>&1
+    seccomp-default: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -u -i -n -p -- sh -c 'F=/var/lib/kubelet/config.yaml; grep -q "^seccompDefault: true" $F || { sed -i "/^seccompDefault:/d" $F; echo "seccompDefault: true" >> $F; }; systemctl restart kubelet; echo ok' 2>&1
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  spec:
+    selector:
+      matchLabels:
+        app: agent
+    template:
+      metadata:
+        labels:
+          app: agent
+      spec:
+        hostNetwork: true
+        hostPID: true
+        tolerations:
+          - operator: Exists
+        containers:
+          - name: agent
+            image: busybox:1.37
+            command: ["httpd", "-f", "-p", "7777", "-h", "/www"]
+            securityContext:
+              privileged: true
+            volumeMounts:
+              - name: cgi
+                mountPath: /www/cgi-bin
+        volumes:
+          - name: cgi
+            configMap:
+              name: agent
+              defaultMode: 0755
+  EOF
+  kubectl rollout status -n cursus-lab daemonset/agent --timeout=120s >/dev/null
+  kubectl rollout status -n atelier deployment/convertisseur --timeout=120s >/dev/null
+
+tasks:
+  - title: "Sur node01, installe un profil seccomp profiles/sans-chmod.json qui refuse de changer les permissions d'un fichier (EPERM), et laisse tout le reste. Lance avec lui un Pod essai (busybox:1.37, namespace atelier, sur node01) qui dort indéfiniment : un chmod doit y échouer."
+    hint: "Onglet « ssh node01 » : le dossier du kubelet pour les profils est /var/lib/kubelet/seccomp/, et localhostProfile est un chemin relatif à lui. Changer des permissions, c'est quatre appels : chmod, fchmod, fchmodat, fchmodat2. Action SCMP_ACT_ERRNO, errnoRet 1. Dans le Pod : securityContext.seccompProfile (type Localhost)."
+    solution: |
+      # Dans l'onglet ssh node01 :
+      mkdir -p /var/lib/kubelet/seccomp/profiles
+      cat > /var/lib/kubelet/seccomp/profiles/sans-chmod.json <<'EOF'
+      {
+        "defaultAction": "SCMP_ACT_ALLOW",
+        "syscalls": [
+          {"names": ["chmod", "fchmod", "fchmodat", "fchmodat2"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}
+        ]
+      }
+      EOF
+      # Depuis le poste :
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: essai
+        namespace: atelier
+      spec:
+        nodeName: node01
+        securityContext:
+          seccompProfile:
+            type: Localhost
+            localhostProfile: profiles/sans-chmod.json
+        containers:
+          - name: c
+            image: busybox:1.37
+            command: [sleep, infinity]
+      EOF
+      kubectl -n atelier exec essai -- sh -c 'touch /tmp/x; chmod 700 /tmp/x'   # Operation not permitted
+    solve: |
+      curl -s -m 10 http://node01:7777/cgi-bin/sans-chmod
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: Pod
+      metadata:
+        name: essai
+        namespace: atelier
+      spec:
+        nodeName: node01
+        securityContext:
+          seccompProfile:
+            type: Localhost
+            localhostProfile: profiles/sans-chmod.json
+        containers:
+          - name: c
+            image: busybox:1.37
+            command: [sleep, infinity]
+      EOF
+      kubectl -n atelier wait --for=condition=Ready pod/essai --timeout=60s
+    check: |
+      test "$(kubectl -n atelier get pod essai -o jsonpath='{.spec.nodeName}')" = node01
+      kubectl -n atelier exec essai -- grep -q 'Seccomp:[[:space:]]*2' /proc/1/status
+      kubectl -n atelier exec essai -- sh -c 'touch /tmp/x; chmod 700 /tmp/x 2>&1; true' > /tmp/sortie.txt
+      grep -q 'Operation not permitted' /tmp/sortie.txt
+      grep -q ok <<<"$(kubectl -n atelier exec essai -- sh -c 'echo ok > /tmp/y && cat /tmp/y')"
+
+  - title: "Le Deployment convertisseur doit tourner avec ce même profil, ses deux réplicas prêts (un sur chaque worker). Le profil doit arriver sur chaque nœud sans copie à la main, y compris sur les nœuds ajoutés plus tard."
+    hint: "Ajoute le profil au template du Deployment, et regarde le Pod de node02 : kubectl describe. Pour la distribution : une ConfigMap qui contient les profils, et un DaemonSet (tolérant les taints) qui les recopie dans un hostPath limité à /var/lib/kubelet/seccomp/profiles, en boucle pour suivre les mises à jour."
+    solution: |
+      kubectl -n atelier patch deployment convertisseur --type=merge -p '{"spec":{"template":{"spec":{"securityContext":{"seccompProfile":{"type":"Localhost","localhostProfile":"profiles/sans-chmod.json"}}}}}}'
+      kubectl -n atelier get pods -o wide             # celui de node02 : CreateContainerError
+      kubectl -n atelier describe pod <pod de node02> # … cannot load seccomp profile … no such file or directory
+      # La distribution : une ConfigMap profils-seccomp (une clé par profil) et un DaemonSet, dans kube-system.
+      # Le DaemonSet : tolerations [{operator: Exists}], la ConfigMap montée en /profils, un hostPath
+      # /var/lib/kubelet/seccomp/profiles (DirectoryOrCreate) monté en /cible, et la commande
+      #   sh -c 'while true; do cp /profils/*.json /cible/; sleep 10; done'
+      kubectl apply -f distribution-profils.yaml
+      kubectl -n kube-system rollout status daemonset/profils-seccomp
+      kubectl -n atelier delete pod <pod de node02>   # recréé, il trouve maintenant le profil
+      kubectl -n atelier rollout status deployment/convertisseur
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: profils-seccomp
+        namespace: kube-system
+      data:
+        sans-chmod.json: |
+          {"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["chmod", "fchmod", "fchmodat", "fchmodat2"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]}
+      ---
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: profils-seccomp
+        namespace: kube-system
+      spec:
+        selector:
+          matchLabels:
+            app: profils-seccomp
+        template:
+          metadata:
+            labels:
+              app: profils-seccomp
+          spec:
+            terminationGracePeriodSeconds: 1
+            tolerations:
+              - operator: Exists
+            containers:
+              - name: copie
+                image: busybox:1.37
+                command: ["sh", "-c", "while true; do cp /profils/*.json /cible/; sleep 10; done"]
+                volumeMounts:
+                  - name: profils
+                    mountPath: /profils
+                  - name: cible
+                    mountPath: /cible
+            volumes:
+              - name: profils
+                configMap:
+                  name: profils-seccomp
+              - name: cible
+                hostPath:
+                  path: /var/lib/kubelet/seccomp/profiles
+                  type: DirectoryOrCreate
+      EOF
+      kubectl -n kube-system rollout status daemonset/profils-seccomp --timeout=60s
+      sleep 3
+      kubectl -n atelier patch deployment convertisseur --type=merge -p '{"spec":{"template":{"spec":{"securityContext":{"seccompProfile":{"type":"Localhost","localhostProfile":"profiles/sans-chmod.json"}}}}}}'
+      kubectl -n atelier rollout status deployment/convertisseur --timeout=60s
+    check: |
+      kubectl -n atelier get deployment convertisseur -o json > /tmp/d.json
+      jq -e '(.spec.template.spec.securityContext.seccompProfile.localhostProfile // .spec.template.spec.containers[0].securityContext.seccompProfile.localhostProfile) == "profiles/sans-chmod.json"' /tmp/d.json >/dev/null
+      jq -e '.status.readyReplicas == 2 and .status.updatedReplicas == 2 and .status.replicas == 2' /tmp/d.json >/dev/null
+      kubectl get daemonsets -A -o json | jq -e '[.items[] | select(any(.spec.template.spec.volumes[]?; (.hostPath.path // "") | startswith("/var/lib/kubelet/seccomp")))] | length > 0' >/dev/null
+      grep -q 'sans-chmod.json' <<<"$(curl -s -m 5 http://node02:7777/cgi-bin/profils)"
+      for p in $(kubectl -n atelier get pods -l app=convertisseur --field-selector=status.phase=Running -o name); do
+        kubectl -n atelier exec $p -- sh -c 'touch /tmp/x; chmod 700 /tmp/x 2>&1; true' > /tmp/sortie.txt
+        grep -q 'Operation not permitted' /tmp/sortie.txt
+      done
+
+  - type: choice
+    title: "Dans le profil, remplace errnoRet 1 par errnoRet 38 et relance un Pod qui l'utilise. Que répond maintenant chmod ? (Essaie-le : le profil sera relu au prochain conteneur.)"
+    hint: "38 est le numéro d'erreur ENOSYS sur x86-64 et arm64. Quel est le sens de cette erreur pour un programme ? C'est ce que les profils par défaut renvoient pour clone3."
+    options:
+      - "Function not implemented : le programme croit que le noyau ne connaît pas cet appel"
+      - "Operation not permitted : seul le message du journal change"
+      - "Permission denied : c'est l'erreur des droits de fichiers"
+      - "Le conteneur est tué par le signal SIGSYS"
+    answer: "Function not implemented : le programme croit que le noyau ne connaît pas cet appel"
+    solution: |
+      # ENOSYS (38) : « Function not implemented ». Un programme qui a une solution de repli (glibc et clone3)
+      # la tente sur ENOSYS, jamais sur EPERM. Remets errnoRet 1 ensuite pour la suite du lab.
+
+  - title: "Fais de RuntimeDefault le profil par défaut de node01 : tout nouveau conteneur sans profil seccomp doit y être filtré."
+    hint: "Un réglage du kubelet, dans /var/lib/kubelet/config.yaml de node01 (onglet ssh node01), puis systemctl restart kubelet. Pour vérifier : un Pod sans securityContext sur node01, et grep Seccomp /proc/1/status (2 = filtré, 0 = libre)."
+    solution: |
+      # Dans l'onglet ssh node01 :
+      echo 'seccompDefault: true' >> /var/lib/kubelet/config.yaml
+      systemctl restart kubelet
+      # Depuis le poste :
+      kubectl run defaut --image=busybox:1.37 --restart=Never --overrides='{"spec":{"nodeName":"node01"}}' -- grep Seccomp: /proc/1/status
+      kubectl logs defaut                       # Seccomp:	2
+    solve: |
+      curl -s -m 20 http://node01:7777/cgi-bin/seccomp-default
+      for i in $(seq 1 20); do
+        test "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True && break
+        sleep 2
+      done
+      sleep 5
+    check: |
+      kubectl -n cursus-lab delete pod sonde --now --ignore-not-found >/dev/null 2>&1
+      kubectl -n cursus-lab run sonde --image=busybox:1.37 --restart=Never --overrides='{"spec":{"nodeName":"node01"}}' -- grep Seccomp: /proc/1/status >/dev/null
+      kubectl -n cursus-lab wait --for=jsonpath='{.status.phase}'=Succeeded pod/sonde --timeout=20s >/dev/null
+      grep -q 'Seccomp:[[:space:]]*2' <<<"$(kubectl -n cursus-lab logs sonde)"
+
+  - title: "Durcis vraiment convertisseur : un profil profiles/liste-blanche.json qui refuse par défaut tout appel système (SCMP_ACT_ERRNO) et n'autorise que ceux dont le serveur a besoin, sans les appels de changement de permissions. Les deux réplicas doivent être prêts et servir leur page."
+    hint: "Une liste d'autorisation se construit par observation : un profil {\"defaultAction\": \"SCMP_ACT_LOG\"} sur un Pod de test, quelques requêtes, puis les lignes type=1326 du journal du noyau du nœud (dmesg) donnent les numéros d'appels, à traduire avec la table de l'architecture (uname -m). Autre départ possible : la liste d'autorisation du profil par défaut de Docker ou de containerd, dont tu retires ce qui est de trop. Passe le profil par ta ConfigMap de distribution, puis par le Deployment. Si un réplica ne démarre pas, c'est qu'il manque un appel."
+    solution: |
+      # 1. Observer : profil journal.json = {"defaultAction": "SCMP_ACT_LOG"}, Pod de test avec la même commande,
+      #    quelques curl sur le port 8080, puis sur le nœud : dmesg | grep 'type=1326' | grep -o 'syscall=[0-9]*' | sort -u
+      # 2. Traduire les numéros (table de l'architecture du nœud), écrire liste-blanche.json :
+      #    {"defaultAction": "SCMP_ACT_ERRNO", "syscalls": [{"names": [ … ], "action": "SCMP_ACT_ALLOW"}]}
+      #    sans chmod, fchmod, fchmodat, fchmodat2.
+      # 3. L'ajouter à la ConfigMap profils-seccomp, attendre sa copie sur les nœuds, puis :
+      kubectl -n atelier patch deployment convertisseur --type=merge -p '{"spec":{"template":{"spec":{"securityContext":{"seccompProfile":{"type":"Localhost","localhostProfile":"profiles/liste-blanche.json"}}}}}}'
+      kubectl -n atelier rollout status deployment/convertisseur
+    solve: |
+      N='"accept","accept4","access","arch_prctl","bind","brk","capget","capset","chdir","clock_getres","clock_gettime","clock_nanosleep","clone","clone3","close","close_range","connect","dup","dup2","dup3","epoll_create","epoll_create1","epoll_ctl","epoll_pwait","epoll_wait","eventfd2","execve","execveat","exit","exit_group","faccessat","faccessat2","fadvise64","fchdir","fchown","fchownat","fcntl","fdatasync","flock","fork","fstat","fstatfs","fsync","ftruncate","futex","getcwd","getdents","getdents64","getegid","geteuid","getgid","getgroups","getpeername","getpgid","getpgrp","getpid","getppid","getrandom","getresgid","getresuid","getrlimit","getrusage","getsid","getsockname","getsockopt","gettid","gettimeofday","getuid","ioctl","kill","lchown","link","linkat","listen","lseek","lstat","madvise","membarrier","mkdir","mkdirat","mmap","mprotect","mremap","munmap","nanosleep","newfstatat","open","openat","pause","pipe","pipe2","poll","ppoll","prctl","pread64","prlimit64","pselect6","pwrite64","read","readlink","readlinkat","readv","recvfrom","recvmsg","rename","renameat","renameat2","restart_syscall","rmdir","rseq","rt_sigaction","rt_sigpending","rt_sigprocmask","rt_sigqueueinfo","rt_sigreturn","rt_sigsuspend","rt_sigtimedwait","sched_getaffinity","sched_yield","select","sendfile","sendmsg","sendto","set_robust_list","set_tid_address","setgid","setgroups","setitimer","setpgid","setregid","setresgid","setresuid","setreuid","setsid","setsockopt","setuid","shutdown","sigaltstack","socket","socketpair","stat","statfs","statx","symlink","symlinkat","sysinfo","tgkill","time","times","tkill","umask","uname","unlink","unlinkat","utimensat","vfork","wait4","waitid","write","writev"'
+      P="{\"defaultAction\": \"SCMP_ACT_ERRNO\", \"syscalls\": [{\"names\": [$N], \"action\": \"SCMP_ACT_ALLOW\"}]}"
+      kubectl -n kube-system create configmap profils-seccomp --from-literal=sans-chmod.json='{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["chmod", "fchmod", "fchmodat", "fchmodat2"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]}' --from-literal=liste-blanche.json="$P" --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n kube-system rollout restart daemonset/profils-seccomp
+      kubectl -n kube-system rollout status daemonset/profils-seccomp --timeout=60s
+      sleep 3
+      kubectl -n atelier patch deployment convertisseur --type=merge -p '{"spec":{"template":{"spec":{"securityContext":{"seccompProfile":{"type":"Localhost","localhostProfile":"profiles/liste-blanche.json"}}}}}}'
+      kubectl -n atelier rollout status deployment/convertisseur --timeout=60s
+    check: |
+      kubectl -n atelier get deployment convertisseur -o json > /tmp/d.json
+      jq -e '(.spec.template.spec.securityContext.seccompProfile.localhostProfile // .spec.template.spec.containers[0].securityContext.seccompProfile.localhostProfile) == "profiles/liste-blanche.json"' /tmp/d.json >/dev/null
+      jq -e '.status.readyReplicas == 2 and .status.updatedReplicas == 2 and .status.replicas == 2' /tmp/d.json >/dev/null
+      for n in node01 node02; do
+        curl -s -m 5 http://$n:7777/cgi-bin/profils > /tmp/profils.txt
+        awk '/^== liste-blanche.json/{f=1;next} /^== /{f=0} f' /tmp/profils.txt > /tmp/lb.json
+        jq -e '.defaultAction == "SCMP_ACT_ERRNO" or .defaultAction == "SCMP_ACT_KILL_PROCESS" or .defaultAction == "SCMP_ACT_KILL"' /tmp/lb.json >/dev/null
+      done
+      for p in $(kubectl -n atelier get pods -l app=convertisseur --field-selector=status.phase=Running -o name); do
+        kubectl -n atelier exec $p -- sh -c 'touch /tmp/x; chmod 700 /tmp/x 2>&1; true' > /tmp/sortie.txt
+        if ! grep -qE 'Operation not permitted|Function not implemented|not permitted' /tmp/sortie.txt; then exit 1; fi
+      done

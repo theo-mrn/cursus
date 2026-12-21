@@ -1,0 +1,372 @@
+---
+title: "La chaîne d'approvisionnement : scanner (Trivy), signer (cosign), SBOM, vérifier à l'admission"
+description: "Les attaques réelles sur la chaîne d'approvisionnement, les tags mutables et les digests, Trivy (image, manifestes, cluster) et le poids réel de sa base, le SBOM et à quoi il sert le jour d'une CVE, cosign : signer une image avec une paire de clés, où se range la signature, ce que vérifie un vérificateur, la transparence et le keyless, puis la vérification à l'admission avec l'ImageValidatingPolicy de Kyverno 1.20, et ce que les politiques natives savent faire sans elle."
+duration: 22
+---
+
+Tout ce que le chapitre 13 et les leçons précédentes protègent tourne **dans des images**. Si l'image est piégée, le `securityContext` le plus strict exécute docilement le code de l'attaquant. Et les attaques réelles visent précisément ce maillon :
+
+- **la dépendance piégée** : en 2024, une porte dérobée est découverte dans `xz`, une bibliothèque de compression présente dans presque toutes les images Debian et Fedora, introduite patiemment par un contributeur pendant deux ans ;
+- **la vulnérabilité connue** : Log4Shell (fin 2021) a laissé des milliers d'images vulnérables en production pendant des mois, faute de savoir **lesquelles** contenaient log4j ;
+- **le registre ou la CI compromis** : l'attaque SolarWinds (2020) a injecté du code dans le processus de construction ; l'attaquant d'un registre peut remplacer `monappli:1.4` par une autre image du même nom ;
+- **l'erreur de frappe** (*typosquatting*) : des images aux noms proches des officielles, publiées sur Docker Hub avec un mineur de cryptomonnaie dedans.
+
+Cette leçon répond à trois questions, dans l'ordre d'une chaîne de livraison : l'image contient-elle des failles connues (**scanner**) ? Que contient-elle exactement (**SBOM**) ? Est-ce bien **notre** image, sortie de **notre** CI (**signer**, puis **vérifier à l'admission**) ?
+
+## Tags et digests
+
+Un tag (`nginx:1.27`) est une **étiquette mobile** : le propriétaire du dépôt peut la déplacer vers une autre image à tout moment, et c'est même l'usage normal pour les correctifs (`1.27` suit `1.27.0`, `1.27.1`…). Un **digest** (`nginx@sha256:…`) est l'empreinte du manifeste de l'image : le moindre octet changé donne un autre digest.
+
+```bash
+$ crane digest nginx:1.27
+sha256:6784fb0834aa7dbbe12e3d7471e69c290df3e6ba810dc38b34ae33d3c1c05f7d
+```
+
+C'est le digest de l'**index multi-architecture** : un petit document qui renvoie vers un manifeste par architecture, chacun avec son propre digest. Le tien sera différent si le tag a bougé depuis.
+
+Conséquences :
+
+- un Pod qui référence un **tag** peut lancer, au prochain redémarrage sur un autre nœud, une image **différente** de celle qui a été testée ;
+- une signature porte toujours sur un **digest** ; vérifier un tag n'a de sens que si on le **résout** en digest au moment de la vérification, puis qu'on **lance** ce digest-là.
+
+Les outils de vérification à l'admission (plus bas) font exactement ça : ils résolvent le tag, vérifient le digest, et **réécrivent** l'image du Pod avec le digest vérifié.
+
+**crane** (du projet go-containerregistry de Google, version figée **v0.22.1**) est l'outil de ce chapitre pour manipuler des images **sans Docker** : `crane digest`, `crane manifest`, `crane ls` (les tags d'un dépôt), `crane copy` (copier une image d'un registre à un autre, octet pour octet, digests compris). Un binaire de 11 Mo.
+
+## Scanner : Trivy
+
+**Trivy** (Aqua Security, version figée **v0.77.0**, publiée le 1er décembre 2026) détecte les vulnérabilités connues (CVE) dans les paquets du système (apt, apk, rpm) et des langages (npm, pip, Go, Maven…) d'une image, les erreurs de configuration dans des manifestes, et les secrets oubliés dans les fichiers.
+
+### Le poids réel de la base
+
+Trivy compare les versions trouvées dans l'image à une **base de vulnérabilités**, téléchargée au premier lancement puis toutes les 12 heures. Mesuré au moment d'écrire ce chapitre :
+
+| Élément | Téléchargé | Sur le disque |
+| --- | --- | --- |
+| base des vulnérabilités (`trivy-db:2`) | 147,65 Mio, en 8,7 s | **1,9 Go** (`trivy.db`) |
+| base Java (`trivy-java-db:1`), seulement si l'image contient des `.jar` | 975 Mio, en 24 s | **1,5 Go** |
+| règles de configuration (`trivy-checks:2`, v2.3.1) | 242 Ko | quelques Mo |
+
+La base Java arrive plus souvent qu'on ne croit : l'image `nginx:1.27` contient `libintl.jar`, apporté par le paquet `gettext-base`, et suffit à la déclencher.
+
+Près de 2 Go sur le disque avant d'avoir scanné quoi que ce soit, 3,4 Go avec Java : c'est pour ça que les labs de ce chapitre ne lancent **pas** de scan de vulnérabilités, et que cette partie est une démonstration. En entreprise, la base est **partagée** : un cache dans la CI, un miroir interne de `trivy-db`, ou le mode client-serveur (`trivy server` garde la base, les clients lui envoient la liste des paquets).
+
+### Une image
+
+```bash
+$ trivy image --severity HIGH,CRITICAL --ignore-unfixed nginx:1.27
+nginx:1.27 (debian 12.11)
+=========================
+Total: 116 (HIGH: 107, CRITICAL: 9)
+
+┌────────────────────┬─────────────────┬──────────┬────────┬─────────────────────────┬──────────────────────────┬──────────────────────────────────────────────────────────────┐
+│      Library       │  Vulnerability  │ Severity │ Status │    Installed Version    │      Fixed Version       │                            Title                             │
+├────────────────────┼─────────────────┼──────────┼────────┼─────────────────────────┼──────────────────────────┼──────────────────────────────────────────────────────────────┤
+│ apt                │ CVE-2026-109518 │ HIGH     │ fixed  │ 2.6.1                   │ 2.6.2                    │ apt: apt: Remote code execution via hard link reuse during   │
+…
+│ libbrotli1         │ CVE-2026-111497 │ CRITICAL │        │ 1.0.9-2+b6              │ 1.0.9-2+deb12u1          │ brotli: Out-of-Bounds Write in Google Brotli Decoder         │
+│ libssl3            │ CVE-2026-31789  │ CRITICAL │        │ 3.0.16-1~deb12u1        │ 3.0.19-1~deb12u2         │ openssl: OpenSSL: Heap buffer overflow on 32-bit systems     │
+│ libxml2            │ CVE-2024-56171  │ CRITICAL │        │ 2.9.14+dfsg-1.3~deb12u1 │ 2.9.14+dfsg-1.3~deb12u2  │ libxml2: Use-After-Free in libxml2                           │
+…
+```
+
+Relevé le 28 décembre 2026 (une case vide répète celle du dessus : ces lignes sont toutes `fixed`). Les deux options changent tout en pratique : sans elles, la même image affiche **890** vulnérabilités.
+
+- `--severity HIGH,CRITICAL` : écarte ici 277 `LOW` et 355 `MEDIUM`, le plus souvent sans exploitation réaliste ;
+- `--ignore-unfixed` : n'afficher que ce qui a un **correctif disponible**, donc ce sur quoi on peut agir (reconstruire l'image).
+
+La sévérité ne dit pas si **toi** tu es touché : la CVE d'OpenSSL est `CRITICAL`, mais son titre précise « on 32-bit systems ». Sur des nœuds 64 bits, elle passe après les autres.
+
+Dans une CI, `--exit-code 1` fait échouer le pipeline s'il reste une vulnérabilité du niveau demandé. Et le fichier `.trivyignore` liste les CVE acceptées, avec leur justification (non exploitable dans ce contexte, correctif impossible) : sans lui, l'équipe finit par désactiver le contrôle.
+
+Le nombre de vulnérabilités d'une image **augmente avec le temps** sans qu'elle change : de nouvelles CVE sont publiées chaque jour. L'image scannée ici a été construite en avril 2025 : vingt mois plus tard, 116 failles hautes ou critiques ont un correctif qu'elle n'a pas. D'où les scans **continus** des images qui tournent (le Trivy Operator, ou le scan intégré des registres comme Harbor, ECR, Artifact Registry), en plus du scan en CI.
+
+### Des manifestes, et un cluster
+
+```bash
+$ trivy config manifestes/
+web.yaml (kubernetes)
+=====================
+Tests: 99 (SUCCESSES: 82, FAILURES: 17)
+Failures: 17 (UNKNOWN: 0, LOW: 11, MEDIUM: 3, HIGH: 3, CRITICAL: 0)
+…
+KSV-0001 (MEDIUM): Container 'web' of Deployment 'web' should set 'securityContext.allowPrivilegeEscalation' to false
+KSV-0012 (MEDIUM): Container 'web' of Deployment 'web' should set 'securityContext.runAsNonRoot' to true
+KSV-0014 (HIGH): Container 'web' of Deployment 'web' should set 'securityContext.readOnlyRootFilesystem' to true
+KSV-0106 (LOW): container should drop all
+…
+```
+
+Dix-sept remarques pour un Deployment minimal : un conteneur, `image: nginx:1.27`, ni `securityContext` ni `resources`. Pour chacune, Trivy donne aussi l'explication, un lien et les lignes du fichier (coupées ici). La commande sort pourtant avec le code **0** : en CI, ajoute `--exit-code 1`, sinon rien n'échoue.
+
+`trivy config` n'a besoin que des règles (242 Ko) : c'est le contrôle de configuration le plus léger qui soit, et il tourne avant même que le manifeste n'atteigne le cluster. `trivy k8s` fait le même travail sur un cluster en marche (images des Pods, configuration des objets, et le benchmark CIS avec `--compliance`).
+
+## Le SBOM : la liste des ingrédients
+
+Un **SBOM** (*Software Bill of Materials*) est l'inventaire complet d'une image : chaque paquet, sa version, sa licence, son origine. Deux formats standards : **CycloneDX** (OWASP) et **SPDX** (Linux Foundation).
+
+```bash
+$ trivy image --format cyclonedx --output nginx.cdx.json nginx:1.27
+$ jq '.components | length' nginx.cdx.json
+150
+$ jq -r '.components[] | select(.name | test("^libssl|^openssl")) | "\(.name) \(.version)"' nginx.cdx.json
+libssl3 3.0.16-1~deb12u1
+openssl 3.0.16-1~deb12u1
+```
+
+Cent cinquante composants : 149 paquets, et le système lui-même (Debian). Produire un SBOM ne demande pas la base des vulnérabilités ; pour cette image, Trivy télécharge quand même la base Java, qui sert à identifier les `.jar`.
+
+(**syft**, d'Anchore, v1.57.2, fait de même ; c'est l'outil spécialisé, Trivy le fait en passant.)
+
+À quoi ça sert, concrètement ? Le jour où une CVE critique sort sur OpenSSL, la question « quelles images en production contiennent la version touchée ? » se règle en une requête sur les SBOM archivés, sans rescanner des centaines d'images. Le décret américain de 2021 et le *Cyber Resilience Act* européen (obligations complètes fin 2027) poussent les éditeurs à fournir un SBOM avec leurs produits.
+
+Le SBOM d'une image se **joint** à elle dans le registre, sous forme d'**attestation** signée (`cosign attest`, plus bas) : l'admission peut alors exiger qu'une image ait un SBOM.
+
+## Signer : cosign
+
+**cosign** (projet Sigstore, version figée **v3.1.6**, publiée le 25 novembre 2026) signe des images et des artefacts OCI. Le principe est celui de toute signature numérique : la CI signe avec une **clé privée** ; le cluster vérifie avec la **clé publique** correspondante.
+
+### Une paire de clés
+
+```bash
+$ COSIGN_PASSWORD='' cosign generate-key-pair
+Private key written to cosign.key
+Public key written to cosign.pub
+```
+
+`cosign.key` est chiffrée par le mot de passe (vide ici, pour un lab ; jamais en production). En production, la clé privée vit dans un KMS (`--key awskms://…`, `gcpkms://…`, `hashivault://…`) et ne quitte jamais le service : la CI demande une signature, elle ne voit pas la clé.
+
+### Signer un digest
+
+On signe **toujours** un digest :
+
+```bash
+$ D=$(crane digest --insecure controlplane:5000/vitrine:1.0)
+$ COSIGN_PASSWORD='' cosign sign --key cosign.key --tlog-upload=false --use-signing-config=false \
+    --new-bundle-format=false --allow-http-registry --yes controlplane:5000/vitrine@$D
+Flag --tlog-upload has been deprecated, prefer using a --signing-config file with no transparency log services
+…
+Signing artifact...
+Pushing signature to: controlplane:5000/vitrine
+```
+
+Beaucoup d'options, parce qu'un lab n'est pas le cas pour lequel cosign v3 est réglé :
+
+| Option | Pourquoi ici |
+| --- | --- |
+| `--tlog-upload=false` | ne rien inscrire dans le journal public Rekor (plus bas) |
+| `--use-signing-config=false` | cosign v3 prend par défaut la configuration des services publics de Sigstore, et refuse `--tlog-upload=false` avec elle |
+| `--new-bundle-format=false` | ranger la signature à l'ancien format, le seul que la politique Kyverno de cette leçon trouve |
+| `--allow-http-registry` | le registre du lab est en HTTP ; `crane` a l'équivalent, `--insecure` |
+| `--yes` | ne pas demander de confirmation (indispensable dans une CI) |
+
+Les trois premières marchent en v3.1.6 mais sont **dépréciées**. La voie d'avenir est un fichier de configuration sans journal : `cosign signing-config create --out sans-journal.json`, puis `cosign sign --key cosign.key --signing-config sans-journal.json …`. Elle produit une signature au nouveau format : `cosign verify` l'accepte, pas la politique Kyverno.
+
+Ce que fait cosign :
+
+1. il construit un **document** qui dit « le digest `sha256:…` du dépôt `controlplane:5000/vitrine` » ;
+2. il le signe avec la clé privée ;
+3. il **range la signature dans le registre**, à côté de l'image. Deux façons existent : l'ancienne, une image d'étiquette `sha256-<digest>.sig` dans le même dépôt ; la nouvelle (par défaut en cosign v3), un **bundle Sigstore** attaché comme **référent** OCI 1.1 de l'image (un objet qui déclare dans son manifeste `subject: <digest de l'image>`), avec un repli sur une étiquette `sha256-<digest>`, sans `.sig`, si le registre ne gère pas l'API des référents (c'est le cas de `registry:3`, celui du lab).
+
+```bash
+$ crane ls --insecure controlplane:5000/vitrine
+1.0
+sha256-049bef498eca568213ceea298e0548f7c0fdf95aa5fd4e5e69688b8fc4b723a4.sig
+$ cosign tree --allow-http-registry controlplane:5000/vitrine:1.0
+📦 Supply Chain Security Related artifacts for an image: controlplane:5000/vitrine:1.0
+└── 🔐 Signatures for an image tag: controlplane:5000/vitrine:sha256-049bef49….sig
+   └── 🍒 sha256:d67659a4742a93139637526346ad0105c4a3c63b2e19328c1d6fa465913b3ab1
+```
+
+La signature ne modifie **pas** l'image : son digest reste le même. Elle est un objet de plus dans le registre, qu'on peut perdre en copiant l'image : `crane copy` ne copie qu'elle. `cosign copy` emporte aussi la signature, mais la commande est dépréciée ; cosign renvoie vers `oras copy -r`, qui copie l'image et ses référents.
+
+### Vérifier
+
+```bash
+$ cosign verify --key cosign.pub --insecure-ignore-tlog --allow-http-registry controlplane:5000/vitrine:1.0
+WARNING: Skipping tlog verification is an insecure practice that lacks transparency and auditability verification for the signature.
+
+Verification for controlplane:5000/vitrine:1.0 --
+The following checks were performed on each of these signatures:
+  - The cosign claims were validated
+  - The signatures were verified against the specified public key
+
+[{"critical":{"identity":{"docker-reference":"controlplane:5000/vitrine"},"image":{"docker-manifest-digest":"sha256:049bef49…"},"type":"cosign container image signature"},"optional":null}]
+$ cosign verify --key autre.pub --insecure-ignore-tlog --allow-http-registry controlplane:5000/vitrine:1.0
+Error: no matching signatures: invalid signature when validating ASN.1 encoded signature
+$ cosign verify --key cosign.pub --insecure-ignore-tlog --allow-http-registry controlplane:5000/outil-inconnu:2.3
+Error: no signatures found
+```
+
+Deux refus différents : `no matching signatures`, une signature existe mais pas avec cette clé ; `no signatures found`, l'image n'est pas signée.
+
+Une signature prouve deux choses : que le digest n'a pas changé depuis la signature, et que le signataire détenait la clé. Elle ne prouve **pas** que l'image est sûre : une image vulnérable signée reste vulnérable. D'où l'ordre dans une CI : construire, scanner, produire le SBOM, **puis** signer, la signature valant tampon « cette image a passé nos contrôles ».
+
+### Transparence et keyless, en deux mots
+
+Hors d'un lab, Sigstore ajoute deux briques :
+
+- **Rekor**, un **journal de transparence** public et en ajout seul : chaque signature y est inscrite, horodatée. Une clé volée qui signe en cachette laisse une trace publique. `--tlog-upload=false` et `--insecure-ignore-tlog` dans nos commandes désactivent cette brique, car le cluster du lab n'a pas d'accès à Internet garanti et la signature d'un lab n'a rien à faire dans un journal public ;
+- le mode **keyless** : la CI s'authentifie par OIDC (le jeton d'identité de GitHub Actions ou de GitLab CI) auprès de **Fulcio**, une autorité qui délivre un certificat valable **dix minutes** au nom de ce workflow. Plus de clé privée à garder : on vérifie **l'identité** du signataire (« le workflow `release.yaml` du dépôt `acme/vitrine`, sur la branche `main` »), ce que l'ImageValidatingPolicy sait aussi faire (`keyless.identities`).
+
+## Vérifier à l'admission
+
+Signer ne sert à rien si le cluster lance quand même les images non signées. La vérification doit se faire **à l'admission** : avant qu'un Pod ne soit enregistré, un contrôleur résout ses images en digests, cherche leurs signatures dans le registre et refuse le Pod si elles manquent.
+
+L'API server ne sait pas le faire seul : une `ValidatingAdmissionPolicy` (chapitre 21) évalue du CEL sur l'objet, sans appel réseau, donc sans accès au registre. Il faut un webhook. Les deux options courantes : **Kyverno** (son `ImageValidatingPolicy`) et le **policy-controller** de Sigstore. Ce cours utilise Kyverno, installé et expliqué au chapitre 21 ([Kyverno](/parcours/kubernetes/admission/kyverno)) : version figée **1.20.0**, chart Helm **3.10.0**.
+
+### L'ImageValidatingPolicy
+
+Depuis Kyverno 1.20, les anciennes `ClusterPolicy` avec `verifyImages` ne sont plus exécutées. Le type actuel est `ImageValidatingPolicy`, du groupe `policies.kyverno.io/v1` :
+
+```yaml title="images-signees.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: images-signees
+spec:
+  validationActions: [Deny]
+  webhookConfiguration:
+    timeoutSeconds: 15
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchLabels:
+        images: signees
+  matchImageReferences:
+    - glob: "controlplane:5000/*"
+  attestors:
+    - name: cle-ci
+      cosign:
+        key:
+          data: |
+            -----BEGIN PUBLIC KEY-----
+            …le contenu de cosign.pub…
+            -----END PUBLIC KEY-----
+        ctlog:
+          insecureIgnoreTlog: true
+  validationConfigurations:
+    required: true
+    mutateDigest: true
+    verifyDigest: true
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors["cle-ci"]])).all(e, e > 0)
+      message: "l'image doit être signée par la clé de la CI"
+```
+
+Champ par champ :
+
+- `matchConstraints` : comme une VAP, quelles requêtes sont concernées. Le `namespaceSelector` limite la règle aux namespaces étiquetés `images=signees`, pour l'adopter progressivement ;
+- `matchImageReferences` : **quelles images** sont contrôlées. Les autres (ici, celles qui ne viennent pas de notre registre) ne sont ni vérifiées, ni refusées par cette politique. Pour exiger que **tout** vienne de ton registre, il faut une seconde règle (plus bas) ;
+- `attestors` : les clés (ou identités keyless, ou certificats Notary) acceptées. `ctlog.insecureIgnoreTlog: true` correspond au `--insecure-ignore-tlog` de cosign. Dans le CEL, un nom avec un tiret s'écrit entre crochets, `attestors["cle-ci"]` ; `attestors.cleci` ne marche que pour un nom sans tiret ;
+- `validationConfigurations.mutateDigest` : Kyverno **réécrit** l'image du Pod avec le digest vérifié (`controlplane:5000/vitrine:1.0` devient `controlplane:5000/vitrine:1.0@sha256:…`). Le nœud lancera exactement ce qui a été vérifié, même si le tag bouge une seconde après ;
+- `validationConfigurations.verifyDigest` : refuse une image sans digest (`… does not have a digest`). Avec `mutateDigest: true`, Kyverno l'ajoute lui-même et la règle passe toujours ; avec `mutateDigest: false`, c'est à l'auteur du manifeste de l'écrire ;
+- `validationConfigurations.required` : refuse une image visée par la politique dont **aucune** signature n'a été contrôlée (`… is not verified: no policy performed a signature or attestation check on it`). C'est le filet de sécurité contre une expression CEL qui oublierait d'appeler `verifyImageSignatures` ;
+- `validations` : du CEL avec les fonctions de Kyverno, `images.containers` (toutes les images des conteneurs) et `verifyImageSignatures`, qui renvoie le nombre de signatures valides.
+
+Un registre en HTTP sans TLS, comme celui du lab, demande en plus `features.registryClient.allowInsecure=true` à l'installation de Kyverno. En production, le registre a un certificat, et des identifiants : un Secret de type `kubernetes.io/dockerconfigjson` **dans le namespace `kyverno`**, cité dans `spec.credentials.secrets` (Kyverno ne lit pas les `imagePullSecrets` des Pods).
+
+### En action
+
+```bash
+$ kubectl -n boutique run signee --image=controlplane:5000/vitrine:1.0
+pod/signee created
+$ kubectl -n boutique get pod signee -o jsonpath='{.spec.containers[0].image}'
+controlplane:5000/vitrine:1.0@sha256:63ffc0d1f14e4082b832c6a42e606e9a0384a526f16ddd720af7c1f018f2f7c4
+$ kubectl -n boutique run pirate --image=controlplane:5000/pirate:1.0
+Error from server: admission webhook "ivpol.validate.kyverno.svc-fail-finegrained-images-signees" denied the request: Policy images-signees failed: l'image doit être signée par la clé de la CI; verification details: image "controlplane:5000/pirate:1.0@sha256:bd44eb13…", attestor "cle-ci": failed to verify cosign signatures: no signatures found
+```
+
+Le refus donne ton message, puis la cause exacte pour chaque attestor. Teste toujours les **deux** cas : une politique fausse refuse tout, et le seul essai d'une image non signée donnerait l'impression qu'elle marche.
+
+### Les modes de défaillance d'une vérification
+
+- **Le registre est lent ou injoignable** : Kyverno ne peut plus vérifier. Sans `failurePolicy` dans la politique, c'est `Fail` : les Pods des namespaces concernés sont refusés, y compris pendant un incident où tu voudrais redéployer. Kyverno garde en cache les vérifications réussies, **par digest** : registre coupé, un Pod dont l'image porte un digest déjà vérifié se recrée normalement. Avec un simple tag, il est refusé, même si l'image a été vérifiée une minute plus tôt, car traduire le tag en digest demande le registre. C'est une raison de plus de garder `mutateDigest` : le modèle d'un Deployment accepté contient déjà le digest.
+- **Le délai** : la vérification ajoute un aller-retour au registre par image nouvelle, quelques centaines de millisecondes. `timeoutSeconds` (de 1 à 30 s, la limite de l'API server pour un webhook) doit le couvrir, sinon les créations échouent par intermittence.
+- **Les contrôleurs** : la règle vise les Pods, mais Kyverno l'étend tout seul aux Deployments, ReplicaSets, StatefulSets, DaemonSets, Jobs et CronJobs (*autogen*, actif par défaut). Un Deployment avec une image non signée est donc refusé **dès** `kubectl apply`, et l'image de son modèle est réécrite avec le digest. Pour ne viser que les Pods, `spec.autogen.podControllers.controllers: []` : le Deployment est alors accepté, puis son ReplicaSet **échoue à créer ses Pods**, avec l'erreur dans ses événements (le même piège que Pod Security, leçon [Pod Security](/parcours/kubernetes/securite/pod-security)). C'est aussi ce qui arrive à un Deployment créé **avant** la politique.
+- **Les images système** : `kube-system` est exclu par Kyverno ; les images des add-ons (CNI, CSI, ingress) doivent être signées par leurs éditeurs et vérifiées avec **leurs** clés, ou exclues explicitement.
+
+### Ce que les politiques natives font sans webhook
+
+Une `ValidatingAdmissionPolicy` ne vérifie pas de signature, mais elle impose sans dépendance externe deux règles qui ferment déjà beaucoup de portes :
+
+```yaml title="extrait d'une ValidatingAdmissionPolicy"
+validations:
+  - expression: >-
+      object.spec.containers.all(c, c.image.startsWith('controlplane:5000/'))
+    message: "seul le registre interne est autorisé"
+  - expression: >-
+      object.spec.containers.all(c, c.image.contains('@sha256:'))
+    message: "les images doivent être référencées par digest"
+```
+
+Registre unique (contre le *typosquatting* et les images publiques non contrôlées) et digest obligatoire (contre les tags déplacés). Le chapitre 21 ([ValidatingAdmissionPolicy](/parcours/kubernetes/admission/validating-admission-policy)) détaille leur écriture. La vérification de signature, elle, reste le travail d'un webhook.
+
+## La chaîne complète, et SLSA
+
+Bout à bout, une chaîne de livraison durcie ressemble à ceci :
+
+1. la CI construit l'image, à partir d'une image de base **épinglée par digest** ;
+2. elle scanne (Trivy, `--exit-code 1` sur `CRITICAL` corrigeables) ;
+3. elle produit le SBOM et une **attestation de provenance** (qui a construit, à partir de quel commit, avec quel workflow) ;
+4. elle pousse l'image et **signe** le digest, puis attache SBOM et provenance comme **attestations** signées (`cosign attest --key … --predicate sbom.json --type cyclonedx <image>@<digest>`) ;
+5. le cluster n'admet que les images du registre interne, par digest, signées par la CI, et (optionnellement) avec une provenance qui cite le bon dépôt.
+
+Le cadre **SLSA** (*Supply-chain Levels for Software Artifacts*, prononcé « salsa ») classe ces garanties par niveaux, de la simple provenance déclarée (niveau 1) à la construction sur une plateforme isolée et durcie, dont la provenance ne peut pas être falsifiée par le projet lui-même (niveau 3). GitHub Actions et GitLab produisent aujourd'hui des provenances SLSA niveau 3 en quelques lignes de configuration.
+
+## Essaie
+
+Dans le [lab images signées](/parcours/kubernetes/securite-avancee/lab-images-signees) :
+
+<Etapes>
+<Etape title="Copier sans Docker">
+Avec crane, copie une image publique dans le registre du cluster, puis liste ses tags et lis son digest.
+</Etape>
+<Etape title="Signer et vérifier">
+Génère une paire de clés, signe le digest, regarde ce qui est apparu dans le registre (`crane ls`), puis vérifie avec la bonne clé et avec une autre.
+</Etape>
+<Etape title="Fermer la porte">
+Écris l'ImageValidatingPolicy, puis essaie de lancer une image signée et une image non signée. Regarde l'image réécrite du Pod accepté.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="cosign : no signatures found">
+La signature n'est pas dans ce dépôt : image copiée avec `crane copy` sans ses signatures, ou signée sous un autre nom de registre. La signature est rangée **dans le dépôt** où l'image a été signée.
+</Encadre>
+
+<Encadre type="attention" title="cosign verify accepte l'image, Kyverno répond « no signatures found »">
+La signature est au nouveau format de cosign v3 (un bundle attaché en référent). Kyverno 1.20, avec la politique de cette leçon, ne la voit pas. Regarde avec `crane ls` : sans étiquette `sha256-….sig`, signe de nouveau avec `--new-bundle-format=false`.
+</Encadre>
+
+<Encadre type="attention" title="Kyverno : failed to fetch … http: server gave HTTP response to HTTPS client">
+Le registre est en HTTP et Kyverno attend du HTTPS. Pour un registre de test, `features.registryClient.allowInsecure=true` ; en production, donne un certificat au registre.
+</Encadre>
+
+<Encadre type="attention" title="Le Deployment est créé mais n'a aucun Pod">
+C'est le ReplicaSet qui s'est fait refuser : le Deployment existait avant la politique, ou l'autogen est désactivé. `kubectl describe rs` montre `FailedCreate` avec le message de la politique.
+</Encadre>
+
+<Encadre type="attention" title="Kyverno : failed to evaluate policy: no such key">
+Le nom de l'attestor dans le CEL ne correspond à aucun attestor : souvent `attestors.cle_ci` pour un attestor nommé `cle-ci`. La politique est pourtant marquée `READY true`, et elle refuse **toutes** les images visées, signées ou non. Écris `attestors["cle-ci"]`.
+</Encadre>
+
+<Encadre type="danger" title="Tout est bloqué pendant une panne du registre">
+`failurePolicy: Fail` + registre injoignable = aucun Pod ne démarre dans les namespaces visés. Prévois un registre hautement disponible (ou un miroir dans le cluster), et sache comment désactiver la politique en urgence (chapitre 21, [Webhooks](/parcours/kubernetes/admission/webhooks)).
+</Encadre>
+
+## À retenir
+
+- Les attaques visent la chaîne : dépendances piégées, CVE connues, registre ou CI compromis, noms trompeurs.
+- Un **tag** bouge, un **digest** non. On signe un digest ; l'admission résout le tag, vérifie, et **réécrit** l'image avec le digest (`mutateDigest`).
+- **Trivy** (v0.77.0) : `image` (`--severity`, `--ignore-unfixed`, `--exit-code`), `config` (règles légères), `k8s`. Sa base pèse **148 Mio téléchargés et 1,9 Go sur disque** : à mutualiser.
+- Le **SBOM** (CycloneDX, SPDX) répond en une requête à « où est la version touchée ? ».
+- **cosign** (v3.1.6) signe avec une clé (idéalement dans un KMS) ou en **keyless** (OIDC, Fulcio, journal Rekor). La signature est un objet de plus dans le registre ; elle prouve l'origine et l'intégrité, pas l'absence de failles.
+- À l'admission : **ImageValidatingPolicy** de Kyverno 1.20 (`attestors`, `matchImageReferences`, `verifyImageSignatures`). Une VAP impose sans webhook le registre unique et le digest, pas la signature.
+- Un vérificateur d'images est un webhook dans le chemin critique : cache, délai, `failurePolicy`, et un plan pour la panne du registre.

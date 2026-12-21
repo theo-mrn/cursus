@@ -1,0 +1,276 @@
+---
+title: "Détecter à l'exécution (Falco) et isoler davantage (gVisor, Kata, user namespaces)"
+description: "Pourquoi la prévention ne suffit pas, comment Falco observe les appels système de tout un nœud avec son driver eBPF moderne, l'anatomie d'une règle (condition, sortie, priorité, listes, macros, exceptions), le réglage du bruit et l'acheminement des alertes ; puis le noyau partagé comme dernière frontière : les user namespaces (stables en 1.36), gVisor et Kata Containers derrière une RuntimeClass, leurs coûts et leurs limites."
+duration: 18
+---
+
+Tout ce chapitre a jusqu'ici **empêché** : durcir, chiffrer, filtrer, refuser à l'admission. Mais une appli autorisée, dans une image signée, avec un profil seccomp correct, peut encore être compromise par une faille de son propre code. Ce que fait alors l'attaquant passe par des actions **permises** : lancer un shell (l'image contient `sh`), lire un fichier, ouvrir une connexion. Aucune barrière ne se déclenche.
+
+Il faut donc aussi **voir** ce qui se passe dans les conteneurs, au moment où ça se passe. C'est la **détection à l'exécution** (*runtime security*). Et pour les charges qu'on ne peut pas croire du tout (le code d'un client dans une plateforme, un convertisseur de fichiers exposé à Internet), il faut une isolation **plus forte** que celle des conteneurs. Cette leçon couvre les deux.
+
+## Ce qu'on observe : les appels système
+
+Un conteneur ne peut rien faire sans demander au noyau : ouvrir un fichier (`openat`), lancer un programme (`execve`), se connecter (`connect`), changer d'identité (`setuid`). Observer les appels système de tous les processus d'un nœud, c'est voir **tout** ce que font tous les conteneurs, quelle que soit leur image, sans rien modifier dans les Pods.
+
+L'audit de l'API server (leçon 3) dit qui a ouvert un `kubectl exec` ; l'observation des appels système dit **ce qui a été tapé** dedans. Les deux se complètent.
+
+## Falco
+
+**Falco** est un projet diplômé de la CNCF, créé par Sysdig. Version figée pour ce cours : **0.45.2** (publiée le 29 octobre 2026), installée par le chart Helm **falco 9.2.2**. Il tourne en **DaemonSet** : un Pod par nœud, qui reçoit les événements du noyau de ce nœud et les compare à des **règles**.
+
+### Le driver : comment Falco voit le noyau
+
+Falco a besoin d'un **driver** pour capter les appels système. Trois options ont existé ; une seule compte aujourd'hui :
+
+| Driver | Principe | Statut |
+| --- | --- | --- |
+| module noyau (`kmod`) | un module chargé dans le noyau | historique ; à compiler pour chaque version du noyau |
+| eBPF « classique » (`ebpf`) | un programme eBPF compilé pour chaque noyau | déprécié |
+| **eBPF moderne** (`modern_ebpf`) | un programme eBPF **CO-RE** (*compile once, run everywhere*) intégré au binaire de Falco | le défaut recommandé |
+
+**eBPF** permet de charger dans le noyau de petits programmes vérifiés (ils ne peuvent ni boucler sans fin ni lire n'importe où) et de les accrocher à des points de passage, ici l'entrée et la sortie des appels système. Le driver moderne se recompile à la volée pour le noyau du nœud grâce aux informations de types **BTF** que le noyau publie dans `/sys/kernel/btf/vmlinux`. Ses conditions : un noyau 5.8 ou plus récent, avec BTF.
+
+Les nœuds de ce cours tournent sous le noyau de Docker Desktop. Vérification, sur un nœud :
+
+```bash
+$ uname -r
+7.0.14-linuxkit
+$ ls -la /sys/kernel/btf/vmlinux
+-r--r--r-- 1 root root 6713894 Dec 12 11:24 /sys/kernel/btf/vmlinux
+```
+
+Noyau 7.0, BTF présent : les conditions du driver moderne sont remplies. L'installation, puis les sorties réelles de cette section, n'ont pas pu être relevées au moment d'écrire (panne de l'environnement de test) :
+
+```bash
+$ helm install falco falco --repo https://falcosecurity.github.io/charts --version 9.2.2 -n falco --create-namespace --set driver.kind=modern_ebpf --set tty=true --set falcosidekick.enabled=false
+⟪à relever : la sortie de helm, puis kubectl -n falco get pods (un Pod falco-xxxxx par nœud, 2/2 Running), et la mémoire mesurée par Pod (kubectl top ou crictl stats)⟫
+$ kubectl -n falco logs ds/falco -c falco | head -12
+⟪à relever : le démarrage de Falco 0.45.2 (chargement des règles, « Opening 'syscall' source with modern BPF probe », nombre de CPU, plugin container)⟫
+```
+
+`tty=true` fait écrire Falco sans tampon : les alertes apparaissent tout de suite dans `kubectl logs`. Le chart installe aussi le **plugin `container`**, qui enrichit chaque événement avec le conteneur, le Pod et le namespace, en interrogeant containerd.
+
+### Une règle, lue de près
+
+Les règles par défaut viennent du dépôt `falcosecurity/rules`. Voici l'une d'elles, telle quelle :
+
+```yaml title="falco_rules.yaml (extrait, dépôt falcosecurity/rules)"
+- rule: Terminal shell in container
+  desc: >
+    A shell was used as the entrypoint/exec point into a container with an attached terminal. Parent process may have
+    legitimately already exited and be null (read container_entrypoint macro). Common when using "kubectl exec" in Kubernetes.
+    …
+  condition: >
+    spawned_process
+    and container
+    and shell_procs
+    and proc.tty != 0
+    and container_entrypoint
+    and not user_expected_terminal_shell_in_container_conditions
+  output: A shell was spawned in a container with an attached terminal | evt_type=%evt.type user=%user.name user_uid=%user.uid user_loginuid=%user.loginuid process=%proc.name proc_exepath=%proc.exepath parent=%proc.pname command=%proc.cmdline terminal=%proc.tty exe_flags=%evt.arg.flags
+  priority: NOTICE
+  tags: [maturity_stable, container, shell, mitre_execution, T1059]
+```
+
+- `condition` : une expression sur les **champs** de l'événement (`proc.name`, `proc.tty`, `fd.name`, `container.id`, `k8s.ns.name`…). Les mots comme `spawned_process` ou `container` sont des **macros**, des morceaux de condition réutilisables (`spawned_process` vaut `evt.type in (execve, execveat) and evt.dir=<`) ; `shell_procs` s'appuie sur une **liste** (`bash`, `sh`, `zsh`…) ;
+- `and not user_expected_terminal_shell_in_container_conditions` : un **point d'extension** vide par défaut, que tu redéfinis pour tes exceptions, sans toucher à la règle d'origine ;
+- `output` : le message, avec des champs remplacés à la volée ;
+- `priority` : de `DEBUG` à `EMERGENCY` ; le chart n'émet par défaut qu'à partir d'un seuil (`minimumPriority`) ;
+- `tags` : maturité de la règle et techniques MITRE ATT&CK (T1059 : exécution par un interpréteur de commandes).
+
+Deux autres règles par défaut parlent directement aux scénarios de ce chapitre :
+
+- **`Read sensitive file untrusted`** (`WARNING`) : un programme non prévu lit `/etc/shadow`, `/etc/sudoers`, `/etc/pam.conf`… Sortie : `Sensitive file opened for reading by non-trusted program | file=%fd.name …` ;
+- **`Contact K8S API Server From Container`** (`NOTICE`) : un conteneur qui n'est pas un composant connu ouvre une connexion vers `kubernetes.default.svc.cluster.local`. C'est exactement le geste de l'attaquant de la leçon 3, avec son curl et le jeton volé.
+
+### Déclencher des alertes
+
+```bash
+$ kubectl -n vitrine exec -it web -- sh -c 'cat /etc/shadow > /dev/null; exit'
+$ kubectl -n falco logs ds/falco -c falco --since=1m | grep -E 'Notice|Warning'
+⟪à relever : les deux alertes JSON ou texte (Notice A shell was spawned in a container with an attached terminal … k8s.ns=vitrine k8s.pod=web …, puis Warning Sensitive file opened for reading by non-trusted program | file=/etc/shadow … process=cat …), avec leur horodatage⟫
+```
+
+Le délai entre l'action et l'alerte est de l'ordre de la milliseconde à la seconde : Falco travaille sur le flux, pas sur des journaux relus après coup.
+
+### Ses propres règles
+
+Une règle locale, chargée par le chart (`customRules`) dans un fichier séparé :
+
+```yaml title="regles-maison.yaml"
+- list: images_paiement
+  items: [registre.interne/paiement/api]
+
+- rule: Shell dans un Pod de paiement
+  desc: Aucun humain ne doit ouvrir de shell dans les Pods de paiement, même pour dépanner
+  condition: >
+    spawned_process and container and shell_procs
+    and container.image.repository in (images_paiement)
+  output: "Shell dans le paiement (pod=%k8s.pod.name ns=%k8s.ns.name cmd=%proc.cmdline user=%user.name)"
+  priority: CRITICAL
+  tags: [paiement, mitre_execution]
+```
+
+Et une **exception** à une règle existante, sans la copier : on ajoute une condition à la macro prévue pour ça.
+
+```yaml
+- macro: user_expected_terminal_shell_in_container_conditions
+  condition: (k8s.ns.name = "outillage" and container.image.repository = "registre.interne/debug")
+  override:
+    condition: replace
+```
+
+### Le bruit, et où envoyer les alertes
+
+Le vrai travail avec Falco n'est pas l'installation, c'est le **réglage**. Les premiers jours, les règles par défaut déclenchent sur des comportements légitimes : un agent de sauvegarde qui lit des fichiers sensibles, un script d'initialisation qui lance un shell, une sonde `exec` qui appelle `sh -c` toutes les dix secondes. Chaque alerte ignorée affaiblit toutes les autres. La méthode : démarrer en n'envoyant les alertes nulle part d'important, recenser les déclenchements pendant une à deux semaines, écrire les exceptions **précises** (namespace + image + commande, jamais un programme seul), puis brancher les alertes.
+
+Pour les brancher, **Falcosidekick** (désactivé ici, `falcosidekick.enabled=true` dans le chart) reçoit les alertes de Falco et les transmet à des dizaines de destinations : Slack, un SIEM, Loki, Alertmanager, un webhook. Le plugin **`k8saudit`** permet aussi à Falco de lire le flux d'**audit** de l'API server (leçon 3) et d'y appliquer des règles toutes faites (`exec` dans `kube-system`, ClusterRoleBinding vers `cluster-admin`…).
+
+### Détecter n'est pas bloquer
+
+Falco **signale** ; il ne tue pas le processus. La réaction se construit à côté : une alerte qui déclenche une fonction (Falco Talon, un webhook maison) pour isoler le Pod par une NetworkPolicy, le supprimer, ou étiqueter le nœud. D'autres outils eBPF vont plus loin : **Tetragon** (projet Cilium) applique dans le noyau des **politiques** qui peuvent tuer un processus **avant** que son appel n'aboutisse. C'est puissant et risqué : une règle trop large tue une appli légitime en production.
+
+Le coût de Falco : un Pod par nœud, de l'ordre de ⟪à relever⟫ Mio de mémoire mesurés sur les nœuds de test, et une charge CPU qui suit le **nombre d'appels système** du nœud. Sur un nœud très actif (proxy, base de données), le tampon partagé entre le noyau et Falco peut déborder : Falco le signale (`Falco internal: syscall event drop`) et des événements sont perdus. Les métriques de Falco (`falcosecurity_scap_n_drops_total` ⟪à vérifier⟫) le suivent.
+
+## Isoler davantage : le noyau partagé
+
+Tous les conteneurs d'un nœud partagent **un seul noyau**. Les namespaces, les cgroups, les capacités, seccomp et AppArmor sont des mécanismes **du** noyau : une faille du noyau les contourne tous. C'est arrivé : Dirty COW (2016), Dirty Pipe (2022), et une série de failles d'`io_uring` et de netfilter exploitables depuis un conteneur non privilégié. Pour du code **hostile** (le code de tes clients sur une plateforme d'exécution, un service qui traite des fichiers envoyés par n'importe qui), le conteneur seul ne suffit pas. Trois réponses, de la plus légère à la plus lourde.
+
+### 1. Les user namespaces (hostUsers: false), stables en 1.36
+
+Sans *user namespace*, l'uid 0 du conteneur **est** l'uid 0 du nœud : c'est ce qui rendait l'évasion par `hostPath` de la leçon 1 si complète. Avec `hostUsers: false`, le kubelet donne au Pod sa propre plage d'identifiants : root dans le conteneur correspond à un uid **sans aucun privilège** sur le nœud (au-delà de 65 536).
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: isole
+spec:
+  hostUsers: false
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: [sleep, infinity]
+```
+
+```bash
+$ kubectl exec isole -- id
+⟪à relever : uid=0(root) gid=0(root)⟫
+$ kubectl exec isole -- cat /proc/self/uid_map
+⟪à relever : 0 <grand nombre, multiple de 65536> 65536⟫
+```
+
+`uid_map` se lit ainsi : l'uid 0 du conteneur correspond à l'uid `N` du nœud, pour une plage de 65 536 identifiants. Une évasion depuis ce conteneur arriverait sur le nœud avec l'uid `N`, qui ne possède rien. Les capacités du conteneur ne valent plus que **dans** son user namespace : une faille qui demandait `CAP_SYS_ADMIN` sur le nœud ne l'obtient plus.
+
+La fonctionnalité `UserNamespacesSupport` est **stable** (et verrouillée) en 1.36. Elle demande un noyau Linux 6.3 ou plus récent (pour les montages avec correspondance d'identifiants sur tous les types de volumes), un runtime qui la gère (containerd 2.0, CRI-O 1.25), et elle est incompatible avec `hostNetwork`, `hostPID` et `hostIPC`. C'est la protection la moins chère de cette section : aucun coût de performance, et une simple ligne dans le Pod. Pod Security `restricted` assouplit même certaines exigences pour les Pods qui l'utilisent ⟪à vérifier : règle exacte de Pod Security pour hostUsers: false en 1.36⟫.
+
+### 2. gVisor : un noyau en espace utilisateur
+
+**gVisor** (Google) intercale un **noyau écrit en Go**, le *Sentry*, entre l'appli et le vrai noyau. Les appels système de l'appli sont interceptés et traités par le Sentry, qui n'utilise lui-même qu'une petite liste d'appels du noyau hôte (une cinquantaine), sous un filtre seccomp strict. Les accès aux fichiers passent par un autre processus, le *Gofer*. Une faille du noyau Linux n'est plus atteignable directement : il faut d'abord compromettre le Sentry.
+
+Le runtime s'appelle `runsc` ; containerd le lance par un *shim* (`containerd-shim-runsc-v1`). Dans un conteneur gVisor :
+
+```bash
+$ kubectl exec bac-a-sable -- dmesg
+⟪à relever si gVisor peut être installé dans les nœuds de test : les messages fantaisistes du Sentry (« Starting gVisor… »)⟫
+$ kubectl exec bac-a-sable -- uname -r
+⟪à relever : la version de noyau émulée annoncée par gVisor⟫
+```
+
+Le prix : chaque appel système coûte plus cher (de quelques microsecondes à beaucoup plus selon la plateforme d'interception), ce qui pénalise les applis qui font beaucoup d'entrées-sorties ; et la **compatibilité** n'est pas totale (certains appels ou options du noyau ne sont pas implémentés). GKE Sandbox, c'est gVisor.
+
+### 3. Kata Containers : une petite VM par Pod
+
+**Kata Containers** lance chaque Pod dans une **machine virtuelle légère** (QEMU, Cloud Hypervisor ou Firecracker), avec **son propre noyau**. L'isolation est celle d'un hyperviseur, la frontière la plus éprouvée qui soit. Le prix : un démarrage plus lent (de l'ordre de la seconde), une consommation mémoire supplémentaire par Pod (le noyau et l'agent de la VM, quelques dizaines de Mio), et la nécessité d'une **virtualisation matérielle** sur les nœuds (des machines physiques, ou des VM avec virtualisation imbriquée). AKS Pod Sandboxing utilise Kata ; AWS Fargate et Firecracker suivent la même idée d'une micro-VM par charge.
+
+Les nœuds de ce cours sont des conteneurs dans une VM : ni gVisor ni Kata n'y sont installés, et Kata ne pourrait pas y fonctionner sans virtualisation imbriquée.
+
+### Choisir le runtime : RuntimeClass
+
+Le choix du runtime se fait **par Pod**, avec un objet **RuntimeClass** (groupe `node.k8s.io/v1`, stable depuis 1.20) :
+
+```yaml title="runtimeclass-gvisor.yaml"
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc                  # le nom du runtime dans la config de containerd
+overhead:
+  podFixed:                     # ajouté aux requests du Pod pour l'ordonnancement et les quotas
+    memory: 64Mi
+    cpu: 100m
+scheduling:
+  nodeSelector:
+    sandbox.gvisor: "true"      # seulement les nœuds où runsc est installé
+  tolerations:
+    - key: sandbox
+      operator: Exists
+```
+
+```yaml
+spec:
+  runtimeClassName: gvisor
+```
+
+- `handler` doit correspondre à un runtime déclaré dans la configuration de containerd de chaque nœud concerné (`[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]`, `runtime_type = "io.containerd.runsc.v1"`) ;
+- `overhead` déclare le coût du bac à sable (le Sentry, la VM de Kata) : le scheduler l'ajoute aux `requests` du Pod, et les ResourceQuota le comptent. Sans lui, les nœuds sont surchargés sans que le scheduler le sache ;
+- `scheduling` envoie automatiquement les Pods de cette classe sur les nœuds équipés : le contrôleur d'admission `RuntimeClass` fusionne ce `nodeSelector` et ces tolérances dans le Pod.
+
+Si un Pod demande une RuntimeClass dont le `handler` n'existe pas sur son nœud :
+
+```bash
+$ kubectl describe pod bac-a-sable | tail -3
+⟪à relever : l'événement FailedCreatePodSandBox avec le message de containerd (attendu : … no runtime for "runsc" is configured)⟫
+```
+
+Le Pod reste en `ContainerCreating`. Si la RuntimeClass elle-même n'existe pas, c'est l'admission qui refuse le Pod (`pod rejected: RuntimeClass "gvisor" not found`).
+
+### Laquelle, quand ?
+
+| Besoin | Réponse |
+| --- | --- |
+| toute appli qui n'a pas besoin d'être root sur le nœud | `hostUsers: false` : gratuit, à généraliser |
+| du code non fiable, compatible et peu bavard en entrées-sorties | gVisor |
+| du code hostile, des locataires qui ne se font pas confiance, des exigences réglementaires | Kata (ou des nœuds, voire des clusters, séparés) |
+| tout le reste | conteneurs durcis : Pod Security `restricted`, seccomp, capacités retirées |
+
+Et toujours, en plus : la **détection**. Une isolation parfaite ne dit pas qu'une appli a été compromise.
+
+## Essaie
+
+Dans le [playground Kubernetes](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="User namespaces">
+Lance un Pod avec `hostUsers: false`, puis lis `id` et `/proc/self/uid_map`. Essaie de lui ajouter `hostPID: true` : lis le refus de validation.
+</Etape>
+<Etape title="RuntimeClass manquante">
+Crée la RuntimeClass `gvisor` (handler `runsc`) sans installer gVisor, puis un Pod qui la demande. Lis l'événement du Pod. Supprime la RuntimeClass et recrée le Pod : qui refuse, cette fois ?
+</Etape>
+<Etape title="Falco (si ta machine le permet)">
+Installe Falco 0.45.2 avec le driver `modern_ebpf`, ouvre un shell dans un Pod, lis `/etc/shadow`, et retrouve les deux alertes.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="Falco ne démarre pas : le driver ne se charge pas">
+Noyau trop ancien (avant 5.8), ou sans BTF (`/sys/kernel/btf/vmlinux` absent) : le driver moderne ne peut pas se charger. Les journaux du Pod le disent dès le démarrage. Sur ces noyaux, il faut le module noyau, compilé pour la version exacte.
+</Encadre>
+
+<Encadre type="attention" title="Des centaines d'alertes par heure">
+Une sonde `exec` ou un agent légitime déclenche une règle en boucle. Écris une exception ciblée (namespace, image, ligne de commande) dans la macro prévue par la règle, plutôt que de désactiver la règle.
+</Encadre>
+
+<Encadre type="attention" title="Le Pod avec hostUsers: false ne démarre pas">
+Runtime trop ancien, ou noyau sans montages à correspondance d'identifiants pour le type de volume utilisé : l'événement du Pod cite l'erreur de containerd. Et `hostUsers: false` ne se combine pas avec `hostNetwork`, `hostPID` ou `hostIPC`.
+</Encadre>
+
+## À retenir
+
+- La prévention laisse passer les actions **permises** ; la détection à l'exécution observe les **appels système** de tous les conteneurs d'un nœud, sans toucher aux Pods.
+- **Falco** (0.45.2, chart 9.2.2) : un DaemonSet, le driver **`modern_ebpf`** (noyau ≥ 5.8 avec BTF, présent sous Docker Desktop), des règles faites de conditions, macros, listes, sorties et priorités. Le travail réel, c'est le **réglage** des exceptions ; Falcosidekick achemine les alertes ; `k8saudit` lit l'audit.
+- Falco détecte, il ne bloque pas ; la réaction (isoler, supprimer) se construit à côté.
+- Le noyau est **partagé** : une faille du noyau contourne toutes les protections des conteneurs.
+- **`hostUsers: false`** (user namespaces, stable en 1.36) : root dans le conteneur, personne sur le nœud. Gratuit, à généraliser.
+- **gVisor** (noyau en espace utilisateur) et **Kata** (micro-VM par Pod) se choisissent par **RuntimeClass** (`handler`, `overhead`, `scheduling`) et `runtimeClassName` ; ils coûtent en performance, en compatibilité et en mémoire.

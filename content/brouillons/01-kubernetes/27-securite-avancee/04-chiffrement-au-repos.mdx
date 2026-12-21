@@ -1,0 +1,270 @@
+---
+title: "Chiffrer les Secrets dans etcd : EncryptionConfiguration, rotation des clés, KMS v2"
+description: "Sous le capot du chiffrement au repos : les transformeurs de l'API server, le préfixe k8s:enc: et comment l'API server choisit le fournisseur à la lecture, aescbc, aesgcm et secretbox comparés, le piège de l'ordre des fournisseurs, le rechargement automatique et ses métriques, une rotation de clé complète prouvée avec etcdctl, la clé retirée trop tôt, puis KMS v2 : clé maîtresse externe, graine de DEK, plugin gRPC et pannes."
+duration: 18
+---
+
+Au chapitre 7, tu as activé le chiffrement des Secrets dans etcd sur un cluster kubeadm, vu le préfixe `k8s:enc:aescbc:v1:key1:` avec `etcdctl`, et réécrit les anciens Secrets (leçon [Gérer les secrets en vrai](/parcours/kubernetes/configuration/gerer-les-secrets)). C'était la recette. Cette leçon ouvre le mécanisme : comment l'API server décide quoi chiffrer et comment relire, pourquoi `aescbc` n'est plus le bon choix, comment **changer de clé** sans rien perdre ni rien couper, et ce que KMS v2 change vraiment.
+
+Rappel du problème : tout ce qui est dans etcd est lisible par quiconque a accès au disque du control plane, à une **sauvegarde** d'etcd, ou aux certificats clients d'etcd. Et ces accès ne laissent aucune trace dans l'audit de l'API server (leçon précédente).
+
+## Sous le capot : des transformeurs par ressource
+
+Le chiffrement au repos est fait par l'API server, juste avant l'écriture dans etcd et juste après la lecture. Le fichier `EncryptionConfiguration` associe à chaque ressource une liste de **fournisseurs** (*providers*), et chaque fournisseur est un **transformeur** :
+
+```text
+écriture : objet → sérialisation protobuf → transformeur (1er fournisseur) → préfixe + données chiffrées → etcd
+lecture  : etcd → préfixe ? → transformeur correspondant → protobuf → objet
+```
+
+À l'écriture, c'est **toujours le premier** fournisseur de la liste. À la lecture, l'API server ne les essaie pas un par un au hasard : il regarde le **préfixe** de la valeur stockée.
+
+| Valeur dans etcd commence par… | Fournisseur utilisé pour relire |
+| --- | --- |
+| `k8s:enc:aescbc:v1:<nom de clé>:` | `aescbc`, avec la clé de ce nom |
+| `k8s:enc:aesgcm:v1:<nom>:` | `aesgcm` |
+| `k8s:enc:secretbox:v1:<nom>:` | `secretbox` |
+| `k8s:enc:kms:v2:<nom du fournisseur>:` | le plugin KMS v2 de ce nom |
+| `k8s` + protobuf, sans `enc:` (c'est-à-dire du clair) | `identity` |
+
+D'où les deux règles du chapitre 7, qui deviennent évidentes :
+
+- un Secret écrit **avant** l'activation reste en clair tant qu'il n'est pas réécrit, puisque l'écriture seule déclenche le chiffrement ;
+- pour relire ces anciens Secrets, `identity` doit rester **dans la liste**, n'importe où ;
+- et une clé ne peut être retirée de la liste que lorsque **plus aucune** valeur dans etcd ne porte son nom dans son préfixe.
+
+L'API server expose le travail de ses transformeurs dans ses métriques :
+
+```bash
+$ kubectl get --raw /metrics | grep -E '^apiserver_storage_transformation_operations_total'
+⟪à relever : les compteurs par transformation_type (from_storage, to_storage), transformer_prefix (identity, k8s:enc:secretbox:v1:) et status, après activation et quelques lectures⟫
+```
+
+Le libellé `transformer_prefix` dit, en direct, combien de lectures et d'écritures passent par chaque fournisseur. Après une rotation réussie, les lectures `identity` sur les Secrets doivent tomber à zéro.
+
+## Quel fournisseur ?
+
+| Fournisseur | Algorithme | À savoir |
+| --- | --- | --- |
+| `identity` | aucun | le comportement par défaut |
+| `aescbc` | AES-CBC avec remplissage PKCS#7, clé de 32 octets | la documentation de Kubernetes **ne le recommande plus**, à cause de la vulnérabilité de CBC aux attaques par *padding oracle* |
+| `aesgcm` | AES-GCM, nonce aléatoire | rapide, mais la clé doit être **changée toutes les 200 000 écritures** : au-delà, le risque de réutiliser un nonce devient significatif, et une réutilisation casse GCM |
+| `secretbox` | XSalsa20 et Poly1305 (NaCl), clé de 32 octets | moderne, rapide, sans contrainte de rotation : le meilleur choix **local** |
+| `kms` (v2) | une clé de chiffrement par écriture, dérivée, protégée par une clé maîtresse dans un service externe | la recommandation pour la production |
+
+Les trois fournisseurs locaux ont le même défaut de fond : la clé est dans un fichier **sur le disque du control plane**, à côté d'etcd. Ils protègent les **sauvegardes** d'etcd et un vol de la base seule, pas un vol du disque entier. C'est le sens du « chiffrement au repos » local : utile, pas suffisant.
+
+Une configuration `secretbox`, avec le rechargement automatique (plus bas) :
+
+```yaml title="/etc/kubernetes/enc/config.yaml"
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets
+    providers:
+      - secretbox:
+          keys:
+            - name: cle-2026-12
+              secret: ⟪une clé de 32 octets en base64 : head -c 32 /dev/urandom | base64⟫
+      - identity: {}
+```
+
+La liste `resources` accepte aussi `configmaps`, des ressources personnalisées (`widgets.exemple.io`), et des jokers : `*.apps` pour tout un groupe, `*.*` pour tout. Les objets les plus sensibles après les Secrets : les CRD des opérateurs qui stockent des identifiants, et parfois les ConfigMaps, qui en contiennent plus souvent qu'on ne le voudrait.
+
+### Le piège de l'ordre
+
+Une erreur fréquente : ajouter le fournisseur **après** `identity`.
+
+```yaml
+    providers:
+      - identity: {}          # premier : c'est lui qui écrit
+      - secretbox:
+          keys: [{name: cle-2026-12, secret: …}]
+```
+
+L'API server démarre sans erreur, mais n'écrit **rien** de chiffré : `identity` est le premier. Seule la preuve dans etcd le montre :
+
+```bash
+$ kubectl create secret generic essai-ordre --from-literal=x=visible
+$ kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/secrets/default/essai-ordre --print-value-only | head -c 40 | od -c | head -3
+⟪à relever : des octets commençant par k 8 s \0 … (protobuf en clair) et non k8s:enc:⟫
+```
+
+Cette configuration a pourtant un usage : c'est **l'étape de sortie** du chiffrement (on met `identity` en tête, on réécrit tout, puis on retire le fournisseur).
+
+## Un outil de contrôle : l'état de chaque Secret dans etcd
+
+Plutôt que de vérifier un Secret à la fois, ce petit script, lancé depuis le poste (il passe par `kubectl exec` dans le Pod d'etcd), compte les préfixes de **tous** les Secrets :
+
+```bash title="etat-chiffrement.sh"
+E="kubectl -n kube-system exec etcd-controlplane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key"
+for k in $($E get /registry/secrets/ --prefix --keys-only | grep .); do
+  $E get "$k" --print-value-only > /tmp/valeur
+  if grep -aq '^k8s:enc:' /tmp/valeur; then
+    head -c 60 /tmp/valeur | tr -c '[:print:]' '.' | cut -d: -f1-5
+  else
+    echo "(clair)"
+  fi
+done | sort | uniq -c
+```
+
+```bash
+$ bash etat-chiffrement.sh
+⟪à relever : par exemple « 3 (clair) » et « 2 k8s:enc:secretbox:v1:cle-2026-12 » juste après l'activation, avant réécriture⟫
+```
+
+Avant de retirer une clé ou `identity`, ce compte doit être à **zéro** pour elle.
+
+## Le rechargement automatique
+
+Avec l'option `--encryption-provider-config-automatic-reload=true`, l'API server **surveille** le fichier et l'applique sans redémarrer. Sans elle, chaque étape d'une rotation demande un redémarrage de l'API server, sur chaque nœud du control plane. Le rechargement est suivi par des métriques :
+
+```bash
+$ kubectl get --raw /metrics | grep -E '^apiserver_encryption_config_controller_automatic_reload'
+⟪à relever : les noms exacts des métriques en 1.36 (compteur de rechargements par status success/failure, horodatage du dernier rechargement) et leurs valeurs après une modification du fichier⟫
+```
+
+Un rechargement **raté** (YAML invalide, clé de mauvaise taille) n'est pas fatal : l'API server garde l'ancienne configuration et incrémente le compteur d'échecs. C'est l'inverse du démarrage, où une erreur empêche l'API server de démarrer. Surveille donc ce compteur : sans lui, tu peux croire une rotation appliquée alors qu'elle a été rejetée. Le délai de prise en compte mesuré, entre l'écriture du fichier et le premier Secret écrit avec la nouvelle clé : ⟪à relever⟫ secondes.
+
+Sur un control plane à plusieurs nœuds, chaque API server a sa copie du fichier : compare ces métriques (et l'horodatage du dernier rechargement réussi) entre les API servers pour vérifier qu'ils ont **tous** appliqué la même configuration avant de passer à l'étape suivante d'une rotation.
+
+## La rotation d'une clé, prouvée pas à pas
+
+Pourquoi changer de clé ? Parce qu'elle a pu fuiter (une sauvegarde du dossier `/etc/kubernetes` partie au mauvais endroit, un ancien administrateur), parce qu'une politique de sécurité l'impose (rotation annuelle), ou parce que l'algorithme change (`aescbc` vers `secretbox`). Le principe : **ajouter** la nouvelle clé, la **promouvoir**, **réécrire** toutes les données, puis **retirer** l'ancienne.
+
+<Etapes>
+<Etape title="1. Ajouter la nouvelle clé, en deuxième position">
+```yaml
+    providers:
+      - secretbox:
+          keys:
+            - name: cle-2026-12        # écrit toujours
+              secret: …
+            - name: cle-2027-01        # sait relire, n'écrit pas encore
+              secret: …
+      - identity: {}
+```
+Sur un control plane à plusieurs nœuds, cette étape doit être appliquée sur **tous** les API servers avant la suivante. Sinon, un API server qui a déjà promu la nouvelle clé écrit des Secrets qu'un autre, encore à l'ancienne configuration, ne sait pas relire : des erreurs 500 aléatoires, selon le serveur qui répond.
+</Etape>
+<Etape title="2. La promouvoir">
+Inverse l'ordre des clés : `cle-2027-01` en premier. Attends le rechargement (métrique), puis vérifie avec un nouveau Secret :
+```bash
+$ kubectl create secret generic apres-rotation --from-literal=x=1
+$ bash etat-chiffrement.sh
+⟪à relever : un Secret en cle-2027-01, les autres toujours en cle-2026-12 (et en clair s'il en reste)⟫
+```
+</Etape>
+<Etape title="3. Tout réécrire">
+```bash
+$ kubectl get secrets -A -o json | kubectl replace -f -
+⟪à relever : quelques lignes « secret/… replaced »⟫
+$ bash etat-chiffrement.sh
+⟪à relever : tous les Secrets en k8s:enc:secretbox:v1:cle-2027-01⟫
+```
+</Etape>
+<Etape title="4. Retirer l'ancienne clé">
+Seulement quand le compte de l'ancienne clé est à zéro. Garde une copie de l'ancienne clé quelque temps, hors du cluster, avec les sauvegardes d'etcd faites **avant** la rotation : elles en ont besoin pour être restaurées.
+</Etape>
+</Etapes>
+
+### La réécriture, en vrai
+
+`kubectl get … -o json | kubectl replace -f -` envoie chaque objet avec sa `resourceVersion` : si un contrôleur a modifié un Secret entre la lecture et l'écriture, le `replace` de ce Secret échoue en **409 Conflict** (chapitre 18, [resourceVersion et conflits](/parcours/kubernetes/api-en-profondeur/versions-et-concurrence)). C'est voulu : on ne veut pas écraser sa modification, et sa propre écriture a de toute façon utilisé la nouvelle clé. Sur un gros cluster (des dizaines de milliers de Secrets), cette commande charge tout en mémoire et prend du temps : on la découpe par namespace, et on relance les échecs.
+
+Kubernetes a une API pour ça : **StorageVersionMigration** (groupe `storagemigration.k8s.io`), qui fait réécrire toutes les instances d'une ressource par le controller-manager. Elle est encore en **bêta et désactivée par défaut** en 1.36 (feature gate `StorageVersionMigrator`), il faut donc l'activer explicitement :
+
+```bash
+$ kubectl api-resources | grep -i migration
+⟪à relever : rien sur un kubeadm 1.36 par défaut (confirme que l'API n'est pas servie)⟫
+```
+
+### La clé retirée trop tôt
+
+Que se passe-t-il si on retire `cle-2026-12` alors qu'un Secret est encore chiffré avec ?
+
+```bash
+$ kubectl get secret ancien-secret
+⟪à relever : le message exact (attendu : Error from server (InternalError): Internal error occurred: … unable to transform key "/registry/secrets/default/ancien-secret": no matching prefix found)⟫
+$ kubectl get secrets -A
+⟪à relever : est-ce que la liste entière échoue à cause d'un seul Secret illisible ?⟫
+```
+
+Le Secret n'est pas perdu tant que la clé existe quelque part : la remettre dans la liste le rend lisible. Si la clé est vraiment perdue, le Secret l'est aussi, et un objet illisible peut bloquer les listes et les contrôleurs qui les lisent. Kubernetes 1.32 a ajouté une sortie de secours pour supprimer un objet indéchiffrable : la feature gate `AllowUnsafeMalformedObjectDeletion`, toujours **alpha et désactivée** en 1.36, et l'option `--ignore-store-read-error-with-cluster-breaking-potential` de `kubectl delete`. Leur nom dit tout : à n'utiliser qu'en dernier recours, sur un cluster où tu as activé la fonctionnalité exprès.
+
+## KMS v2 : la clé hors du nœud
+
+Avec le fournisseur `kms`, l'API server ne détient plus la clé maîtresse. Il parle, par un socket Unix local et en **gRPC**, à un **plugin KMS** qui tourne sur le nœud du control plane (souvent en Pod statique). Le plugin, lui, parle au vrai service de clés : AWS KMS, Google Cloud KMS, Azure Key Vault, HashiCorp Vault, un HSM.
+
+```yaml title="EncryptionConfiguration avec KMS v2"
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources: [secrets]
+    providers:
+      - kms:
+          apiVersion: v2
+          name: vault-transit
+          endpoint: unix:///var/run/kms/vault.sock
+          timeout: 3s
+      - identity: {}
+```
+
+Le schéma de clés, appelé **chiffrement par enveloppe** :
+
+1. **KEK** (*key encryption key*) : la clé maîtresse, qui ne quitte jamais le service de clés ;
+2. au démarrage (et à chaque changement de KEK), l'API server tire une **graine** aléatoire et la fait chiffrer **une seule fois** par le KMS ;
+3. pour **chaque écriture**, il dérive de cette graine une **DEK** (*data encryption key*) unique, avec une fonction de dérivation (HKDF), et chiffre l'objet en AES-GCM ;
+4. il stocke dans etcd l'objet chiffré, la graine chiffrée par la KEK, et l'identifiant de la KEK (`key_id`).
+
+<Schema src="/schemas/kubernetes/chiffrement-par-enveloppe.png" alt="Sur controlplane, le kube-apiserver garde une graine en mémoire et en dérive une DEK par écriture (HKDF), sans appeler le KMS ; il ne fait chiffrer la graine par le plugin KMS v2, puis par le service de clés qui garde la KEK, qu'au démarrage et à la rotation. Dans etcd, la clé /registry/secrets/paiement/stripe-cle contient le préfixe k8s:enc:kms:v2:mon-kms:, l'objet chiffré par la DEK, la graine chiffrée par la KEK et le key_id." />
+
+Ce schéma résout les deux défauts de KMS v1 (déprécié, et **désactivé par défaut** depuis 1.29) : v1 appelait le KMS à **chaque** écriture (lent, cher, et une panne du KMS bloquait toutes les écritures), et sa DEK unique imposait de surveiller le nombre de chiffrements. v2, stable depuis 1.29, n'appelle le KMS qu'au démarrage, à la rotation, et pour relire une graine qu'il n'a pas en cache.
+
+Le plugin répond aussi à un appel `Status`, toutes les minutes, avec le `key_id` actuel. Si le `key_id` change (l'équipe sécurité a tourné la KEK dans le service de clés), l'API server tire une nouvelle graine : **la rotation de la clé maîtresse est automatique**, sans toucher à l'`EncryptionConfiguration`. Il reste à réécrire les anciennes données pour qu'elles utilisent la nouvelle KEK, comme plus haut.
+
+Les pannes à connaître :
+
+- **le KMS est injoignable** : les lectures continuent tant que les graines sont en cache dans l'API server ; les nouvelles écritures continuent avec la graine courante. Mais un API server qui **redémarre** pendant la panne ne peut plus déchiffrer : il démarre, et répond en erreur sur les Secrets. Le chemin `/healthz/kms-providers` (et `/readyz`) signale l'état du plugin ;
+- **la KEK est supprimée** dans le service de clés : toutes les données chiffrées avec elle sont **définitivement perdues**, sauvegardes comprises. Les services de clés imposent un délai avant suppression (7 à 30 jours sur AWS) : c'est ta dernière chance.
+
+Sur les clusters managés, c'est une case à cocher (« envelope encryption » sur EKS, « application-layer secrets encryption » sur GKE, KMS etcd encryption sur AKS), avec la clé dans le KMS du même fournisseur. Sur un cluster kubeadm, on choisit un plugin (par exemple celui de Vault) et on le fait tourner en Pod statique à côté de l'API server : ce cours ne l'installe pas, son intérêt est précisément de dépendre d'un service extérieur au cluster.
+
+## Essaie
+
+Dans le [lab audit et chiffrement](/parcours/kubernetes/securite-avancee/lab-audit-et-chiffrement) :
+
+<Etapes>
+<Etape title="Prouver l'état actuel">
+Avec le script `etat-chiffrement.sh`, compte les Secrets en clair. Puis active `secretbox` avec le rechargement automatique, et recompte.
+</Etape>
+<Etape title="Le piège de l'ordre">
+Mets `identity` en premier, attends le rechargement, crée un Secret et regarde-le dans etcd. Remets l'ordre correct.
+</Etape>
+<Etape title="Une rotation complète">
+Ajoute une deuxième clé, promeus-la, réécris tout, vérifie le compte, retire l'ancienne. À chaque étape, lis les métriques de rechargement.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="L'API server ne démarre pas après l'ajout de --encryption-provider-config">
+`crictl logs` : une clé de mauvaise taille (`secretbox` et `aescbc` veulent exactement 32 octets une fois décodés), un fichier introuvable (le volume n'est pas monté), ou un nom de fournisseur mal écrit. Le manifeste sauvegardé te ramène en arrière.
+</Encadre>
+
+<Encadre type="attention" title="no matching prefix found">
+Une valeur dans etcd porte un préfixe qu'aucun fournisseur de la liste ne reconnaît : une clé retirée trop tôt, ou `identity` retiré alors qu'il restait des Secrets en clair. Remets le fournisseur manquant.
+</Encadre>
+
+<Encadre type="danger" title="Restaurer une sauvegarde d'etcd après une rotation">
+La sauvegarde contient des Secrets chiffrés avec **l'ancienne** clé. Si cette clé n'est plus dans la configuration, la restauration réussit, et l'API server ne sait plus relire ces Secrets. Archive chaque clé avec les sauvegardes qui en dépendent, **séparément** d'elles.
+</Encadre>
+
+## À retenir
+
+- L'API server chiffre à l'**écriture** avec le **premier** fournisseur, et relit selon le **préfixe** stocké (`k8s:enc:<fournisseur>:v1:<clé>:`). Les anciennes données restent telles quelles tant qu'elles ne sont pas réécrites.
+- `secretbox` est le meilleur fournisseur local ; `aescbc` n'est plus recommandé ; `aesgcm` impose une rotation toutes les 200 000 écritures. La clé locale protège surtout les **sauvegardes**.
+- `identity` en premier = rien n'est chiffré, sans aucune erreur. Seul etcd le prouve : vérifie avec `etcdctl` et compte les préfixes.
+- `--encryption-provider-config-automatic-reload=true` applique les changements sans redémarrage ; un rechargement raté garde l'ancienne configuration, surveille ses métriques.
+- Rotation : **ajouter** (partout), **promouvoir**, **réécrire** (409 possibles, à relancer), **retirer** quand plus rien n'utilise l'ancienne clé. Garde les anciennes clés avec les sauvegardes qui en dépendent.
+- **KMS v2** (stable) : clé maîtresse externe, une DEK par écriture dérivée d'une graine, KMS appelé rarement, rotation de la KEK automatique par `key_id`. KMS v1 est désactivé par défaut depuis 1.29. Supprimer la KEK, c'est perdre les données.

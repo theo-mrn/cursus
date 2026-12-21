@@ -1,0 +1,302 @@
+---
+title: "seccomp et AppArmor : restreindre les appels système et les accès"
+description: "Comment un filtre seccomp est posé et appliqué par le noyau, le format d'un profil et ses actions (ERRNO, KILL, LOG), un profil Localhost déposé dans /var/lib/kubelet/seccomp avec un refus EPERM prouvé, trois façons de générer un profil (journal du noyau, strace, Security Profiles Operator), les pièges réels (architecture, clone3 et ENOSYS, profil absent d'un nœud), seccompDefault, puis AppArmor : le champ appArmorProfile, et pourquoi il ne s'exécute pas sous Docker Desktop."
+duration: 20
+---
+
+Au chapitre 13, tu as posé `seccompProfile: {type: RuntimeDefault}` sur un Pod et vu `Seccomp: 2` dans `/proc/1/status` (leçon [Capacités, lecture seule et seccomp](/parcours/kubernetes/securite/capacites-et-lecture-seule)). `RuntimeDefault` est un excellent premier pas : il bloque une cinquantaine d'appels système rarement utiles et souvent dangereux. Mais il est **générique**. Il autorise encore plus de 300 appels, dont beaucoup qu'un serveur web n'utilisera jamais : `ptrace`, `unshare` sans capacité, `chmod`, `socket` pour des familles réseau exotiques…
+
+Pourquoi s'en soucier ? Parce que la plupart des évasions de conteneur **par une faille du noyau** passent par un appel système précis : `unshare` et les *user namespaces* pour Dirty Pipe et ses cousins, `io_uring` pour une série de failles de 2022 et 2023, `bpf`, `keyctl`, `userfaultfd`. Un profil taillé pour l'appli ferme ces portes **avant** que la faille ne soit connue. Cette leçon montre comment l'écrire, le déposer, le générer, et où ça casse.
+
+## Comment le noyau applique un filtre seccomp
+
+seccomp (*secure computing mode*) en mode filtre fonctionne ainsi :
+
+1. Le runtime de bas niveau (runc, sous containerd) prépare le conteneur, puis, **juste avant** de lancer son premier processus (`execve`), installe un **programme BPF** dans le noyau avec l'appel `seccomp(SECCOMP_SET_MODE_FILTER, …)`.
+2. À chaque appel système de ce processus, le noyau exécute ce petit programme, qui regarde le **numéro** de l'appel (et éventuellement ses arguments) et rend un verdict.
+3. Le filtre est **hérité** par tous les processus enfants et **ne peut pas être retiré**. On peut seulement en ajouter un autre, plus strict, par-dessus.
+
+Le verdict est une **action** :
+
+| Action dans le profil | Effet |
+| --- | --- |
+| `SCMP_ACT_ALLOW` | l'appel s'exécute normalement |
+| `SCMP_ACT_ERRNO` | l'appel n'est pas exécuté et renvoie une erreur (`errnoRet`, 1 = `EPERM` par défaut) |
+| `SCMP_ACT_KILL_PROCESS` | le processus est tué (signal `SIGSYS`) |
+| `SCMP_ACT_KILL_THREAD` | seul le thread fautif est tué |
+| `SCMP_ACT_TRAP` | le processus reçoit `SIGSYS` et peut le traiter |
+| `SCMP_ACT_LOG` | l'appel s'exécute, et le noyau le **journalise** |
+| `SCMP_ACT_NOTIFY` | un programme superviseur décide (sert aux outils, pas aux profils écrits à la main) |
+
+L'état se lit dans `/proc/<pid>/status` : `Seccomp: 2` (mode filtre) et `Seccomp_filters:` (le nombre de filtres empilés).
+
+## Le format d'un profil
+
+Kubernetes reprend le format JSON de Docker et de l'OCI :
+
+```json title="no-chmod.json"
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
+  "syscalls": [
+    {
+      "names": ["chmod", "fchmod", "fchmodat", "fchmodat2"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1
+    }
+  ]
+}
+```
+
+- `defaultAction` : ce qui arrive aux appels non listés. Ici, une **liste de refus** (tout est permis, sauf…). Un vrai profil de production fait l'inverse, une **liste d'autorisation** : `SCMP_ACT_ERRNO` par défaut et la liste exacte des appels permis.
+- `architectures` : les jeux d'appels concernés. Les **numéros** d'appels diffèrent entre x86-64 et arm64 ; le profil utilise des **noms**, que le runtime traduit pour l'architecture du nœud.
+- `syscalls` : des groupes de noms avec une action, et éventuellement des conditions sur les arguments (`args`).
+
+Pourquoi quatre noms pour « changer les permissions d'un fichier » ? Parce que le noyau a accumulé plusieurs versions du même service : `chmod` (chemin), `fchmod` (descripteur), `fchmodat` (relatif à un dossier), `fchmodat2` (ajouté en 2023, avec des options). Oublier la plus récente est l'erreur la plus courante des profils écrits à la main : `chmod` de busybox ou de coreutils appelle `fchmodat`, pas `chmod`.
+
+## Un profil Localhost, de bout en bout
+
+Un profil `Localhost` est un **fichier sur le nœud**. Le kubelet le cherche sous son dossier `seccomp`, par défaut `/var/lib/kubelet/seccomp/`, et le chemin donné dans le Pod est **relatif** à ce dossier.
+
+<Etapes>
+<Etape title="Déposer le profil sur le nœud">
+Dans l'onglet « ssh node01 » :
+```bash
+$ mkdir -p /var/lib/kubelet/seccomp/profiles
+$ vi /var/lib/kubelet/seccomp/profiles/no-chmod.json
+```
+</Etape>
+<Etape title="Le demander dans le Pod">
+```yaml title="sans-chmod.yaml"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sans-chmod
+spec:
+  nodeName: node01
+  securityContext:
+    seccompProfile:
+      type: Localhost
+      localhostProfile: profiles/no-chmod.json   # relatif à /var/lib/kubelet/seccomp/
+  containers:
+    - name: c
+      image: busybox:1.37
+      command: [sleep, infinity]
+```
+</Etape>
+<Etape title="Prouver le refus">
+```bash
+$ kubectl exec sans-chmod -- sh -c 'touch /tmp/f; chmod 600 /tmp/f; echo "code $?"'
+⟪à relever : chmod: /tmp/f: Operation not permitted, puis code 1⟫
+$ kubectl exec sans-chmod -- grep -E '^Seccomp' /proc/1/status
+⟪à relever : Seccomp: 2 et Seccomp_filters: 1⟫
+```
+</Etape>
+</Etapes>
+
+`Operation not permitted`, c'est `EPERM`, l'`errnoRet: 1` du profil. Le programme ne sait pas que seccomp est en cause : pour lui, le noyau a refusé, comme il refuserait à un utilisateur sans droits. C'est utile (le programme gère l'erreur normalement) et piégeux (le message trompe celui qui dépanne).
+
+Le même Pod sans le profil, pour comparer :
+
+```bash
+$ kubectl run libre --image=busybox:1.37 --restart=Never -- sh -c 'touch /tmp/f; chmod 600 /tmp/f; echo "code $?"'
+$ kubectl logs libre
+⟪à relever : code 0⟫
+```
+
+### Le profil absent d'un nœud
+
+Le profil n'existe que sur `node01`. Un Deployment avec ce profil, dont un Pod atterrit sur `node02` :
+
+```bash
+$ kubectl get pods -o wide
+⟪à relever : un Pod Running sur node01, un Pod en CreateContainerError (ou Blocked) sur node02⟫
+$ kubectl describe pod <le Pod de node02> | tail -3
+⟪à relever : le message exact (attendu : … failed to generate seccomp spec opts: cannot load seccomp profile "/var/lib/kubelet/seccomp/profiles/no-chmod.json": open …: no such file or directory)⟫
+```
+
+C'est le problème d'exploitation n°1 des profils `Localhost` : ils doivent être présents sur **chaque** nœud où le Pod peut aller, **avant** le Pod, y compris sur les nœuds ajoutés plus tard par l'autoscaler. Trois solutions, de la plus artisanale à la plus outillée :
+
+- les écrire dans l'image du nœud (Packer, image dorée) ou par la gestion de configuration (Ansible) ;
+- un **DaemonSet** qui recopie des profils d'une ConfigMap vers `/var/lib/kubelet/seccomp/` sur chaque nœud, avec un `hostPath` limité à ce dossier (c'est l'objet du [lab](/parcours/kubernetes/securite-avancee/lab-seccomp)) ;
+- le **Security Profiles Operator** (plus bas), qui fait la même chose avec des objets `SeccompProfile`.
+
+## Générer un profil
+
+Écrire une liste d'autorisation à la main est impossible : un nginx fait appel à plusieurs dizaines d'appels différents, selon la version de la glibc, les modules chargés, et les chemins de code (le démarrage n'utilise pas les mêmes appels que le rechargement de configuration). On **observe** l'appli, on en tire la liste, puis on durcit.
+
+### Méthode 1 : SCMP_ACT_LOG et le journal du noyau
+
+Un profil qui autorise tout, mais journalise tout :
+
+```json title="profiles/journal.json"
+{ "defaultAction": "SCMP_ACT_LOG" }
+```
+
+L'appli tourne normalement, et chaque appel système produit une ligne d'audit du noyau (type 1326) dans `dmesg` ou `journalctl -k` du nœud :
+
+```bash
+$ dmesg | grep 'type=1326' | tail -2
+⟪à relever : deux lignes audit: type=1326 … comm="nginx" exe="/usr/sbin/nginx" sig=0 arch=c00000b7 syscall=… compat=0 ip=… code=0x7ffc0000, ou l'absence de ces lignes sous Docker Desktop⟫
+```
+
+Les champs : `comm` et `exe` (le programme), `arch` (`c000003e` pour x86-64, `c00000b7` pour arm64), et `syscall`, un **numéro**. Il faut ensuite traduire les numéros en noms, avec la table de l'architecture du nœud (`ausyscall --dump` du paquet `auditd`, ou les en-têtes du noyau). La liste triée et dédoublonnée devient la section `syscalls` d'un profil `SCMP_ACT_ERRNO` par défaut.
+
+Limites : le noyau **limite le débit** de ces messages (des lignes peuvent manquer, `audit: rate limit exceeded`), et tous les conteneurs du nœud écrivent dans le même journal : filtre sur `exe` ou sur le PID.
+
+### Méthode 2 : strace
+
+Dans un conteneur de débogage qui partage les processus du Pod (`kubectl debug --profile=sysadmin`), `strace -f -c -p <pid>` compte les appels d'un processus en cours :
+
+```bash
+$ strace -f -c -p 1
+⟪à relever : un tableau % time / seconds / usecs/call / calls / errors / syscall, pendant quelques requêtes HTTP⟫
+```
+
+Plus lisible (des noms directement), mais `strace` ralentit fortement le processus observé et demande `CAP_SYS_PTRACE` : bon sur un poste de test, pas en production.
+
+### Méthode 3 : le Security Profiles Operator
+
+Le projet **Security Profiles Operator** (SPO, sous l'égide de Kubernetes SIG Node) industrialise tout ça :
+
+- un objet `ProfileRecording` enregistre les appels des Pods qui portent un label donné, par le journal d'audit ou par eBPF ;
+- le résultat devient un objet `SeccompProfile`, que l'opérateur **installe sur tous les nœuds** (un DaemonSet écrit les fichiers sous `/var/lib/kubelet/seccomp/operator/…`) ;
+- un Pod le référence par `localhostProfile: operator/<namespace>/<nom>.json`.
+
+C'est la voie raisonnable dès qu'on a plus de deux ou trois profils. Le principe reste celui de la méthode 1 : observer, puis interdire le reste.
+
+### Couvrir tous les chemins de code
+
+Un profil généré ne contient que ce que l'appli a fait **pendant** l'enregistrement. Le premier rechargement de configuration, la première rotation de journaux, la première erreur réseau peuvent utiliser un appel jamais vu : l'appli plante, en production, des jours plus tard. D'où la pratique : enregistrer pendant les **tests d'intégration** complets, garder le profil dans le dépôt de l'appli, le régénérer à chaque changement d'image de base, et commencer en `SCMP_ACT_LOG` en production pendant une période d'observation avant de passer en `ERRNO`.
+
+## Les pièges réels
+
+<Encadre type="attention" title="clone3, ENOSYS et EPERM">
+Les glibc récentes créent les threads avec `clone3` et ne reviennent à l'ancien `clone` **que** si `clone3` renvoie `ENOSYS` (« appel inconnu »). Un profil qui refuse `clone3` avec `EPERM` (le défaut d'`errnoRet`) casse la création de threads : l'appli échoue au démarrage avec des erreurs incompréhensibles. Les profils par défaut de Docker et de containerd renvoient justement `ENOSYS` (38 sur x86-64 et arm64) pour `clone3`. Règle générale : pour un appel dont le programme a une solution de repli, refuse avec `"errnoRet": 38`.
+</Encadre>
+
+<Encadre type="attention" title="L'image de base change, l'appli plante">
+Une mise à jour de la glibc ou du langage (Go, Node.js) adopte de nouveaux appels : `statx` au lieu de `stat`, `faccessat2`, `openat2`, `rseq`. Un profil en liste d'autorisation figé il y a un an les refuse. Teste les profils avec chaque nouvelle image, dans la CI.
+</Encadre>
+
+<Encadre type="attention" title="privileged ignore seccomp">
+Un conteneur `privileged: true` n'a **aucun** filtre seccomp, quel que soit le profil demandé. Et `allowPrivilegeEscalation: true` avec un profil `Unconfined` laisse un binaire setuid regagner des droits. seccomp complète le reste du `securityContext`, il ne le remplace pas.
+</Encadre>
+
+## seccompDefault : RuntimeDefault partout
+
+Par défaut, un Pod qui ne dit rien est `Unconfined`. Le kubelet peut changer ce défaut, nœud par nœud :
+
+```yaml title="/var/lib/kubelet/config.yaml (ajout)"
+seccompDefault: true
+```
+
+Après un `systemctl restart kubelet`, tout **nouveau** conteneur de ce nœud sans `seccompProfile` reçoit `RuntimeDefault`. La fonctionnalité est stable depuis Kubernetes 1.27 ; c'est la recommandation 4.2.14 du CIS. Les conteneurs déjà lancés gardent leur état jusqu'à leur recréation.
+
+```bash
+$ kubectl run defaut --image=busybox:1.37 --overrides='{"spec":{"nodeName":"node01"}}' -- sleep infinity
+$ kubectl exec defaut -- grep Seccomp: /proc/1/status
+⟪à relever : Seccomp: 2 avec seccompDefault: true sur node01, Seccomp: 0 sans⟫
+```
+
+Le risque est faible mais réel : une appli qui faisait un appel bloqué par `RuntimeDefault` (des outils de débogage, certains agents) cesse de fonctionner. Active-le sur un pool de nœuds d'abord. Le champ `.spec.securityContext.seccompProfile` du Pod, lui, reste vide : l'API ne sait pas que le nœud a appliqué un défaut. Pod Security `restricted` exige le champ explicite (`RuntimeDefault` ou `Localhost`), justement parce qu'il ne peut pas savoir ce que fera le nœud.
+
+## AppArmor : restreindre les fichiers et les opérations
+
+seccomp filtre des **appels**. **AppArmor** est un module de sécurité du noyau (LSM) qui filtre des **accès** : tel programme peut lire tel chemin, écrire tel autre, ouvrir des sockets réseau, monter des systèmes de fichiers, utiliser telle capacité. Il est activé par défaut sur Ubuntu, Debian et SUSE ; Red Hat et ses dérivés utilisent SELinux à la place.
+
+Un profil AppArmor est un fichier texte, chargé dans le noyau de **chaque nœud** :
+
+```text title="/etc/apparmor.d/k8s-lecture-seule"
+#include <tunables/global>
+
+profile k8s-lecture-seule flags=(attach_disconnected) {
+  #include <abstractions/base>
+  file,              # toutes les opérations sur les fichiers…
+  deny /** w,        # … sauf l'écriture, partout
+  deny /proc/sys/** rw,
+}
+```
+
+```bash
+$ apparmor_parser -r -W /etc/apparmor.d/k8s-lecture-seule
+$ aa-status | grep k8s-
+```
+
+Depuis Kubernetes 1.30, le Pod le demande par un **champ** (les anciennes annotations `container.apparmor.security.beta.kubernetes.io/…` sont dépréciées) :
+
+```yaml
+spec:
+  securityContext:
+    appArmorProfile:
+      type: Localhost                    # ou RuntimeDefault, ou Unconfined
+      localhostProfile: k8s-lecture-seule   # le nom du profil chargé, pas un chemin de fichier
+```
+
+Le résultat attendu, sur un nœud Ubuntu : `touch /tmp/x` échoue avec `Permission denied`, et `cat /proc/1/attr/current` dans le conteneur affiche `k8s-lecture-seule (enforce)`. Avec `RuntimeDefault`, containerd applique son profil `cri-containerd.apparmor.d`, qui interdit notamment l'écriture dans `/proc/sys` et le montage.
+
+### Et dans nos clusters ?
+
+Les nœuds de ce cours tournent dans la machine virtuelle de Docker Desktop, avec un noyau LinuxKit. Vérification, sur un nœud :
+
+```bash
+$ uname -r
+7.0.14-linuxkit
+$ cat /sys/module/apparmor/parameters/enabled
+cat: /sys/module/apparmor/parameters/enabled: No such file or directory
+```
+
+Ce noyau n'a **pas** AppArmor : le module n'existe pas. Les exemples AppArmor de cette leçon n'ont donc **pas** été exécutés ici, et ne peuvent pas l'être dans les labs du cours. Ce que fait le kubelet quand un Pod demande un profil AppArmor sur un nœud qui ne le gère pas :
+
+```bash
+$ kubectl get pod apparmor-essai
+⟪à relever : le comportement sur nos nœuds sans AppArmor, pour type: Localhost (Pod refusé par le kubelet, Blocked ou CreateContainerError, et son message) et pour type: RuntimeDefault (ignoré ou refusé)⟫
+```
+
+Pour pratiquer AppArmor, il faut un nœud Ubuntu ou Debian sur une vraie machine ou une VM (Multipass, Vagrant), ou un cluster chez un fournisseur dont les nœuds l'activent (GKE avec Container-Optimized OS ou Ubuntu, AKS avec Ubuntu). C'est une connaissance attendue à l'examen CKS, dont l'environnement est sous Ubuntu.
+
+| | seccomp | AppArmor | SELinux |
+| --- | --- | --- | --- |
+| Filtre | les appels système | les chemins et les opérations | des étiquettes sur les processus et les fichiers |
+| Où vit le profil | un fichier JSON, chargé par le runtime à chaque conteneur | un profil chargé dans le noyau du nœud | une politique du système |
+| Champ du Pod | `seccompProfile` | `appArmorProfile` | `seLinuxOptions` |
+| Disponible | partout (Linux ≥ 3.5) | Ubuntu, Debian, SUSE | Red Hat, Fedora, OpenShift |
+
+## Essaie
+
+Dans le [lab seccomp](/parcours/kubernetes/securite-avancee/lab-seccomp) :
+
+<Etapes>
+<Etape title="Un refus prouvé">
+Dépose `no-chmod.json` sur un nœud, lance un Pod avec ce profil, et obtiens `Operation not permitted`. Change `errnoRet` en 38 : quel message obtiens-tu ?
+</Etape>
+<Etape title="Observer">
+Lance une appli avec `journal.json` (`SCMP_ACT_LOG`), fais-lui servir quelques requêtes, et cherche ses appels dans le journal du noyau du nœud.
+</Etape>
+<Etape title="Le nœud sans le profil">
+Force un Pod qui demande ce profil sur un nœud qui ne l'a pas, et lis l'erreur.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="CreateContainerError : cannot load seccomp profile">
+Le fichier n'existe pas sur **ce** nœud, ou le chemin n'est pas relatif à `/var/lib/kubelet/seccomp/` (un `localhostProfile` qui commence par `/` est refusé ou mal résolu). Vérifie avec `ls` sur le nœud où le Pod est planifié.
+</Encadre>
+
+<Encadre type="attention" title="Le conteneur démarre puis meurt aussitôt, sans journal">
+Un profil en liste d'autorisation qui oublie un appel du démarrage, avec l'action `SCMP_ACT_KILL_PROCESS` : le processus meurt de `SIGSYS` (code de sortie 159 = 128 + 31) avant d'écrire quoi que ce soit. Passe temporairement en `SCMP_ACT_LOG` pour trouver l'appel manquant.
+</Encadre>
+
+<Encadre type="attention" title="L'appli marche, sauf une fonction">
+Un appel utilisé seulement par cette fonction est refusé en `EPERM`, que l'appli interprète comme un problème de droits. Cherche les lignes `type=1326` du journal du noyau au moment de l'erreur.
+</Encadre>
+
+## À retenir
+
+- seccomp installe un **filtre BPF** juste avant le premier `execve` du conteneur ; hérité, irréversible. Actions : `ALLOW`, `ERRNO` (`errnoRet`), `KILL_PROCESS`, `LOG`…
+- Un profil `Localhost` est un fichier **sur chaque nœud**, sous `/var/lib/kubelet/seccomp/`, référencé par un chemin **relatif** dans `localhostProfile`. Absent du nœud : `CreateContainerError`. Distribue-les (image de nœud, DaemonSet, Security Profiles Operator).
+- Un refus `ERRNO` avec `errnoRet: 1` donne `Operation not permitted` : le programme croit à un refus de droits. Pour un appel avec repli (`clone3`), refuse avec `ENOSYS` (38).
+- Générer : `SCMP_ACT_LOG` et le journal du noyau (numéros par architecture), `strace -c`, ou le SPO. Enregistre pendant des tests complets, et régénère quand l'image de base change.
+- `seccompDefault: true` dans le kubelet donne `RuntimeDefault` à tout Pod qui ne dit rien (stable depuis 1.27, CIS 4.2.14).
+- **AppArmor** filtre chemins et opérations ; profil chargé dans le noyau de chaque nœud ; champ `appArmorProfile` depuis 1.30. Le noyau de Docker Desktop ne l'a pas : il se pratique sur un nœud Ubuntu ou Debian.
