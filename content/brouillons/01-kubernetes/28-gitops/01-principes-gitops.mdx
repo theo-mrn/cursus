@@ -1,0 +1,238 @@
+---
+title: "GitOps : principes, modèle pull contre push, dérive"
+description: "Pourquoi le déploiement par pipeline « kubectl apply » finit par mentir sur l'état du cluster, les quatre principes OpenGitOps, le modèle pull contre le modèle push, la dérive et comment on la calcule, l'organisation des dépôts, et un agent GitOps de dix lignes écrit à la main pour voir le mécanisme."
+duration: 15
+---
+
+Au chapitre 16, [Helm ou Kustomize ?](/parcours/kubernetes/packaging/helm-ou-kustomize) s'arrêtait sur une promesse : « Git est la seule source de vérité, et un programme dans le cluster applique ce que contient Git, en continu ». Ce chapitre tient la promesse, jusqu'au niveau où l'on opère GitOps sur des dizaines de clusters. Cette première leçon pose le problème, les principes et le vocabulaire, puis te fait écrire un agent GitOps minuscule pour voir, sans magie, ce que font Argo CD et Flux.
+
+## Le problème : le pipeline qui dit « déployé »
+
+Le schéma le plus répandu avant GitOps ressemble à ceci : la CI construit l'image, puis une dernière étape lance `helm upgrade` ou `kubectl apply` sur le cluster de production. Ça marche. Puis, au bout de quelques mois, plusieurs choses se dégradent en silence.
+
+**La CI détient les clés du royaume.** Pour appliquer n'importe quel manifeste, le pipeline a un kubeconfig avec des droits très larges, souvent `cluster-admin`, stocké dans les secrets du système de CI. Quiconque peut modifier un pipeline, ou compromettre un runner partagé, peut faire n'importe quoi dans la production. Les attaques de chaîne d'approvisionnement du chapitre 27 visent exactement ce genre de point d'entrée.
+
+**L'état du cluster n'est écrit nulle part.** Le dernier pipeline vert dit ce qu'il a appliqué *à ce moment-là*. Depuis, quelqu'un a fait un `kubectl edit` pendant un incident à 3 h du matin, un autre a lancé `kubectl scale` pour tenir un pic, un webhook de mutation a injecté un sidecar. Rien de tout ça n'est dans Git. Le jour où l'on veut reconstruire le cluster, on rejoue les pipelines… et on obtient autre chose que la production.
+
+**Personne ne regarde après coup.** Un pipeline agit une fois, au moment du `git push`. Si l'état dérive cinq minutes plus tard, rien ne le remarque.
+
+**Revenir en arrière est une opération manuelle.** Il faut retrouver le bon pipeline, le relancer, espérer que ses dépendances (images, charts distants) existent encore.
+
+GitOps retourne le problème : au lieu de *pousser* des changements vers le cluster, on décrit l'état voulu dans Git, et un agent **dans** le cluster le *tire* et le maintient.
+
+## Les quatre principes
+
+Le groupe de travail **OpenGitOps** de la CNCF a écrit une définition courte, en quatre principes, que tout le monde cite. L'état voulu (*desired state*) d'un système géré par GitOps doit être :
+
+| Principe | Ce que dit le texte | Ce que ça veut dire dans Kubernetes |
+| --- | --- | --- |
+| **Déclaratif** | l'état voulu est exprimé de façon déclarative | des manifestes, un chart, un overlay Kustomize : jamais une suite de commandes |
+| **Versionné et immuable** | l'état voulu est stocké de façon immuable, versionnée, avec tout l'historique | un commit Git (identifié par son SHA) ne change jamais ; revenir en arrière, c'est pointer un autre commit |
+| **Tiré automatiquement** (*pulled automatically*) | des agents logiciels tirent automatiquement l'état voulu depuis la source | le contrôleur GitOps va chercher Git ; personne ne lui pousse rien |
+| **Réconcilié en continu** | des agents observent en continu l'état réel et tentent d'appliquer l'état voulu | la boucle de contrôle du chapitre 20, appliquée à un dépôt entier |
+
+Le quatrième principe est celui qui fait la différence avec un pipeline. Tu l'as déjà rencontré : c'est la [boucle de contrôle](/parcours/kubernetes/operateurs/boucle-de-controle) de tout contrôleur Kubernetes (observer, comparer, agir), sauf que l'état voulu ne vient plus d'un objet de l'API, mais d'un dépôt Git.
+
+<Encadre type="info" title="Git n'est pas obligatoire">
+Les principes parlent de « source » versionnée et immuable, pas de Git. Flux sait tirer d'un registre OCI ou d'un bucket S3, Argo CD d'un registre OCI ou d'un dépôt de charts Helm. Git reste de loin le cas le plus courant, parce qu'il apporte en plus la revue de code (les *pull requests*) et l'historique signé.
+</Encadre>
+
+## Pull contre push
+
+<Schema src="/schemas/kubernetes/gitops-push-ou-pull.png" alt="À gauche, le modèle push : la CI détient un kubeconfig et applique les manifestes sur le cluster. À droite, le modèle pull : la CI ne fait que pousser dans Git ; un agent dans le cluster lit Git et applique, avec ses propres droits." />
+
+| | Push (pipeline) | Pull (GitOps) |
+| --- | --- | --- |
+| Qui a les droits d'écriture sur le cluster | la CI, depuis l'extérieur | l'agent, dans le cluster (un ServiceAccount) |
+| Sens du réseau | la CI doit joindre l'API server | le cluster doit joindre Git ; l'API server peut rester privée |
+| Quand l'état est vérifié | une fois, au déploiement | en permanence |
+| Dérive (changement à la main) | invisible | détectée, et corrigée si on le veut |
+| Revenir en arrière | relancer un ancien pipeline | `git revert`, l'agent fait le reste |
+| Audit | les journaux de la CI | l'historique Git, plus les événements de l'agent |
+| Multi-cluster | la CI doit atteindre chaque cluster | chaque cluster tire ce qui le concerne, ou un agent central pousse (Argo CD en étoile) |
+
+Deux nuances, pour ne pas tomber dans la caricature :
+
+- **La CI ne disparaît pas.** Elle construit et teste l'image, puis, au lieu de déployer, elle **modifie le dépôt de configuration** : un commit qui change le tag d'image, souvent via une *pull request*. C'est ce commit qui déclenche le déploiement.
+- **Le pull n'est pas magique pour la sécurité.** L'agent GitOps a des droits très larges dans le cluster (Argo CD installé par défaut peut tout créer partout). On a déplacé le risque de la CI vers **le dépôt Git** : qui peut pousser sur la branche suivie peut déployer en production. Protéger la branche (revue obligatoire, commits signés), c'est désormais protéger le cluster. La leçon suivante montre comment restreindre l'agent lui-même (AppProject, chapitre 21 pour les garde-fous d'admission avec [Kyverno](/parcours/kubernetes/admission/kyverno)).
+
+## La dérive : ce qu'on compare, et pourquoi c'est difficile
+
+On appelle **dérive** (*drift*) tout écart entre l'état voulu (Git) et l'état réel (l'API). Ses sources sont nombreuses, et toutes ne sont pas des erreurs humaines :
+
+| Source | Exemple | Faut-il la corriger ? |
+| --- | --- | --- |
+| Modification à la main | `kubectl edit deployment web` pendant un incident | oui : c'est exactement ce que GitOps doit empêcher |
+| Contrôleur légitime | le HPA change `spec.replicas` | non : il faut dire à l'outil d'ignorer ce champ |
+| Webhook de mutation | Kyverno ou un mesh ajoute un label, un sidecar | non, en général : c'est voulu par la plateforme |
+| Valeurs par défaut de l'API | `spec.revisionHistoryLimit: 10`, `imagePullPolicy`, `protocol: TCP` ajoutés par l'API server | non : ce n'est pas un écart, juste un champ que Git ne mentionne pas |
+| Objet supprimé de Git | un ConfigMap retiré du dépôt reste dans le cluster | oui, si l'outil sait ce qu'il a créé (*prune*) |
+
+La dernière ligne cache un problème de fond : pour supprimer un objet qui n'est plus dans Git, l'outil doit **se souvenir de ce qu'il a créé**. Git ne contient que ce qui existe ; l'absence d'un fichier ne dit pas quel objet supprimer. Argo CD marque chaque objet avec une annotation de suivi (`argocd.argoproj.io/tracking-id`), Flux tient un inventaire dans le statut de sa `Kustomization`. Sans ce suivi, pas de *prune* fiable.
+
+La ligne des valeurs par défaut montre l'autre difficulté : **comparer naïvement le YAML de Git à celui de l'API ne marche pas**. L'objet vivant contient des dizaines de champs que Git n'a jamais écrits : défauts, `status`, `metadata.managedFields`, `resourceVersion`. Il existe trois façons de faire la comparaison :
+
+1. **La différence à trois voies** de `kubectl apply` côté client : on compare Git, l'objet vivant et l'annotation `last-applied-configuration` (la dernière version appliquée). Un champ présent dans le vivant mais jamais appliqué n'est pas un écart. C'est l'approche historique d'Argo CD.
+2. **Le dry-run de server-side apply** : on envoie le manifeste à l'API server en `dryRun=All` avec le même *field manager* que l'agent, et on compare le résultat à l'objet vivant. L'API server applique lui-même les défauts, les webhooks de mutation et les règles de propriété des champs (chapitre 18, [Server-side apply](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)). C'est l'approche de Flux, et une option d'Argo CD (automatique en 3.6 dès que `ServerSideApply=true`).
+3. **Normaliser puis comparer** : retirer les champs connus pour être gérés ailleurs. Toutes les approches le font en partie, par configuration (`ignoreDifferences` dans Argo CD, `driftDetection.ignore` dans Flux).
+
+Le dry-run côté serveur est le plus juste, puisque c'est l'API server lui-même qui calcule ce que *serait* l'objet, mais il coûte une requête par objet et par comparaison. À grande échelle (des dizaines de milliers d'objets), ce coût compte : la leçon [Argo CD à l'échelle](/parcours/kubernetes/gitops/argocd-a-l-echelle) y revient.
+
+## Expérience : un agent GitOps de dix lignes
+
+Pour voir le mécanisme à nu, écris un agent toi-même. Il fait les trois étapes d'un vrai contrôleur : récupérer Git, comparer, appliquer. Pas besoin de serveur Git : un dépôt « nu » (*bare*) sur le poste suffit pour cette expérience.
+
+<Etapes>
+<Etape title="Créer le dépôt et un premier manifeste">
+
+```bash
+$ git config --global user.email moi@cursus.local && git config --global user.name moi
+$ git init -q --bare -b main /root/depot.git
+$ git clone -q /root/depot.git /root/travail && mkdir -p /root/travail/manifestes
+$ kubectl create deployment web --image=nginx:1.29 --replicas=2 --dry-run=client -o yaml > /root/travail/manifestes/web.yaml
+$ cd /root/travail && git add . && git commit -qm "web en 2 réplicas" && git push -q origin main
+```
+</Etape>
+<Etape title="L'agent">
+
+```bash title="/root/agent.sh"
+#!/bin/bash
+# Agent GitOps minimal : tire Git, compare par dry-run côté serveur, applique.
+rm -rf /tmp/etat && git clone -q /root/depot.git /tmp/etat
+while true; do
+  git -C /tmp/etat fetch -q origin main && git -C /tmp/etat reset -q --hard origin/main
+  rev=$(git -C /tmp/etat rev-parse --short HEAD)
+  if kubectl diff --server-side --field-manager=agent --force-conflicts -f /tmp/etat/manifestes/ >/tmp/diff 2>&1; then
+    echo "$(date +%T) $rev synchronisé"
+  else
+    echo "$(date +%T) $rev ÉCART :"; grep '^[-+] ' /tmp/diff | head -4
+    kubectl apply --server-side --field-manager=agent --force-conflicts -f /tmp/etat/manifestes/ >/dev/null
+  fi
+  sleep 10
+done
+```
+
+`kubectl diff` renvoie le code 0 quand il n'y a pas d'écart, 1 quand il y en a un (et plus de 1 en cas d'erreur, que notre agent traite, à tort, comme un écart). Avec `--server-side`, l'écart est calculé par un dry-run de server-side apply, la deuxième méthode ci-dessus.
+</Etape>
+<Etape title="Le lancer, puis provoquer une dérive">
+
+```bash
+$ chmod +x /root/agent.sh && /root/agent.sh
+⟪à relever [R1-02] : premières lignes de l'agent : ÉCART (création), puis « synchronisé » toutes les 10 s⟫
+```
+
+Dans un second terminal, fais ce que ferait une astreinte pressée :
+
+```bash
+$ kubectl scale deployment web --replicas=5
+```
+
+```bash
+⟪à relever [R1-03] : ligne « ÉCART » avec « - replicas: 5 » / « + replicas: 2 », puis retour à « synchronisé » au tour suivant⟫
+```
+
+Au plus 10 secondes plus tard, l'agent remet 2 réplicas. C'est l'auto-correction (*self-heal*) d'Argo CD et de Flux, en dix lignes.
+</Etape>
+<Etape title="Changer l'état voulu par Git">
+
+```bash
+$ cd /root/travail && sed -i 's/nginx:1.29/nginx:1.30/' manifestes/web.yaml && git commit -qam "nginx 1.30" && git push -q origin main
+```
+
+L'agent voit la nouvelle révision au tour suivant et applique. Le déploiement s'est fait **sans que personne ne touche au cluster** : c'est le principe « tiré automatiquement ».
+
+```bash
+⟪à relever [R1-04] : ligne « ÉCART » avec le changement d'image (- image: nginx:1.29 / + image: nginx:1.30)⟫
+```
+</Etape>
+</Etapes>
+
+Pousse maintenant l'agent dans ses retranchements, c'est là qu'on comprend ce que font les vrais outils :
+
+- **Supprime `web.yaml` de Git** et pousse. `kubectl diff` sur un dossier vide ne dit rien : le Deployment reste dans le cluster pour toujours. Notre agent n'a **pas d'inventaire**, donc pas de *prune*.
+- **Ajoute un fichier YAML invalide.** `kubectl diff` échoue (code supérieur à 1), notre agent croit à un écart et lance un `apply` qui échoue aussi, toutes les 10 secondes, sans rien dire à personne. Un vrai outil distingue « écart » et « erreur de génération », et le montre dans un statut (`ComparisonError` chez Argo CD, `Ready=False` chez Flux).
+- **Ajoute un HPA** qui gère `web`. L'agent et le HPA vont se battre sur `spec.replicas` toutes les 10 secondes. Il faut pouvoir dire « ce champ ne m'appartient pas ».
+- **Regarde la latence.** Un changement dans Git met jusqu'à 10 secondes à arriver, parce que l'agent interroge Git en boucle (*polling*). Argo CD interroge Git toutes les 2 à 3 minutes par défaut ; pour réagir en une seconde, il faut un **webhook** du serveur Git vers l'agent.
+
+Ces quatre limites sont, dans l'ordre, l'inventaire, les statuts de santé et de synchronisation, `ignoreDifferences`, et les webhooks : le programme des deux leçons suivantes.
+
+## Le serveur Git du chapitre
+
+Les labs de ce chapitre ont besoin d'un vrai serveur Git **dans le cluster** : Argo CD et Flux doivent le joindre par une adresse de Service, et toi tu dois pouvoir y pousser depuis le poste, sans dépendre d'Internet ni d'un compte GitHub. Trois options étaient possibles :
+
+| Option | Pour | Contre |
+| --- | --- | --- |
+| Un dépôt servi par un simple serveur web (HTTP « bête ») | très léger | lecture seule : impossible de pousser |
+| `git http-backend` derrière un serveur web, dans un Pod | le protocole « intelligent » officiel de Git | aucune image officielle ne l'emballe : il faudrait construire une image ou installer des paquets au démarrage (donc dépendre d'Internet) |
+| **Gitea** | une image officielle, une base SQLite, push HTTP, création du dépôt au premier push, API, webhooks, interface web | environ 100 Mio de mémoire ⟪à relever [R1-05] : mémoire réelle de Gitea au repos et après quelques push⟫ |
+
+On a retenu **Gitea 28.4.0**, en image *rootless* (le processus tourne sous l'UID 1000). Il vit dans le namespace `gitea`, avec deux adresses :
+
+| Depuis | Adresse |
+| --- | --- |
+| le cluster (Argo CD, Flux) | `http://gitea-http.gitea.svc:3000/cursus/<dépôt>.git` |
+| le poste (toi) | `http://node01:30300/cursus/<dépôt>.git`, ou l'onglet navigateur sur ce port |
+
+Deux réglages méritent d'être compris, parce qu'on les retrouve dans tous les serveurs Git :
+
+- `ENABLE_PUSH_CREATE_USER=true` : un `git push` vers un dépôt qui n'existe pas le **crée**. Pratique en lab ; en production, on crée les dépôts par l'API ou par Terraform.
+- `ALLOWED_HOST_LIST=private` : Gitea refuse par défaut d'envoyer un webhook vers une adresse privée (protection contre la falsification de requêtes côté serveur, *SSRF*). Les Services du cluster ont des adresses privées : sans ce réglage, le webhook vers Argo CD ou Flux serait bloqué.
+
+## Organiser les dépôts
+
+Les outils ne l'imposent pas, mais trois décisions reviennent dans toutes les équipes.
+
+**Code et configuration dans le même dépôt, ou non.** La pratique dominante sépare le dépôt de l'application (le code, le Dockerfile) du **dépôt de configuration** (les manifestes de chaque environnement). Raisons : la CI qui pousse un nouveau tag d'image dans le dépôt de configuration ne déclenche pas de nouvelle CI sur le code, l'historique de la production n'est pas noyé dans les commits de code, et les droits diffèrent (beaucoup de gens poussent du code, peu poussent en production).
+
+**Une branche par environnement, ou un dossier par environnement.** Les branches `dev`, `staging`, `prod` semblent naturelles, mais promouvoir devient une fusion de branches, qui embarque tout ce qui a divergé, et les différences entre environnements se cachent dans l'historique. La pratique recommandée par les deux projets : **une seule branche**, un dossier par environnement (des overlays Kustomize, ou un fichier de values par environnement), et la promotion est un commit qui copie un tag d'image d'un dossier à l'autre.
+
+```text
+config/
+├── base/                 # les manifestes communs (chapitre 16)
+└── envs/
+    ├── staging/          # kustomization.yaml : image web:1.8.0, 1 réplica
+    └── prod/             # kustomization.yaml : image web:1.7.2, 4 réplicas
+```
+
+**Manifestes générés, ou rendus dans Git.** Argo CD et Flux savent exécuter `helm template` ou `kustomize build` eux-mêmes. C'est confortable, mais la revue d'une *pull request* qui change une value ne montre pas le YAML qui sera réellement appliqué. Le motif des **manifestes rendus** (*rendered manifests*) fait l'inverse : la CI rend le YAML final et le committe, l'agent n'applique que du YAML brut. Argo CD 3.x en propose une version intégrée, l'*hydrator* (`spec.sourceHydrator`), encore marquée comme fonctionnalité en évolution.
+
+## Ce que GitOps ne résout pas tout seul
+
+- **Les secrets.** Un manifeste de Secret dans Git, c'est un mot de passe dans Git, pour toujours (l'historique). La dernière leçon du chapitre, [Les secrets en GitOps](/parcours/kubernetes/gitops/secrets-et-gitops), y est consacrée.
+- **L'amorçage.** Qui installe l'agent GitOps, puisque c'est lui qui installe tout le reste ? En pratique : une commande manuelle ou Terraform installe l'agent, puis l'agent se gère lui-même depuis Git (Flux le fait avec `flux bootstrap`, Argo CD avec une Application qui pointe vers ses propres manifestes).
+- **L'ordre et les migrations.** Appliquer un dossier entier d'un coup ne dit pas qu'il faut migrer la base avant de démarrer la nouvelle version. Il faut des vagues et des hooks (leçon 3).
+- **Le déploiement progressif.** GitOps applique un état, il ne décide pas si la nouvelle version est bonne. C'est le rôle d'Argo Rollouts (leçon 5).
+- **L'urgence.** Pendant un incident, attendre une revue de *pull request* peut être inacceptable. Les équipes prévoient une procédure « bris de glace » documentée : suspendre la synchronisation de l'application, corriger à la main, puis reporter la correction dans Git et réactiver. Un `kubectl edit` sur une application en auto-correction est annulé en quelques secondes : c'est voulu.
+
+## Les erreurs fréquentes
+
+**« GitOps, c'est la CI qui fait `kubectl apply` après un merge. »** Non : il n'y a ni pull, ni réconciliation continue. Le premier `kubectl edit` dérive pour toujours.
+
+**Une modification « revient toute seule ».** Le symptôme attendu de GitOps, souvent pris pour une panne : l'agent a remis l'état de Git. Cherche l'outil qui gère l'objet : annotation `argocd.argoproj.io/tracking-id` (Argo CD) ou labels `kustomize.toolkit.fluxcd.io/name` (Flux).
+
+```bash
+$ kubectl get deployment web -o jsonpath='{.metadata.annotations.argocd\.argoproj\.io/tracking-id}{"\n"}{.metadata.labels}{"\n"}'
+⟪à relever [R1-06] : sortie sur un Deployment géré par Argo CD (lab-argocd), puis par Flux (expérience 06)⟫
+```
+
+**Deux outils gèrent le même objet.** Un chart installé à la main avec `helm` et aussi par Argo CD, ou deux Applications qui contiennent le même ConfigMap : chacun corrige ce que l'autre vient de faire. Argo CD le signale par une condition `SharedResourceWarning` ; Flux par un conflit de *field manager* au moment du server-side apply.
+
+**Le dépôt de configuration est public par erreur**, avec des Secrets en base64. Base64 n'est pas du chiffrement (chapitre 07, [Gérer les secrets](/parcours/kubernetes/configuration/gerer-les-secrets)). Change les mots de passe : effacer le fichier ne l'efface pas de l'historique.
+
+## Essaie
+
+Dans le playground ([/playgrounds/kubernetes](/playgrounds/kubernetes)), refais l'expérience de l'agent, puis :
+
+1. Supprime le fichier du dépôt et constate que rien n'est supprimé du cluster. Ajoute au script un inventaire minimal : un fichier qui garde la liste des objets appliqués au tour précédent, et un `kubectl delete` de ceux qui ont disparu. Tu viens de réécrire le *prune*.
+2. Remplace le `sleep 10` par un `sleep 180` et mesure le délai entre ton `git push` et le changement dans le cluster. C'est l'ordre de grandeur par défaut d'Argo CD sans webhook.
+3. Ajoute un HPA (`kubectl autoscale deployment web --min=3 --max=6`) **hors de Git** et observe la bataille entre le HPA et ton agent sur `spec.replicas`.
+
+## À retenir
+
+- GitOps = un état **déclaratif**, **versionné**, **tiré** par un agent dans le cluster et **réconcilié en continu**. Sans réconciliation continue, ce n'est qu'un pipeline.
+- Le modèle pull retire les droits d'écriture de la CI, mais déplace le risque vers le dépôt : protéger la branche suivie, c'est protéger la production.
+- La dérive a des sources légitimes (HPA, webhooks, valeurs par défaut) : un outil GitOps doit savoir **ignorer** un champ, pas seulement corriger.
+- Comparer Git et l'API demande une méthode : différence à trois voies (`last-applied`) ou dry-run de server-side apply, plus des règles d'exclusion.
+- Le *prune* exige que l'outil se souvienne de ce qu'il a créé (annotation de suivi, inventaire).
+- Sans webhook, un changement dans Git arrive avec le délai de *polling* (2 à 3 minutes pour Argo CD par défaut).
+- Un dossier par environnement sur une seule branche, plutôt qu'une branche par environnement.

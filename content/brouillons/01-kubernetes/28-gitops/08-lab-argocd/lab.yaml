@@ -1,0 +1,391 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   durée du setup (images argocd v3.6.6 ≈ 200 Mo et gitea 68 Mo à tirer), mémoire (Argo CD core + Gitea + 5 nginx),
+#   création de l'utilisateur Gitea par « gitea admin user create » dans l'image rootless (GITEA_APP_INI),
+#   délai de correction de selfHeal dans le check de la question 5 (backoff plafonné à 10 s par le setup),
+#   et le passage OutOfSync → Synced de la question 6 après ajout d'ignoreDifferences (refresh compris).
+#
+# Pile (versions figées le 12/12/2026) : Argo CD v3.6.6 en mode core (core-install.yaml : application-controller,
+# repo-server, redis, applicationset-controller ; pas d'API server, pas d'UI, pas de CLI), Gitea 28.4.0 rootless,
+# nginx 1.29 et 1.30.
+# Réglages du lab, posés AVANT l'installation (le server-side apply de core-install.yaml garde ces clés) :
+#   argocd-cm             timeout.reconciliation=30s, timeout.reconciliation.jitter=0s (au lieu de 120 s + 60 s)
+#   argocd-cmd-params-cm  controller.self.heal.backoff.cap.seconds=10 (au lieu de 300 s : les checks rejouent selfHeal)
+# Le dépôt cursus/boutique est poussé depuis /root/boutique ; son premier commit est noté dans
+# /usr/local/lib/cursus/commit-initial (question 4 : il faut un nouveau commit).
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/gitops.sh <<'EOF'
+  # Fonctions du lab (Argo CD sans CLI : tout passe par l'objet Application).
+  GITEA=http://node01:30300
+  # head_gitea : le SHA du dernier commit de main dans Gitea.
+  head_gitea() { curl -sSf "$GITEA/api/v1/repos/cursus/boutique/branches/main" | jq -r '.commit.id'; }
+  app_json() { kubectl -n argocd get application "$1" -o json; }
+  # synchroniser <app> : l'équivalent de « argocd app sync ».
+  synchroniser() { kubectl -n argocd patch application "$1" --type merge -p '{"operation":{"initiatedBy":{"username":"cursus"},"sync":{"syncOptions":["CreateNamespace=true"],"syncStrategy":{"hook":{}}}}}' >/dev/null; }
+  # rafraichir <app> : relire Git sans attendre le polling.
+  rafraichir() { kubectl -n argocd annotate application "$1" argocd.argoproj.io/refresh=normal --overwrite >/dev/null; }
+  # attendre_app <app> <sync> <santé> [secondes]
+  attendre_app() {
+    local s
+    for i in $(seq 1 $(( ${4:-90} / 3 ))); do
+      s=$(kubectl -n argocd get application "$1" -o jsonpath='{.status.sync.status} {.status.health.status}' 2>/dev/null || true)
+      [ "$s" = "$2 $3" ] && return 0
+      sleep 3
+    done
+    return 1
+  }
+  # attendre_revision <app> : jusqu'à ce que l'Application ait lu le dernier commit de Gitea.
+  attendre_revision() {
+    local h; h=$(head_gitea)
+    for i in $(seq 1 30); do
+      [ "$(kubectl -n argocd get application "$1" -o jsonpath='{.status.sync.revision}' 2>/dev/null || true)" = "$h" ] && return 0
+      rafraichir "$1" || true
+      sleep 3
+    done
+    return 1
+  }
+  EOF
+  # Gitea : le serveur Git du lab.
+  kubectl apply -f /root/plateforme/gitea.yaml >/dev/null
+  # Argo CD core, avec les réglages du lab posés d'abord.
+  kubectl create namespace argocd >/dev/null
+  kubectl -n argocd create configmap argocd-cm --from-literal=timeout.reconciliation=30s --from-literal=timeout.reconciliation.jitter=0s >/dev/null
+  kubectl -n argocd create configmap argocd-cmd-params-cm --from-literal=controller.self.heal.backoff.cap.seconds=10 >/dev/null
+  curl -sSfL https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.6/manifests/core-install.yaml \
+    | kubectl apply -n argocd --server-side --force-conflicts -f - >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/applications.argoproj.io crd/appprojects.argoproj.io crd/applicationsets.argoproj.io --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  # En mode core, personne ne crée le projet « default » (c'est le rôle de l'API server absent).
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: argoproj.io/v1alpha1
+  kind: AppProject
+  metadata:
+    name: default
+    namespace: argocd
+  spec:
+    sourceRepos: ["*"]
+    destinations:
+      - server: "*"
+        namespace: "*"
+    clusterResourceWhitelist:
+      - group: "*"
+        kind: "*"
+  YAML
+  # Le dépôt : utilisateur cursus, puis premier push (Gitea crée le dépôt, public).
+  kubectl -n gitea rollout status deployment/gitea --timeout=180s >/dev/null
+  for i in $(seq 1 20); do
+    kubectl -n gitea exec deploy/gitea -- gitea admin user create --username cursus --password cursus-gitops --email cursus@cursus.local --admin --must-change-password=false >/dev/null 2>&1 && break
+    sleep 3
+  done
+  git config --global user.name cursus
+  git config --global user.email cursus@cursus.local
+  git config --global init.defaultBranch main
+  git config --global credential.helper store
+  echo "http://cursus:cursus-gitops@node01:30300" > /root/.git-credentials
+  chmod 600 /root/.git-credentials
+  cd /root/boutique
+  git init -q
+  git add -A
+  git commit -qm "Boutique : prod, staging et recette"
+  git remote add origin http://node01:30300/cursus/boutique.git
+  for i in $(seq 1 20); do git push -q -u origin main 2>/dev/null && break; sleep 3; done
+  git rev-parse HEAD > /usr/local/lib/cursus/commit-initial
+  kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=180s >/dev/null
+  kubectl -n argocd rollout status deployment/argocd-repo-server deployment/argocd-redis deployment/argocd-applicationset-controller --timeout=180s >/dev/null
+
+tasks:
+  - title: "Argo CD (mode core) et Gitea tournent. Décris la prod dans une Application « boutique » (namespace argocd, projet default) : le dossier envs/prod du dépôt cursus/boutique, vu depuis le cluster, déployé dans le namespace boutique, qui n'existe pas encore. Pas de synchronisation automatique pour l'instant. Supprimer l'Application doit supprimer ses objets. Valide quand Argo CD a lu le dernier commit du dépôt."
+    hint: |
+      Piste : depuis le cluster, Gitea s'appelle gitea-http.gitea.svc:3000 ; node01:30300 n'est que l'adresse vue du poste.
+      Méthode : une Application avec source (repoURL, targetRevision: main, path), destination (server https://kubernetes.default.svc, namespace), la syncOption qui crée le namespace, et le finalizer de suppression en cascade.
+      Commande : kubectl apply -f ton fichier, puis kubectl -n argocd get application boutique -o jsonpath='{.status.sync.revision}' et compare avec git -C /root/boutique rev-parse HEAD.
+    solution: |
+      mkdir -p /root/argocd
+      cat > /root/argocd/boutique.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: Application
+      metadata:
+        name: boutique
+        namespace: argocd
+        finalizers:
+          - resources-finalizer.argocd.argoproj.io
+      spec:
+        project: default
+        source:
+          repoURL: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+          targetRevision: main
+          path: envs/prod
+        destination:
+          server: https://kubernetes.default.svc
+          namespace: boutique
+        syncPolicy:
+          syncOptions:
+            - CreateNamespace=true
+      EOF
+      kubectl apply -f /root/argocd/boutique.yaml
+      kubectl -n argocd get application boutique -o jsonpath='{.status.sync.status} {.status.sync.revision}{"\n"}'
+    solve: |
+      mkdir -p /root/argocd
+      cat > /root/argocd/boutique.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: Application
+      metadata:
+        name: boutique
+        namespace: argocd
+        finalizers:
+          - resources-finalizer.argocd.argoproj.io
+      spec:
+        project: default
+        source:
+          repoURL: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+          targetRevision: main
+          path: envs/prod
+        destination:
+          server: https://kubernetes.default.svc
+          namespace: boutique
+        syncPolicy:
+          syncOptions:
+            - CreateNamespace=true
+      EOF
+      kubectl apply -f /root/argocd/boutique.yaml
+      . /usr/local/lib/cursus/gitops.sh; attendre_revision boutique
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      a=$(app_json boutique)
+      echo "$a" | jq -e '.spec.project == "default"
+        and (.spec.source.repoURL | test("^http://gitea-http\\.gitea(\\.svc(\\.cluster\\.local)?)?:3000/cursus/boutique(\\.git)?$"))
+        and ((.spec.source.path // "") | sub("/$"; "")) == "envs/prod"
+        and .spec.destination.namespace == "boutique"
+        and (.spec.destination.server == "https://kubernetes.default.svc" or .spec.destination.name == "in-cluster")' >/dev/null
+      echo "$a" | jq -e '(.metadata.finalizers // []) | any(startswith("resources-finalizer.argocd.argoproj.io"))' >/dev/null
+      echo "$a" | jq -e '(.spec.syncPolicy.syncOptions // []) | index("CreateNamespace=true") != null' >/dev/null
+      test "$(echo "$a" | jq -r '.status.sync.revision // empty')" = "$(head_gitea)"
+
+  - type: input
+    title: "Avant toute synchronisation : combien d'objets l'Application boutique compare-t-elle, et donc va-t-elle créer ? (un nombre)"
+    hint: |
+      Piste : Argo CD liste, dans le statut de l'Application, chaque objet rendu depuis Git avec son état de comparaison.
+      Méthode : regarde status.resources : une entrée par objet, avec kind, name et status (OutOfSync tant qu'il manque).
+      Commande : kubectl -n argocd get application boutique -o json | jq -r '.status.resources[] | "\(.kind)/\(.name) \(.status)"'
+    solution: |
+      kubectl -n argocd get application boutique -o json | jq -r '.status.resources[] | "\(.kind)/\(.name) \(.status)"'
+      # ConfigMap/page, ConfigMap/promo-noel, Service/web, Deployment/web : 4 objets, tous OutOfSync.
+      # Le namespace boutique n'en fait pas partie : CreateNamespace le crée à la synchronisation, hors de la comparaison.
+    answer: "4"
+
+  - title: "Synchronise l'Application boutique, sans CLI argocd, et vérifie que la prod sert sa page : le Deployment web a ses 3 réplicas prêts et répond « Boutique (prod) »."
+    hint: |
+      Piste : la CLI et l'UI ne font qu'écrire une opération dans l'Application ; le controller la consomme.
+      Méthode : un patch merge qui ajoute le champ operation (initiatedBy, sync), en y répétant la syncOption CreateNamespace=true (une opération écrite à la main ne reprend pas celles de l'Application), puis suis status.operationState.phase jusqu'à Succeeded.
+      Commande : kubectl -n argocd patch application boutique --type merge -p '{"operation":{"initiatedBy":{"username":"moi"},"sync":{"syncOptions":["CreateNamespace=true"],"syncStrategy":{"hook":{}}}}}'
+    solution: |
+      kubectl -n argocd patch application boutique --type merge -p '{"operation":{"initiatedBy":{"username":"moi"},"sync":{"syncOptions":["CreateNamespace=true"],"syncStrategy":{"hook":{}}}}}'
+      kubectl -n argocd get application boutique -o jsonpath='{.status.operationState.phase} {.status.sync.status} {.status.health.status}{"\n"}'
+      kubectl -n boutique exec deploy/web -- curl -s localhost
+    solve: |
+      . /usr/local/lib/cursus/gitops.sh
+      synchroniser boutique
+      attendre_app boutique Synced Healthy 150
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      app_json boutique | jq -e '.status.operationState.phase == "Succeeded" and .status.sync.status == "Synced" and .status.health.status == "Healthy"' >/dev/null
+      test "$(kubectl -n boutique get deploy web -o jsonpath='{.status.readyReplicas}')" = 3
+      grep -q 'Boutique (prod)' <<<"$(kubectl -n boutique exec deploy/web -- curl -s localhost)"
+
+  - title: "La promo de Noël 2025 est finie, et la prod doit passer en nginx 1.30. Fais-le par Git (dans /root/boutique, poussé sur Gitea), et active la synchronisation automatique de boutique de sorte que ce qui disparaît de Git disparaisse aussi du cluster. Valide quand le cluster suit le dernier commit sans synchronisation manuelle."
+    hint: |
+      Piste : la synchronisation automatique ne supprime rien par défaut : il faut le lui demander.
+      Méthode : git rm du fichier de la promo et nouvelle image dans envs/prod/web.yaml, commit, push ; puis syncPolicy.automated avec prune: true. Argo CD lit Git toutes les 30 s dans ce lab (ou tout de suite avec l'annotation argocd.argoproj.io/refresh=normal).
+      Commande : kubectl -n argocd patch application boutique --type merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true}}}}', puis suis status.sync.revision et kubectl -n boutique get cm.
+    solution: |
+      cd /root/boutique
+      git rm -q envs/prod/promo.yaml
+      sed -i 's/nginx:1.29/nginx:1.30/' envs/prod/web.yaml
+      git commit -qam "Fin de la promo de Noël, nginx 1.30"
+      git push -q
+      kubectl -n argocd patch application boutique --type merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true}}}}'
+      kubectl -n argocd annotate application boutique argocd.argoproj.io/refresh=normal --overwrite
+      kubectl -n argocd get application boutique -o jsonpath='{.status.sync.revision} {.status.sync.status}{"\n"}'
+      kubectl -n boutique get cm,deploy -o wide
+    solve: |
+      cd /root/boutique
+      git rm -q envs/prod/promo.yaml
+      sed -i 's/nginx:1.29/nginx:1.30/' envs/prod/web.yaml
+      git commit -qam "Fin de la promo de Noël, nginx 1.30"
+      git push -q
+      kubectl -n argocd patch application boutique --type merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true}}}}'
+      . /usr/local/lib/cursus/gitops.sh
+      attendre_revision boutique
+      attendre_app boutique Synced Healthy 150
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      h=$(head_gitea)
+      test "$h" != "$(cat /usr/local/lib/cursus/commit-initial)"
+      a=$(app_json boutique)
+      echo "$a" | jq -e '.spec.syncPolicy.automated != null and (.spec.syncPolicy.automated.enabled != false) and .spec.syncPolicy.automated.prune == true' >/dev/null
+      echo "$a" | jq -e --arg h "$h" '.status.sync.revision == $h and .status.sync.status == "Synced" and .status.operationState.syncResult.revision == $h' >/dev/null
+      test -z "$(kubectl -n boutique get configmap promo-noel --ignore-not-found -o name)"
+      test "$(kubectl -n boutique get deploy web -o jsonpath='{.spec.template.spec.containers[0].image}')" = nginx:1.30
+      kubectl -n boutique rollout status deploy/web --timeout=20s >/dev/null
+
+  - title: "Pendant un incident, quelqu'un a l'habitude de réduire web à la main (kubectl scale) et d'oublier. Fais en sorte qu'Argo CD remette seul le Deployment conforme à Git, en quelques secondes. Le check fera lui-même la dérive et attendra la correction."
+    hint: |
+      Piste : la synchronisation automatique ne se déclenche que sur un nouveau commit ; une dérive du cluster seul ne la réveille pas.
+      Méthode : selfHeal dans syncPolicy.automated. Teste : kubectl -n boutique scale deploy web --replicas=1, puis surveille spec.replicas.
+      Commande : kubectl -n argocd patch application boutique --type merge -p '{"spec":{"syncPolicy":{"automated":{"selfHeal":true}}}}'
+    solution: |
+      kubectl -n argocd patch application boutique --type merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
+      kubectl -n boutique scale deploy web --replicas=1
+      kubectl -n boutique get deploy web -w        # 1, puis 3 quelques secondes plus tard (Ctrl+C)
+      # Sous le capot : status.operationState.operation.sync.selfHealAttemptsCount augmente à chaque correction,
+      # et le délai suivant est multiplié par 3 (plafonné à 10 s dans ce lab, 5 min par défaut).
+    solve: |
+      kubectl -n argocd patch application boutique --type merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
+      . /usr/local/lib/cursus/gitops.sh
+      attendre_app boutique Synced Healthy 60
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      app_json boutique | jq -e '.spec.syncPolicy.automated.selfHeal == true and .status.sync.status == "Synced"' >/dev/null
+      voulu=$(kubectl -n boutique get deploy web -o jsonpath='{.spec.replicas}')
+      derive=1; [ "$voulu" = 1 ] && derive=2
+      kubectl -n boutique scale deploy web --replicas=$derive >/dev/null
+      for i in $(seq 1 24); do
+        sleep 1
+        [ "$(kubectl -n boutique get deploy web -o jsonpath='{.spec.replicas}')" = "$voulu" ] && exit 0
+      done
+      exit 1
+
+  - title: "Nouvelle règle : l'astreinte peut ajuster le nombre de réplicas de web à la main selon la charge, et ni selfHeal ni le prochain commit ne doivent l'écraser. Tout le reste du Deployment reste corrigé par selfHeal, et l'Application doit rester Synced. Le check passera web à 5 réplicas."
+    hint: |
+      Piste : il faut deux choses : qu'Argo CD ne voie plus la différence, et qu'il n'applique plus ce champ quand il synchronise pour une autre raison.
+      Méthode : spec.ignoreDifferences (group apps, kind Deployment, jsonPointers /spec/replicas), et la syncOption RespectIgnoreDifferences=true (garde CreateNamespace=true).
+      Commande : kubectl -n argocd edit application boutique, ou un patch merge qui réécrit ignoreDifferences et syncPolicy.syncOptions.
+    solution: |
+      kubectl -n argocd patch application boutique --type merge -p '{
+        "spec": {
+          "ignoreDifferences": [{"group": "apps", "kind": "Deployment", "name": "web", "jsonPointers": ["/spec/replicas"]}],
+          "syncPolicy": {"syncOptions": ["CreateNamespace=true", "RespectIgnoreDifferences=true"]}
+        }
+      }'
+      kubectl -n boutique scale deploy web --replicas=5
+      kubectl -n argocd get application boutique -o jsonpath='{.status.sync.status}{"\n"}'     # Synced, et web garde 5 réplicas
+    solve: |
+      kubectl -n argocd patch application boutique --type merge -p '{"spec":{"ignoreDifferences":[{"group":"apps","kind":"Deployment","name":"web","jsonPointers":["/spec/replicas"]}],"syncPolicy":{"syncOptions":["CreateNamespace=true","RespectIgnoreDifferences=true"]}}}'
+      . /usr/local/lib/cursus/gitops.sh
+      rafraichir boutique
+      attendre_app boutique Synced Healthy 60
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      a=$(app_json boutique)
+      echo "$a" | jq -e '[.spec.ignoreDifferences[]? | select(.kind == "Deployment" and (.group // "") == "apps" and ((.name // "web") == "web")
+        and (((.jsonPointers // []) + (.jqPathExpressions // [])) | any(test("replicas"))))] | length > 0' >/dev/null
+      echo "$a" | jq -e '((.spec.syncPolicy.syncOptions // []) | index("RespectIgnoreDifferences=true") != null) and .spec.syncPolicy.automated.selfHeal == true' >/dev/null
+      kubectl -n boutique scale deploy web --replicas=5 >/dev/null
+      sleep 20
+      test "$(kubectl -n boutique get deploy web -o jsonpath='{.spec.replicas}')" = 5
+      test "$(kubectl -n argocd get application boutique -o jsonpath='{.status.sync.status}')" = Synced
+
+  - title: "Ajoute staging et recette sans copier l'Application : un ApplicationSet (namespace argocd) qui génère boutique-staging et boutique-recette, chacune depuis son dossier envs/<env>, dans le namespace boutique-<env>, en synchronisation automatique. L'Application boutique ne doit pas bouger. Valide quand chaque environnement sert sa page."
+    hint: |
+      Piste : un générateur list fournit un jeu de paramètres par élément ; le gabarit fabrique une Application par jeu.
+      Méthode : goTemplate: true, generators: [{list: {elements: [{env: staging}, {env: recette}]}}], et dans template, name: 'boutique-{{.env}}', path: 'envs/{{.env}}', namespace: 'boutique-{{.env}}', automated et CreateNamespace=true.
+      Commande : kubectl -n argocd get applicationset, kubectl -n argocd get applications, puis kubectl -n boutique-staging exec deploy/web -- curl -s localhost.
+    solution: |
+      cat > /root/argocd/boutique-envs.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: ApplicationSet
+      metadata:
+        name: boutique-envs
+        namespace: argocd
+      spec:
+        goTemplate: true
+        goTemplateOptions: ["missingkey=error"]
+        generators:
+          - list:
+              elements:
+                - env: staging
+                - env: recette
+        template:
+          metadata:
+            name: 'boutique-{{.env}}'
+            finalizers:
+              - resources-finalizer.argocd.argoproj.io
+          spec:
+            project: default
+            source:
+              repoURL: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+              targetRevision: main
+              path: 'envs/{{.env}}'
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: 'boutique-{{.env}}'
+            syncPolicy:
+              automated:
+                prune: true
+                selfHeal: true
+              syncOptions:
+                - CreateNamespace=true
+      EOF
+      kubectl apply -f /root/argocd/boutique-envs.yaml
+      kubectl -n argocd get applications
+      kubectl -n boutique-recette exec deploy/web -- curl -s localhost
+    solve: |
+      mkdir -p /root/argocd
+      cat > /root/argocd/boutique-envs.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: ApplicationSet
+      metadata:
+        name: boutique-envs
+        namespace: argocd
+      spec:
+        goTemplate: true
+        goTemplateOptions: ["missingkey=error"]
+        generators:
+          - list:
+              elements:
+                - env: staging
+                - env: recette
+        template:
+          metadata:
+            name: 'boutique-{{.env}}'
+            finalizers:
+              - resources-finalizer.argocd.argoproj.io
+          spec:
+            project: default
+            source:
+              repoURL: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+              targetRevision: main
+              path: 'envs/{{.env}}'
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: 'boutique-{{.env}}'
+            syncPolicy:
+              automated:
+                prune: true
+                selfHeal: true
+              syncOptions:
+                - CreateNamespace=true
+      EOF
+      kubectl apply -f /root/argocd/boutique-envs.yaml
+      . /usr/local/lib/cursus/gitops.sh
+      until kubectl -n argocd get application boutique-staging boutique-recette >/dev/null 2>&1; do sleep 2; done
+      attendre_app boutique-staging Synced Healthy 150
+      attendre_app boutique-recette Synced Healthy 150
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      for env in staging recette; do
+        app_json boutique-$env | jq -e --arg e "$env" '
+          any(.metadata.ownerReferences[]?; .kind == "ApplicationSet")
+          and ((.spec.source.path // "") | sub("/$"; "")) == ("envs/" + $e)
+          and .spec.destination.namespace == ("boutique-" + $e)
+          and .spec.syncPolicy.automated != null
+          and .status.sync.status == "Synced" and .status.health.status == "Healthy"' >/dev/null
+        grep -q "Boutique ($env)" <<<"$(kubectl -n boutique-$env exec deploy/web -- curl -s localhost)"
+      done
+      app_json boutique | jq -e '((.spec.source.path // "") | sub("/$"; "")) == "envs/prod" and ((.metadata.ownerReferences // []) | length == 0)' >/dev/null

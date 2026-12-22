@@ -1,0 +1,32 @@
+---
+title: "Lab : un canary qui s'annule tout seul quand les erreurs montent"
+description: "Argo Rollouts 1.11 sans son plugin : déployer une version en canary et lire ce que fait le contrôleur (ReplicaSets, Services réécrits), calculer un palier, promouvoir par patch de la sous-ressource status, écrire une AnalysisTemplate à Job et l'éprouver, puis la brancher sur le canary et regarder une version qui renvoie des erreurs s'annuler toute seule, avant d'en sortir proprement."
+duration: 25
+---
+
+Le mois dernier, une version de la vitrine renvoyait une erreur 500 sur une requête sur neuf. Ses sondes étaient vertes : le rolling update l'a déployée sur tous les Pods, et il a fallu quarante minutes pour s'en rendre compte. Ta mission : que **la prochaine version cassée soit arrêtée sur 20 % des Pods, puis retirée, sans personne**.
+
+Ce qui t'attend, dans le namespace `boutique` :
+
+- le **Rollout `vitrine`** (podinfo 7.0.0, 5 réplicas, `/root/vitrine/rollout.yaml`) : chaque version se distingue par `--ui-message`, que `/api/info` renvoie dans son champ `message` ;
+- trois Services : **`vitrine`** (tous les Pods), **`vitrine-canary`** et **`vitrine-stable`**, dont le contrôleur réécrit le sélecteur ;
+- **`client`**, un Pod avec `curl` pour interroger les Services depuis le cluster ;
+- **`panne`**, une copie de la vitrine lancée avec `--random-error` : une requête sur trois en erreur (500, 400 ou 409), sondes exemptées.
+
+Argo Rollouts v1.11.0 tourne dans `argo-rollouts`. Le plugin `kubectl argo rollouts` n'est **pas** installé : tu piloteras par des patchs, comme le montre la leçon.
+
+| Pour… | Commande |
+| --- | --- |
+| suivre le Rollout | `kubectl -n boutique get rollout vitrine -w -o custom-columns=PHASE:.status.phase,ETAPE:.status.currentStepIndex,STABLE:.status.stableRS,COURANT:.status.currentPodHash,MESSAGE:.status.message` |
+| les ReplicaSets et leurs Pods | `kubectl -n boutique get rs,pods -l app=vitrine -L rollouts-pod-template-hash` |
+| la version servie par un Service | `kubectl -n boutique exec client -- curl -s vitrine-canary/api/info` |
+| dix réponses d'un coup | `. /usr/local/lib/cursus/rollouts.sh; versions vitrine.boutique 10` |
+| les analyses | `kubectl -n boutique get analysisrun`, puis `-o jsonpath='{.items[-1:].status.message}'` |
+| la sortie d'un Job d'analyse | `kubectl -n boutique logs job/<nom>` (`kubectl -n boutique get jobs`) |
+| les événements du contrôleur | `kubectl -n boutique get events --field-selector involvedObject.name=vitrine --sort-by=.lastTimestamp` |
+
+<Encadre type="astuce" title="Promouvoir, annuler, relancer : trois patchs">
+La pause d'un palier se lève en vidant `status.pauseConditions`, l'annulation met `status.abort` à `true`, et un *retry* le remet à `false`. Tous passent par la **sous-ressource status** : `kubectl patch rollout vitrine --subresource=status --type=merge -p '…'`. Un patch sans `--subresource=status` sur ces champs est ignoré en silence.
+</Encadre>
+
+La leçon utile : [Livraison progressive avec Argo Rollouts](/parcours/kubernetes/gitops/livraison-progressive).

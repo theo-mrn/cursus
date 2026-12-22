@@ -1,0 +1,331 @@
+---
+title: "Argo CD à l'échelle : app of apps, ApplicationSet, vagues de synchronisation, hooks, environnements"
+description: "Ordonner une synchronisation avec les phases, les vagues et les hooks (et leurs pièges), ignorer proprement les champs gérés par d'autres, amorcer un cluster avec le motif app of apps, générer des centaines d'Applications avec les ApplicationSets (générateurs list, git et cluster), isoler les équipes avec les AppProjects, et dimensionner le controller."
+duration: 22
+---
+
+Une Application, c'est une appli. Une plateforme, c'est des centaines d'Applications, des dizaines de clusters, plusieurs équipes, et des déploiements qui doivent se faire **dans un ordre précis**. Cette leçon donne les outils d'Argo CD pour passer de l'un à l'autre : l'ordre d'une synchronisation, les champs à ignorer, l'amorçage d'un cluster entier, la génération d'Applications, l'isolation des équipes et le dimensionnement. On suppose acquise la leçon [Argo CD](/parcours/kubernetes/gitops/argocd) ; version : v3.6.6.
+
+## L'ordre d'une synchronisation
+
+Par défaut, une synchronisation applique tout « d'un coup », dans un ordre fixe par type (les namespaces avant le reste, les CRD avant leurs objets…). C'est insuffisant dès qu'il y a une vraie dépendance : migrer le schéma de la base **avant** de démarrer la nouvelle version, attendre qu'un opérateur soit prêt **avant** de créer ses objets, lancer des tests **après**.
+
+### Phases et hooks
+
+Une synchronisation a trois phases principales : `PreSync`, `Sync`, `PostSync`. Un objet devient un **hook** d'une phase avec l'annotation `argocd.argoproj.io/hook`. Les objets ordinaires sont dans `Sync`.
+
+| Hook | Quand |
+| --- | --- |
+| `PreSync` | avant l'application des manifestes ; s'il échoue, la synchronisation s'arrête, rien n'est appliqué |
+| `Sync` | en même temps que les manifestes, après les `PreSync` |
+| `PostSync` | après que tout a été appliqué **et** que tout est `Healthy` |
+| `SyncFail` | quand la synchronisation échoue (nettoyage, notification) |
+| `PreDelete` / `PostDelete` | à la suppression de l'Application entière (pas lors d'un *prune*) ; un échec bloque la suppression (condition `DeletionError`) |
+| `Skip` | ne jamais appliquer cet objet |
+
+Le cas d'école, la migration de base de données :
+
+```yaml title="migration.yaml"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migration-schema
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrer
+          image: ⟪image de l'outil de migration⟫
+          args: ["migrate", "up"]
+```
+
+La politique de suppression d'un hook (`hook-delete-policy`) vaut `HookSucceeded` (supprimé si la synchronisation réussit), `HookFailed`, ou **`BeforeHookCreation`**, la valeur par défaut : l'ancien hook est supprimé juste avant d'en créer un nouveau du même nom. N'utilise **pas** `ttlSecondsAfterFinished` sur un Job hook : si Kubernetes le supprime avant qu'Argo CD ait lu son résultat, la synchronisation attend un hook qui n'existe plus.
+
+Les pièges de production, que la documentation détaille et que tout le monde découvre trop tard :
+
+- **Un hook `PreSync` s'exécute à chaque synchronisation**, pas seulement quand l'image change : un *selfHeal*, une synchronisation manuelle, un changement d'un ConfigMap sans rapport le relancent. La migration doit être **idempotente**.
+- **Un hook `PreSync` passe avant les objets `Sync` de la même Application.** S'il lit son mot de passe dans un Secret de l'Application, il lit l'ancienne valeur au premier changement de mot de passe, ou rien du tout à la première installation. Mets ce Secret dans une vague plus basse **en tant que hook**, ou hors de l'Application.
+- **Argo CD juge le hook, pas la base.** Un Job qui sort en 0 alors que la migration est à moitié faite compte comme un succès.
+- **L'opération reste ouverte** tant que le hook tourne, et l'Application est `Progressing`. Une migration de 40 minutes bloque toute autre synchronisation pendant 40 minutes.
+
+### Les vagues
+
+À l'intérieur d'une phase, l'annotation `argocd.argoproj.io/sync-wave` (un entier, négatif possible, `"0"` par défaut, entre guillemets puisque c'est une annotation) ordonne les objets. L'ordre complet est : **phase, puis vague, puis type (namespaces d'abord, ressources personnalisées en dernier), puis nom**. Le controller applique la première vague où un objet est `OutOfSync` ou pas `Healthy`, **attend que cette vague soit saine**, patiente `controller.sync.wave.delay.seconds` (2 s par défaut, pour laisser les autres contrôleurs réagir), puis passe à la suivante. Lors d'un *prune*, l'ordre s'inverse : les vagues hautes sont supprimées d'abord.
+
+```yaml
+# vague -1 : la configuration ; vague 0 : la base ; vague 1 : l'appli
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+```
+
+Conséquence directe : **un objet qui ne devient jamais `Healthy` dans une vague bloque toutes les vagues suivantes.** Un Ingress sans contrôleur qui lui donne une adresse reste `Progressing` pour toujours, et tout ce qui est derrière lui n'est jamais appliqué.
+
+### Expérience : voir l'ordre réel
+
+Le dépôt de l'expérience contient un namespace en vague -1, un Job `PreSync` (`sleep 5`), une base en vague 0, l'appli en vague 1 et un test `PostSync`.
+
+```bash
+$ kubectl -n argocd get application ordre -o json | jq -r '.status.operationState.syncResult.resources[] | [.syncPhase, (.hookPhase // "-"), .kind, .name, .status] | @tsv'
+⟪à relever [R3-01] : les objets dans l'ordre PreSync (Job), Sync vague -1, 0, 1, PostSync ; et les heures de début des vagues (events) pour mesurer le délai de 2 s⟫
+```
+
+## Ignorer ce qui appartient à d'autres
+
+Le motif le plus courant : un HPA gère `spec.replicas`, mais le Deployment dans Git a aussi un `replicas`. Sans précaution, Argo CD et le HPA se battent (avec `selfHeal`), ou l'Application reste `OutOfSync` (sans). Deux réglages, à ne pas confondre :
+
+```yaml
+spec:
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      name: web
+      jsonPointers:
+        - /spec/replicas
+  syncPolicy:
+    syncOptions:
+      - RespectIgnoreDifferences=true
+```
+
+- `ignoreDifferences` agit sur la **comparaison** : l'écart sur ce champ ne rend plus l'Application `OutOfSync`. Il accepte des pointeurs JSON (`jsonPointers`, avec `~1` pour un `/` dans un nom de clé), des expressions jq (`jqPathExpressions`, pour viser un élément de liste par son contenu), ou des **gestionnaires de champs** (`managedFieldsManagers: [kube-controller-manager]` : ignorer tout ce que ce *field manager* possède, grâce aux `managedFields` du chapitre 18).
+- `RespectIgnoreDifferences=true` agit sur la **synchronisation** : sans lui, une synchronisation déclenchée par un autre changement applique quand même le manifeste entier… et remet `replicas` à la valeur de Git. Avec lui, Argo CD recopie dans le manifeste les valeurs vivantes des champs ignorés avant d'appliquer. Il n'agit que sur un objet qui existe déjà.
+
+L'alternative la plus propre reste souvent de **retirer le champ de Git**. Mais attention à l'ordre : avec l'application côté client, retirer `replicas` d'un manifeste qui le contenait fait disparaître le champ de `last-applied-configuration`, et `kubectl apply` le **supprime** : le Deployment retombe à 1 réplica, le temps que le HPA réagisse. Avec `ServerSideApply=true`, retirer un champ abandonne sa propriété sans le supprimer si un autre gestionnaire le possède aussi.
+
+Des réglages globaux existent dans `argocd-cm` (`resource.customizations.ignoreDifferences.all`, ou par type), utiles pour les `caBundle` remplis par cert-manager sur tous les webhooks. Depuis la 3.0, les champs ignorés le sont aussi pour **déclencher** une comparaison (`ignoreDifferencesOnResourceUpdates`) : un champ ignoré qui change en permanence ne fait plus tourner le controller pour rien.
+
+## Amorcer un cluster : app of apps
+
+Créer cent Applications avec `kubectl apply`, c'est revenir au modèle push. Le motif **app of apps** : une Application « racine » dont le dossier contient… des manifestes d'Applications.
+
+```text
+plateforme/
+├── racine.yaml                 # appliquée une fois à la main
+└── apps/
+    ├── cert-manager.yaml       # kind: Application
+    ├── ingress.yaml            # kind: Application
+    ├── kyverno.yaml            # kind: Application
+    └── boutique.yaml           # kind: Application
+```
+
+La racine synchronise des objets `Application` dans le namespace `argocd`, qui sont ensuite traités comme toutes les autres. Ajouter une appli au cluster, c'est ajouter un fichier dans `apps/`. Supprimer la racine (avec son finalizer) supprime toutes les Applications filles, et, si elles ont leur propre finalizer, tous leurs objets : **la suppression en cascade d'un cluster entier tient en une commande**. Protège la racine.
+
+Pour ordonner les Applications filles (cert-manager avant les applis qui demandent des certificats), on met des vagues sur les objets `Application` eux-mêmes. Mais il y a un piège : **la santé d'un objet `Application` n'est plus évaluée depuis la 1.8**. Une Application fille est donc `Healthy` dès qu'elle existe, et la vague suivante démarre sans attendre que cert-manager soit réellement prêt. Pour que les vagues attendent, il faut rétablir une règle de santé dans `argocd-cm` :
+
+```yaml title="argocd-cm (extrait)"
+data:
+  resource.customizations.health.argoproj.io_Application: |
+    hs = {}
+    hs.status = "Progressing"
+    hs.message = ""
+    if obj.status ~= nil then
+      if obj.status.health ~= nil then
+        hs.status = obj.status.health.status
+        if obj.status.health.message ~= nil then
+          hs.message = obj.status.health.message
+        end
+      end
+    end
+    return hs
+```
+
+## Générer des Applications : ApplicationSet
+
+L'app of apps demande toujours d'écrire chaque Application. L'**ApplicationSet** les **génère** : des **générateurs** produisent des jeux de paramètres, un **gabarit** d'Application les consomme. Le controller `argocd-applicationset-controller` crée, met à jour et supprime les Applications résultantes, dont il est propriétaire (`ownerReferences`).
+
+### Le générateur list
+
+```yaml title="boutique-envs.yaml"
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: boutique
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - list:
+        elements:
+          - env: staging
+          - env: prod
+  template:
+    metadata:
+      name: "boutique-{{.env}}"
+    spec:
+      project: default
+      source:
+        repoURL: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+        targetRevision: main
+        path: "envs/{{.env}}"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "boutique-{{.env}}"
+      syncPolicy:
+        automated: {prune: true, selfHeal: true}
+        syncOptions: [CreateNamespace=true]
+```
+
+Écris toujours `goTemplate: true` et `missingkey=error` : sans le second, une faute de frappe dans un paramètre (`{{.evn}}`) produit silencieusement une chaîne vide, donc une Application `boutique-` qui déploie le mauvais dossier.
+
+### Le générateur git
+
+Deux variantes. **`directories`** produit un jeu de paramètres par dossier qui correspond à un motif (`path.path`, `path.basename`…) : ajouter un dossier `envs/recette/` dans Git crée l'Application `boutique-recette`, sans toucher à l'ApplicationSet. **`files`** lit des fichiers JSON ou YAML et transforme leur contenu en paramètres (`cluster.name`, `cluster.address`…), pratique pour décrire chaque cluster dans un fichier.
+
+```yaml
+  generators:
+    - git:
+        repoURL: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+        revision: main
+        directories:
+          - path: envs/*
+          - path: envs/brouillon
+            exclude: true
+  template:
+    metadata:
+      name: "boutique-{{.path.basename}}"
+    # … source.path: "{{.path.path}}"
+```
+
+Le générateur git interroge Git **toutes les 3 minutes** par défaut (`ARGOCD_APPLICATIONSET_CONTROLLER_REQUEUE_AFTER`, ou `requeueAfterSeconds` par ApplicationSet), en passant par le cache du repo-server. L'annotation `argocd.argoproj.io/application-set-refresh` force une relecture.
+
+### Le générateur cluster
+
+Il produit un jeu de paramètres par **cluster enregistré** dans Argo CD. Un cluster enregistré, c'est un Secret du namespace `argocd` portant le label `argocd.argoproj.io/secret-type: cluster`, avec `name`, `server` et `config` (les identifiants). Paramètres produits : `name`, `nameNormalized`, `server`, `project`, et chaque label et annotation du Secret (`metadata.labels.env`…).
+
+```yaml
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            env: prod
+```
+
+Subtilité : le cluster local (`https://kubernetes.default.svc`, nommé `in-cluster`) n'a **pas de Secret** par défaut. `clusters: {}` le génère quand même, mais un `selector` qui filtre sur un label l'exclut forcément. Pour lui donner des labels, on déclare son Secret explicitement :
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cluster-local
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: cluster
+    env: prod
+stringData:
+  name: in-cluster
+  server: https://kubernetes.default.svc
+  config: '{"tlsClientConfig":{"insecure":false}}'
+```
+
+⟪à relever [R3-02] : vérifier qu'un Secret de cluster pour https://kubernetes.default.svc sans identifiants dans config fonctionne (le controller utilise alors son ServiceAccount) et que le générateur cluster avec selector env=prod produit bien une seule Application⟫
+
+Les générateurs se combinent : **`matrix`** fait le produit cartésien de deux générateurs (chaque appli de `apps/*` × chaque cluster `env: prod`), **`merge`** fusionne leurs paramètres sur une clé commune (des valeurs par défaut, surchargées pour certains clusters). D'autres générateurs lisent les fournisseurs Git (tous les dépôts d'une organisation, toutes les *pull requests* ouvertes : un environnement éphémère par PR).
+
+### Ce que l'ApplicationSet a le droit de faire
+
+Un générateur qui se trompe (un dossier renommé, un cluster dont on retire un label) **supprime** des Applications, donc, par leur finalizer, leurs objets. Deux protections :
+
+- `spec.syncPolicy.applicationsSync` : `create-only`, `create-update`, `create-delete` ou `sync` (défaut). Avec `create-update`, l'ApplicationSet ne supprime jamais d'Application.
+- `spec.syncPolicy.preserveResourcesOnDeletion: true` : supprimer une Application générée laisse ses objets en place.
+
+Les **Progressive Syncs** (bêta depuis la 3.3, à activer sur le controller : `applicationsetcontroller.enable.progressive.syncs: "true"`) synchronisent les Applications générées par étapes (`RollingSync` : d'abord celles qui portent `env: staging`, puis `env: prod` quand les premières sont `Healthy`). C'est un déploiement progressif **entre Applications**, complémentaire d'Argo Rollouts, qui le fait **entre Pods**.
+
+### Expérience : l'ApplicationSet à l'œuvre
+
+```bash
+$ kubectl apply -f boutique-envs.yaml
+$ kubectl -n argocd get applications -o custom-columns=NOM:.metadata.name,PROPRIETAIRE:.metadata.ownerReferences[0].kind,SYNC:.status.sync.status,SANTE:.status.health.status
+⟪à relever [R3-03] : boutique-prod et boutique-staging, propriétaire ApplicationSet, Synced/Healthy⟫
+$ kubectl -n argocd patch applicationset boutique --type json -p '[{"op":"remove","path":"/spec/generators/0/list/elements/0"}]'
+⟪à relever [R3-04] : boutique-staging supprimée, puis le namespace boutique-staging vidé (finalizer) ; durée⟫
+```
+
+Puis modifie à la main `spec.source.targetRevision` d'une Application générée : l'ApplicationSet la remet aussitôt. Une Application générée ne se modifie **que** par son ApplicationSet (avec `applicationsSync: sync`).
+
+## Les environnements et la promotion
+
+Ce qu'on recommande, avec ce qui précède :
+
+- un dépôt de configuration, une branche, un dossier par environnement (des overlays Kustomize du chapitre 16) ;
+- un ApplicationSet (générateur git `directories` ou list) qui crée une Application par environnement ;
+- la **promotion** est un commit qui change le tag d'image dans `envs/prod/kustomization.yaml`, idéalement par *pull request*, ouverte automatiquement par la CI une fois `staging` validé ;
+- prod en synchronisation automatique avec `selfHeal`, mais `prune` réfléchi : certaines équipes gardent `prune: false` en prod et suppriment à la main, après revue.
+
+## Isoler les équipes : AppProject
+
+L'AppProject `default` autorise tout. Une plateforme multi-équipes en crée un par équipe :
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: equipe-paiement
+  namespace: argocd
+spec:
+  sourceRepos:
+    - http://gitea-http.gitea.svc:3000/paiement/*
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: "paiement-*"
+  clusterResourceWhitelist: []          # aucun objet hors namespace (ni CRD, ni ClusterRole)
+  namespaceResourceBlacklist:
+    - group: ""
+      kind: ResourceQuota               # les quotas restent à la plateforme
+```
+
+Une Application de ce projet qui vise `kube-system`, ou qui contient un `ClusterRole`, échoue avec une condition `InvalidSpecError` ou une erreur de synchronisation (`… is not permitted in project …`).
+
+⟪à relever [R3-05] : message exact d'une Application du projet equipe-paiement qui vise le namespace kube-system, et d'une qui contient un ClusterRole⟫
+
+Deux mises en garde de la documentation officielle : un projet qui peut déployer dans le **namespace d'Argo CD** donne en pratique les droits d'administrateur d'Argo CD (il peut créer des Applications d'autres projets, modifier `argocd-cm`) ; et en mode core, sans le RBAC d'Argo CD, l'AppProject borne **ce que l'Application déploie**, mais c'est le RBAC Kubernetes sur les objets `Application` qui décide **qui** peut créer une Application dans quel projet.
+
+## Dimensionner
+
+Les réglages qui comptent quand on dépasse quelques centaines d'Applications :
+
+| Symptôme | Levier |
+| --- | --- |
+| Le controller manque de mémoire | son cache contient **tous** les objets des types qu'il surveille, dans tous les clusters. Exclure les types inutiles (`resource.exclusions` dans `argocd-cm`), répartir les clusters entre plusieurs répliques (*sharding* : `replicas` du StatefulSet et `ARGOCD_CONTROLLER_REPLICAS`, algorithmes `legacy`, `round-robin`, `consistent-hashing`) |
+| Les Applications mettent longtemps à se rafraîchir | `controller.status.processors` (20) et `controller.operation.processors` (10) |
+| Le repo-server est tué (OOM) ou lent | `--parallelismlimit` (générations simultanées), plusieurs répliques, `ARGOCD_EXEC_TIMEOUT` pour les gros charts |
+| Chaque commit dans un monorepo rafraîchit toutes les Applications | annotation `argocd.argoproj.io/manifest-generate-paths: .` : un webhook ne régénère que les Applications dont les chemins ont changé |
+| Un pic de charge après un gros merge | `timeout.reconciliation.jitter`, et `webhook.refresh.jitter` |
+
+## Les erreurs fréquentes
+
+**La synchronisation reste `Running` pour toujours, message `waiting for completion of hook batch/Job/…`.** Le hook ne finit pas (Pod en `ImagePullBackOff`, Job sans fin), ou il a été supprimé avant d'être lu (`ttlSecondsAfterFinished`). Regarde le Job, puis termine l'opération. `argocd app terminate-op` ne fait rien d'autre que passer `status.operationState.phase` à `Terminating` (fonction `TerminateOperation` du serveur). Le CRD `Application` n'a pas de sous-ressource `status` : un patch ordinaire suffit.
+
+```bash
+$ kubectl -n argocd patch application ordre --type merge -p '{"status":{"operationState":{"phase":"Terminating"}}}'
+⟪à relever [R3-06] : operationState passe à Terminating puis Failed, message « Operation terminated »⟫
+```
+
+**Une vague ne démarre jamais.** Un objet de la vague précédente n'est pas `Healthy` (Ingress sans adresse, PVC `Pending` avec un `volumeBindingMode: WaitForFirstConsumer` et aucun Pod pour le consommer).
+
+**Une Application générée « revient » après modification** : c'est l'ApplicationSet. Modifie le gabarit.
+
+**`ApplicationSet` en erreur : `failed to execute go template … map has no entry for key`.** `missingkey=error` a fait son travail : un paramètre n'existe pas pour un des éléments.
+
+## Essaie
+
+Dans le lab [Déployer depuis Git](/parcours/kubernetes/gitops/lab-argocd), une fois les questions terminées :
+
+1. Ajoute un Job `PreSync` qui échoue (`exit 1`) et pousse : que deviennent les autres objets ? Que montre `status.operationState.message` ?
+2. Remplace l'ApplicationSet list par un générateur git `directories`, puis crée un dossier `envs/recette` en copiant `envs/staging` : combien de temps avant que l'Application n'apparaisse ?
+3. Mets `applicationsSync: create-update`, retire un élément : l'Application reste-t-elle ?
+
+## À retenir
+
+- Ordre d'une synchronisation : **phase** (`PreSync`, `Sync`, `PostSync`), puis **vague** (`sync-wave`, entier, 0 par défaut), puis type, puis nom ; chaque vague doit être saine avant la suivante, avec 2 s de délai.
+- Un hook s'exécute à **chaque** synchronisation : il doit être idempotent. Politique par défaut : `BeforeHookCreation`. Pas de `ttlSecondsAfterFinished` sur un hook.
+- `ignoreDifferences` change la comparaison ; `RespectIgnoreDifferences=true` change l'application. Il faut souvent les deux.
+- App of apps : une Application racine qui synchronise des Applications. La santé des Applications filles n'est pas évaluée sans règle Lua : les vagues entre Applications n'attendent rien sans elle.
+- ApplicationSet = générateurs (list, git `directories`/`files`, cluster, matrix, merge…) × gabarit. Toujours `goTemplate: true` et `missingkey=error`. `applicationsSync` et `preserveResourcesOnDeletion` limitent les dégâts d'un générateur qui se trompe.
+- Le cluster local n'a pas de Secret : un `selector` du générateur cluster l'exclut tant qu'on n'en déclare pas un.
+- AppProject : sources, destinations et types autorisés par équipe ; jamais de destination vers le namespace d'Argo CD.

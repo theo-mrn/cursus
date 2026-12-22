@@ -1,0 +1,316 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   durée du setup (Argo CD core, Gitea, contrôleur Sealed Secrets, kubeseal de 22 Mo), mémoire ; délai entre la
+#   création du Secret et le démarrage du Pod api resté en CreateContainerConfigError (question 2) ; et surtout
+#   que « kubeseal --recovery-unseal --recovery-private-key » accepte tel quel le fichier produit par
+#   « kubectl get secret -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml » (une List) : question 5.
+#
+# Pile (versions figées le 12/12/2026) : Sealed Secrets v0.41.2 (controller.yaml de la publication, dans kube-system ;
+# kubeseal 0.41.2 téléchargé pour l'architecture du poste), Argo CD v3.6.6 en mode core (polling ramené à 30 s),
+# Gitea 28.4.0 rootless, nginx 1.29 (l'« api » ne fait que lire ses variables d'environnement).
+# Le dépôt cursus/paiement a trois commits : 1. prod/api.yaml et prod/secret.yaml (un Secret en clair, mot de passe
+# Hiver-2026-Paiement), 2. suppression de prod/secret.yaml, 3. recette/, avec un SealedSecret scellé pour le namespace
+# paiement puis déplacé dans paiement-recette (il ne peut pas se déchiffrer : question 3).
+# Applications paiement (prod → paiement) et paiement-recette (recette → paiement-recette), automatiques, avec prune et selfHeal.
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/secrets.sh <<'EOF'
+  # Fonctions du lab.
+  GITEA=http://node01:30300
+  head_gitea() { curl -sSf "$GITEA/api/v1/repos/cursus/paiement/branches/main" | jq -r '.commit.id'; }
+  app_json() { kubectl -n argocd get application "$1" -o json; }
+  rafraichir() { kubectl -n argocd annotate application "$1" argocd.argoproj.io/refresh=normal --overwrite >/dev/null; }
+  # cloner : un clone neuf du dépôt tel qu'il est dans Gitea, dans un dossier temporaire (affiché).
+  cloner() { local d; d=$(mktemp -d); git clone -q "$GITEA/cursus/paiement.git" "$d"; echo "$d"; }
+  # secret_valeur <namespace> <clé> : la valeur en clair d'une clé du Secret paiement-db.
+  secret_valeur() { kubectl -n "$1" get secret paiement-db -o json | jq -r --arg k "$2" '.data[$k] // empty' | base64 -d; }
+  # attendre_app <app> <sync> <santé> [secondes]
+  attendre_app() {
+    local s
+    for i in $(seq 1 $(( ${4:-90} / 3 ))); do
+      s=$(kubectl -n argocd get application "$1" -o jsonpath='{.status.sync.status} {.status.health.status}' 2>/dev/null || true)
+      [ "$s" = "$2 $3" ] && return 0
+      sleep 3
+    done
+    return 1
+  }
+  # attendre_revision <app> : jusqu'à ce que l'Application ait lu le dernier commit de Gitea.
+  attendre_revision() {
+    local h; h=$(head_gitea)
+    for i in $(seq 1 30); do
+      [ "$(kubectl -n argocd get application "$1" -o jsonpath='{.status.sync.revision}' 2>/dev/null || true)" = "$h" ] && return 0
+      rafraichir "$1" || true
+      sleep 3
+    done
+    return 1
+  }
+  EOF
+  # kubeseal, pour l'architecture du poste.
+  A=$(dpkg --print-architecture)
+  curl -sSfL "https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.41.2/kubeseal-0.41.2-linux-$A.tar.gz" | tar -xz -C /usr/local/bin kubeseal
+  chmod 755 /usr/local/bin/kubeseal
+  # Contrôleur Sealed Secrets, Gitea, Argo CD core.
+  kubectl apply -f https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.41.2/controller.yaml >/dev/null
+  kubectl apply -f /root/plateforme/gitea.yaml >/dev/null
+  kubectl create namespace argocd >/dev/null
+  kubectl -n argocd create configmap argocd-cm --from-literal=timeout.reconciliation=30s --from-literal=timeout.reconciliation.jitter=0s >/dev/null
+  curl -sSfL https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.6/manifests/core-install.yaml \
+    | kubectl apply -n argocd --server-side --force-conflicts -f - >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/applications.argoproj.io crd/appprojects.argoproj.io crd/sealedsecrets.bitnami.com --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: argoproj.io/v1alpha1
+  kind: AppProject
+  metadata:
+    name: default
+    namespace: argocd
+  spec:
+    sourceRepos: ["*"]
+    destinations:
+      - server: "*"
+        namespace: "*"
+    clusterResourceWhitelist:
+      - group: "*"
+        kind: "*"
+  YAML
+  kubectl -n gitea rollout status deployment/gitea --timeout=180s >/dev/null
+  for i in $(seq 1 20); do
+    kubectl -n gitea exec deploy/gitea -- gitea admin user create --username cursus --password cursus-gitops --email cursus@cursus.local --admin --must-change-password=false >/dev/null 2>&1 && break
+    sleep 3
+  done
+  kubectl -n kube-system rollout status deployment/sealed-secrets-controller --timeout=150s >/dev/null
+  # L'historique du dépôt, avec sa fuite.
+  git config --global user.name cursus
+  git config --global user.email cursus@cursus.local
+  git config --global init.defaultBranch main
+  git config --global credential.helper store
+  echo "http://cursus:cursus-gitops@node01:30300" > /root/.git-credentials
+  chmod 600 /root/.git-credentials
+  cd /root/paiement
+  git init -q
+  kubectl create secret generic paiement-db -n paiement --from-literal=password=Hiver-2026-Paiement --dry-run=client -o yaml > prod/secret.yaml
+  git add prod/api.yaml prod/secret.yaml
+  git commit -qm "Paiement : l'api et ses identifiants"
+  git rm -q prod/secret.yaml
+  git commit -qm "Retire le secret du dépôt"
+  for i in $(seq 1 20); do kubeseal --fetch-cert >/dev/null 2>&1 && break; sleep 3; done
+  kubectl create secret generic paiement-db -n paiement --from-literal=password=recette-2026 --dry-run=client -o yaml \
+    | kubeseal -o yaml | sed 's/^  namespace: paiement$/  namespace: paiement-recette/' > recette/paiement-db-sealed.yaml
+  git add recette
+  git commit -qm "Recette : même api, son propre secret"
+  git remote add origin http://node01:30300/cursus/paiement.git
+  for i in $(seq 1 20); do git push -q -u origin main 2>/dev/null && break; sleep 3; done
+  kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=180s >/dev/null
+  kubectl -n argocd rollout status deployment/argocd-repo-server deployment/argocd-redis --timeout=180s >/dev/null
+  for env in prod recette; do
+    app=paiement; ns=paiement
+    [ $env = recette ] && app=paiement-recette && ns=paiement-recette
+    kubectl apply -f - >/dev/null <<YAML
+  apiVersion: argoproj.io/v1alpha1
+  kind: Application
+  metadata:
+    name: $app
+    namespace: argocd
+    finalizers:
+      - resources-finalizer.argocd.argoproj.io
+  spec:
+    project: default
+    source:
+      repoURL: http://gitea-http.gitea.svc:3000/cursus/paiement.git
+      targetRevision: main
+      path: $env
+    destination:
+      server: https://kubernetes.default.svc
+      namespace: $ns
+    syncPolicy:
+      automated:
+        prune: true
+        selfHeal: true
+      syncOptions:
+        - CreateNamespace=true
+  YAML
+  done
+
+tasks:
+  - type: input
+    title: "Le dépôt cursus/paiement (cloné dans /root/paiement) a contenu, un jour, le mot de passe de la base de prod en clair. Il a été « retiré » depuis. Retrouve-le."
+    hint: |
+      Piste : supprimer un fichier dans un commit ne l'efface pas de l'historique : tous les clones gardent les anciennes versions.
+      Méthode : git log --stat pour trouver le commit qui a retiré le fichier, puis afficher le fichier tel qu'il était juste avant. Les valeurs d'un Secret sont en base64.
+      Commande : git -C /root/paiement log -p --all -- prod/secret.yaml, puis echo <valeur> | base64 -d.
+    solution: |
+      git -C /root/paiement log --oneline --stat
+      git -C /root/paiement show HEAD~2:prod/secret.yaml        # le commit d'avant la suppression
+      git -C /root/paiement show HEAD~2:prod/secret.yaml | sed -n 's/^  password: //p' | base64 -d; echo
+      # Hiver-2026-Paiement. Retirer le fichier n'a rien protégé : ce mot de passe est compromis et doit être changé.
+    answer: "Hiver-2026-Paiement"
+
+  - title: "La DBA a changé le mot de passe de prod (/root/consignes/mot-de-passe-prod.txt, hors du dépôt). Livre-le à la prod par Git, sans qu'il apparaisse en clair (ni en base64) nulle part dans le dépôt : le Secret paiement-db doit être créé dans le namespace paiement à partir de Git, et l'api doit démarrer avec ce mot de passe."
+    hint: |
+      Piste : le contrôleur Sealed Secrets est le seul à détenir la clé privée ; kubeseal chiffre avec sa clé publique, pour un namespace et un nom précis.
+      Méthode : kubectl create secret … --dry-run=client -o yaml | kubeseal -o yaml > prod/paiement-db-sealed.yaml, puis commit et push. Argo CD crée le SealedSecret, le contrôleur en tire le Secret, et le Pod api sort de CreateContainerConfigError.
+      Commande : kubectl -n paiement get sealedsecret,secret paiement-db, kubectl -n paiement describe sealedsecret paiement-db, et kubectl -n paiement exec deploy/api -- printenv DB_PASSWORD.
+    solution: |
+      cd /root/paiement
+      kubectl create secret generic paiement-db -n paiement --from-literal=password="$(cat /root/consignes/mot-de-passe-prod.txt)" --dry-run=client -o yaml \
+        | kubeseal -o yaml > prod/paiement-db-sealed.yaml
+      grep -A2 encryptedData prod/paiement-db-sealed.yaml        # AgB… : illisible sans la clé du contrôleur
+      git add prod/paiement-db-sealed.yaml
+      git commit -qm "Prod : mot de passe de la base, scellé"
+      git push -q
+      kubectl -n argocd annotate application paiement argocd.argoproj.io/refresh=normal --overwrite
+      kubectl -n paiement get sealedsecret,secret paiement-db
+      kubectl -n paiement exec deploy/api -- printenv DB_PASSWORD
+    solve: |
+      cd /root/paiement
+      kubectl create secret generic paiement-db -n paiement --from-literal=password="$(cat /root/consignes/mot-de-passe-prod.txt)" --dry-run=client -o yaml \
+        | kubeseal -o yaml > prod/paiement-db-sealed.yaml
+      git add prod/paiement-db-sealed.yaml
+      git commit -qm "Prod : mot de passe de la base, scellé"
+      git push -q
+      . /usr/local/lib/cursus/secrets.sh
+      attendre_revision paiement
+      until kubectl -n paiement get secret paiement-db >/dev/null 2>&1; do sleep 2; done
+      kubectl -n paiement rollout restart deployment/api >/dev/null
+      kubectl -n paiement rollout status deployment/api --timeout=150s >/dev/null
+    check: |
+      . /usr/local/lib/cursus/secrets.sh
+      mdp=$(tr -d '\n' < /root/consignes/mot-de-passe-prod.txt)
+      kubectl -n paiement get sealedsecret paiement-db -o json | jq -e '
+        (.metadata.annotations["argocd.argoproj.io/tracking-id"] // "" | startswith("paiement:"))
+        and any(.status.conditions[]?; .type == "Synced" and .status == "True")' >/dev/null
+      test "$(secret_valeur paiement password)" = "$mdp"
+      test "$(kubectl -n paiement get deploy api -o jsonpath='{.status.readyReplicas}')" = 1
+      test "$(kubectl -n paiement exec deploy/api -- printenv DB_PASSWORD)" = "$mdp"
+      d=$(cloner)
+      b64=$(printf '%s' "$mdp" | base64 -w0)
+      test -z "$(git -C "$d" log --all -p | grep -F -e "$mdp" -e "$b64" || true)"
+      rm -rf "$d"
+
+  - title: "En recette, l'Application paiement-recette est Degraded : son SealedSecret ne se déchiffre pas, alors qu'il a été scellé par ce même contrôleur. Trouve pourquoi, et répare par Git. Le mot de passe de recette est « recette-2026 »."
+    hint: |
+      Piste : lis l'événement du contrôleur sur le SealedSecret : « no key could decrypt secret » ne veut pas forcément dire « mauvaise clé ».
+      Méthode : en portée strict (par défaut), le namespace et le nom entrent dans le chiffrement (étiquette OAEP). Compare le namespace pour lequel il a été scellé et celui où il est. Il faut resceller pour paiement-recette.
+      Commande : kubectl -n paiement-recette describe sealedsecret paiement-db, puis kubectl create secret … -n paiement-recette --dry-run=client -o yaml | kubeseal -o yaml > recette/paiement-db-sealed.yaml.
+    solution: |
+      kubectl -n paiement-recette describe sealedsecret paiement-db | tail -3   # ErrUnsealFailed … no key could decrypt secret (password)
+      # Le fichier a été scellé pour le namespace paiement (portée strict), puis son namespace remplacé à la main :
+      # l'étiquette OAEP ne correspond plus. Il faut resceller pour paiement-recette.
+      cd /root/paiement
+      kubectl create secret generic paiement-db -n paiement-recette --from-literal=password=recette-2026 --dry-run=client -o yaml \
+        | kubeseal -o yaml > recette/paiement-db-sealed.yaml
+      git commit -qam "Recette : secret scellé pour le bon namespace"
+      git push -q
+      kubectl -n argocd annotate application paiement-recette argocd.argoproj.io/refresh=normal --overwrite
+      kubectl -n argocd get application paiement-recette
+    solve: |
+      cd /root/paiement
+      kubectl create secret generic paiement-db -n paiement-recette --from-literal=password=recette-2026 --dry-run=client -o yaml \
+        | kubeseal -o yaml > recette/paiement-db-sealed.yaml
+      git commit -qam "Recette : secret scellé pour le bon namespace"
+      git push -q
+      . /usr/local/lib/cursus/secrets.sh
+      attendre_revision paiement-recette
+      until kubectl -n paiement-recette get secret paiement-db >/dev/null 2>&1; do sleep 2; done
+      kubectl -n paiement-recette rollout restart deployment/api >/dev/null
+      kubectl -n paiement-recette rollout status deployment/api --timeout=150s >/dev/null
+      attendre_app paiement-recette Synced Healthy 90
+    check: |
+      . /usr/local/lib/cursus/secrets.sh
+      kubectl -n paiement-recette get sealedsecret paiement-db -o json | jq -e '
+        (.metadata.annotations["argocd.argoproj.io/tracking-id"] // "" | startswith("paiement-recette:"))
+        and any(.status.conditions[]?; .type == "Synced" and .status == "True")' >/dev/null
+      test "$(secret_valeur paiement-recette password)" = recette-2026
+      test "$(kubectl -n paiement-recette get deploy api -o jsonpath='{.status.readyReplicas}')" = 1
+      app_json paiement-recette | jq -e '.status.sync.status == "Synced" and .status.health.status == "Healthy"' >/dev/null
+
+  - title: "La prod a aussi besoin de l'utilisateur de la base, « paiement_app », dans la clé utilisateur du même Secret. Ajoute-la par Git sans re-sceller le mot de passe : la clé password du SealedSecret ne doit pas changer d'un octet."
+    hint: |
+      Piste : chaque valeur d'un SealedSecret est chiffrée séparément ; on peut en ajouter une sans connaître les autres.
+      Méthode : scelle un Secret qui ne contient que la nouvelle clé (même nom, même namespace) et fusionne-le dans le fichier existant avec --merge-into.
+      Commande : kubectl create secret generic paiement-db -n paiement --from-literal=utilisateur=paiement_app --dry-run=client -o yaml | kubeseal -o yaml --merge-into prod/paiement-db-sealed.yaml, puis git diff, commit, push.
+    solution: |
+      cd /root/paiement
+      kubectl create secret generic paiement-db -n paiement --from-literal=utilisateur=paiement_app --dry-run=client -o yaml \
+        | kubeseal -o yaml --merge-into prod/paiement-db-sealed.yaml
+      git diff        # une ligne ajoutée (utilisateur), la ligne password intacte
+      git commit -qam "Prod : utilisateur de la base"
+      git push -q
+      kubectl -n paiement get secret paiement-db -o jsonpath='{.data.utilisateur}' | base64 -d; echo
+    solve: |
+      cd /root/paiement
+      kubectl create secret generic paiement-db -n paiement --from-literal=utilisateur=paiement_app --dry-run=client -o yaml \
+        | kubeseal -o yaml --merge-into prod/paiement-db-sealed.yaml
+      git commit -qam "Prod : utilisateur de la base"
+      git push -q
+      . /usr/local/lib/cursus/secrets.sh
+      attendre_revision paiement
+      for i in $(seq 1 30); do [ "$(secret_valeur paiement utilisateur)" = paiement_app ] && break; sleep 2; done
+    check: |
+      . /usr/local/lib/cursus/secrets.sh
+      mdp=$(tr -d '\n' < /root/consignes/mot-de-passe-prod.txt)
+      test "$(secret_valeur paiement utilisateur)" = paiement_app
+      test "$(secret_valeur paiement password)" = "$mdp"
+      d=$(cloner)
+      f=$(grep -l 'kind: SealedSecret' "$d"/prod/*.yaml | head -1)
+      test -n "$f"
+      rel=${f#"$d"/}
+      # La clé password doit être identique dans le commit qui l'a introduite et dans le dernier.
+      premier=$(git -C "$d" log --diff-filter=A --format=%H -- "$rel" | tail -1)
+      avant=$(git -C "$d" show "$premier:$rel" | sed -n 's/^ *password: //p')
+      apres=$(sed -n 's/^ *password: //p' "$f")
+      test -n "$apres"
+      test "$avant" = "$apres"
+      grep -q '^ *utilisateur: ' "$f"
+      rm -rf "$d"
+
+  - title: "Si le cluster disparaissait, plus rien de ce qui est scellé dans Git ne serait lisible. Sauvegarde les clés du contrôleur dans /root/sauvegarde/cles.yaml (et surtout pas dans le dépôt), puis prouve que cette sauvegarde suffit : elle doit permettre de déchiffrer, hors du cluster, le SealedSecret de prod."
+    hint: |
+      Piste : les clés sont des Secrets de kube-system, repérés par un label ; le contrôleur en ajoute une nouvelle tous les 30 jours sans supprimer les anciennes.
+      Méthode : kubectl get secret -n kube-system -l <le label> -o yaml > /root/sauvegarde/cles.yaml. Pour la preuve, kubeseal sait déchiffrer sans cluster avec une clé privée.
+      Commande : kubeseal --recovery-unseal --recovery-private-key /root/sauvegarde/cles.yaml < /root/paiement/prod/paiement-db-sealed.yaml
+    solution: |
+      mkdir -p /root/sauvegarde
+      kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml > /root/sauvegarde/cles.yaml
+      chmod 600 /root/sauvegarde/cles.yaml
+      kubeseal --recovery-unseal --recovery-private-key /root/sauvegarde/cles.yaml -o yaml < /root/paiement/prod/paiement-db-sealed.yaml
+      # À refaire après chaque renouvellement de clé (30 jours), à ranger hors de Git (coffre, stockage chiffré).
+    solve: |
+      mkdir -p /root/sauvegarde
+      kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml > /root/sauvegarde/cles.yaml
+    check: |
+      . /usr/local/lib/cursus/secrets.sh
+      f=/root/sauvegarde/cles.yaml
+      test -s "$f"
+      for c in $(kubectl -n kube-system get secret -l sealedsecrets.bitnami.com/sealed-secrets-key -o jsonpath='{.items[*].data.tls\.key}'); do
+        grep -qF "$c" "$f"
+      done
+      d=$(cloner)
+      test -z "$(git -C "$d" log --all -p | grep -E 'tls\.key|PRIVATE KEY' || true)"
+      s=$(grep -l 'kind: SealedSecret' "$d"/prod/*.yaml | head -1)
+      mdp=$(tr -d '\n' < /root/consignes/mot-de-passe-prod.txt)
+      test "$(kubeseal --recovery-unseal --recovery-private-key "$f" -o json < "$s" | jq -r '.data.password' | base64 -d)" = "$mdp"
+      rm -rf "$d"
+
+  - type: choice
+    title: "Le cluster de prod est perdu. Tu en montes un neuf, tu réinstalles Argo CD et le contrôleur Sealed Secrets, et tu as la sauvegarde de la question précédente. Quel ordre fait revenir tous les Secrets sans rien re-sceller ?"
+    options:
+      - "Appliquer la sauvegarde des clés dans kube-system avant de démarrer le contrôleur (ou le redémarrer ensuite), puis laisser Argo CD synchroniser les Applications"
+      - "Laisser Argo CD synchroniser d'abord, puis appliquer la sauvegarde : le contrôleur réessaie les SealedSecrets en échec tout seul"
+      - "Appliquer la sauvegarde, puis lancer kubeseal --re-encrypt sur tous les fichiers du dépôt"
+      - "Aucun : il faut re-sceller chaque secret, car les clés sont liées au cluster qui les a créées"
+    answer: "Appliquer la sauvegarde des clés dans kube-system avant de démarrer le contrôleur (ou le redémarrer ensuite), puis laisser Argo CD synchroniser les Applications"
+    hint: |
+      Piste : au démarrage, le contrôleur charge les clés qu'il trouve, et en génère une s'il n'y en a aucune.
+      Méthode : la documentation de Sealed Secrets décrit la restauration : remettre les Secrets de clés, puis (re)démarrer le contrôleur.
+      Commande : kubectl apply -f cles.yaml, puis kubectl -n kube-system delete pod -l name=sealed-secrets-controller.
+    solution: |
+      Le contrôleur ne lit ses clés qu'au démarrage : un contrôleur déjà lancé sans elles a généré sa propre clé et ne connaît pas
+      les anciennes. On restaure donc les Secrets de clés d'abord (ou on redémarre le contrôleur après les avoir appliqués), puis
+      Argo CD synchronise et chaque SealedSecret se déchiffre. --re-encrypt ne sert qu'à rechiffrer avec la clé la plus récente ;
+      les clés ne sont liées à aucun cluster, seulement au fait d'être chargées par le contrôleur.

@@ -1,0 +1,311 @@
+---
+title: "Livraison progressive avec Argo Rollouts : canary et analyse automatique"
+description: "Pourquoi un rolling update ne protège que de ce que voit la readiness probe, l'objet Rollout et ses ReplicaSets, les étapes d'un canary et le calcul des réplicas sans routage de trafic, les Services canary et stable réécrits par le contrôleur, l'analyse automatique (AnalysisTemplate, AnalysisRun, Job ou Prometheus) avec ses règles exactes de décision, l'annulation automatique et ce qu'elle laisse derrière elle, et l'interaction avec GitOps."
+duration: 20
+video: /videos/kubernetes/canary-annule.mp4
+---
+
+Un Deployment remplace les Pods un par un, en se fiant à la **readiness probe** (chapitre 10). Elle répond à une seule question : « ce Pod peut-il recevoir du trafic ? ». Elle ne dit rien de ce qui compte vraiment : la nouvelle version renvoie-t-elle 8 % d'erreurs 500 sur le panier ? Ralentit-elle le paiement ? Un rolling update bien configuré déploie donc une version cassée **sur 100 % des Pods**, proprement et sans aucune alerte de Kubernetes, tant que `/readyz` répond 200.
+
+Le chapitre 05 a montré le canary « à la main », avec deux Deployments et des labels ([Blue/green et canary](/parcours/kubernetes/deployments/blue-green-et-canary)). Il manquait deux choses : **automatiser les étapes**, et surtout **décider à partir de mesures** de continuer ou d'annuler. C'est la **livraison progressive** (*progressive delivery*), et **Argo Rollouts** en est l'outil le plus répandu dans l'écosystème Argo. Version figée : **Argo Rollouts v1.11.0** (publiée le 9 décembre 2026).
+
+## L'objet Rollout
+
+Argo Rollouts ajoute un contrôleur (`argo-rollouts`, dans le namespace du même nom) et cinq CRD : `Rollout`, `AnalysisTemplate`, `ClusterAnalysisTemplate`, `AnalysisRun` et `Experiment`. Le **Rollout** remplace le Deployment : même `spec.template`, même `selector`, mêmes ReplicaSets dessous, mais une `strategy` beaucoup plus riche.
+
+```bash
+$ kubectl create namespace argo-rollouts
+$ kubectl apply -n argo-rollouts --server-side -f https://github.com/argoproj/argo-rollouts/releases/download/v1.11.0/install.yaml
+⟪à relever [R5-01] : sortie raccourcie, et mémoire du Pod argo-rollouts au repos⟫
+```
+
+(Le fichier pèse 3 Mo, presque entièrement les schémas des CRD : `--server-side` est obligatoire, pour la même raison qu'avec Argo CD.)
+
+```yaml title="vitrine.yaml"
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: vitrine
+  namespace: boutique
+spec:
+  replicas: 5
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: vitrine
+  template:
+    metadata:
+      labels:
+        app: vitrine
+    spec:
+      containers:
+        - name: podinfo
+          image: ghcr.io/stefanprodan/podinfo:7.0.0
+          command: [./podinfo, --port=9898, --ui-message=v1]
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+  strategy:
+    canary:
+      canaryService: vitrine-canary   # réécrit pour ne viser que la nouvelle version
+      stableService: vitrine-stable   # réécrit pour ne viser que la version stable
+      steps:
+        - setWeight: 20
+        - pause: {}                   # pause sans durée : attend une promotion
+        - setWeight: 60
+        - pause: {duration: 30s}
+```
+
+Avec trois Services (`vitrine`, `vitrine-canary`, `vitrine-stable`) qui ont tous le sélecteur `app: vitrine`. On fait évoluer la version comme avec un Deployment : en changeant `spec.template`. Ici, l'image ne change pas ; seul `--ui-message` distingue les versions, et `/api/info` le renvoie dans son champ `message`.
+
+## Ce que fait le contrôleur, étape par étape
+
+À chaque modification de `spec.template`, le contrôleur crée un nouveau ReplicaSet (le **canary**) et déroule `steps` dans l'ordre. Le ReplicaSet **stable** est celui de la dernière version qui a terminé toutes ses étapes.
+
+**Les Services.** Le contrôleur ajoute au sélecteur de `vitrine-canary` le label `rollouts-pod-template-hash` du ReplicaSet canary, et à celui de `vitrine-stable` celui du ReplicaSet stable. Les Pods de chaque ReplicaSet portent ce label (comme pour un Deployment, chapitre 05). `vitrine`, que le contrôleur ne connaît pas, garde `app: vitrine` et voit tous les Pods.
+
+```bash
+$ kubectl -n boutique get svc vitrine-canary vitrine-stable -o custom-columns=NOM:.metadata.name,SELECTEUR:.spec.selector
+⟪à relever [R5-02] : les deux sélecteurs, avec rollouts-pod-template-hash différents pendant la pause⟫
+```
+
+**Les poids sans routage de trafic.** Sans `trafficRouting`, `setWeight: 20` ne règle aucun trafic : le contrôleur **ajuste le nombre de réplicas** pour que la part de Pods canary approche 20 %, et le Service `vitrine` répartit les connexions entre tous les Pods (le principe du canary du chapitre 05). Avec 5 réplicas : 1 canary, 4 stables. La règle exacte : le nombre entier le plus proche de `replicas × poids`, en arrondissant au-dessus en cas d'égalité ; avec 10 réplicas et `setWeight: 41`, c'est 4 canary et 6 stables. Pendant la transition, `maxSurge` (25 % par défaut) et `maxUnavailable` (25 %) bornent le nombre de Pods en trop ou indisponibles, exactement comme pour un Deployment.
+
+La conséquence est brutale pour les petits effectifs : avec 3 réplicas, `setWeight: 10` donne… 0 Pod canary, et `setWeight: 20`, 1 Pod (33 % du trafic). Pour des poids précis indépendants du nombre de Pods, il faut un **routage de trafic** : `trafficRouting` sur NGINX Ingress, Istio, Gateway API (par un plugin), un ALB AWS… Le contrôleur règle alors les poids dans le routeur, et les réplicas du canary ne suivent plus le poids. Avec un routage de trafic, `dynamicStableScale: true` réduit le stable au fur et à mesure (sinon il reste à 100 %, et le cluster porte jusqu'au double de Pods).
+
+**Les pauses.** Une étape `pause` ajoute une entrée à `status.pauseConditions` (raison `CanaryPauseStep`). Avec `duration`, le contrôleur la retire lui-même à l'échéance ; sans, il attend qu'on la retire : c'est la **promotion**.
+
+### Piloter sans le plugin
+
+Argo Rollouts fournit un plugin `kubectl argo rollouts` (`get rollout --watch`, `promote`, `abort`…). Le binaire pèse 138 Mo pour linux-arm64 et n'est pas sur le poste des labs, mais chaque commande n'est qu'un patch, lisible dans le code du plugin (`pkg/kubectl-argo-rollouts/cmd/`) :
+
+| Commande du plugin | Patch équivalent (*merge patch*) |
+| --- | --- |
+| `promote` (pendant une pause) | sous-ressource `status` : `{"status":{"pauseConditions":null}}` (et `{"spec":{"paused":false}}` si `spec.paused` est vrai) |
+| `promote --full` | sous-ressource `status` : `{"status":{"promoteFull":true}}` : saute toutes les étapes et l'analyse |
+| `abort` | sous-ressource `status` : `{"status":{"abort":true}}` |
+| `retry rollout` | sous-ressource `status` : `{"status":{"abort":false}}` |
+| `pause` | `{"spec":{"paused":true}}` |
+
+```bash
+$ kubectl -n boutique patch rollout vitrine --subresource=status --type=merge -p '{"status":{"pauseConditions":null}}'
+```
+
+Pour suivre l'avancement, les champs utiles sont `status.phase` (`Healthy`, `Progressing`, `Paused`, `Degraded`), `status.message`, `status.currentStepIndex`, `status.stableRS` et `status.currentPodHash` :
+
+```bash
+$ kubectl -n boutique get rollout vitrine -o jsonpath='{.status.phase} étape={.status.currentStepIndex} stable={.status.stableRS} courant={.status.currentPodHash} {.status.message}{"\n"}'
+⟪à relever [R5-03] : pendant la pause du premier palier : Paused étape=1, stable et courant différents, message « CanaryPauseStep »⟫
+```
+
+## L'analyse : décider sur des mesures
+
+Une **AnalysisTemplate** décrit une ou plusieurs **métriques** : comment mesurer, à quel rythme, et quand c'est un succès ou un échec. À chaque fois qu'il en a besoin, le contrôleur l'instancie en **AnalysisRun**, avec des arguments (le nom du Service canary, le *hash* du ReplicaSet…). L'AnalysisRun accumule les mesures et finit dans une phase : `Successful`, `Failed`, `Inconclusive` ou `Error`.
+
+### Deux façons de brancher une analyse
+
+| | Analyse **en arrière-plan** (`strategy.canary.analysis`) | Analyse **en étape** (`steps[].analysis`) |
+| --- | --- | --- |
+| Quand elle démarre | dès le début (ou à `startingStep`), en parallèle des étapes | quand le Rollout atteint cette étape |
+| Ce qui bloque | rien : les étapes continuent pendant qu'elle mesure | le Rollout attend la fin de l'AnalysisRun |
+| Fin normale | arrêtée (avec succès) quand le Rollout a fini ses étapes | quand ses mesures sont toutes faites (`count`) |
+| Usage | surveiller en continu pendant tout le canary | une porte : « on ne passe à 60 % que si ces mesures sont bonnes » |
+
+Dans les deux cas, **un AnalysisRun `Failed` ou `Error` annule le Rollout**, et un AnalysisRun `Inconclusive` le met en pause, pour qu'un humain décide.
+
+### Les règles de décision
+
+Chaque métrique a ses champs, et leurs valeurs par défaut (lues dans `pkg/apis/rollouts/v1alpha1/analysis_types.go`) comptent :
+
+| Champ | Défaut | Rôle |
+| --- | --- | --- |
+| `interval` | aucun (une seule mesure) | délai entre deux mesures |
+| `count` | 1 sans `interval`, illimité avec | nombre de mesures ; une analyse en arrière-plan sans `count` tourne jusqu'à la fin du Rollout |
+| `initialDelay` | 0 | attendre avant la première mesure (que le canary ait reçu du trafic) |
+| `successCondition` / `failureCondition` | aucun | expressions sur `result` (langage *expr*), évaluées à chaque mesure |
+| `failureLimit` | **0** | nombre de mesures en échec **tolérées** : à 0, la première mesure ratée fait échouer la métrique ; `-1` désactive |
+| `inconclusiveLimit` | 0 | idem pour les mesures « ni succès ni échec » |
+| `consecutiveErrorLimit` | **4** | erreurs de mesure (Prometheus injoignable, requête invalide) **consécutives** tolérées |
+| `consecutiveSuccessLimit` | 0 (désactivé) | exiger N succès d'affilée |
+
+Une mesure est `Successful` si `successCondition` est vraie, `Failed` si `failureCondition` est vraie (ou si seule `successCondition` existe et qu'elle est fausse), `Inconclusive` si aucune des deux n'est vraie quand les deux existent, `Error` si la mesure elle-même a échoué. La métrique échoue quand `failed > failureLimit`. Le message de l'AnalysisRun le dit en ces termes exacts : `Metric "taux-erreurs" assessed Failed due to failed (1) > failureLimit (0)`.
+
+Distingue bien **échec** et **erreur** : si Prometheus tombe pendant le canary, les mesures sont en `Error`, et il en faut 5 de suite (plus que `consecutiveErrorLimit: 4`) pour que l'AnalysisRun passe en `Error`… ce qui **annule** aussi le Rollout. Une supervision en panne bloque donc les déploiements ; c'est en général le comportement souhaité.
+
+### Le fournisseur Job
+
+Le plus simple, sans aucune dépendance : un **Job**. Succès si le Job finit avec le code 0, échec sinon. Si son Pod ne peut même pas démarrer (`ImagePullBackOff`, `ErrImagePull`, `InvalidImageName`), la mesure est `Inconclusive`, donc le Rollout se met en pause. Le Job est créé dans le namespace du Rollout, nommé d'après l'UID de l'AnalysisRun, et porte le label `analysisrun.argoproj.io/uid`.
+
+```yaml title="taux-erreurs.yaml"
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: taux-erreurs
+  namespace: boutique
+spec:
+  args:
+    - name: service          # fourni par le Rollout
+    - name: seuil            # en %, avec une valeur par défaut
+      value: "5"
+  metrics:
+    - name: taux-erreurs
+      provider:
+        job:
+          spec:
+            backoffLimit: 0
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: mesure
+                    image: curlimages/curl:8.24.0
+                    command:
+                      - sh
+                      - -c
+                      - |
+                        n=0; e=0
+                        for i in $(seq 1 200); do
+                          c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://{{args.service}}/api/info || echo 000)
+                          n=$((n+1)); case $c in 5*|000) e=$((e+1));; esac
+                        done
+                        echo "réponses 5xx ou sans réponse : $e sur $n"
+                        [ $((e*100)) -le $((n*{{args.seuil}})) ]
+```
+
+Et dans le Rollout, une analyse en étape, juste après le premier palier :
+
+```yaml
+      steps:
+        - setWeight: 20
+        - analysis:
+            templates:
+              - templateName: taux-erreurs
+            args:
+              - name: service
+                value: vitrine-canary.boutique
+        - setWeight: 60
+        - pause: {duration: 30s}
+```
+
+Le Job vise **le Service canary**, donc seulement la nouvelle version : 200 requêtes, toutes sur le canary, mesurent son taux d'erreurs sans attendre que des utilisateurs le découvrent.
+
+### Le fournisseur Prometheus
+
+En production, on mesure le **vrai trafic** plutôt que des requêtes de test, avec le Prometheus du chapitre 26 ([Prometheus dans Kubernetes](/parcours/kubernetes/observabilite/prometheus)). L'argument `podTemplateHashValue: Latest` donne le *hash* du ReplicaSet canary, pour ne viser que ses Pods :
+
+```yaml
+spec:
+  args:
+    - name: hash
+  metrics:
+    - name: taux-erreurs
+      interval: 30s
+      count: 6
+      initialDelay: 30s
+      failureLimit: 1
+      successCondition: len(result) > 0 && !isNaN(result[0]) && result[0] < 0.05
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc:9090
+          query: |
+            sum(rate(http_requests_total{namespace="boutique", pod=~"vitrine-{{args.hash}}-.*", status=~"5.."}[1m]))
+            /
+            sum(rate(http_requests_total{namespace="boutique", pod=~"vitrine-{{args.hash}}-.*"}[1m]))
+# dans le Rollout :
+#   args: [{name: hash, valueFrom: {podTemplateHashValue: Latest}}]
+```
+
+Deux pièges à connaître, tous deux dans la documentation :
+
+- **Pas de trafic, pas de mesure.** Au début, le canary n'a reçu aucune requête : le rapport vaut `NaN` (0/0), ou la requête ne renvoie aucune série (`[]`). `result[0] < 0.05` est faux sur `NaN` : la mesure **échoue**, le Rollout s'annule alors que la version est bonne. D'où `initialDelay` et une condition qui traite explicitement `len(result) == 0` et `isNaN`.
+- **La fenêtre de `rate` doit couvrir plusieurs scrapes** (chapitre 26) : `rate(…[1m])` avec un scrape toutes les 15 s, et un `interval` d'analyse au moins égal.
+
+## Expérience : une version qui casse, annulée toute seule
+
+podinfo 7.0.0 a une option `--random-error` : une requête sur trois reçoit une erreur, tirée au hasard parmi 500, 400 et 409. Les sondes `/healthz` et `/readyz` en sont exemptées : **la readiness reste verte**. Un Deployment déploierait cette version sur tous les Pods sans broncher. Environ 1 requête sur 9 reçoit un 500, soit 11 %, au-dessus du seuil de 5 %.
+
+<Etapes>
+<Etape title="Déployer la mauvaise version">
+
+```bash
+$ kubectl -n boutique patch rollout vitrine --type json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/command","value":["./podinfo","--port=9898","--ui-message=v3","--random-error"]}]'
+$ kubectl -n boutique get rollout vitrine -w -o custom-columns=PHASE:.status.phase,ETAPE:.status.currentStepIndex,MESSAGE:.status.message
+⟪à relever [R5-04] : Progressing (étape 0), puis étape 1 (analyse), puis Degraded avec le message RolloutAborted…, et l'heure de chaque transition⟫
+```
+</Etape>
+<Etape title="Lire la décision">
+
+```bash
+$ kubectl -n boutique get analysisrun
+⟪à relever [R5-05] : NAME (vitrine-<hash>-<rev>-1), STATUS Failed, AGE⟫
+$ kubectl -n boutique get analysisrun -o jsonpath='{.items[-1:].status.message}{"\n"}'
+⟪à relever [R5-06] : Metric "taux-erreurs" assessed Failed due to failed (1) > failureLimit (0)⟫
+$ kubectl -n boutique logs job/$(kubectl -n boutique get job -l analysisrun.argoproj.io/uid -o jsonpath='{.items[-1:].metadata.name}')
+⟪à relever [R5-07] : « réponses 5xx ou sans réponse : 2x sur 200 »⟫
+```
+</Etape>
+<Etape title="Ce qui reste">
+
+```bash
+$ kubectl -n boutique get rs -l app=vitrine
+$ for i in $(seq 1 20); do curl -s vitrine.boutique/api/info | jq -r .message; done | sort | uniq -c
+⟪à relever [R5-08] : le ReplicaSet v3 à 0 réplica, le v2 (stable) à 5 ; 20 réponses v2⟫
+```
+
+(Le `curl` se fait depuis un Pod du cluster ou par `kubectl port-forward` ; dans le lab, un Pod `client` est prévu pour ça.)
+</Etape>
+</Etapes>
+
+## Ce que fait l'annulation, et ce qu'elle ne fait pas
+
+À l'échec de l'analyse, le contrôleur passe `status.abort` à `true` et ajoute la condition `Progressing` de raison `RolloutAborted`, message `Rollout aborted update to revision 3` suivi de la cause. La phase devient `Degraded`, et `status.message` met bout à bout la raison, le message de la condition et la cause transmise par l'analyse en étape : `RolloutAborted: Rollout aborted update to revision 3: Step-based analysis phase error/failed: Metric "taux-erreurs" assessed Failed due to failed (1) > failureLimit (0)` (pour une analyse en arrière-plan, le préfixe de la cause est `Background analysis phase error/failed`). Puis :
+
+| Situation | Effet de l'annulation |
+| --- | --- |
+| canary sans routage de trafic (notre cas) | retour **progressif** au stable : le canary est réduit et le stable remonté, comme un rolling update en sens inverse |
+| canary avec routage de trafic | 100 % du trafic revient au stable tout de suite ; le canary est réduit à 0 après `abortScaleDownDelaySeconds` (30 s par défaut ; 0 = jamais, pour pouvoir l'examiner) |
+
+Ce qu'elle **ne fait pas** : changer `spec.template`. Le Rollout décrit toujours la v3. Il reste `Degraded` sur la v2, et une simple relance (`{"status":{"abort":false}}`, la commande `retry`) **redéploierait la v3**. Deux sorties propres :
+
+- **Revenir à la spec stable** : remettre `spec.template` à l'identique de la v2. Le contrôleur reconnaît le *hash* du ReplicaSet stable et revient à `Healthy` **sans dérouler les étapes** (*fast rollback*).
+- **Corriger et redéployer** : une v4, qui reprend tout le canary depuis le début.
+
+<Encadre type="danger" title="Avec GitOps, l'annulation ne touche pas Git">
+Si le Rollout est géré par Argo CD, Git contient la v3. Argo CD affiche l'Application `Synced` (le Rollout est conforme à Git) et `Degraded` (règle de santé du Rollout). Le cluster sert la v2, mais l'état voulu est toujours la v3 : la vraie correction est un **`git revert`**, qui ramène la spec stable et déclenche le *fast rollback*. Sans lui, le prochain `retry`, ou une recréation du Rollout, relance la v3. Avec `selfHeal`, ne modifie surtout pas `spec.template` à la main : Argo CD le remettrait à la v3.
+</Encadre>
+
+Côté Argo CD, la règle de santé du Rollout (`resource_customizations/argoproj.io/Rollout/health.lua`) traduit `Paused` en `Suspended`, et reprend `Healthy`, `Progressing` et `Degraded` tels quels. Un canary en pause rend donc l'Application `Suspended`.
+
+## Les erreurs fréquentes
+
+**Le Rollout reste `Paused` alors qu'il n'y a pas d'étape `pause` à cet endroit.** Un AnalysisRun `Inconclusive` (raison `InconclusiveAnalysis` dans `pauseConditions`), par exemple un Job dont l'image ne se télécharge pas, ou une métrique sans condition. Lis l'AnalysisRun.
+
+**Le Rollout s'annule à chaque déploiement, même bon.** `NaN` ou résultat vide en début de canary : ajoute `initialDelay` et traite `len(result) == 0` et `isNaN(result[0])`.
+
+**`setWeight: 10` ne crée aucun Pod canary.** Trop peu de réplicas pour approcher 10 % (voir plus haut).
+
+**`The Rollout "vitrine" is invalid: … template … selector does not match`** et autres erreurs de validation : le Rollout suit les mêmes règles qu'un Deployment. Pour migrer un Deployment existant sans recréer ses Pods, `spec.workloadRef` permet au Rollout de reprendre le `template` d'un Deployment (mis ensuite à 0 réplica).
+
+**Le Service stable ne sélectionne rien** après une installation à la main : `stableService` n'est réécrit que quand le Rollout a un ReplicaSet stable, c'est-à-dire après le premier déploiement complet.
+
+⟪à relever [R5-09] : vérifier ce dernier point (sélecteur de vitrine-stable juste après la création du Rollout) et le message exact d'un Rollout dont le selector ne correspond pas aux labels du template⟫
+
+## Essaie
+
+Le lab [Un canary qui s'annule tout seul](/parcours/kubernetes/gitops/lab-rollouts) installe Argo Rollouts et l'appli. Après ses questions :
+
+1. Mets `abortScaleDownDelaySeconds: 0` : est-ce que ça change quelque chose sans routage de trafic ?
+2. Transforme l'analyse en étape en analyse **en arrière-plan** avec `startingStep: 1` : à quel moment l'annulation arrive-t-elle, comparée à la version en étape ?
+3. Monte le seuil à 15 % : la v3 passe-t-elle ? Que dit ce résultat du choix du seuil, sachant qu'un tiers des requêtes de la v3 échouent réellement (en 4xx compris) ?
+
+## À retenir
+
+- Un rolling update ne protège que de ce que voit la readiness probe. La livraison progressive décide sur des **mesures**.
+- Un Rollout = le template d'un Deployment + des étapes (`setWeight`, `pause`, `analysis`…). Le contrôleur réécrit les sélecteurs des Services `canaryService` et `stableService` avec `rollouts-pod-template-hash`.
+- Sans routage de trafic, le poids est approché par le **nombre de réplicas** (arrondi au plus proche) : imprécis avec peu de Pods.
+- Promouvoir, annuler, relancer = des patchs de `status` (`pauseConditions: null`, `abort: true`, `abort: false`), sur la sous-ressource `status`.
+- AnalysisTemplate → AnalysisRun ; `failureLimit` vaut **0** par défaut (la première mesure ratée suffit), `consecutiveErrorLimit` **4**. `Failed` ou `Error` annulent, `Inconclusive` met en pause.
+- L'annulation remet le trafic sur le stable mais **ne change pas la spec** : le Rollout est `Degraded` ; on en sort en revenant à la spec stable (*fast rollback*) ou par une nouvelle version. Avec GitOps, c'est un `git revert`.
+- Mesurer le canary : soit un Job qui l'interroge directement, soit Prometheus avec le *hash* du ReplicaSet, en se protégeant de `NaN` et des résultats vides.

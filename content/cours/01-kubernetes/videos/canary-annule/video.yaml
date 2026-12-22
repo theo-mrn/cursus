@@ -1,0 +1,119 @@
+# Vidéo de l'étape gitops/livraison-progressive.
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/canary-annule
+# Schéma : le Deployment de la charte (packages/video/src/kit/parts/deployment.html), utilisé comme Rollout :
+# rsa = ReplicaSet stable (v2), rsb = ReplicaSet canary (v3) ; deux Services et un AnalysisRun.
+# Déroulé fidèle à Argo Rollouts v1.11.0 sans routage de trafic : 4 réplicas, setWeight 25 → 1 Pod canary et 3 stables,
+# analyse en étape (fournisseur job, failureLimit 0 par défaut), échec → abort, phase Degraded, retour au stable.
+kicker: "<b>kubernetes</b> · gitops et livraison continue"
+
+scenes:
+  - title: Un Rollout et ses deux Services
+    beats:
+      - text: "Voici un **Rollout**, l'objet d'Argo Rollouts. Comme un Deployment, il garde 4 Pods de la vitrine, en v2."
+        hide: [term, svc-stable, svc-canary, l-svc-stable, l-svc-canary, ar, l-ar-canary, tag-ready, tag-spec, recap]
+        show: [rsa-1, rsa-2, rsa-3, rsa-4, rsa-count, deploy-state]
+        focus: [deploy]
+        set:
+          - { id: deploy-name, text: rollout/vitrine }
+          - { id: deploy-spec, text: "replicas: 4<br>strategy: canary<br>steps: 25 %, analyse<br>version: v2" }
+          - { id: deploy-state, text: "Healthy · 4 prêts" }
+          - { id: rsa-head, text: "rs stable <span class=\"badge\">v2</span>" }
+          - { id: rsb-head, text: "rs canary <span class=\"badge\">v3</span>" }
+          - { id: rsa-1-name, text: v2 }
+          - { id: rsa-2-name, text: v2 }
+          - { id: rsa-3-name, text: v2 }
+          - { id: rsa-4-name, text: v2 }
+          - { id: rsb-1-name, text: v3 }
+          - { id: rsa-1-status, text: Running }
+          - { id: rsa-2-status, text: Running }
+          - { id: rsa-3-status, text: Running }
+          - { id: rsa-4-status, text: Running }
+        cls:
+          - { id: rsa-1-status, add: ok }
+          - { id: rsa-2-status, add: ok }
+          - { id: rsa-3-status, add: ok }
+          - { id: rsa-4-status, add: ok }
+      - text: "Deux Services en plus. Le contrôleur réécrit leurs sélecteurs : **vitrine-stable** ne vise que la version stable, **vitrine-canary** que la nouvelle."
+        hold: 7
+        show: [svc-stable, svc-canary, l-svc-stable]
+        focus: [svc-stable, svc-canary]
+        flow: [{ path: l-svc-stable, at: 0.8 }, { path: l-svc-stable, at: 2.4 }]
+
+  - title: La v3 arrive
+    beats:
+      - text: "On déploie la v3, en changeant la spec comme pour un Deployment."
+        show: [term]
+        focus: [term]
+        type: [{ id: term, before: '<span class="p">$</span> ', text: "kubectl apply -f rollout.yaml\n# --ui-message=v3", at: 0.3 }]
+        set: [{ id: deploy-spec, text: "replicas: 4<br>strategy: canary<br>steps: 25 %, analyse<br>version: <span class=\"amber\">v3</span>", at: 2.4 }]
+      - text: "Premier palier, 25 % de 4 Pods : un Pod v3 démarre dans un nouveau ReplicaSet, et un Pod v2 s'arrête."
+        hold: 7
+        show: [rsb, l-deploy-rsb, rsb-count, rsb-1, l-svc-canary]
+        focus: [rsb]
+        set:
+          - { id: rsb-count, text: "replicas: 1" }
+          - { id: rsa-count, text: "replicas: 3", at: 1.2 }
+          - { id: rsb-1-status, text: Running, at: 1.0 }
+          - { id: rsa-4-status, text: Terminating, at: 1.2 }
+          - { id: deploy-state, text: "Progressing · étape 1", at: 1.2 }
+        cls:
+          - { id: rsb-1-status, add: wait }
+          - { id: rsb-1-status, remove: wait, add: ok, at: 1.0 }
+          - { id: rsa-4-status, remove: ok, add: ko, at: 1.2 }
+      - text: "Ses sondes sont vertes. Pourtant, une requête sur neuf reçoit une erreur 500. Un Deployment l'aurait déployée partout."
+        hold: 7
+        hide: [rsa-4]
+        show: [tag-ready]
+        focus: [rsb-1]
+
+  - title: L'analyse décide
+    beats:
+      - text: "L'étape suivante est une **analyse**. Le contrôleur crée un AnalysisRun, qui lance un Job de mesure."
+        hide: [tag-ready]
+        show: [ar]
+        focus: [ar]
+        set: [{ id: deploy-state, text: "Progressing · étape 2" }]
+      - text: "Le Job envoie 200 requêtes à vitrine-canary, donc au seul Pod v3."
+        show: [l-ar-canary]
+        focus: [ar, svc-canary, rsb-1]
+        flow:
+          - { path: l-ar-canary, at: 0.3 }
+          - { path: l-svc-canary, at: 1.3, reverse: true }
+          - { path: l-ar-canary, at: 1.8 }
+          - { path: l-svc-canary, at: 2.8, reverse: true }
+      - text: "Résultat : environ 22 erreurs sur 200, 11 %. Le seuil est de 5 %, et **failureLimit** vaut 0 : une seule mesure ratée suffit."
+        hold: 8
+        focus: [ar]
+        set:
+          - { id: ar-spec, text: "réponses 5xx :<br><span class=\"amber\">22 sur 200</span><br>seuil : 5 %" }
+          - { id: ar-state, text: Failed, at: 2.5 }
+        cls: [{ id: ar-state, remove: wait, add: ko, at: 2.5 }]
+
+  - title: L'annulation automatique
+    beats:
+      - text: "Un AnalysisRun **Failed** annule le Rollout. Personne n'a eu à intervenir."
+        focus: [deploy]
+        hide: [l-ar-canary]
+        set: [{ id: deploy-state, text: "Degraded · RolloutAborted" }]
+      - text: "Le Pod v3 est retiré, et le stable remonte à 4 Pods v2. Tout le trafic revient à la v2."
+        hold: 7
+        focus: []
+        show: [rsa-4]
+        set:
+          - { id: rsb-1-status, text: Terminating }
+          - { id: rsb-count, text: "replicas: 0" }
+          - { id: rsa-4-status, text: Running, at: 0.8 }
+          - { id: rsa-count, text: "replicas: 4", at: 0.8 }
+        cls:
+          - { id: rsb-1-status, remove: ok, add: ko }
+          - { id: rsa-4-status, remove: ko, add: ok, at: 0.8 }
+        flow: [{ path: l-svc-stable, at: 1.5 }, { path: l-svc-stable, at: 2.7 }]
+      - text: "Mais la spec, et donc Git, décrit toujours la v3. Le Rollout reste **Degraded** jusqu'au retour à la v2 dans Git, par un git revert."
+        hold: 8
+        hide: [rsb-1]
+        show: [tag-spec]
+        focus: [deploy]
+      - text: "Le canary expose peu, l'analyse mesure, l'échec annule seul."
+        hide: [ar, term, tag-spec]
+        show: [recap]
+        focus: []
