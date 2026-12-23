@@ -1,0 +1,108 @@
+# Vidéo de l'étape service-mesh/istio-ambient (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/trajet-ambient
+# Fidèle à la leçon : Istio 1.32 en mode ambient, namespace boutique, front sur node01, api sur node02,
+# redirection par istio-cni (règles dans l'espace réseau du Pod, ztunnel :15001 en sortie),
+# certificat SPIFFE par ServiceAccount signé par istiod (24 h), HBONE (HTTP/2 CONNECT en mTLS, port 15008),
+# waypoint au label istio.io/use-waypoint, qui rouvre une connexion avec sa propre identité.
+kicker: "<b>kubernetes</b> · service mesh"
+
+scenes:
+  - title: "Le décor"
+    beats:
+      - text: "Le Pod **front**, sur node01, appelle le Service **api**. Son Pod tourne sur node02."
+        hide: [cni, cert, istiod, pkt, wp, tag-plain, tag-redir, tag-15008, tag-l4, tag-direct, tag-l7, tag-wpid, recap, l-f-z1, l-z1-z2, l-z2-a, l-z1-wp, l-wp-z2, l-i-z1, l-i-z2]
+        focus: [front, api]
+      - text: "Le namespace boutique porte le label `istio.io/dataplane-mode=ambient`. Aucun Pod n'a redémarré."
+        show: [tag-plain]
+        focus: [front, tag-plain]
+      - text: "Sur chaque nœud tourne un **ztunnel** : un seul proxy, pour tous les Pods du nœud."
+        focus: [z1, z2]
+
+  - title: "La capture"
+    beats:
+      - text: "À l'inscription, l'agent **istio-cni** entre dans l'espace réseau de chaque Pod…"
+        hide: [tag-plain]
+        show: [cni]
+        focus: [cni, front]
+      - text: "… et y pose des règles iptables qui envoient le trafic sortant vers ztunnel."
+        show: [tag-redir]
+        focus: [front, tag-redir]
+      - text: "front envoie sa requête en clair, comme d'habitude. Il ne sait rien du mesh."
+        show: [pkt, l-f-z1]
+        focus: [front, pkt]
+        flow: [{ path: l-f-z1, at: 0.8, dur: 0.9 }]
+      - text: "ztunnel la reçoit sur son port **15001** : il sait de quel Pod elle vient."
+        hide: [tag-redir]
+        focus: [z1, pkt]
+
+  - title: "L'identité"
+    beats:
+      - text: "**istiod** est l'autorité de certification du mesh."
+        show: [istiod, l-i-z1, l-i-z2]
+        focus: [istiod]
+      - text: "Il a signé, pour ztunnel, un certificat par **ServiceAccount** présent sur le nœud."
+        show: [cert]
+        focus: [istiod, z1, cert]
+        flow: [{ path: l-i-z1, at: 0.6, dur: 0.9, reverse: false }]
+      - text: "L'identité de front est une adresse SPIFFE : namespace et ServiceAccount, pas l'IP. Valable 24 h."
+        focus: [cert]
+
+  - title: "Le tunnel HBONE"
+    beats:
+      - text: "ztunnel ouvre une connexion **mTLS** vers le ztunnel de node02, sur le port **15008**."
+        show: [l-z1-z2, tag-15008]
+        focus: [z1, z2, tag-15008]
+        set: [{ id: pkt-title, text: "sur le réseau" }, { id: pkt-body, text: "dst <span class='amber'>:15008</span>\nTLS · illisible" }]
+        flow: [{ path: l-z1-z2, at: 0.8, dur: 1.2 }]
+      - text: "Dedans, un **CONNECT** HTTP/2 vers l'IP du Pod api : c'est le HBONE. Une capture ne voit que du TLS."
+        focus: [pkt, tag-15008]
+
+  - title: "L'arrivée"
+    beats:
+      - text: "Le ztunnel de node02 vérifie le certificat : la connexion vient de **sa/front**."
+        hide: [tag-15008]
+        focus: [z2]
+      - text: "Il applique les politiques de couche 4 : identité, namespace, port. Jamais la méthode HTTP."
+        show: [tag-l4]
+        focus: [z2, tag-l4]
+      - text: "Autorisé : il livre la requête en clair, dans le Pod api."
+        hide: [tag-l4]
+        show: [l-z2-a, tag-direct]
+        set: [{ id: pkt-title, text: "reçu par api" }, { id: pkt-body, text: "GET /produits\nsrc front" }]
+        focus: [api, tag-direct]
+        flow: [{ path: l-z2-a, at: 0.5, dur: 0.9 }]
+      - text: "ztunnel répartit par connexion : il ne voit ni requêtes, ni codes HTTP."
+        hide: [tag-direct]
+        focus: [z1, z2]
+
+  - title: "Avec un waypoint"
+    beats:
+      - text: "Pour la couche 7, on ajoute un **waypoint** : un Envoy partagé, au label `istio.io/use-waypoint`."
+        hide: [l-z2-a]
+        show: [wp]
+        set: [{ id: pkt-title, text: "la requête de front" }, { id: pkt-body, text: "GET /produits\ndst <span class='amber'>api:80</span>" }]
+        focus: [wp]
+      - text: "ztunnel envoie maintenant la requête au waypoint, toujours en HBONE."
+        hide: [l-z1-z2]
+        show: [l-z1-wp]
+        focus: [z1, wp]
+        flow: [{ path: l-z1-wp, at: 0.5, dur: 1.2 }]
+      - text: "Le waypoint lit le HTTP : routes, délais, nouvelles tentatives, politiques de couche 7."
+        show: [tag-l7]
+        focus: [wp, tag-l7]
+      - text: "Puis il ouvre **sa propre** connexion vers api, avec **son** identité."
+        show: [l-wp-z2, tag-wpid, l-z2-a]
+        focus: [wp, z2, tag-wpid]
+        flow:
+          - { path: l-wp-z2, at: 0.5, dur: 1.2 }
+          - { path: l-z2-a, at: 1.7, dur: 0.8 }
+      - text: "À l'arrivée, ztunnel voit **sa/waypoint**, plus sa/front : une politique L4 doit autoriser le waypoint."
+        focus: [z2, tag-wpid]
+
+  - title: En résumé
+    beats:
+      - text: "Une question à poser devant chaque panne : qui traite ce trafic, ztunnel ou le waypoint ?"
+        hide: [n1, n2, front, api, cni, cert, z1, z2, istiod, pkt, wp, tag-l7, tag-wpid, l-f-z1, l-z2-a, l-z1-wp, l-wp-z2, l-i-z1, l-i-z2]
+        show: [recap]
+        hold: 10
+        focus: []

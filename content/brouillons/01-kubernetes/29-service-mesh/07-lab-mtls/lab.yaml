@@ -1,0 +1,309 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne de Docker (12/12/2026). Avant lab:test : script 01-faisabilite.sh
+# (Istio ambient tient-il en mémoire et en moins de 5 min ?), puis 06-labs.sh lab-mtls, dans
+# content/brouillons/_sauvegarde-scratchpad/ch29/. Points à vérifier en priorité :
+#   - durée du setup (pull de pilot, install-cni, ztunnel, proxyv2 : ~150 Mo compressés) ;
+#   - istio-cni chaîné à kindnet (10-kindnet.conflist) ;
+#   - la solution 6 passe en moins de 30 s sans --wait (le check est rejoué jusqu'à 120 s).
+#
+# Préparation :
+# 1. istioctl 1.32.1 sur le poste ; Gateway API v1.7.0 (canal standard) ; Istio 1.32.1 par Helm, depuis
+#    les archives des charts (versions figées) : base, istiod (profil ambient, requêtes réduites, sans HPA),
+#    istio-cni (profil ambient), ztunnel (requêtes réduites).
+# 2. boutique (hors du mesh) : api (2 Pods whoami, SA api, Service api:80), front (curl, SA front, appelle
+#    GET /produits toutes les 2 s), intrus (curl, SA intrus). dehors : externe (curl), jamais dans le mesh.
+# 3. L'image du waypoint (proxyv2 distroless) est téléchargée d'avance sur node01 (Pod « prechargement »).
+
+cluster:
+  workers: 1
+
+setup: |
+  A=amd64; case "$(uname -m)" in aarch64|arm64) A=arm64 ;; esac
+  curl -sfL https://github.com/istio/istio/releases/download/1.32.1/istioctl-1.32.1-linux-$A.tar.gz | tar -xz -C /usr/local/bin istioctl
+  C=https://blob.istio.io/istio-release/charts
+  kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml >/dev/null
+  helm install istio-base $C/base-1.32.1.tgz -n istio-system --create-namespace >/dev/null
+  helm install istiod $C/istiod-1.32.1.tgz -n istio-system --set profile=ambient --set autoscaleEnabled=false --set resources.requests.cpu=100m --set resources.requests.memory=256Mi >/dev/null
+  helm install istio-cni $C/cni-1.32.1.tgz -n istio-system --set profile=ambient >/dev/null
+  helm install ztunnel $C/ztunnel-1.32.1.tgz -n istio-system --set resources.requests.cpu=50m --set resources.requests.memory=64Mi >/dev/null
+  kubectl run prechargement --image=docker.io/istio/proxyv2:1.32.1-distroless --restart=Never --command -- pilot-agent version >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: Namespace
+  metadata: {name: boutique}
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata: {name: dehors}
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata: {name: front, namespace: boutique}
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata: {name: api, namespace: boutique}
+  ---
+  apiVersion: v1
+  kind: ServiceAccount
+  metadata: {name: intrus, namespace: boutique}
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: api, namespace: boutique}
+  spec:
+    replicas: 2
+    selector: {matchLabels: {app: api}}
+    template:
+      metadata: {labels: {app: api}}
+      spec:
+        serviceAccountName: api
+        containers: [{name: whoami, image: "traefik/whoami:v1.11.0"}]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: {name: api, namespace: boutique}
+  spec:
+    selector: {app: api}
+    ports: [{name: http, port: 80}]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: front, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: front}}
+    template:
+      metadata: {labels: {app: front}}
+      spec:
+        serviceAccountName: front
+        terminationGracePeriodSeconds: 1
+        containers:
+          - name: front
+            image: curlimages/curl:8.17.0
+            command: ["sh", "-c", "while true; do curl -s -o /dev/null -m 2 http://api/produits; sleep 2; done"]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: intrus, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: intrus}}
+    template:
+      metadata: {labels: {app: intrus}}
+      spec:
+        serviceAccountName: intrus
+        terminationGracePeriodSeconds: 1
+        containers: [{name: intrus, image: "curlimages/curl:8.17.0", command: ["sleep", "infinity"]}]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: externe, namespace: dehors}
+  spec:
+    selector: {matchLabels: {app: externe}}
+    template:
+      metadata: {labels: {app: externe}}
+      spec:
+        terminationGracePeriodSeconds: 1
+        containers: [{name: externe, image: "curlimages/curl:8.17.0", command: ["sleep", "infinity"]}]
+  YAML
+  kubectl -n istio-system rollout status deploy/istiod ds/istio-cni-node ds/ztunnel --timeout=180s >/dev/null
+  kubectl -n boutique rollout status deploy/api deploy/front deploy/intrus --timeout=120s >/dev/null
+  kubectl -n dehors rollout status deploy/externe --timeout=120s >/dev/null
+  kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/prechargement --timeout=120s >/dev/null || true
+  kubectl delete pod prechargement --wait=false >/dev/null
+  kubectl -n boutique exec deploy/front -- curl -s -m 5 -o /dev/null http://api/produits
+
+tasks:
+  - title: "Fais entrer tout le namespace boutique dans le mesh, en mode ambient, sans ajouter de conteneur aux Pods ni les redémarrer. front doit toujours joindre api."
+    hint: "Piste : en mode ambient, l'inscription se fait par un label, pas par injection. Méthode : le label istio.io/dataplane-mode, sur le namespace. Contrôle : istioctl ztunnel-config workloads, colonne PROTOCOL des Pods de boutique."
+    solution: |
+      kubectl label namespace boutique istio.io/dataplane-mode=ambient
+      kubectl -n boutique get pods                   # mêmes Pods, RESTARTS 0, 1/1
+      istioctl ztunnel-config workloads | grep -E 'NAMESPACE|boutique'   # PROTOCOL HBONE
+    check: |
+      test "$(kubectl get ns boutique -o jsonpath='{.metadata.labels.istio\.io/dataplane-mode}')" = ambient
+      if grep -q istio-proxy <<<"$(kubectl -n boutique get pods -o jsonpath='{..containers[*].name}')"; then exit 1; fi
+      W=$(istioctl ztunnel-config workloads 2>/dev/null)
+      for a in api front intrus; do
+        grep -qx HBONE <<<"$(echo "$W" | awk -v a="$a" '$1=="boutique" && index($2, a"-")==1 {print $NF}')"
+      done
+      test "$(kubectl -n boutique exec deploy/front -- curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/produits)" = 200
+
+  - type: choice
+    title: "Sur node01, capture le trafic qui entre dans un Pod api (sur sa veth, côté nœud) pendant que front l'appelle. Que vois-tu, maintenant que boutique est dans le mesh ?"
+    hint: "Piste : retrouve la veth du Pod (cat /sys/class/net/eth0/iflink dans le Pod, puis ip -o link | grep \"^N:\" sur le nœud). Méthode : kubectl debug node/node01 -it --profile=netadmin --image=nicolaka/netshoot:v0.17, puis tcpdump -ni <veth> -A -c 10 tcp. Regarde les ports et si tu lis encore « GET /produits »."
+    options:
+      - "Des connexions vers le port 15008, au contenu illisible (TLS) : plus aucune requête en clair sur le port 80"
+      - "Toujours des GET /produits en clair sur le port 80 : le chiffrement n'a lieu qu'entre deux nœuds"
+      - "Des datagrammes UDP vers le port 4789 : le mesh passe par un tunnel VXLAN"
+      - "Des connexions en clair vers le port 15001 du Pod api"
+    answer: "Des connexions vers le port 15008, au contenu illisible (TLS) : plus aucune requête en clair sur le port 80"
+    solution: |
+      kubectl -n boutique get pods -o wide                            # les Pods api sont sur node01
+      kubectl -n boutique exec deploy/api -- cat /sys/class/net/eth0/iflink
+      kubectl debug node/node01 -it --profile=netadmin --image=nicolaka/netshoot:v0.17
+      # dans le Pod de débogage :
+      ip -o link | grep "^<numéro>:"                                  # veth…
+      tcpdump -ni veth… -A -c 10 tcp                                  # … > 10.244.1.x.15008 : TLS, illisible
+    solve: kubectl -n boutique get pods -o wide
+
+  - title: "Les clients hors du mesh, comme externe (namespace dehors), ne doivent plus pouvoir joindre l'api en clair. front, lui, doit toujours y arriver. Ne mets pas dehors dans le mesh."
+    hint: "Piste : par défaut, ztunnel accepte aussi le trafic en clair (mode PERMISSIVE). Méthode : une PeerAuthentication (security.istio.io/v1) dans boutique, mtls.mode STRICT. Contrôle : kubectl -n dehors exec deploy/externe -- curl -sS -m 5 http://api.boutique/ doit échouer."
+    solution: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: security.istio.io/v1
+      kind: PeerAuthentication
+      metadata:
+        name: strict
+        namespace: boutique
+      spec:
+        mtls:
+          mode: STRICT
+      EOF
+      kubectl -n dehors exec deploy/externe -- curl -sS -m 5 http://api.boutique/; echo "code=$?"   # (56) Connection reset by peer
+      kubectl -n boutique exec deploy/front -- curl -s -o /dev/null -w '%{http_code}\n' http://api/     # 200
+    solve: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: security.istio.io/v1
+      kind: PeerAuthentication
+      metadata:
+        name: strict
+        namespace: boutique
+      spec:
+        mtls:
+          mode: STRICT
+      EOF
+    check: |
+      test -z "$(kubectl get ns dehors -o jsonpath='{.metadata.labels.istio\.io/dataplane-mode}')"
+      test "$(kubectl -n boutique exec deploy/front -- curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/)" = 200
+      if kubectl -n dehors exec deploy/externe -- curl -s -m 5 -o /dev/null http://api.boutique/; then exit 1; fi
+
+  - type: input
+    title: "Quelle identité front présente-t-il quand il appelle api ? Donne-la au format URI SPIFFE complet, comme ztunnel l'écrit dans ses journaux."
+    hint: "Piste : ztunnel journalise chaque connexion terminée, avec l'identité de chaque bout. Méthode : kubectl -n istio-system logs ds/ztunnel (ou le ztunnel de node01) | grep 'connection complete', champ src.identity. Autre voie : istioctl ztunnel-config certificates <ztunnel>.istio-system."
+    answer: "spiffe://cluster.local/ns/boutique/sa/front"
+    solution: |
+      ZT=$(kubectl -n istio-system get pod -l app=ztunnel --field-selector spec.nodeName=node01 -o name)
+      kubectl -n istio-system logs $ZT | grep 'connection complete' | grep -m1 'sa/front'
+      # … src.identity="spiffe://cluster.local/ns/boutique/sa/front" dst.identity="spiffe://cluster.local/ns/boutique/sa/api" …
+    solve: kubectl -n istio-system get pods -l app=ztunnel -o wide
+
+  - title: "Seul front peut joindre api : intrus ne doit plus rien en obtenir, ni par le Service api, ni en appelant directement l'IP d'un Pod api. front doit toujours obtenir 200."
+    hint: "Piste : une AuthorizationPolicy ALLOW qui sélectionne les Pods api est appliquée par leur ztunnel, en couche 4 : n'y mets que des attributs de couche 4. Méthode : selector app=api, une règle from.source.principals avec l'identité de front, écrite sans le préfixe spiffe://. Contrôle : intrus voit sa connexion réinitialisée (code 56 de curl)."
+    solution: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: security.istio.io/v1
+      kind: AuthorizationPolicy
+      metadata:
+        name: api-l4
+        namespace: boutique
+      spec:
+        selector:
+          matchLabels:
+            app: api
+        action: ALLOW
+        rules:
+          - from:
+              - source:
+                  principals: ["cluster.local/ns/boutique/sa/front"]
+      EOF
+      kubectl -n boutique exec deploy/front -- curl -s -o /dev/null -w '%{http_code}\n' http://api/    # 200
+      kubectl -n boutique exec deploy/intrus -- curl -sS -m 5 http://api/; echo "code=$?"            # code=56
+    solve: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: security.istio.io/v1
+      kind: AuthorizationPolicy
+      metadata:
+        name: api-l4
+        namespace: boutique
+      spec:
+        selector:
+          matchLabels:
+            app: api
+        action: ALLOW
+        rules:
+          - from:
+              - source:
+                  principals: ["cluster.local/ns/boutique/sa/front"]
+      EOF
+    check: |
+      test "$(kubectl -n boutique exec deploy/front -- curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/)" = 200
+      I="kubectl -n boutique exec deploy/intrus --"
+      if $I curl -s -m 5 -o /dev/null http://api/; then exit 1; fi
+      for ip in $(kubectl -n boutique get pods -l app=api -o jsonpath='{.items[*].status.podIP}'); do
+        if $I curl -s -m 5 -o /dev/null http://$ip/; then exit 1; fi
+      done
+
+  - title: "front ne doit plus pouvoir que lire : ses GET sur api passent, toute autre méthode est refusée par une réponse HTTP 403. intrus reste bloqué. Et personne, pas même front, ne doit pouvoir contourner ces règles en appelant directement l'IP d'un Pod api."
+    hint: "Piste : la méthode HTTP est un attribut de couche 7, que ztunnel ne sait pas lire : il faut un waypoint, et une politique attachée au Service par targetRefs. Attention : le waypoint appelle api avec sa propre identité (cluster.local/ns/boutique/sa/<nom du waypoint>). Méthode : istioctl waypoint apply -n boutique --enroll-namespace --wait ; une AuthorizationPolicy targetRefs Service api, ALLOW, from front, to methods GET ; et la politique de la question précédente n'autorise plus que l'identité du waypoint. Contrôle : un POST de front répond « RBAC: access denied »."
+    solution: |
+      istioctl waypoint apply -n boutique --enroll-namespace --wait
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: security.istio.io/v1
+      kind: AuthorizationPolicy
+      metadata:
+        name: api-l7
+        namespace: boutique
+      spec:
+        targetRefs:
+          - kind: Service
+            group: ""
+            name: api
+        action: ALLOW
+        rules:
+          - from:
+              - source:
+                  principals: ["cluster.local/ns/boutique/sa/front"]
+            to:
+              - operation:
+                  methods: ["GET"]
+      ---
+      apiVersion: security.istio.io/v1
+      kind: AuthorizationPolicy
+      metadata:
+        name: api-l4
+        namespace: boutique
+      spec:
+        selector:
+          matchLabels:
+            app: api
+        action: ALLOW
+        rules:
+          - from:
+              - source:
+                  principals: ["cluster.local/ns/boutique/sa/waypoint"]
+      EOF
+      kubectl -n boutique exec deploy/front -- curl -s -w '\n%{http_code}\n' -X POST http://api/produits   # RBAC: access denied, 403
+    solve: |
+      istioctl waypoint apply -n boutique --enroll-namespace
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: security.istio.io/v1
+      kind: AuthorizationPolicy
+      metadata: {name: api-l7, namespace: boutique}
+      spec:
+        targetRefs: [{kind: Service, group: "", name: api}]
+        action: ALLOW
+        rules:
+          - from: [{source: {principals: ["cluster.local/ns/boutique/sa/front"]}}]
+            to: [{operation: {methods: ["GET"]}}]
+      ---
+      apiVersion: security.istio.io/v1
+      kind: AuthorizationPolicy
+      metadata: {name: api-l4, namespace: boutique}
+      spec:
+        selector: {matchLabels: {app: api}}
+        action: ALLOW
+        rules:
+          - from: [{source: {principals: ["cluster.local/ns/boutique/sa/waypoint"]}}]
+      EOF
+    check: |
+      F="kubectl -n boutique exec deploy/front --"
+      I="kubectl -n boutique exec deploy/intrus --"
+      test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/produits)" = 200
+      test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST http://api/produits)" = 403
+      test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' -X DELETE http://api/produits/42)" = 403
+      test "$($I curl -s -m 5 -o /dev/null -w '%{http_code}' http://api/produits || true)" != 200
+      for ip in $(kubectl -n boutique get pods -l app=api -o jsonpath='{.items[*].status.podIP}'); do
+        test "$($F curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST http://$ip/produits || true)" != 200
+        test "$($I curl -s -m 5 -o /dev/null -w '%{http_code}' http://$ip/produits || true)" != 200
+      done

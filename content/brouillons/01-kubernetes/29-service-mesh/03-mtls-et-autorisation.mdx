@@ -1,0 +1,341 @@
+---
+title: "mTLS automatique et AuthorizationPolicy"
+description: "D'où viennent les identités SPIFFE et les certificats de 24 heures, ce que voit tcpdump avant et après l'inscription d'un namespace, PeerAuthentication en mode STRICT, puis AuthorizationPolicy : l'ordre d'évaluation, les règles de couche 4 appliquées par ztunnel, les règles de couche 7 appliquées par un waypoint, et le piège de l'identité du waypoint."
+duration: 20
+---
+
+Retour à l'audit de la leçon 1. Deux exigences : **tout** le trafic du namespace `boutique` doit être chiffré et authentifié, et l'`api` ne doit accepter que des **lectures** venant de `front`. Avec Istio en mode ambient, la première se règle avec un label et un objet ; la seconde demande de comprendre **où** chaque règle est appliquée, sans quoi on écrit des politiques qui ne protègent rien, ou qui bloquent tout.
+
+Le décor, celui du [lab mTLS](/parcours/kubernetes/service-mesh/lab-mtls) : dans `boutique`, `api` (deux Pods whoami, ServiceAccount `api`), `front` (ServiceAccount `front`, appelle `api` toutes les 2 s) et `intrus` (ServiceAccount `intrus`) ; dans `dehors`, hors du mesh, un Pod `externe`.
+
+## Les identités
+
+### Le format SPIFFE
+
+Chaque charge de travail du mesh a une identité dérivée de son ServiceAccount, au format **SPIFFE** (*Secure Production Identity Framework For Everyone*, un standard de la CNCF) :
+
+```text
+spiffe://cluster.local/ns/boutique/sa/front
+```
+
+- `cluster.local` est le **trust domain** (réglable par `meshConfig.trustDomain`) : le périmètre dans lequel les identités se font confiance ;
+- `ns/<namespace>/sa/<serviceaccount>` : tous les Pods d'un même ServiceAccount partagent la même identité. Un ServiceAccount par application n'est donc pas une coquetterie : c'est la granularité de ta sécurité. Deux applications sous le ServiceAccount `default` sont indiscernables pour le mesh.
+
+Dans les politiques, on écrit l'identité **sans** le préfixe `spiffe://` : `cluster.local/ns/boutique/sa/front`. C'est le *principal*.
+
+### Les certificats
+
+L'identité est portée par un certificat X.509 dont le champ **SAN** (*Subject Alternative Name*) contient l'URI SPIFFE. Le circuit, en ambient :
+
+<Etapes>
+<Etape title="ztunnel fabrique une clé et une demande de signature">
+Pour chaque ServiceAccount dont un Pod tourne sur son nœud, ztunnel génère une paire de clés et une CSR, comme pour un utilisateur du cluster ([Utilisateurs et certificats](/parcours/kubernetes/securite/utilisateurs-et-certificats)). La clé privée ne quitte jamais ztunnel.
+</Etape>
+<Etape title="istiod vérifie et signe">
+ztunnel envoie la CSR à istiod (port 15012), avec le jeton de son propre ServiceAccount. istiod valide ce jeton (un jeton lié à un Pod, qui encode le Pod et donc son nœud), en déduit le nœud de ztunnel, et refuse de signer une identité dont aucun Pod ne tourne sur ce nœud.
+</Etape>
+<Etape title="Rotation">
+Le certificat vaut **24 heures**. ztunnel le renouvelle avant l'échéance. Le certificat racine de l'autorité (auto-signé par istiod par défaut, valable 10 ans) est publié dans chaque namespace par le ConfigMap `istio-ca-root-cert`.
+</Etape>
+</Etapes>
+
+```bash
+$ istioctl ztunnel-config certificates ztunnel-xxxxx.istio-system
+⟪à relever : une ligne Leaf et une ligne Root par identité du nœud (spiffe://cluster.local/ns/boutique/sa/api, …/sa/front, …/sa/intrus), STATUS Available, VALID CERT true, NOT AFTER = NOT BEFORE + 24 h environ pour Leaf, + 10 ans pour Root (script 03-mtls.sh, out/03-tcpdump-identites.txt)⟫
+```
+
+En production, on ne garde pas la racine auto-signée d'istiod : on lui donne une autorité intermédiaire issue de la PKI de l'entreprise (Secret `cacerts` dans `istio-system`), ou on délègue la signature à cert-manager (projet `istio-csr`). Sinon, chaque cluster a sa propre racine, et deux clusters ne peuvent pas se faire confiance.
+
+## Ce que voit tcpdump
+
+L'expérience qui convainc un auditeur. Sur node01, capture sur la veth d'un Pod `api` ([Le chemin d'un paquet](/parcours/kubernetes/reseau-avance/chemin-d-un-paquet) pour retrouver la veth), pendant que `front` l'appelle.
+
+**Avant** l'inscription de `boutique` :
+
+```bash
+root@node01:~# tcpdump -ni veth4a1c2b3d -A -c 12 tcp
+⟪à relever : les paquets vers le port 80, avec en clair « GET /produits HTTP/1.1 », « Host: api », « User-Agent: curl/8.17.0 », puis la réponse de whoami (Hostname: api-…, IP: …) (out/03-tcpdump-identites.txt, section AVANT)⟫
+```
+
+**Après** `kubectl label namespace boutique istio.io/dataplane-mode=ambient` :
+
+```bash
+root@node01:~# tcpdump -ni veth4a1c2b3d -A -c 12 tcp
+⟪à relever : plus rien sur le port 80 ; des segments vers le port 15008, dont le contenu est illisible (enregistrements TLS 1.3, « Application Data ») (section APRÈS)⟫
+```
+
+Trois observations :
+
+- le port de destination n'est plus 80 mais **15008** : c'est le tunnel HBONE ([leçon précédente](/parcours/kubernetes/service-mesh/istio-ambient)) ;
+- le contenu est chiffré : même le chemin `/produits` n'apparaît plus ;
+- avec un client qui garde ses connexions, il y a **moins** de poignées de main que de requêtes : toutes les connexions de `sa/front` vers `sa/api` passent par la même connexion TLS.
+
+Le trafic en clair n'a pas disparu : il existe toujours **à l'intérieur** du namespace réseau du Pod, entre l'application et les sockets de ztunnel. Une capture dans le Pod (`kubectl debug` avec `--profile=netadmin`, ou `nsenter -n`) sur `lo` ou sur `eth0` avant la redirection le montrerait. Le mTLS protège le trafic **entre** Pods, pas de quelqu'un qui a déjà les droits root sur le nœud.
+
+Et les journaux de ztunnel nomment les deux bouts, avec leur identité :
+
+```bash
+$ kubectl -n istio-system logs ds/ztunnel | grep 'connection complete' | tail -2
+⟪à relever : deux lignes « info access connection complete » : direction="outbound" avec dst.addr=…:15008, puis direction="inbound", src.identity="spiffe://cluster.local/ns/boutique/sa/front", dst.identity="spiffe://cluster.local/ns/boutique/sa/api", bytes_sent, bytes_recv, duration⟫
+```
+
+## PeerAuthentication : accepter le clair ou non
+
+Inscrire `boutique` chiffre le trafic **entre Pods du mesh**. Mais un client hors mesh, comme `externe`, peut toujours appeler `api` en clair : la redirection l'envoie vers le port 15006, et ztunnel le laisse passer, sans identité. C'est le mode par défaut, **`PERMISSIVE`** : il permet de migrer un namespace sans casser ses clients.
+
+```bash
+$ kubectl -n dehors exec deploy/externe -- curl -s -o /dev/null -w '%{http_code}\n' http://api.boutique/
+⟪à relever : 200 (out/03-strict.txt)⟫
+```
+
+Pour refuser le clair, une **PeerAuthentication** :
+
+```yaml title="strict.yaml"
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: strict
+  namespace: boutique
+spec:
+  mtls:
+    mode: STRICT
+```
+
+```bash
+$ kubectl -n dehors exec deploy/externe -- curl -sS -m 5 -o /dev/null -w '%{http_code}\n' http://api.boutique/
+⟪à relever : « curl: (56) Recv failure: Connection reset by peer » (ou équivalent) et le code de sortie (out/03-strict.txt)⟫
+$ kubectl -n boutique exec deploy/front -- curl -s -o /dev/null -w '%{http_code}\n' http://api/
+⟪à relever : 200⟫
+```
+
+La portée d'une PeerAuthentication :
+
+| Où | Effet |
+| --- | --- |
+| dans `istio-system` (le *root namespace*), sans `selector` | tout le mesh |
+| dans un namespace, sans `selector` | ce namespace |
+| avec `selector` | les Pods sélectionnés ; `portLevelMtls` règle un port à part |
+
+Le plus spécifique l'emporte. Deux particularités d'ambient :
+
+- **`DISABLE` ne désactive rien** : HBONE implique le mTLS. Une PeerAuthentication en `DISABLE` est traitée comme `PERMISSIVE` : le clair est accepté, mais le trafic entre Pods du mesh reste chiffré ;
+- les sondes du kubelet (`169.254.7.127`) passent toujours, même en `STRICT`.
+
+En production, on passe un namespace en `STRICT` **après** avoir vérifié que plus aucun client ne l'appelle en clair. La métrique `istio_tcp_connections_opened_total` de ztunnel porte le label `connection_security_policy` : tant qu'on y voit autre chose que `mutual_tls` côté destination, quelqu'un parle encore en clair (leçon 5).
+
+## AuthorizationPolicy : qui a le droit
+
+### Les règles du jeu
+
+Une `AuthorizationPolicy` a une **action** (`ALLOW`, `DENY`, `CUSTOM` pour déléguer à un service externe, `AUDIT` pour journaliser) et des **règles**. Chaque règle combine :
+
+- `from` : la source (`principals`, `namespaces`, `ipBlocks`, et leurs négations `notPrincipals`…) ;
+- `to` : l'opération (`ports`, et en couche 7 : `methods`, `paths`, `hosts`) ;
+- `when` : des conditions sur des attributs (`source.principal`, `request.headers[...]`, `request.auth.claims[...]`…).
+
+Une requête correspond à une règle si **tous** les champs présents correspondent ; à une politique si **une** de ses règles correspond. L'évaluation, pour un Pod donné :
+
+1. une politique `CUSTOM` refuse → **refusé** ;
+2. une politique `DENY` correspond → **refusé** ;
+3. aucune politique `ALLOW` ne s'applique au Pod → **autorisé** ;
+4. une politique `ALLOW` correspond → **autorisé** ; sinon → **refusé**.
+
+La ligne 3 est celle qui surprend : **sans aucune politique `ALLOW`, tout passe** ; **dès qu'il en existe une, tout ce qu'elle n'autorise pas est refusé**. Une politique `ALLOW` sans règles (`spec: { action: ALLOW }` sans `rules`) ne correspond à rien : c'est la politique **allow-nothing**, le point de départ recommandé, qu'on ouvre ensuite règle par règle. À l'inverse, `rules: [{}]` (une règle vide) correspond à tout.
+
+### Couche 4 : appliquée par le ztunnel de destination
+
+Première exigence : seul `front` peut joindre `api`.
+
+```yaml title="api-l4.yaml"
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: api-l4
+  namespace: boutique
+spec:
+  selector:
+    matchLabels:
+      app: api
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/boutique/sa/front"]
+```
+
+Une politique avec un **`selector`** (ou sans, pour tout le namespace) est appliquée par le **ztunnel du Pod destination**, à l'arrivée de la connexion. ztunnel ne lit pas le HTTP : il ne peut utiliser que des attributs de couche 4.
+
+| Côté | Attributs que ztunnel sait appliquer |
+| --- | --- |
+| `from.source` | `principals`, `namespaces`, `ipBlocks` (et leurs `not…`) |
+| `to.operation` | `ports` (et `notPorts`) |
+| `when` | `source.ip`, `source.namespace`, `source.principal`, `destination.ip`, `destination.port` |
+
+```bash
+$ kubectl -n boutique exec deploy/front -- curl -s -o /dev/null -w '%{http_code}\n' http://api/
+⟪à relever : 200 (out/03-autorisation.txt)⟫
+$ kubectl -n boutique exec deploy/intrus -- curl -sS -m 5 http://api/
+⟪à relever : « curl: (56) Recv failure: Connection reset by peer », « command terminated with exit code 56 »⟫
+```
+
+Un refus de couche 4 n'est pas une réponse HTTP : ztunnel **ferme la connexion**. Le client voit une connexion réinitialisée (code de sortie 56 de curl), pas un `403`. Dans les journaux de ztunnel, la connexion refusée apparaît avec sa raison ⟪à relever : la ligne exacte (error … policy rejection / denied), out/03-autorisation.txt⟫.
+
+### Le piège : une règle de couche 7 sans waypoint
+
+Deuxième exigence : `front` en lecture seule. Le réflexe est d'ajouter la méthode à la politique précédente :
+
+```yaml
+      to:
+        - operation:
+            methods: ["GET"]
+```
+
+Avec un `selector`, cette politique reste appliquée par ztunnel, qui ne sait pas lire une méthode HTTP. Istio a fait un choix de sécurité : une règle qui contient un attribut que l'appliquant ne comprend pas est **ignorée**. Les conséquences dépendent de l'action :
+
+| Politique | Ce que fait ztunnel | Résultat |
+| --- | --- | --- |
+| `ALLOW` avec un attribut L7 | la règle est ignorée, donc aucune règle `ALLOW` ne correspond | **tout est refusé**, `front` compris |
+| `DENY` avec **seulement** des attributs L7 | la règle est ignorée, donc aucune règle `DENY` ne correspond | **rien n'est refusé** |
+| `DENY` mêlant L4 et L7 dans la même entrée | seule la partie L4 est appliquée | refus **plus large** que prévu |
+
+La première ligne échoue de façon visible (`front` est cassé). La deuxième est la dangereuse : une politique « refuser les `DELETE` » ou « exiger un JWT » (`notRequestPrincipals: ["*"]`) appliquée par ztunnel ne bloque **rien**, en silence. Le statut de la politique le signale ⟪à relever : `kubectl -n boutique get authorizationpolicy api-l4 -o yaml`, section status, avec la politique ALLOW + methods (out/03-autorisation.txt)⟫. Lis toujours le statut d'une politique après l'avoir appliquée.
+
+### Couche 7 : attachée à un waypoint
+
+Les attributs HTTP demandent un proxy qui lit le HTTP : un waypoint. On en crée un pour le namespace, puis on **attache** la politique au Service avec `targetRefs` (au lieu de `selector`) :
+
+```bash
+$ istioctl waypoint apply -n boutique --enroll-namespace --wait
+```
+
+```yaml title="api-l7.yaml"
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: api-l7
+  namespace: boutique
+spec:
+  targetRefs:
+    - kind: Service
+      group: ""
+      name: api
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/boutique/sa/front"]
+      to:
+        - operation:
+            methods: ["GET"]
+```
+
+`targetRefs` peut viser un `Service` (la politique ne s'applique qu'au trafic vers ce Service, dans le waypoint qu'il utilise) ou la `Gateway` du waypoint (tout le trafic qui le traverse).
+
+Et là, tout casse, même les `GET` de `front` :
+
+```bash
+$ kubectl -n boutique exec deploy/front -- curl -sS -m 5 -w '\n%{http_code}\n' http://api/produits
+⟪à relever : connexion réinitialisée (code 56), pas de 403 (out/03-autorisation.txt, « piège »)⟫
+```
+
+C'est le piège central d'ambient. Le waypoint **ne se fait pas passer pour le client** : il ouvre sa propre connexion HBONE vers `api`, avec **sa** identité, `cluster.local/ns/boutique/sa/waypoint`. Le ztunnel d'`api` applique toujours `api-l4`, qui n'autorise que `sa/front`, et refuse le waypoint.
+
+<Schema src="/schemas/kubernetes/politiques-ambient.png" alt="Le trajet front, ztunnel, waypoint, ztunnel, api. Le waypoint applique la politique de couche 7 et voit l'identité de front. Le ztunnel de destination applique la politique de couche 4 et voit l'identité du waypoint." />
+
+Dès qu'un waypoint est sur le chemin, la répartition devient :
+
+- **la politique sur l'identité du client et sur la méthode** va dans le **waypoint** (`targetRefs`) : c'est le seul à voir les deux ;
+- **la politique du ztunnel de destination** n'autorise plus que le **waypoint**. Elle sert alors à autre chose : rendre le waypoint **obligatoire**.
+
+```yaml title="api-l4.yaml (corrigée)"
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: api-l4
+  namespace: boutique
+spec:
+  selector:
+    matchLabels:
+      app: api
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/boutique/sa/waypoint"]
+```
+
+```bash
+$ kubectl -n boutique exec deploy/front -- curl -s -w '\n%{http_code}\n' http://api/produits
+⟪à relever : la réponse de whoami, puis 200⟫
+$ kubectl -n boutique exec deploy/front -- curl -s -w '\n%{http_code}\n' -X POST http://api/produits
+⟪à relever : « RBAC: access denied », puis 403⟫
+$ kubectl -n boutique exec deploy/intrus -- curl -s -w '\n%{http_code}\n' http://api/produits
+⟪à relever : « RBAC: access denied », puis 403⟫
+```
+
+Cette fois, les refus sont des **réponses HTTP 403** avec le corps `RBAC: access denied` : c'est Envoy, dans le waypoint, qui répond. Le client voit une erreur propre, journalisée, comptée dans les métriques avec son code.
+
+### Pourquoi la politique du ztunnel reste indispensable
+
+Le waypoint d'un namespace traite par défaut le trafic adressé à un **Service** (`waypoint-for: service`). Un client qui appelle **directement l'IP d'un Pod** ne passe pas par lui. Sans `api-l4`, `intrus` contournerait la politique L7 :
+
+```bash
+$ kubectl -n boutique get pod -l app=api -o jsonpath='{.items[0].status.podIP}'
+10.244.1.12
+$ kubectl -n boutique exec deploy/intrus -- curl -sS -m 5 http://10.244.1.12/
+⟪à relever : avec api-l4 (waypoint seul autorisé) : connexion réinitialisée, code 56 ; sans api-l4 : 200, la politique L7 contournée⟫
+```
+
+Il en va de même si le waypoint est supprimé ou si le label `istio.io/use-waypoint` est retiré : ztunnel envoie alors le trafic en direct, sans erreur, et seule la politique de couche 4 « waypoint uniquement » empêche le contournement. La documentation d'Istio appelle ce motif *require waypoint* : une politique L7 attachée au waypoint, plus une politique L4 sur les Pods qui n'autorise que l'identité du waypoint.
+
+## NetworkPolicy et mesh : la défense en profondeur
+
+Istio n'est pas un CNI et ne contourne jamais une NetworkPolicy. Les deux se cumulent :
+
+- la NetworkPolicy agit **avant** ztunnel, sur le nœud : elle bloque même ce qui n'est pas dans le mesh, et même si un proxy est mal configuré ;
+- elle doit laisser passer ce dont le mesh a besoin : le port **15008** en entrée des Pods inscrits, et **`169.254.7.127/32`** pour les sondes.
+
+```yaml title="NetworkPolicy compatible avec ambient"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-entree
+  namespace: boutique
+spec:
+  podSelector:
+    matchLabels:
+      app: api
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - port: 80
+        - port: 15008
+    - from:
+        - ipBlock:
+            cidr: 169.254.7.127/32
+```
+
+## Essaie
+
+Tout ce qui précède est le [lab mTLS](/parcours/kubernetes/service-mesh/lab-mtls), dans l'ordre : inscrire, capturer, passer en `STRICT`, retrouver une identité, écrire la politique L4, puis la politique L7 sans tomber dans le piège du waypoint.
+
+## Les erreurs et les modes de défaillance
+
+- **`curl: (56) Recv failure: Connection reset by peer`** : un refus de **couche 4** (ztunnel) : politique L4, `STRICT` contre un client hors mesh, ou politique `ALLOW` contenant un attribut L7 appliquée sans waypoint.
+- **`RBAC: access denied` et un 403** : un refus de **couche 7**, par un waypoint (ou un sidecar).
+- **Tout casse dès qu'on ajoute un waypoint** : une politique L4 qui autorise l'identité du client au lieu de celle du waypoint (`sa/<nom de la Gateway>`).
+- **Une politique L7 qui ne protège rien** : `DENY` sur des méthodes ou chemins avec un `selector` (appliquée par ztunnel, ignorée), client hors mesh ou appel par IP de Pod qui ne traverse pas le waypoint. Vérifie le statut de la politique et `istioctl ztunnel-config services`.
+- **Un principal mal écrit** : `spiffe://cluster.local/ns/…` dans `principals` (le préfixe ne s'écrit pas), ou un ServiceAccount différent de celui qu'on croit (`kubectl get pod -o jsonpath='{.spec.serviceAccountName}'`).
+- **Deux applications indiscernables** : elles partagent le ServiceAccount `default`. Donne un ServiceAccount à chaque application.
+
+## À retenir
+
+- Identité = `spiffe://<trust domain>/ns/<ns>/sa/<sa>` ; dans les politiques, le principal s'écrit `cluster.local/ns/<ns>/sa/<sa>`. Le ServiceAccount est la granularité de la sécurité.
+- ztunnel obtient d'istiod un certificat de **24 h** par ServiceAccount de son nœud ; la racine est auto-signée par défaut : à remplacer en production.
+- Après inscription, tcpdump entre Pods ne voit plus que du **TLS vers le port 15008**.
+- **PeerAuthentication** : `PERMISSIVE` par défaut, `STRICT` refuse le clair (connexion réinitialisée) ; `DISABLE` = `PERMISSIVE` en ambient.
+- **AuthorizationPolicy** : CUSTOM, puis DENY, puis ALLOW ; sans ALLOW tout passe, avec une ALLOW tout le reste est refusé.
+- `selector` → appliquée par le **ztunnel de destination**, couche 4 seulement ; un attribut L7 y est **ignoré** (ALLOW → tout refusé, DENY → rien refusé). `targetRefs` → appliquée par le **waypoint**, couche 7, refus en **403**.
+- Le waypoint se présente avec **sa propre identité** : la politique L4 des Pods doit autoriser le waypoint, et ne plus autoriser que lui pour rendre le passage obligatoire.
+- NetworkPolicy en plus, jamais à la place : ouvrir **15008** et **169.254.7.127/32**.

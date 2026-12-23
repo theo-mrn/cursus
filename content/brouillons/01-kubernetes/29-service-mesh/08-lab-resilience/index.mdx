@@ -1,0 +1,39 @@
+---
+title: "Lab : rendre un service fiable avec le mesh"
+description: "Un Service dont un Pod renvoie 503 une fois sur deux et un autre répond en 2 s : diagnostiquer Pod par Pod, passer par un waypoint, retenter les 503, couper les réponses lentes, lire les response flags, puis écarter les Pods malades jusqu'à moins de 1 % d'erreurs vues par le client."
+duration: 25
+---
+
+Ce cluster a **Istio 1.32.1** installé en mode ambient (istiod, istio-cni, ztunnel), et les CRD de **Gateway API v1.7.0**. La commande `istioctl` est disponible dans ton terminal.
+
+Dans le namespace `boutique`, **hors du mesh** au départ, le Service `stock` (port 8080) répartit le trafic sur 4 Pods fortio :
+
+| Deployment | Pods | Comportement |
+| --- | --- | --- |
+| `stock-a` | 2 | sain |
+| `stock-b` | 1 | à découvrir |
+| `stock-c` | 1 | à découvrir |
+| `client` | 1 | le Pod d'où tu mesures, avec `fortio load` |
+
+L'image fortio n'a pas de shell : on exécute directement son binaire. Une mesure type, 80 requêtes envoyées par 4 connexions, sans limite de débit :
+
+```bash
+$ kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 80 -timeout 5s http://stock:8080/
+```
+
+Les lignes à lire dans la sortie : `Code 200 : 76 (95.0 %)` (une ligne par code HTTP), `Aggregated Function Time : count 80 avg … +/- … min … max …` (en secondes) et `# target 99% …`.
+
+<Encadre type="attention" title="On répare le trafic, pas les Pods">
+`stock-b` et `stock-c` représentent une dépendance que tu ne contrôles pas. Ne modifie ni les Deployments ni le Service `stock`, et ne les retire pas de la route : les vérifications contrôlent qu'ils sont toujours là, avec les mêmes arguments. Tout se règle avec des objets du mesh (HTTPRoute, DestinationRule).
+</Encadre>
+
+| Pour… | Rappel |
+| --- | --- |
+| créer un waypoint et l'associer au namespace | `istioctl waypoint apply -n boutique --enroll-namespace --wait` |
+| vérifier quel waypoint sert `stock` | `istioctl ztunnel-config services` (colonne `WAYPOINT`) |
+| voir la route que le waypoint applique | `istioctl proxy-config route deploy/waypoint -n boutique -o json` |
+| voir l'état des Pods vu par le waypoint | `istioctl proxy-config endpoint deploy/waypoint -n boutique \| grep stock` |
+| lire les métriques du waypoint | `kubectl -n boutique port-forward deploy/waypoint 15020:15020`, puis `curl -s localhost:15020/stats/prometheus` |
+| les compteurs d'éjection | `kubectl -n boutique exec deploy/waypoint -- pilot-agent request GET stats \| grep outlier` |
+
+Les leçons utiles : [Gestion du trafic](/parcours/kubernetes/service-mesh/gestion-du-trafic) et [Observer le mesh](/parcours/kubernetes/service-mesh/observer-le-mesh).

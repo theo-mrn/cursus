@@ -1,0 +1,308 @@
+---
+title: "Istio en mode ambient : ztunnel, waypoints, sans sidecar"
+description: "Installer Istio 1.32 en mode ambient avec Helm, puis le démonter pièce par pièce : istio-cni qui installe des règles de redirection dans le namespace réseau de chaque Pod, ztunnel qui ouvre ses sockets dedans et parle HBONE (mTLS et HTTP/2 CONNECT sur le port 15008), les waypoints Envoy déclarés par Gateway API pour la couche 7, et ce qui change par rapport au mode sidecar."
+duration: 22
+video: /videos/kubernetes/trajet-ambient.mp4
+---
+
+Le mode historique d'Istio place un Envoy **dans chaque Pod**. Il marche, mais il a quatre défauts que toutes les équipes qui l'ont exploité connaissent :
+
+- **inscrire un Pod, c'est le réécrire** : un webhook d'admission ([chapitre 21](/parcours/kubernetes/admission/webhooks)) ajoute le conteneur `istio-proxy` et un conteneur d'init ; il faut **redémarrer** chaque Pod pour qu'il entre dans le mesh, et à chaque mise à jour du plan de données ;
+- **un Envoy par Pod** : 2 000 Pods, 2 000 Envoy, chacun avec sa mémoire, sa configuration xDS, son CPU, même pour un Pod qui n'a besoin que de mTLS ;
+- **l'ordre de démarrage** : l'application démarre avant son proxy et ses premières requêtes échouent ; un Job ne se termine jamais parce que le sidecar continue de tourner. Les [sidecars natifs](/parcours/kubernetes/sante/sidecars-natifs) de Kubernetes ont réglé ce point, et Istio les utilise par défaut depuis la version 1.27 ;
+- **le proxy partage le sort de l'application** : même Pod, mêmes limites, même cycle de vie.
+
+Le mode **ambient** sépare les deux métiers du proxy : la sécurité de couche 4 (mTLS, identité, autorisation sur l'identité) dans un proxy **par nœud**, et le traitement de couche 7 (HTTP) dans des proxies **partagés**, déployés seulement là où il faut. Cette leçon l'installe sur un cluster de lab, puis suit le trajet d'une connexion.
+
+## Les quatre pièces
+
+| Pièce | Forme | Rôle |
+| --- | --- | --- |
+| **istiod** | Deployment (`istio-system`) | plan de contrôle : surveille l'API, pousse la config par xDS, autorité de certification |
+| **istio-cni** | DaemonSet `istio-cni-node` + un plugin CNI chaîné | inscrit les Pods : installe les règles de redirection **dans le namespace réseau de chaque Pod** |
+| **ztunnel** | DaemonSet | proxy de couche 4 écrit en Rust : mTLS, identités, autorisation L4, métriques TCP |
+| **waypoint** | Deployment Envoy, déclaré par une `Gateway` | proxy de couche 7, facultatif : routage HTTP, nouvelles tentatives, politiques sur la méthode ou le chemin |
+
+<Schema src="/schemas/kubernetes/ambient-ou-sidecar.png" alt="À gauche, le mode sidecar : chaque Pod contient un Envoy. À droite, le mode ambient : un ztunnel par nœud pour la couche 4, et un waypoint partagé pour la couche 7, utilisé seulement par les Services qui en ont besoin." />
+
+## Installer Istio en mode ambient
+
+Istio s'installe avec `istioctl install --set profile=ambient` ou avec Helm. On prend Helm ([chapitre 16](/parcours/kubernetes/packaging/helm)), parce que c'est ce qu'on versionne en production, et parce qu'on voit chaque pièce. L'ordre compte :
+
+<Etapes>
+<Etape title="Gateway API">
+Les waypoints sont des objets `Gateway` : les CRD de Gateway API doivent exister. Le lab installe le canal **standard v1.7.0**, celui du [chapitre 12](/parcours/kubernetes/ingress/gateway-api). (La documentation d'Istio installe le canal *experimental* de la même version ; il n'est utile que pour des fonctions encore expérimentales, comme `XBackend`.)
+</Etape>
+<Etape title="base">
+Les 15 CRD d'Istio et les rôles de cluster. Rien ne tourne encore.
+</Etape>
+<Etape title="istiod, avec le profil ambient">
+`--set profile=ambient` active la prise en charge d'ambient dans istiod (HBONE, découverte des charges de travail pour ztunnel) et choisit les images *distroless* (sans shell ni gestionnaire de paquets).
+</Etape>
+<Etape title="istio-cni, avec le profil ambient">
+Le DaemonSet qui va inscrire les Pods.
+</Etape>
+<Etape title="ztunnel">
+Le DaemonSet du plan de données. Il attend istiod pour ses certificats.
+</Etape>
+</Etapes>
+
+Le lab installe les charts directement depuis leur archive, à version figée, sans passer par l'index du dépôt :
+
+```bash
+$ kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+$ helm install istio-base https://blob.istio.io/istio-release/charts/base-1.32.1.tgz -n istio-system --create-namespace
+$ helm install istiod https://blob.istio.io/istio-release/charts/istiod-1.32.1.tgz -n istio-system --set profile=ambient --set autoscaleEnabled=false --set resources.requests.cpu=100m --set resources.requests.memory=256Mi
+$ helm install istio-cni https://blob.istio.io/istio-release/charts/cni-1.32.1.tgz -n istio-system --set profile=ambient
+$ helm install ztunnel https://blob.istio.io/istio-release/charts/ztunnel-1.32.1.tgz -n istio-system --set resources.requests.cpu=50m --set resources.requests.memory=64Mi
+```
+
+Les options en plus de la documentation sont là pour un cluster de lab. Les **requêtes** par défaut des charts sont dimensionnées pour la production : istiod demande `500m` et **2 Gi**, ztunnel `200m` et **512 Mi** par nœud (le chart précise que c'est « assez pour environ 200 000 Pods ou 100 000 connexions ouvertes »), istio-cni `100m` et `100Mi`. Ce sont des réservations pour le scheduler, pas une consommation ([chapitre 22](/parcours/kubernetes/performance/memoire-et-oom)) ; sur un petit cluster, elles suffisent à rendre des Pods non planifiables. `autoscaleEnabled=false` retire le HPA d'istiod.
+
+```bash
+$ kubectl -n istio-system get pods -o wide
+⟪à relever : istiod (1), istio-cni-node (2 : controlplane et node01), ztunnel (2), tous 1/1 Running, avec les nœuds (script 01-faisabilite.sh, out/01-faisabilite.txt)⟫
+```
+
+⟪à relever : le temps de chaque étape et la mémoire ajoutée par Istio sur chaque nœud (docker stats avant et après), out/01-faisabilite.txt. Donner ici : « installation en N s ; istiod X Mo, ztunnel Y Mo par nœud, istio-cni Z Mo par nœud ».⟫
+
+## Inscrire un namespace
+
+```bash
+$ kubectl label namespace boutique istio.io/dataplane-mode=ambient
+namespace/boutique labeled
+```
+
+C'est tout. Aucun Pod n'a redémarré, aucun conteneur n'a été ajouté :
+
+```bash
+$ kubectl -n boutique get pods
+⟪à relever : api (2), front, intrus : READY 1/1, RESTARTS 0, AGE inchangé (out/02-redirection.txt)⟫
+```
+
+Le label se pose sur un namespace ou sur un Pod (le Pod l'emporte). `istio.io/dataplane-mode=none` sur un Pod l'exclut d'un namespace inscrit. Trois cas ne sont jamais inscrits : les namespaces de la liste d'exclusion d'istio-cni (`kube-system` par défaut), les Pods en `hostNetwork` (ils n'ont pas de namespace réseau à eux), et les Pods qui ont déjà un sidecar (annotation `sidecar.istio.io/status`).
+
+La vue de ztunnel, avec `istioctl` :
+
+```bash
+$ istioctl ztunnel-config workloads
+⟪à relever : les Pods de boutique avec PROTOCOL HBONE, ceux de dehors et de kube-system en TCP, colonne WAYPOINT à None (out/02-redirection.txt)⟫
+```
+
+La colonne **PROTOCOL** dit comment ztunnel joindra ce Pod : `HBONE` s'il est dans le mesh (tunnel chiffré), `TCP` sinon (connexion directe, en clair).
+
+## Comment le trafic est capturé
+
+C'est le point le plus délicat d'ambient, et une question de sécurité : la documentation d'Istio le dit sans détour, si ztunnel peut être contourné, les politiques d'autorisation peuvent l'être aussi.
+
+Les premières versions d'ambient (2022-2023) redirigeaient le trafic depuis le nœud, avec des règles et des tunnels sur l'hôte. Cela entrait en conflit avec les CNI qui font eux-mêmes des choses sur l'hôte (Cilium, Calico…). Depuis **Istio 1.21**, la redirection se fait **dans le namespace réseau du Pod**, et le mode ambient fonctionne avec n'importe quel CNI. La séquence, quand un Pod naît dans un namespace inscrit :
+
+<Etapes>
+<Etape title="Le plugin chaîné prévient l'agent">
+containerd appelle les plugins CNI de la configuration, dans l'ordre ([CNI et communication](/parcours/kubernetes/services/cni-et-communication)). Le CNI principal (ici kindnet) crée la veth et l'adresse. Puis le plugin `istio-cni`, chaîné **après** lui, prévient l'agent `istio-cni-node` du nœud. C'est son seul rôle. Pour un Pod qui existait déjà, c'est l'agent lui-même qui voit le label arriver, par l'API.
+</Etape>
+<Etape title="L'agent installe les règles dans le netns du Pod">
+L'agent entre dans le namespace réseau du Pod et y écrit des règles iptables qui renvoient tout le TCP entrant et sortant vers des ports locaux.
+</Etape>
+<Etape title="L'agent passe le netns à ztunnel">
+Par une socket Unix (`/var/run/ztunnel/ztunnel.sock`), l'agent envoie à ztunnel un **descripteur de fichier** qui désigne le namespace réseau du Pod.
+</Etape>
+<Etape title="ztunnel ouvre ses sockets dans le Pod">
+Avec ce descripteur, ztunnel, qui tourne dans son propre Pod, crée des sockets d'écoute **à l'intérieur** du namespace réseau de l'application. Linux le permet : une socket appartient au namespace dans lequel elle a été créée, pas à celui du processus qui la détient. ztunnel lance une tâche dédiée à ce Pod, dans le même processus.
+</Etape>
+</Etapes>
+
+Résultat : vus de l'intérieur du Pod, des ports écoutent alors que l'application ne les a jamais ouverts. Sur le nœud, avec `nsenter` dans le namespace réseau du conteneur ([Le chemin d'un paquet](/parcours/kubernetes/reseau-avance/chemin-d-un-paquet)) :
+
+```bash
+root@node01:~# PID=$(crictl inspect $(crictl ps -q --name whoami | head -1) | grep -m1 '"pid"' | tr -dc 0-9)
+root@node01:~# nsenter -t $PID -n ss -ntlp
+⟪à relever : LISTEN sur *:15001, *:15006, *:15008, 127.0.0.1:15080 (et 15053 en UDP/TCP pour le DNS), aucun processus affiché (les sockets appartiennent à ztunnel, hors de ce namespace de PID) ; plus le port 80 de whoami (out/02-redirection.txt)⟫
+```
+
+| Port (dans le Pod) | Rôle |
+| --- | --- |
+| 15001 | trafic **sortant** du Pod, capturé |
+| 15006 | trafic **entrant** en clair (un client hors mesh) |
+| 15008 | trafic **entrant** HBONE (un client dans le mesh) |
+| 15053 | DNS sortant, capturé (option `dnsCapture`, activée par défaut) |
+| 15080 | sortie par SOCKS5, pour un usage explicite |
+
+Et les règles qui y mènent :
+
+```bash
+root@node01:~# nsenter -t $PID -n iptables-save
+⟪à relever : la sortie complète. Attendu, d'après la documentation d'Istio 1.32 :
+*mangle
+-A PREROUTING -j ISTIO_PRERT
+-A OUTPUT -j ISTIO_OUTPUT
+-A ISTIO_OUTPUT -m connmark --mark 0x111/0xfff -j CONNMARK --restore-mark …
+-A ISTIO_PRERT -m mark --mark 0x539/0xfff -j CONNMARK --set-xmark 0x111/0xfff
+-A ISTIO_PRERT -s 169.254.7.127/32 -p tcp -m tcp -j ACCEPT
+-A ISTIO_PRERT ! -d 127.0.0.1/32 -i lo -p tcp -j ACCEPT
+-A ISTIO_PRERT -p tcp -m tcp --dport 15008 -m mark ! --mark 0x539/0xfff -j TPROXY --on-port 15008 --on-ip 0.0.0.0 --tproxy-mark 0x111/0xfff
+-A ISTIO_PRERT -p tcp -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A ISTIO_PRERT ! -d 127.0.0.1/32 -p tcp -m mark ! --mark 0x539/0xfff -j TPROXY --on-port 15006 --on-ip 0.0.0.0 --tproxy-mark 0x111/0xfff
+*nat
+-A OUTPUT -j ISTIO_OUTPUT
+-A ISTIO_OUTPUT -d 169.254.7.127/32 -p tcp -m tcp -j ACCEPT
+-A ISTIO_OUTPUT -p tcp -m mark --mark 0x111/0xfff -j ACCEPT
+-A ISTIO_OUTPUT ! -d 127.0.0.1/32 -o lo -j ACCEPT
+-A ISTIO_OUTPUT ! -d 127.0.0.1/32 -p tcp -m mark ! --mark 0x539/0xfff -j REDIRECT --to-ports 15001
+(plus les règles DNS vers 15053)⟫
+```
+
+Comment les lire :
+
+- **en sortie** (table `nat`, `OUTPUT`) : tout TCP qui ne va pas vers `127.0.0.1` est redirigé vers **15001**, sauf s'il porte la marque `0x539` (1337 en décimal). Cette marque, ztunnel la pose sur **ses propres** sockets : sans elle, ses connexions sortantes seraient redirigées vers lui-même, à l'infini ;
+- **en entrée** (table `mangle`, `PREROUTING`) : le TCP vers le port **15008** part vers le listener HBONE, le reste vers **15006**. La cible est **TPROXY**, pas un DNAT : le paquet garde sa destination d'origine, et ztunnel la lit sur la socket pour savoir quel port de l'application était visé ;
+- **`169.254.7.127`** : les sondes du kubelet. Elles viennent du nœud, en clair, sans identité. istio-cni les réécrit (SNAT) avec cette adresse link-local, et les règles les laissent passer sans politique. Conséquence directe : **une NetworkPolicy qui refuse tout en entrée doit autoriser `169.254.7.127/32`**, sinon les sondes échouent dès l'inscription du namespace.
+
+### Et avec kindnet ?
+
+Le CNI du lab est kindnet : un plugin `ptp` (une veth par Pod, une route par Pod), l'IPAM `host-local` et `portmap`, dans `/etc/cni/net.d/10-kindnet.conflist`. istio-cni est un plugin **chaîné** (option `chained: true` du chart, par défaut) : il s'ajoute à la fin de la liste `plugins` de ce fichier, et ses binaires vont dans `/opt/cni/bin`, les emplacements standard. kindnet ne fait rien dans le namespace réseau du Pod au-delà de l'interface et de la route : aucune règle n'y entre en conflit avec celles d'istio-cni. La documentation d'Istio elle-même montre des sorties relevées sur kind (nœuds `ambient-worker`). Deux points à surveiller :
+
+```bash
+root@node01:~# cat /etc/cni/net.d/10-kindnet.conflist
+⟪à relever : la liste plugins avec ptp, portmap, puis istio-cni (et sa configuration : kubeconfig, ambient_enabled…) (out/01-faisabilite.txt)⟫
+```
+
+- **si kindnet réécrit sa configuration** (au redémarrage de son DaemonSet), le plugin istio-cni disparaît du fichier ; l'agent istio-cni surveille le fichier et se réinsère ⟪à relever : le comportement réel après `kubectl -n kube-system rollout restart ds/kindnet`, out/01-faisabilite.txt⟫ ;
+- **kindnet applique les NetworkPolicy** (il embarque un moteur de NetworkPolicy) : les règles de la section précédente s'appliquent (15008 et `169.254.7.127`).
+
+Avec d'autres CNI, la documentation d'Istio liste des réglages : Cilium doit tourner avec `cni.exclusive=false` (sinon il retire les autres plugins de la configuration) et sans `bpf.masquerade` ; certaines plateformes (GKE, k3s, k3d, minikube, MicroK8s, OpenShift) rangent leurs fichiers CNI ailleurs et demandent `--set global.platform=…`.
+
+## ztunnel : un proxy pour tous les Pods du nœud
+
+ztunnel est un proxy **multi-locataire** : un seul processus sert tous les Pods inscrits de son nœud. D'où trois propriétés :
+
+- **il détient les certificats des autres.** ztunnel demande à istiod un certificat pour **chaque ServiceAccount** dont un Pod tourne sur son nœud. Il s'authentifie avec sa propre identité, mais demande celle d'un autre. istiod vérifie, à partir du jeton du ServiceAccount de ztunnel qui encode le Pod et donc le nœud, que ztunnel n'obtient que les identités **de son nœud**. Un nœud compromis ne compromet donc que les identités qui y tournent. L'identité propre de ztunnel n'est jamais utilisée pour le trafic des applications ;
+- **il équilibre par connexion.** Pour un Service sans waypoint, ztunnel choisit un Pod par **round robin, à chaque connexion**, comme kube-proxy. Une connexion HTTP gardée ouverte (*keep-alive*) envoie toutes ses requêtes au même Pod. Équilibrer **par requête** demande un proxy qui comprend HTTP : un waypoint ;
+- **il passe toujours par lui-même.** Même quand `front` et `api` sont sur le même nœud, la connexion sort du Pod `front` vers ztunnel, puis entre dans `api` par ztunnel : les politiques L4 et les métriques s'appliquent de la même façon.
+
+ztunnel ne lit pas le HTTP. Il ne voit que des connexions TCP : qui (identité), vers qui, quel port, combien d'octets, combien de temps. Sa configuration xDS est réduite à l'essentiel (des adresses et des politiques d'autorisation), bien plus légère que celle d'un Envoy.
+
+## HBONE : le tunnel entre proxies
+
+Entre deux proxies du mesh, ztunnel n'envoie pas la connexion de l'application telle quelle. Il l'emballe dans **HBONE** (*HTTP-Based Overlay Network Environment*), qui combine trois standards :
+
+1. une connexion **TCP vers le port 15008** du Pod de destination ;
+2. du **mTLS** dessus, avec le certificat de l'identité source et celui de l'identité destination ;
+3. de l'**HTTP/2**, dans lequel chaque connexion de l'application devient un flux ouvert par une requête **`CONNECT`** vers l'adresse et le port d'origine (par exemple `CONNECT 10.244.1.5:80`).
+
+```text
+| IP src=10.244.1.7 dst=10.244.1.5 | TCP → 15008 | TLS (mTLS) | HTTP/2 · flux « CONNECT 10.244.1.5:80 » | octets de l'appli |
+```
+
+Deux conséquences :
+
+- **une connexion chiffrée par couple d'identités.** Toutes les connexions de `sa/front` vers `sa/api` partagent la même connexion TLS, multiplexées en flux HTTP/2 : une seule poignée de main TLS, pas une par requête ;
+- **l'application n'est pas modifiée.** Les métadonnées (identité, destination d'origine) voyagent dans le `CONNECT`, pas dans des en-têtes ajoutés aux requêtes de l'application.
+
+Le tunnel va **d'un Pod à l'autre** : ztunnel l'ouvre depuis le namespace réseau du Pod source, et le termine dans celui du Pod destination. C'est le port 15008 que voit un `tcpdump` entre les deux (leçon 3), et c'est ce port qu'une NetworkPolicy en entrée doit autoriser pour un Pod inscrit.
+
+## Les waypoints : la couche 7 à la demande
+
+Un **waypoint** est un Envoy déployé à part, pour un namespace, un Service ou un Pod. On le déclare comme une `Gateway`, avec la classe **`istio-waypoint`** :
+
+```bash
+$ istioctl waypoint generate --for service -n boutique
+```
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: waypoint
+  namespace: boutique
+  labels:
+    istio.io/waypoint-for: service
+spec:
+  gatewayClassName: istio-waypoint
+  listeners:
+    - name: mesh
+      port: 15008
+      protocol: HBONE
+```
+
+istiod voit cette `Gateway` et crée un Deployment, un Service et un ServiceAccount **du même nom** (`waypoint`) : le waypoint a donc l'identité `spiffe://cluster.local/ns/boutique/sa/waypoint`, ce qui comptera à la leçon suivante. Il n'écoute qu'en HBONE : il ne reçoit que du trafic venu d'autres proxies du mesh.
+
+Créer le waypoint ne suffit pas : il faut dire **qui l'utilise**, avec le label `istio.io/use-waypoint`. `istioctl` fait les deux à la fois :
+
+```bash
+$ istioctl waypoint apply -n boutique --enroll-namespace --wait
+✅ waypoint boutique/waypoint applied
+✅ waypoint boutique/waypoint is ready!
+✅ namespace boutique labeled with "istio.io/use-waypoint: waypoint"
+$ kubectl -n boutique get gtw waypoint
+⟪à relever : NAME waypoint, CLASS istio-waypoint, ADDRESS (ClusterIP du Service waypoint), PROGRAMMED True (out/02-waypoint.txt)⟫
+$ istioctl ztunnel-config services
+⟪à relever : les Services de boutique avec WAYPOINT = waypoint (out/02-waypoint.txt)⟫
+```
+
+Les règles de choix :
+
+- `istio.io/use-waypoint` se pose sur un **namespace**, un **Service** ou un **Pod**. Le Service l'emporte sur le namespace, le Pod aussi ; la valeur `none` retire l'usage ;
+- `istio.io/waypoint-for`, sur la `Gateway`, dit **quel trafic** le waypoint traite : `service` (par défaut : le trafic adressé à la ClusterIP d'un Service), `workload` (le trafic adressé directement à l'IP d'un Pod), `all`, ou `none` ;
+- un waypoint peut servir un autre namespace : sa `Gateway` doit l'autoriser (`allowedRoutes`), et le Service consommateur porte en plus `istio.io/use-waypoint-namespace`.
+
+Le chemin devient alors : ztunnel du client → **waypoint** (HBONE) → ztunnel du Pod destination (HBONE). Le waypoint applique les routes et les politiques, et pour un Service, **choisit lui-même le Pod**, requête par requête.
+
+Trois subtilités qui font des incidents :
+
+- **le waypoint appartient à la destination.** En sidecar, c'est le proxy du **client** qui applique le routage. En ambient, c'est le waypoint du Service **appelé**. Les règles sont donc écrites par l'équipe qui possède le service, et s'appliquent à tous ses clients du mesh ;
+- **seul un client du mesh passe par le waypoint.** Un Pod hors mesh ne sait rien des waypoints : il joint le Pod directement. Les sidecars et les passerelles d'entrée ne passent pas non plus par les waypoints, sauf réglage explicite (`istio.io/ingress-use-waypoint`). Les politiques L7 ne s'appliquent pas à ces chemins ;
+- **un waypoint absent ne bloque rien.** Si le label désigne un waypoint qui n'existe pas, ou qui n'a pas d'adresse, ztunnel envoie le trafic **directement** à la destination, sans erreur. Le Service porte alors une condition `istio.io/WaypointBound` qui le signale ⟪à relever : `kubectl -n boutique get svc api -o jsonpath='{.status.conditions}'` avec un label vers un waypoint inexistant (out/02-waypoint.txt)⟫. La leçon 3 montre comment rendre le passage par le waypoint obligatoire.
+
+## Sidecar ou ambient
+
+| | Sidecar | Ambient |
+| --- | --- | --- |
+| inscrire un Pod | webhook d'injection, redémarrage | label, sans redémarrage |
+| proxy L4 (mTLS) | Envoy dans le Pod | ztunnel, un par nœud |
+| proxy L7 | Envoy dans le Pod, **côté client et côté serveur** | waypoint, **côté destination**, seulement si demandé |
+| coût en mémoire | par Pod | par nœud + par waypoint |
+| mettre à jour le plan de données | redémarrer tous les Pods | faire tourner les DaemonSets et les waypoints |
+| rayon d'impact d'une panne de proxy | un Pod | **tous les Pods inscrits du nœud** (ztunnel) |
+| API de routage recommandée | VirtualService ou Gateway API | **Gateway API** (`VirtualService` en alpha, à ne pas mélanger) |
+| `EnvoyFilter` | supporté | non supporté sur les waypoints |
+| maturité | stable depuis 2018 | stable depuis Istio 1.24 (novembre 2024) |
+
+Le choix n'est pas exclusif : un même mesh peut avoir des namespaces en sidecar et d'autres en ambient, qui se parlent en HBONE. Un namespace ne doit pas porter les deux labels (`istio-injection=enabled` et `istio.io/dataplane-mode=ambient`) ; si c'est le cas, le sidecar l'emporte.
+
+Le rayon d'impact mérite qu'on s'y arrête : un ztunnel qui redémarre ou qui plante touche toutes les connexions des Pods inscrits de son nœud. C'est le prix de la mutualisation, comme pour kube-proxy ou le CNI. En échange, ztunnel est petit, sans couche 7, et se met à jour comme n'importe quel DaemonSet.
+
+## Essaie
+
+Le [lab mTLS](/parcours/kubernetes/service-mesh/lab-mtls) démarre avec Istio 1.32.1 installé et une boutique hors du mesh. Avant de répondre aux questions :
+
+<Etapes>
+<Etape title="Regarder ce qu'Istio a installé">
+`kubectl -n istio-system get ds,deploy`, puis sur node01 (onglet ssh) : `cat /etc/cni/net.d/10-kindnet.conflist`. Où est le plugin istio-cni dans la liste ?
+</Etape>
+<Etape title="Inscrire et observer">
+Pose le label `istio.io/dataplane-mode=ambient` sur `boutique`. Vérifie que les Pods n'ont pas redémarré, puis `istioctl ztunnel-config workloads`. Lis les journaux de ztunnel : `kubectl -n istio-system logs ds/ztunnel | grep inpod`.
+</Etape>
+<Etape title="Entrer dans le namespace réseau d'un Pod">
+Sur node01, retrouve le PID du conteneur whoami avec `crictl inspect`, puis `nsenter -t <pid> -n ss -ntlp` et `nsenter -t <pid> -n iptables-save`. Retrouve les ports 15001, 15006 et 15008.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+- **Un Pod reste en `TCP` dans `istioctl ztunnel-config workloads`** : il porte `istio.io/dataplane-mode=none`, il est en `hostNetwork`, son namespace est exclu (`kube-system`), ou il a un sidecar. Ou bien istio-cni n'est pas prêt sur ce nœud : `kubectl -n istio-system logs ds/istio-cni-node`.
+- **Des Pods démarrés avant istio-cni** : le Pod a démarré sans règles. Le contrôleur de réparation d'istio-cni (`repair.repairPods`, actif par défaut) reconfigure les Pods cassés ; sinon, supprime-les.
+- **`istioctl waypoint apply` échoue faute de CRD** ⟪à relever : le message exact quand Gateway API n'est pas installé⟫ : installe Gateway API avant les waypoints.
+- **Des sondes qui échouent après l'inscription** : une NetworkPolicy refuse `169.254.7.127`. **Des appels refusés entre Pods inscrits** : une NetworkPolicy n'autorise que le port de l'application, pas **15008**.
+- **Une règle L7 ignorée** : pas de waypoint, ou le label `istio.io/use-waypoint` pointe ailleurs, ou le client est hors mesh. `istioctl ztunnel-config services` dit quel waypoint chaque Service utilise.
+- **Des ressources réservées démesurées** : les requêtes par défaut d'istiod (2 Gi) et de ztunnel (512 Mi par nœud) empêchent de planifier des Pods sur un petit cluster. Règle-les à l'installation.
+
+## À retenir
+
+- Ambient sépare **L4** (ztunnel, un DaemonSet en Rust) et **L7** (waypoints Envoy, à la demande). On inscrit avec `istio.io/dataplane-mode=ambient`, **sans redémarrer** les Pods.
+- Installation Helm dans l'ordre : Gateway API, `base`, `istiod` et `cni` avec `profile=ambient`, `ztunnel`. Réduis les requêtes par défaut sur un petit cluster.
+- **istio-cni** (plugin chaîné + agent) installe dans le netns de chaque Pod des règles qui redirigent le sortant vers **15001**, l'entrant en clair vers **15006**, l'entrant HBONE vers **15008** (TPROXY) ; ztunnel ouvre ses sockets **dans** le netns du Pod. Ça marche avec n'importe quel CNI, kindnet compris.
+- Les sondes du kubelet arrivent de **`169.254.7.127`** ; les Pods inscrits reçoivent sur **15008** : deux exceptions à prévoir dans les NetworkPolicy.
+- **HBONE** = TCP vers 15008 + mTLS + HTTP/2 `CONNECT`, une connexion par couple d'identités.
+- ztunnel tient un certificat par ServiceAccount de son nœud (istiod vérifie le nœud), équilibre **par connexion**, et ne lit pas le HTTP.
+- Un **waypoint** = une `Gateway` de classe `istio-waypoint` ; `istio.io/use-waypoint` (namespace, Service, Pod) et `istio.io/waypoint-for` (service, workload, all). Il appartient à la **destination**, ne voit que les clients du mesh, et un waypoint absent laisse passer le trafic en direct.

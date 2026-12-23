@@ -1,0 +1,202 @@
+---
+title: "Observer le mesh : métriques, traces et graphe des services"
+description: "Ce que mesurent ztunnel (couche 4) et les waypoints (couche 7), les labels des métriques standard d'Istio et leur coût en cardinalité, les requêtes PromQL qui répondent aux questions d'astreinte, les traces produites par les waypoints et ce que l'application doit propager, l'état du plan de contrôle, et Kiali en aperçu."
+duration: 15
+---
+
+Le lab résilience se termine : le client voit moins de 1 % d'erreurs. Mais trois questions restent sans réponse, et ce sont celles qu'on te posera en astreinte :
+
+- **combien** d'erreurs chaque service renvoie-t-il **réellement**, avant les nouvelles tentatives ?
+- **qui** appelle qui, et ce trafic est-il chiffré partout ?
+- **où** part le temps d'une requête qui traverse cinq services ?
+
+Le mesh y répond en partie gratuitement, parce qu'il voit passer chaque connexion et, avec un waypoint, chaque requête. Cette leçon suppose le [chapitre 26](/parcours/kubernetes/observabilite/prometheus) : Prometheus, PromQL et OpenTelemetry n'y sont pas réexpliqués.
+
+## Deux sources, deux niveaux de détail
+
+| Source | Port, chemin | Ce qu'elle voit | Métriques Istio |
+| --- | --- | --- | --- |
+| **ztunnel** (par nœud) | `15020`, `/metrics` | des connexions TCP | `istio_tcp_connections_opened_total`, `istio_tcp_connections_closed_total`, `istio_tcp_sent_bytes_total`, `istio_tcp_received_bytes_total` |
+| **waypoint** (par namespace ou Service) | `15020`, `/stats/prometheus` (métriques d'Istio et d'Envoy fusionnées) ; `15090` pour Envoy seul | des requêtes HTTP | `istio_requests_total`, `istio_request_duration_milliseconds`, `istio_request_bytes`, `istio_response_bytes`, plus les métriques TCP |
+| **istiod** | `15014`, `/metrics` | le plan de contrôle | `pilot_xds_pushes`, `pilot_proxy_convergence_time`, `pilot_xds`… |
+
+Les trois portent les annotations `prometheus.io/scrape: "true"` et `prometheus.io/port` (et `prometheus.io/path` pour le waypoint) : une configuration Prometheus qui découvre les Pods annotés les trouve sans rien ajouter.
+
+La conséquence pratique est importante : **sans waypoint, pas de métrique HTTP**. Un service qui n'est que dans la couche 4 a des octets et des connexions, pas de codes de réponse ni de latences. Si les tableaux de bord RED sont la raison d'adopter le mesh, il faut des waypoints, et leur coût.
+
+### Regarder à la source
+
+Avant Prometheus, la page brute. Dans le lab résilience, après quelques requêtes :
+
+```bash
+$ ZT=$(kubectl -n istio-system get pod -l app=ztunnel --field-selector spec.nodeName=node01 -o name)
+$ kubectl -n istio-system port-forward $ZT 15020:15020 &
+$ curl -s localhost:15020/metrics | grep '^istio_tcp_connections_opened_total' | head -2
+⟪à relever : deux séries avec leurs labels (reporter, source_workload=client, destination_workload=stock-a…, connection_security_policy, request_protocol="tcp"…) (script 05-observer.sh, out/05-metriques.txt)⟫
+```
+
+```bash
+$ kubectl -n boutique port-forward deploy/waypoint 15020:15020 &
+$ curl -s localhost:15020/stats/prometheus | grep '^istio_requests_total' | head -3
+⟪à relever : des séries reporter="waypoint", source_workload="client", destination_workload="stock-a" / "stock-b" / "stock-c", response_code, response_flags (out/05-metriques.txt)⟫
+```
+
+Le waypoint s'annonce avec **`reporter="waypoint"`** (un sidecar écrirait `source` ou `destination`, selon qu'il est côté client ou côté serveur). Filtre toujours sur `reporter` : sans ce filtre, une requête vue par deux proxies est comptée deux fois.
+
+## Les labels, et ce qu'ils coûtent
+
+Une série `istio_requests_total` porte une vingtaine de labels. Ceux qui servent tous les jours :
+
+| Label | Exemple | Usage |
+| --- | --- | --- |
+| `reporter` | `waypoint`, `source`, `destination` | ne compter qu'une fois |
+| `source_workload`, `source_workload_namespace` | `client`, `boutique` | qui appelle |
+| `destination_workload`, `destination_service_name` | `stock-b`, `stock` | qui répond |
+| `source_principal`, `destination_principal` | `spiffe://cluster.local/ns/boutique/sa/client` | identités |
+| `response_code` | `200`, `503`, `504` | erreurs |
+| `response_flags` | `-`, `UT`, `UO`, `UH` | qui a produit l'erreur ([leçon 4](/parcours/kubernetes/service-mesh/gestion-du-trafic)) |
+| `connection_security_policy` | `mutual_tls`, `none`, `unknown` | chiffré ou non (côté destination) |
+| `request_protocol` | `http`, `grpc`, `tcp` | protocole |
+
+Le nombre de séries est le **produit** des valeurs distinctes : sources × destinations × codes × flags × versions… Un mesh de 300 services produit facilement des centaines de milliers de séries par histogramme ([la cardinalité](/parcours/kubernetes/observabilite/prometheus), chapitre 26). Deux leviers :
+
+- l'API **Telemetry** d'Istio retire des labels inutiles (`metricsOverrides` avec `tagOverride`, par exemple `request_protocol` ou `destination_canonical_revision`) ;
+- Istio 1.32 laisse passer le format protobuf de Prometheus quand le serveur de métriques le demande, ce qui permet les **histogrammes natifs** : une série par histogramme au lieu d'une par seau. La métrique `istio_agent_scrape_format_total` dit quel format a été négocié.
+
+## Les requêtes qui répondent aux questions d'astreinte
+
+### Le taux d'erreurs vu par les clients, par service
+
+```promql
+sum by (destination_service_name) (rate(istio_requests_total{reporter="waypoint", response_code=~"5.."}[5m]))
+/
+sum by (destination_service_name) (rate(istio_requests_total{reporter="waypoint"}[5m]))
+```
+
+### Ce que les nouvelles tentatives cachent
+
+`istio_requests_total` compte une requête **par requête reçue** par le waypoint, nouvelles tentatives comprises dans une seule série. Ce que chaque Pod renvoie réellement, avant que le waypoint ne retente ailleurs, est dans les compteurs d'Envoy du waypoint, par *cluster* (au sens d'Envoy : un service) : `envoy_cluster_upstream_rq_retry`, `envoy_cluster_upstream_rq_per_try_timeout`, `envoy_cluster_outlier_detection_ejections_enforced_total`, `envoy_cluster_outlier_detection_ejections_overflow`.
+
+⟪à relever : avec quel destination_workload une requête retentée est-elle comptée (le dernier Pod essayé ?), et les noms exacts des compteurs envoy_cluster_* pour stock sur /stats/prometheus du waypoint (out/04-retries-timeouts.txt et out/04-outlier.txt)⟫
+
+Un service peut donc afficher 0,5 % d'erreurs côté client tout en ayant un Pod qui échoue une fois sur deux : c'est exactement ce que le lab résilience construit. Une alerte sur le taux de nouvelles tentatives (`rate(envoy_cluster_upstream_rq_retry[5m])`) prévient avant que les nouvelles tentatives ne suffisent plus.
+
+### La latence au p99
+
+```promql
+histogram_quantile(0.99,
+  sum by (le, destination_service_name) (rate(istio_request_duration_milliseconds_bucket{reporter="waypoint"}[5m])))
+```
+
+L'unité est la **milliseconde** (le nom le dit), alors que les métriques de Kubernetes et la convention de Prometheus sont en secondes. Une alerte qui compare ce quantile à `0.5` croit parler de 500 ms et parle de 0,5 ms.
+
+### Qui parle à qui, et en clair ?
+
+```promql
+sum by (source_workload, source_workload_namespace, destination_workload, connection_security_policy)
+  (rate(istio_tcp_connections_opened_total{reporter="destination"}[5m]))
+```
+
+Toute ligne dont `connection_security_policy` n'est pas `mutual_tls` est un client qui parle **en clair** au service : c'est la liste à vider avant de passer un namespace en `STRICT` ([leçon 3](/parcours/kubernetes/service-mesh/mtls-et-autorisation)).
+
+⟪à relever : le résultat de ces quatre requêtes sur le Prometheus du module complémentaire (out/05-prometheus-kiali.txt), en particulier la valeur de reporter pour les métriques TCP de ztunnel et la valeur de connection_security_policy pour un client hors mesh⟫
+
+## Les traces
+
+Le waypoint d'Istio est un Envoy : il sait créer un **span** pour chaque requête qu'il traite et l'envoyer à un collecteur OpenTelemetry ([traces et OpenTelemetry](/parcours/kubernetes/observabilite/traces-et-opentelemetry)). Deux réglages, d'abord le fournisseur dans la configuration du mesh (valeurs Helm d'istiod), puis l'activation par l'API Telemetry :
+
+```yaml title="valeurs d'istiod (extrait)"
+meshConfig:
+  extensionProviders:
+    - name: otel
+      opentelemetry:
+        service: otel-collector.observabilite.svc.cluster.local
+        port: 4317
+```
+
+```yaml title="traces.yaml"
+apiVersion: telemetry.istio.io/v1
+kind: Telemetry
+metadata:
+  name: traces
+  namespace: istio-system
+spec:
+  tracing:
+    - providers:
+        - name: otel
+      randomSamplingPercentage: 5
+```
+
+Placée dans `istio-system`, la ressource vaut pour tout le mesh ; dans un namespace, pour ce namespace. Trois limites, qui surprennent ceux qui attendaient des traces « gratuites » :
+
+- **ztunnel ne crée pas de span** : il ne voit pas de requêtes. Seuls les waypoints (et les sidecars, les passerelles) tracent. Un service sans waypoint est un trou dans la trace ;
+- **l'application doit propager le contexte.** Le waypoint de `stock` reçoit une requête avec un en-tête `traceparent` et crée son span. Mais quand `stock` appelle `prix`, c'est l'**application** qui émet la nouvelle requête : si elle ne recopie pas `traceparent` (et `tracestate`, ou les en-têtes `x-b3-*` selon le format), le waypoint de `prix` démarre une **nouvelle** trace. Le mesh ne peut pas deviner quelle requête sortante correspond à quelle requête entrante ;
+- **l'échantillonnage se décide au premier proxy** et se transmet dans l'en-tête : `randomSamplingPercentage: 5` garde une trace sur vingt, de bout en bout.
+
+Les journaux d'accès suivent le même modèle : ztunnel journalise chaque connexion par défaut (les lignes `connection complete` vues à la leçon 3) ; le waypoint journalise chaque requête si la ressource Telemetry l'active (`accessLogging` avec le fournisseur `envoy`), dans sa sortie standard, avec les *response flags*.
+
+## La santé du plan de contrôle
+
+Les métriques des applications ne servent à rien si les proxies ont une configuration périmée. Deux vues :
+
+```bash
+$ istioctl proxy-status
+⟪à relever : la liste des proxies connectés à istiod (ztunnels, waypoint) avec leur état de synchronisation par type xDS (SYNCED, STALE, NOT SENT) et la version d'istiod (script 05-observer.sh, out/05-metriques.txt)⟫
+```
+
+et côté Prometheus, sur istiod :
+
+- `pilot_xds` : le nombre de proxies connectés (doit égaler ztunnels + waypoints + sidecars) ;
+- `pilot_proxy_convergence_time` : l'histogramme du délai entre un changement et sa réception par les proxies. Son p99 qui monte, c'est un istiod saturé, ou trop de changements (un HPA qui bat, des Jobs par milliers) ;
+- `pilot_xds_pushes` par type : le volume de configuration poussé.
+
+## Kiali, en aperçu
+
+**Kiali** est la console du mesh : un graphe des services construit à partir des métriques `istio_requests_total` et `istio_tcp_*` de Prometheus, avec pour chaque arête le débit, le taux d'erreurs, la latence et un cadenas quand le trafic est en mTLS. Elle relit aussi la configuration d'Istio et signale les incohérences (une DestinationRule sans service, une politique qui ne sélectionne rien), et sait représenter ztunnel et les waypoints.
+
+Istio fournit des manifestes de démonstration, à ne pas utiliser en production (pas de stockage persistant, pas d'authentification) :
+
+```bash
+$ kubectl apply -f https://raw.githubusercontent.com/istio/istio/release-1.32/samples/addons/prometheus.yaml
+$ kubectl apply -f https://raw.githubusercontent.com/istio/istio/release-1.32/samples/addons/kiali.yaml
+$ istioctl dashboard kiali
+```
+
+Ces manifestes installent **Prometheus v3.10.0** et **Kiali v2.34.1** (la version livrée avec Istio 1.32 ; la dernière version publiée de Kiali est la v2.36.0). Kiali n'est pas dans les labs de ce chapitre : avec Prometheus, il pèse ⟪à relever : mémoire de prometheus et kiali après 60 s (out/05-prometheus-kiali.txt)⟫ de plus, ce que le cluster du lab peut difficilement offrir à côté d'Istio. Son graphe n'apprend rien que les requêtes PromQL ci-dessus ne disent ; il le dit plus vite, à quelqu'un qui découvre le système.
+
+⟪à relever : une capture du graphe Kiali du namespace boutique (client → waypoint → stock-a/b/c) avec l'affichage Security, à insérer ici comme image de l'étape⟫
+
+## Essaie
+
+Dans le [lab résilience](/parcours/kubernetes/service-mesh/lab-resilience), une fois le waypoint en place :
+
+<Etapes>
+<Etape title="Les métriques du waypoint">
+`kubectl -n boutique port-forward deploy/waypoint 15020:15020 &`, puis `curl -s localhost:15020/stats/prometheus | grep '^istio_requests_total' | grep stock`. Combien de séries ? Quels `response_flags` ?
+</Etape>
+<Etape title="Avant et après les nouvelles tentatives">
+Note `envoy_cluster_upstream_rq_retry` pour `stock`, relance 200 requêtes, compare. Le client a-t-il vu les erreurs que les nouvelles tentatives ont rattrapées ?
+</Etape>
+<Etape title="ztunnel seul">
+Même chose sur le ztunnel de node01, celui qui voit passer le trafic de la boutique (`kubectl -n istio-system get pod -l app=ztunnel -o wide` pour le trouver, puis `port-forward` vers son port 15020, chemin `/metrics`) : trouve `connection_security_policy`.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+- **Des requêtes comptées deux fois** : une agrégation sans filtre `reporter`.
+- **Aucune métrique HTTP pour un service** : il n'a pas de waypoint ; ztunnel ne produit que des métriques TCP.
+- **Des alertes de latence absurdes** : `istio_request_duration_milliseconds` est en millisecondes.
+- **Des traces coupées à chaque service** : l'application ne propage pas `traceparent`. Ou un service sans waypoint au milieu du chemin.
+- **Un Prometheus qui gonfle** : la cardinalité des métriques d'Istio. Retire des labels avec Telemetry, passe aux histogrammes natifs, ou agrège par règles d'enregistrement.
+- **Des proxies `STALE` dans `istioctl proxy-status`** : istiod n'arrive plus à pousser ; regarde ses journaux et `pilot_proxy_convergence_time`.
+
+## À retenir
+
+- **ztunnel** : métriques **TCP** seulement (port 15020, `/metrics`). **Waypoint** : métriques **HTTP** complètes (port 15020, `/stats/prometheus`), avec `reporter="waypoint"`. Pas de waypoint, pas de RED.
+- Toujours filtrer sur **`reporter`** ; la durée est en **millisecondes** ; la cardinalité se règle avec l'API Telemetry et les histogrammes natifs (Istio 1.32).
+- `istio_requests_total` montre ce que voit le client ; les compteurs `envoy_cluster_*` du waypoint montrent ce que les nouvelles tentatives et l'éjection ont caché.
+- `connection_security_policy` côté destination repère le trafic encore en clair.
+- **Traces** : les waypoints créent les spans (fournisseur OpenTelemetry + ressource Telemetry), ztunnel non ; l'application doit **propager** `traceparent`.
+- Le plan de contrôle se surveille : `istioctl proxy-status`, `pilot_xds`, `pilot_proxy_convergence_time`.
+- **Kiali** (v2.34.1 avec Istio 1.32) dessine le graphe à partir de Prometheus et valide la configuration ; les modules complémentaires d'Istio sont des démonstrations.
