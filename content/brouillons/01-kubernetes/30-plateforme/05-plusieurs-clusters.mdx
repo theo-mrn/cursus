@@ -1,0 +1,288 @@
+---
+title: "Plusieurs clusters : Cluster API, fédération, Argo CD multi-cluster"
+description: "Pourquoi une organisation finit avec des dizaines de clusters, et comment ne pas les gérer à la main. Cluster API 1.15 : des clusters décrits comme des objets Kubernetes, des machines immuables, des mises à jour par remplacement. La fédération après KubeFed : Karmada, Open Cluster Management, les API de SIG Multicluster. Argo CD qui déploie sur plusieurs clusters : Secret de cluster, droits, ApplicationSet, modèle hub ou agent."
+duration: 18
+---
+
+Jusqu'ici, une plateforme = un cluster. Les leçons précédentes ont poussé l'isolation dans ce cluster aussi loin que possible : namespaces, garde-fous, clusters virtuels. Il arrive pourtant un moment où le bon outil d'isolation est **un autre cluster**. Une entreprise moyenne en a vite une dizaine (dev, préprod, prod, par région, par client sensible), une grande en a des centaines. Cette leçon explique pourquoi, puis comment on les fabrique (Cluster API), comment on y déploie (Argo CD) et ce qu'il reste de l'idée de « fédération ».
+
+## Pourquoi plusieurs clusters
+
+| Raison | Ce qu'un seul cluster ne peut pas offrir |
+| --- | --- |
+| **rayon d'explosion** (*blast radius*) | un etcd corrompu, une mise à jour ratée du control plane, un webhook qui refuse tout ([chapitre 21](/parcours/kubernetes/admission/webhooks)) touchent **tout** le cluster. Deux clusters, deux pannes indépendantes |
+| **mises à jour** | passer de 1.36 à 1.37 d'abord sur un cluster de préprod, puis un cluster de prod sur dix, avant les autres |
+| **géographie** | latence vers les utilisateurs, et survie à la perte d'une région entière. Un cluster étiré sur plusieurs régions souffre de la latence d'etcd ([chapitre 31](/parcours/kubernetes/haute-dispo/etcd-en-profondeur)) |
+| **conformité** | des données de santé ou de paiement dans un cluster dédié, audité à part, avec ses propres administrateurs |
+| **isolation stricte** | un client hostile ou du code non fiable : le modèle « strict » de la [leçon 1](/parcours/kubernetes/plateforme/multi-tenance), noyau et control plane compris |
+| **limites d'échelle** | Kubernetes 1.36 est testé jusqu'à 5 000 nœuds, 110 Pods par nœud, 150 000 Pods et 300 000 conteneurs par cluster. Bien avant, la mémoire de l'API server et la taille d'etcd posent problème |
+
+Le prix : chaque cluster a son control plane à payer et à mettre à jour, ses composants communs (CNI, ingress, supervision, Kyverno, cert-manager), ses identifiants. Dix clusters gérés à la main, ce sont dix fois les mêmes erreurs. Les trois questions de cette leçon :
+
+1. **fabriquer** les clusters de façon reproductible ;
+2. **déployer** sur tous les clusters depuis un seul endroit ;
+3. **répartir** une application sur plusieurs clusters (la fédération).
+
+## Fabriquer des clusters : Cluster API
+
+**Cluster API** (CAPI) est un sous-projet de SIG Cluster Lifecycle. Son idée : un cluster Kubernetes **décrit comme des objets Kubernetes**, réconciliés par des contrôleurs. Version de ce cours : **Cluster API v1.15.0** (8 décembre 2026).
+
+### Le cluster de gestion
+
+CAPI tourne dans un **cluster de gestion** (*management cluster*). Il y crée des objets `Cluster`, `Machine`… et ses contrôleurs fabriquent les **clusters de charge** (*workload clusters*) : des VM chez un cloud, des serveurs physiques, ou des conteneurs Docker pour le développement.
+
+Compatibilité de la v1.15 : un cluster de gestion en Kubernetes 1.34 à 1.37, des clusters de charge en 1.32 à 1.37. Chaque version mineure de CAPI est maintenue environ douze mois, à raison d'environ trois versions par an.
+
+D'où vient le premier cluster de gestion ? D'un cluster jetable (kind), qui crée le vrai cluster de gestion, puis lui **transfère** ses objets (`clusterctl move`) avant d'être supprimé. C'est le scénario « *bootstrap and pivot* », et c'est le seul pour lequel `clusterctl move` est conçu : la documentation précise que ce n'est pas un outil de sauvegarde.
+
+### Les objets
+
+Tous en API `v1beta2` (la `v1beta1`, dépréciée depuis CAPI 1.11, ne sera plus servie en 1.16) :
+
+| Objet | Groupe | Rôle | Équivalent intuitif |
+| --- | --- | --- | --- |
+| `Cluster` | `cluster.x-k8s.io` | le cluster : réseau, version, et deux références | une fiche de cluster |
+| `KubeadmControlPlane` | `controlplane.cluster.x-k8s.io` | les nœuds du control plane, avec kubeadm ([chapitre 15](/parcours/kubernetes/administration/installer-un-cluster)) | un « Deployment » de control plane, qui protège le quorum etcd |
+| `MachineDeployment` → `MachineSet` → `Machine` | `cluster.x-k8s.io` | les nœuds de travail | Deployment → ReplicaSet → Pod |
+| `KubeadmConfigTemplate` | `bootstrap.cluster.x-k8s.io` | comment une machine rejoint le cluster (`kubeadm join`) | le cloud-init de la machine |
+| `DevCluster`, `DevMachineTemplate`… | `infrastructure.cluster.x-k8s.io` | la partie propre au fournisseur : VPC et load balancer chez AWS, conteneurs pour Docker | — |
+| `MachineHealthCheck` | `cluster.x-k8s.io` | remplace les machines malades | une liveness probe pour nœuds |
+| `ClusterClass` | `cluster.x-k8s.io` | un modèle de cluster réutilisable | un chart Helm de cluster |
+
+Le `Cluster` lui-même reste générique ; ce qui dépend du fournisseur est dans les objets référencés :
+
+```yaml title="cluster.yaml (forme générale, extrait de la documentation)"
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: my-cluster
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks: ["192.168.0.0/16"]
+  infrastructureRef:
+    apiGroup: infrastructure.cluster.x-k8s.io
+    kind: VSphereCluster
+    name: my-cluster-infrastructure
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KubeadmControlPlane
+    name: my-control-plane
+```
+
+En v1beta2, les références portent `apiGroup` et non plus `apiVersion` : beaucoup d'exemples en ligne sont en v1beta1.
+
+### Des machines immuables
+
+La règle centrale de CAPI, citée par sa documentation : **une Machine n'est jamais modifiée** (sauf labels, annotations et statut), seulement supprimée et remplacée. Conséquences :
+
+- **mettre à jour Kubernetes** = changer la version voulue, et CAPI remplace les machines une par une : de nouvelles machines à la nouvelle version rejoignent le cluster, les anciennes sont drainées ([chapitre 15](/parcours/kubernetes/administration/maintenance-noeuds)) puis supprimées. Le control plane d'abord, les workers ensuite ;
+- **un nœud malade** n'est pas réparé : la `MachineHealthCheck` le déclare en échec (par exemple `Ready` à `Unknown` depuis 5 minutes) et la machine est remplacée ;
+- **les modèles d'infrastructure sont immuables** eux aussi : pour changer la taille des VM, on crée un nouveau `…MachineTemplate` et on change la référence, ce qui déclenche un remplacement.
+
+Avec une `ClusterClass`, la mise à jour tient en une ligne :
+
+```yaml title="extrait d'un Cluster basé sur une ClusterClass"
+spec:
+  topology:
+    classRef:
+      name: quick-start
+    version: v1.37.0          # était v1.36.6 : CAPI enchaîne control plane puis workers
+    controlPlane:
+      replicas: 3
+    workers:
+      machineDeployments:
+        - class: default-worker
+          name: md-0
+          replicas: 3
+```
+
+CAPI met à jour une version mineure à la fois et sait enchaîner (1.35 → 1.36 → 1.37). Le control plane (`KubeadmControlPlane`) ne fait que des remplacements progressifs, `maxSurge: 1` par défaut : il crée d'abord le nouveau nœud, pour ne jamais passer sous le quorum etcd ([chapitre 31](/parcours/kubernetes/haute-dispo/perte-de-quorum)). Un détail que les équipes découvrent tard : `KubeadmControlPlane` ne met **pas** CoreDNS à jour tout seul, il faut fixer `dns.imageTag`.
+
+La `MachineHealthCheck` a deux réglages dangereux par défaut : `nodeStartupTimeoutSeconds` vaut 10 minutes (un nœud qui n'a pas rejoint est remplacé), et le seuil de court-circuit `unhealthyLessThanOrEqualTo` vaut 100 % : sans le baisser (40 % par exemple), une panne réseau qui rend tous les nœuds `Unknown` déclenche le remplacement de **tous** les nœuds.
+
+### Le fournisseur Docker, pour comprendre
+
+Chaque infrastructure a son fournisseur : CAPA (AWS), CAPZ (Azure), CAPG (Google), CAPV (vSphere), Metal3 (serveurs physiques)… Le projet maintient un fournisseur **Docker** (CAPD), où chaque « machine » est un conteneur, pour le développement et les tests uniquement.
+
+Attention aux tutoriels : en v1.15, les objets de CAPD ont été **renommés**. `DockerCluster` et `DockerMachineTemplate` n'existent plus : ce sont `DevCluster`, `DevMachine`, `DevMachineTemplate` et `DevMachinePool`, avec un bloc `spec.backend.docker`. Même le guide de démarrage rapide de la v1.15 montre encore les anciens noms dans ses exemples de sortie.
+
+Le parcours, tel que le décrit le guide v1.15 (on ne le fait pas en lab : il faut 6 Go de mémoire pour Docker et un accès au socket Docker de la machine hôte) :
+
+```bash
+$ kind create cluster --config kind-avec-socket-docker.yaml
+$ clusterctl init --infrastructure docker
+$ clusterctl generate cluster capi-quickstart --flavor development --kubernetes-version v1.37.0 --control-plane-machine-count=3 --worker-machine-count=3 > capi-quickstart.yaml
+$ kubectl apply -f capi-quickstart.yaml
+$ clusterctl describe cluster capi-quickstart
+$ clusterctl get kubeconfig capi-quickstart > capi-quickstart.kubeconfig
+```
+
+- **`clusterctl init`** installe cert-manager (v1.21.3 par défaut), puis quatre contrôleurs dans quatre namespaces : `capi-system` (le cœur), `capi-kubeadm-bootstrap-system`, `capi-kubeadm-control-plane-system` et `capd-system`. En v1.15, `ClusterTopology` et `MachinePool` sont activés par défaut : plus besoin de `CLUSTER_TOPOLOGY=true` ;
+- **`--flavor development`** produit un `Cluster` basé sur la `ClusterClass` `quick-start`, que clusterctl télécharge avec ;
+- le control plane reste **non prêt** tant qu'on n'a pas installé de CNI dans le nouveau cluster : CAPI fabrique des nœuds, pas la configuration du réseau ;
+- pour supprimer : `kubectl delete cluster capi-quickstart`, et surtout pas `kubectl delete -f capi-quickstart.yaml`, qui supprime la `ClusterClass` et les modèles avant que le cluster ait fini de s'éteindre.
+
+`clusterctl upgrade plan` et `clusterctl upgrade apply` mettent à jour les **fournisseurs** (CRD et contrôleurs), pas les clusters, qui se mettent à jour par leur `version`.
+
+### Cluster API et GitOps
+
+Puisque les clusters sont des objets, ils se gèrent comme le reste : un dépôt Git contient les `Cluster`, Argo CD les applique dans le cluster de gestion, CAPI fabrique. Créer un cluster pour une nouvelle région, c'est une pull request. C'est aussi un **point unique de défaillance** : le cluster de gestion détient les identifiants de tous les autres (le Secret `<cluster>-kubeconfig` de chaque cluster, en clair pour qui peut lire les Secrets de son namespace). Il se protège comme un coffre : peu d'administrateurs, pas d'applications, une sauvegarde de ses objets.
+
+## Déployer partout : Argo CD multi-cluster
+
+Le [chapitre 28](/parcours/kubernetes/gitops/argocd-a-l-echelle) a montré le générateur `clusters` des ApplicationSets. Voici ce qu'il y a derrière : comment Argo CD accède à un autre cluster, avec quels droits, et quand une seule instance ne suffit plus.
+
+### Le Secret de cluster
+
+Pour Argo CD v3.6.6, un cluster de destination est un **Secret** du namespace `argocd` portant le label `argocd.argoproj.io/secret-type: cluster` :
+
+```yaml title="cluster-dc2.yaml"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cluster-dc2
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: cluster
+    region: dc2
+    env: prod
+type: Opaque
+stringData:
+  name: dc2
+  server: https://dc2-control-plane:6443
+  namespaces: boutique,paiement
+  config: |
+    {
+      "bearerToken": "<jeton du ServiceAccount argocd-deployeur de dc2>",
+      "tlsClientConfig": {
+        "insecure": false,
+        "caData": "<CA de dc2, en base64>"
+      }
+    }
+```
+
+- **`name`** est ce qu'on écrit dans `destination.name` d'une Application ; **`server`** l'URL de l'API server, telle que les Pods d'Argo CD la joignent ;
+- **`config`** porte l'identité : jeton, certificat client, ou `execProviderConfig` (un programme qui produit un jeton, comme le plugin `aws eks get-token`, à condition qu'il soit présent dans l'image d'Argo CD) ;
+- **`namespaces`** (facultatif) limite Argo CD à ces namespaces de ce cluster, et `clusterResources: "false"` lui interdit les objets cluster-scoped ;
+- les **labels** du Secret deviennent des paramètres du générateur `clusters` : `selector: {matchLabels: {env: prod}}` déploie sur tous les clusters de prod, y compris ceux qu'on ajoutera demain.
+
+### Les droits : ce que fait `argocd cluster add`
+
+La méthode rapide est la CLI : `argocd cluster add <contexte>` lit ton kubeconfig, crée dans le cluster cible un ServiceAccount `argocd-manager` dans `kube-system`, et le lie à un ClusterRole `argocd-manager-role` qui donne **tous les verbes sur toutes les ressources** (`*`, plus `nonResourceURLs: ["*"]`). Puis elle écrit le Secret de cluster avec un jeton de longue durée.
+
+C'est commode, et c'est un **cluster-admin** de chaque cluster rangé dans le namespace `argocd` du cluster central. Quiconque lit ces Secrets, ou contrôle Argo CD, contrôle tout le parc. Pour une plateforme multi-équipes, mieux vaut :
+
+- un ServiceAccount créé par la plateforme (par GitOps, ou par CAPI au moment de créer le cluster), avec `get`, `list`, `watch` sur tout le cluster (Argo CD en a besoin pour son cache, la documentation le précise) et l'écriture seulement dans les namespaces qu'il gère ;
+- le champ `namespaces` du Secret, cohérent avec ces droits ;
+- les **AppProjects** du chapitre 28 pour dire quelle équipe peut viser quel cluster (`destinations` avec `name` ou `server`).
+
+### Un hub ou un Argo CD par cluster ?
+
+Deux architectures, sans réponse universelle (la documentation d'Argo CD ne tranche pas) :
+
+| | **Un Argo CD central** (*hub and spoke*) | **Un Argo CD par cluster** |
+| --- | --- | --- |
+| vue d'ensemble | une seule interface pour tout le parc | une par cluster, à agréger ailleurs |
+| identifiants | le hub détient un accès en écriture à **tous** les clusters | chaque Argo CD n'a accès qu'à son cluster |
+| réseau | le hub doit joindre chaque API server (pare-feu, clusters privés) | rien à ouvrir |
+| panne du hub | plus aucun déploiement nulle part (les applis tournent toujours) | indépendantes |
+| charge | le contrôleur met en cache les objets de tous les clusters : sharding nécessaire (`legacy`, `round-robin`, `consistent-hashing`) | répartie |
+
+Un troisième modèle se développe : **argocd-agent** (projet argoproj-labs, v0.11.1, encore avant la 1.0). Un agent tourne dans chaque cluster et **se connecte au hub** (modèle *pull*, mTLS) : le hub n'a plus besoin d'accès direct aux clusters. Deux modes : *managed* (les Applications sont définies sur le hub et poussées vers l'agent) et *autonomous* (chaque cluster fait son propre GitOps, le hub ne sert qu'à observer). À suivre, mais pas encore à mettre en production sans l'avoir éprouvé.
+
+Le pattern courant dans les plateformes : un Argo CD central qui installe **les composants communs** (Kyverno, supervision, CNI) sur tous les clusters via un ApplicationSet `clusters`, et des équipes qui déploient leurs applis par le même hub, cadrées par les AppProjects.
+
+## Répartir une application : la fédération
+
+« Fédérer », c'est déclarer **une** application et laisser un système la répartir sur plusieurs clusters, avec des variations par cluster. C'est une autre question que « déployer partout » : ici on veut 10 réplicas, 6 sur dc1 et 4 sur dc2, avec un basculement si dc1 tombe.
+
+### KubeFed, une leçon d'histoire
+
+Le premier essai, **KubeFed** (Federation v2), demandait d'écrire des types parallèles (`FederatedDeployment`…) pour chaque objet. Il n'a jamais atteint la maturité et le dépôt est **archivé** depuis début 2023. Beaucoup d'articles en parlent encore.
+
+### Les projets actuels
+
+| Projet | Statut (décembre 2026) | Modèle |
+| --- | --- | --- |
+| **Karmada** v1.19.2 | CNCF **Graduated** (3 septembre 2026) | un API server « fédéré » où l'on applique des objets Kubernetes **ordinaires** ; une `PropagationPolicy` dit où les envoyer, une `OverridePolicy` ce qui change par cluster |
+| **Open Cluster Management** v1.4.0 | CNCF Incubating (novembre 2026) | un hub et des agents en mode *pull* : `ManagedCluster`, `Placement` (choisir des clusters), `ManifestWork` (des manifestes à appliquer sur un cluster) |
+| **Argo CD + ApplicationSet** | CNCF Graduated (Argo) | pas de fédération à proprement parler : chaque cluster reçoit sa copie, les variations passent par Kustomize ou Helm |
+
+Avec Karmada, la répartition des 10 réplicas :
+
+```yaml title="propagation-web.yaml (d'après l'exemple officiel de Karmada)"
+apiVersion: policy.karmada.io/v1alpha1
+kind: PropagationPolicy
+metadata:
+  name: web
+spec:
+  resourceSelectors:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: web
+  placement:
+    clusterAffinity:
+      clusterNames: [dc1, dc2]
+    replicaScheduling:
+      replicaSchedulingType: Divided
+      replicaDivisionPreference: Weighted
+      weightPreference:
+        staticWeightList:
+          - targetCluster: {clusterNames: [dc1]}
+            weight: 3
+          - targetCluster: {clusterNames: [dc2]}
+            weight: 2
+```
+
+Le Deployment `web` reste un Deployment normal, appliqué sur l'API de Karmada ; Karmada en crée un dans dc1 (6 réplicas) et un dans dc2 (4 réplicas).
+
+### Les API standard de SIG Multicluster
+
+Plutôt qu'un outil, SIG Multicluster définit des **API communes** que les outils implémentent :
+
+| API | Statut | Objets | Rôle |
+| --- | --- | --- | --- |
+| **Multi-Cluster Services** (KEP-1645) | beta | `ServiceExport`, `ServiceImport` (`multicluster.x-k8s.io`) | exporter un Service pour qu'il soit joignable depuis les autres clusters d'un même ensemble, sous `<service>.<ns>.svc.clusterset.local` |
+| **About API** (KEP-2149) | beta | `ClusterProperty` (`about.k8s.io`) | donner à un cluster un identifiant unique et stable (`cluster.clusterset.k8s.io`) |
+| **Cluster Profile** (KEP-4322) | alpha | `ClusterProfile` (`multicluster.x-k8s.io`) | un inventaire standard des clusters, que les outils de placement (OCM, Argo CD, Kueue…) peuvent lire |
+
+Ce ne sont que des API : il faut une implémentation (GKE, Submariner, Cilium Cluster Mesh pour les Services ; OCM pour les profils). Le service mesh du [chapitre 29](/parcours/kubernetes/service-mesh/istio-ambient) peut aussi étendre un maillage sur plusieurs clusters.
+
+## Essaie
+
+Avec deux clusters (deux clusters kind, ou un playground et un cluster local) :
+
+1. Installe Argo CD (v3.6.6) sur le premier. Dans le second, crée un ServiceAccount `argocd-deployeur` avec `view` sur tout le cluster et `admin` sur le namespace `boutique`, et un Secret de jeton.
+2. Écris le Secret de cluster à la main (pas `argocd cluster add`). Avec kind, l'adresse interne du second cluster s'obtient par `kind get kubeconfig --internal --name dc2`.
+3. Crée une Application qui vise `destination.name: dc2`, namespace `boutique`. Puis une autre qui vise le namespace `default` de dc2 : quel message affiche Argo CD ?
+4. Remplace les deux Applications par un ApplicationSet `clusters` avec `selector: {matchLabels: {env: prod}}`. Ajoute puis retire le label `env: prod` du Secret de cluster : que devient l'Application ?
+
+```bash
+$ kubectl get applications -n argocd
+⟪à relever : Applications vers dc2, SYNC STATUS et HEALTH, cluster dc2 de test⟫
+$ kubectl get application boutique-default -n argocd -o jsonpath='{.status.conditions}'
+⟪à relever : le message d'Argo CD quand le namespace n'est pas dans le champ namespaces du Secret, puis quand le ServiceAccount n'a pas les droits⟫
+⟪à relever : délai entre l'ajout du label env: prod et la création de l'Application par l'ApplicationSet⟫
+```
+
+## Erreurs et modes de défaillance
+
+- **Un `server` que les Pods d'Argo CD ne joignent pas** : `https://127.0.0.1:6443` copié depuis un kubeconfig local désigne le Pod lui-même. Le cluster apparaît en `Unknown`, les Applications en erreur de connexion.
+- **Un jeton expiré** : les jetons projetés durent une heure. Un Secret de cluster demande un jeton de longue durée (Secret de type `kubernetes.io/service-account-token`) ou un `execProviderConfig`, avec une rotation à prévoir.
+- **`argocd cluster add` en production** : un cluster-admin de chaque cluster rangé dans le cluster central. Crée les droits toi-même.
+- **Une `MachineHealthCheck` sans court-circuit** : avec le seuil par défaut à 100 %, une coupure réseau fait remplacer tous les nœuds à la fois.
+- **Copier un exemple CAPD d'avant la v1.15** : `DockerCluster` n'existe plus. Utilise `clusterctl generate cluster` avec la bonne version.
+- **`kubectl delete -f` d'un cluster CAPI** : supprime les modèles avant le cluster, la suppression reste bloquée. Supprime l'objet `Cluster`.
+- **Un cluster de gestion traité comme un autre** : il contient le kubeconfig administrateur de chaque cluster qu'il gère.
+
+## À retenir
+
+- Plusieurs clusters pour : limiter le rayon d'explosion, mettre à jour par étapes, la géographie, la conformité, l'isolation stricte, les limites d'échelle (5 000 nœuds, 150 000 Pods). Le prix : un control plane et des composants communs par cluster.
+- **Cluster API v1.15** (API `v1beta2`) : des clusters décrits par des objets (`Cluster`, `KubeadmControlPlane`, `MachineDeployment`, `Machine`, `ClusterClass`) dans un cluster de gestion. Machines immuables : une mise à jour est un remplacement progressif, un nœud malade est remplacé.
+- CAPD (Docker) est fait pour le développement ; en v1.15 ses objets s'appellent `DevCluster`, `DevMachineTemplate`…
+- **Argo CD** voit un cluster comme un Secret `argocd.argoproj.io/secret-type: cluster` (`name`, `server`, `config`). `argocd cluster add` donne `*` sur tout : en plateforme, crée un ServiceAccount aux droits limités et restreins `namespaces`.
+- Hub central ou Argo CD par cluster : vue unique et identifiants centralisés contre indépendance. argocd-agent (pré-1.0) inverse la connexion.
+- **Fédération** : KubeFed est archivé ; Karmada (Graduated) répartit des objets ordinaires par politiques, OCM distribue des `ManifestWork` en mode pull. SIG Multicluster standardise `ServiceExport`/`ServiceImport`, `ClusterProperty` et `ClusterProfile`.
+
+<Schema src="/schemas/kubernetes/plusieurs-clusters.png" alt="Un cluster de gestion contient Cluster API, qui fabrique deux clusters de charge, et Argo CD, qui y déploie via deux Secrets de cluster. Karmada est montré à part : un Deployment de 10 réplicas réparti en 6 sur dc1 et 4 sur dc2." />

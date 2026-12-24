@@ -1,0 +1,134 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⚠ NON TESTÉ (Docker en panne le 12/12/2026) : à passer dans lab-test.sh avant de sortir du brouillon.
+#   Points à vérifier en priorité : la CLI vcluster 0.38.0 avec Helm 4.3.2 (celui du poste de travail),
+#   la durée de vcluster create (la solution ne doit pas dépasser 90 s), et la mémoire.
+#
+# Préparation :
+# - CLI vcluster v0.38.0 téléchargée depuis les publications GitHub (~99 Mio en amd64, ~92 Mio en arm64),
+#   contrôlée avec checksums.txt, installée dans /usr/local/bin.
+# - images préchargées sur node01 (Pod privilégié jetable, nsenter, crictl pull) : vcluster-oss 0.38.0,
+#   kubernetes v1.36.6 (binaires du control plane virtuel), coredns 1.14.2, nginx 1.27, busybox 1.37.
+# Mémoire : ⟪à relever : crictl stats sur node01 avec les deux vClusters et leurs Pods, cluster de lab⟫
+
+cluster:
+  workers: 1
+
+setup: |
+  case $(uname -m) in aarch64|arm64) A=arm64 ;; *) A=amd64 ;; esac
+  U=https://github.com/loft-sh/vcluster/releases/download/v0.38.0
+  curl -fsSL -o /tmp/vcluster "$U/vcluster-linux-$A" &
+  curl -fsSL -o /tmp/vcluster-checksums.txt "$U/checksums.txt" &
+  kubectl create namespace cursus-lab >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: prechargement
+    namespace: cursus-lab
+  spec:
+    nodeName: node01
+    hostPID: true
+    restartPolicy: Never
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext:
+          privileged: true
+        command: ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c", "crictl pull ghcr.io/loft-sh/vcluster-oss:0.38.0 & crictl pull ghcr.io/loft-sh/kubernetes:v1.36.6 & crictl pull docker.io/coredns/coredns:1.14.2 & crictl pull docker.io/library/nginx:1.27 & wait"]
+  EOF
+  wait
+  (cd /tmp && awk -v f="vcluster-linux-$A" '$2 == f {print $1 "  vcluster"}' vcluster-checksums.txt | sha256sum -c - >/dev/null)
+  install -m 0755 /tmp/vcluster /usr/local/bin/vcluster
+  rm -f /tmp/vcluster /tmp/vcluster-checksums.txt
+  vcluster version >/dev/null
+  kubectl -n cursus-lab wait --for=jsonpath='{.status.phase}'=Succeeded pod/prechargement --timeout=240s >/dev/null
+  kubectl -n cursus-lab delete pod prechargement --wait=false >/dev/null
+
+tasks:
+  - title: "Crée un cluster virtuel equipe-a, dans le namespace hôte vc-equipe-a, avec la configuration /root/vcluster.yaml. Ton contexte kubectl doit rester celui du cluster hôte."
+    hint: "Piste : la CLI vcluster installe le chart Helm de vCluster, puis s'y connecte et change ton contexte, sauf si tu le lui interdis. Méthode : vcluster create avec -n, -f et --connect=false ; puis suis le StatefulSet du control plane dans vc-equipe-a jusqu'à 1/1. Commande : vcluster create equipe-a -n vc-equipe-a -f /root/vcluster.yaml --connect=false, puis kubectl get pods -n vc-equipe-a -w."
+    solution: |
+      vcluster create equipe-a -n vc-equipe-a -f /root/vcluster.yaml --connect=false
+      kubectl get pods -n vc-equipe-a -w
+    solve: |
+      vcluster create equipe-a -n vc-equipe-a -f /root/vcluster.yaml --connect=false
+      kubectl rollout status statefulset/equipe-a -n vc-equipe-a --timeout=60s || true
+    check: |
+      kubectl get namespace vc-equipe-a >/dev/null
+      test "$(kubectl get statefulset equipe-a -n vc-equipe-a -o jsonpath='{.status.readyReplicas}')" = "1"
+      kubectl get statefulset equipe-a -n vc-equipe-a -o json | jq -e '[.spec.template.spec.containers[].image] | any(startswith("ghcr.io/loft-sh/vcluster-oss:0.38.0"))' >/dev/null
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl get namespace default >/dev/null
+
+  - title: "Dans le cluster virtuel equipe-a, crée le namespace boutique, un Deployment web (nginx:1.27, 2 réplicas) et un Service web sur le port 80. Puis retrouve ce qui en existe vraiment sur l'hôte."
+    hint: "Piste : toutes tes commandes doivent viser l'API virtuelle. Méthode : vcluster connect equipe-a -n vc-equipe-a -- <commande> lance une commande avec le kubeconfig du cluster virtuel ; ou bien vcluster connect equipe-a -n vc-equipe-a -- bash ouvre un shell où kubectl parle au cluster virtuel (exit pour revenir). Sur l'hôte, compare kubectl get deploy,pods,svc -n vc-equipe-a. Commande : kubectl create namespace boutique, kubectl create deployment web -n boutique --image=nginx:1.27 --replicas=2, kubectl expose deployment web -n boutique --port=80."
+    solution: |
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl create namespace boutique
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl create deployment web -n boutique --image=nginx:1.27 --replicas=2
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl expose deployment web -n boutique --port=80
+      kubectl get deploy,pods,svc -n vc-equipe-a
+    check: |
+      test "$(vcluster connect equipe-a -n vc-equipe-a --silent -- kubectl get deployment web -n boutique -o jsonpath='{.status.readyReplicas}')" = "2"
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl get service web -n boutique >/dev/null
+      test "$(kubectl get pods -n vc-equipe-a -l vcluster.loft.sh/namespace=boutique --no-headers | grep -c Running)" = "2"
+      ! grep -q '^web' <<<"$(kubectl get deployment -n vc-equipe-a --no-headers 2>/dev/null)"
+
+  - type: input
+    title: "Sur le cluster hôte, quel est le nom exact du Service qui correspond au Service web du namespace virtuel boutique ?"
+    hint: "kubectl get services -n vc-equipe-a. Le syncer construit les noms sur le modèle <nom>-x-<namespace virtuel>-x-<nom du vCluster>."
+    answer: "web-x-boutique-x-equipe-a"
+    solution: kubectl get services -n vc-equipe-a
+
+  - title: "L'équipe A installe son opérateur de sauvegarde : applique /root/crd-sauvegarde-v1.yaml dans son cluster virtuel, puis crée la Sauvegarde /root/sauvegarde-nuit.yaml. Le cluster hôte ne doit pas connaître cette CRD."
+    hint: "Piste : une CRD est un objet de cluster, mais de quel cluster ? Méthode : applique les deux fichiers par vcluster connect, puis cherche la CRD des deux côtés (kubectl get crd sur l'hôte, et dans le cluster virtuel). Commande : vcluster connect equipe-a -n vc-equipe-a -- kubectl apply -f /root/crd-sauvegarde-v1.yaml (attends quelques secondes que la CRD soit Established avant de créer la Sauvegarde)."
+    solution: |
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl apply -f /root/crd-sauvegarde-v1.yaml
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl wait --for=condition=Established crd/sauvegardes.data.cursus.dev --timeout=30s
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl apply -f /root/sauvegarde-nuit.yaml
+      kubectl get crd sauvegardes.data.cursus.dev
+    solve: |
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl apply -f /root/crd-sauvegarde-v1.yaml
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl wait --for=condition=Established crd/sauvegardes.data.cursus.dev --timeout=30s
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl apply -f /root/sauvegarde-nuit.yaml
+    check: |
+      test "$(vcluster connect equipe-a -n vc-equipe-a --silent -- kubectl get sauvegarde nuit -n boutique -o jsonpath='{.spec.planning}')" = "0 2 * * *"
+      ! kubectl get crd sauvegardes.data.cursus.dev >/dev/null 2>&1
+
+  - title: "L'équipe B utilise la version suivante du même opérateur, dont la CRD ne sert que v2 (/root/crd-sauvegarde-v2.yaml). Donne-lui son cluster virtuel equipe-b (namespace vc-equipe-b, même configuration) et installe-lui cette CRD, sans rien changer chez l'équipe A."
+    hint: "Piste : dans un cluster partagé, les deux CRD portent le même nom et s'écraseraient ; ici, chacune vit dans son API server. Méthode : même création qu'à la question 1, puis apply de la CRD v2 par vcluster connect equipe-b. Commande pour comparer : vcluster connect <vcluster> -n <ns> -- kubectl get crd sauvegardes.data.cursus.dev -o jsonpath='{.spec.versions[*].name}'."
+    solution: |
+      vcluster create equipe-b -n vc-equipe-b -f /root/vcluster.yaml --connect=false
+      kubectl rollout status statefulset/equipe-b -n vc-equipe-b --timeout=180s
+      vcluster connect equipe-b -n vc-equipe-b -- kubectl apply -f /root/crd-sauvegarde-v2.yaml
+    solve: |
+      vcluster create equipe-b -n vc-equipe-b -f /root/vcluster.yaml --connect=false
+      kubectl rollout status statefulset/equipe-b -n vc-equipe-b --timeout=60s
+      for i in $(seq 1 10); do vcluster connect equipe-b -n vc-equipe-b -- kubectl apply -f /root/crd-sauvegarde-v2.yaml && break; sleep 2; done
+    check: |
+      test "$(vcluster connect equipe-b -n vc-equipe-b --silent -- kubectl get crd sauvegardes.data.cursus.dev -o jsonpath='{.spec.versions[*].name}')" = "v2"
+      test "$(vcluster connect equipe-a -n vc-equipe-a --silent -- kubectl get crd sauvegardes.data.cursus.dev -o jsonpath='{.spec.versions[*].name}')" = "v1"
+      vcluster connect equipe-a -n vc-equipe-a -- kubectl get sauvegarde nuit -n boutique >/dev/null
+      ! kubectl get crd sauvegardes.data.cursus.dev >/dev/null 2>&1
+
+  - title: "Deux API server séparés, mais un seul réseau : un Pod de l'équipe B joint les Pods web de l'équipe A par leur adresse IP. Fais en sorte que les Pods de equipe-a n'acceptent plus que le trafic de leur propre cluster virtuel, sans recréer equipe-a."
+    hint: "Piste : vCluster sait poser lui-même des NetworkPolicies sur le namespace hôte, mais ce n'est pas activé par défaut. Méthode : mets à jour equipe-a avec policies.networkPolicy.enabled=true (vcluster create … --upgrade, avec --set ou dans le fichier de configuration), puis regarde kubectl get networkpolicy -n vc-equipe-a. Commande pour tester : un Pod busybox dans chaque cluster virtuel, puis kubectl exec sur sa copie hôte (sonde-x-default-x-equipe-b dans vc-equipe-b) avec wget -qO- -T 2 http://<IP d'un Pod web>."
+    solution: |
+      vcluster create equipe-a -n vc-equipe-a -f /root/vcluster.yaml --upgrade --connect=false --set policies.networkPolicy.enabled=true
+      kubectl get networkpolicy -n vc-equipe-a
+    check: |
+      grep -q . <<<"$(kubectl get networkpolicy -n vc-equipe-a --no-headers)"
+      for v in a b; do
+        vcluster connect equipe-$v -n vc-equipe-$v -- kubectl get pod sonde >/dev/null 2>&1 || vcluster connect equipe-$v -n vc-equipe-$v -- kubectl run sonde --image=busybox:1.37 -- sleep 3600 >/dev/null
+      done
+      for v in a b; do
+        for i in $(seq 1 10); do kubectl get pod sonde-x-default-x-equipe-$v -n vc-equipe-$v >/dev/null 2>&1 && break; sleep 1; done
+        kubectl wait --for=condition=Ready pod/sonde-x-default-x-equipe-$v -n vc-equipe-$v --timeout=15s >/dev/null
+      done
+      ip=$(kubectl get pods -n vc-equipe-a -l vcluster.loft.sh/namespace=boutique -o jsonpath='{.items[0].status.podIP}')
+      out=$(kubectl exec -n vc-equipe-a sonde-x-default-x-equipe-a -- wget -qO- -T 2 http://$ip 2>&1 || true)
+      grep -qi "nginx" <<<"$out"
+      out=$(kubectl exec -n vc-equipe-b sonde-x-default-x-equipe-b -- wget -qO- -T 2 http://$ip 2>&1 || true)
+      ! grep -qi "nginx" <<<"$out"
