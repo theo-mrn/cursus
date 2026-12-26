@@ -1,0 +1,325 @@
+---
+title: "Argo CD : Applications, synchronisation, santé, dérive"
+description: "L'architecture d'Argo CD (application-controller, repo-server, Redis, ApplicationSet), l'installation minimale en mode core et ce qu'elle retire, l'objet Application champ par champ, la boucle refresh → comparaison → santé → synchronisation avec ses délais réels, la synchronisation manuelle par kubectl, la synchronisation automatique, prune et selfHeal (et son backoff), le suivi des objets, et les vraies erreurs."
+duration: 22
+---
+
+**Argo CD** est le contrôleur GitOps le plus répandu, projet diplômé de la CNCF. Cette leçon l'installe dans sa forme la plus légère, puis suit une **Application** de bout en bout : comment Argo CD lit Git, comment il calcule l'écart avec le cluster, comment il juge la santé, et ce qui se passe exactement quand il synchronise ou corrige une dérive. Version figée pour tout le chapitre : **Argo CD v3.6.6** (publiée le 10 décembre 2026).
+
+## L'architecture
+
+| Composant | Type | Rôle |
+| --- | --- | --- |
+| `argocd-application-controller` | StatefulSet | le cœur : surveille les Applications et **tous** les objets des clusters cibles, compare, synchronise |
+| `argocd-repo-server` | Deployment | clone les dépôts et **génère** les manifestes (Kustomize, Helm, YAML brut, plugins) ; sans état, sans droits sur le cluster |
+| `argocd-redis` | Deployment | cache : manifestes générés, arbre des ressources, état des clusters |
+| `argocd-applicationset-controller` | Deployment | fabrique des Applications à partir de générateurs (leçon suivante) |
+| `argocd-server` | Deployment | l'API gRPC/REST, l'interface web, le point d'entrée des webhooks Git |
+| `argocd-dex-server` | Deployment | fédération d'identité (OIDC, LDAP, GitHub…) pour l'interface |
+| `argocd-notifications-controller` | Deployment | notifications (Slack, e-mail, webhooks) sur les changements d'état |
+
+Le partage des rôles est la première chose à comprendre, parce qu'il explique la sécurité et les pannes. Le **repo-server** exécute `helm template` ou `kustomize build` sur du contenu venu de Git, donc potentiellement hostile : il n'a aucun droit sur l'API Kubernetes, et ses commandes ont un délai maximal (90 s par défaut, variable `ARGOCD_EXEC_TIMEOUT`). Le **controller** a, lui, les droits d'écriture sur tout ce qu'il gère, mais n'exécute jamais d'outil de rendu.
+
+<Schema src="/schemas/kubernetes/argocd-architecture.png" alt="Argo CD : le repo-server clone Git et génère les manifestes, l'application-controller compare ces manifestes à l'état vivant qu'il surveille dans le cluster, puis applique ; Redis sert de cache entre les deux." />
+
+### Le mode core : Argo CD sans API ni interface
+
+Argo CD publie trois manifestes d'installation pour chaque version : `install.yaml` (tout), `namespace-install.yaml` (droits limités à un namespace) et **`core-install.yaml`**. Le mode **core** ne garde que le moteur GitOps : controller, repo-server, Redis et ApplicationSet controller. Il retire l'API, l'interface, Dex, les notifications et le modèle RBAC propre à Argo CD : on pilote tout par les objets `Application` et `ApplicationSet`, avec le RBAC de Kubernetes.
+
+```bash
+$ curl -sSfL https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.6/manifests/install.yaml | grep -c '^kind: Deployment\|^kind: StatefulSet'
+7
+$ curl -sSfL https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.6/manifests/core-install.yaml | grep -c '^kind: Deployment\|^kind: StatefulSet'
+4
+```
+
+| | `install.yaml` | `core-install.yaml` |
+| --- | --- | --- |
+| Charges de travail | 7 (dont Dex et notifications) | 4 |
+| Images | `quay.io/argoproj/argocd:v3.6.6`, `redis:8.10.1-alpine`, `dex:v2.46.0` | les deux premières |
+| Mémoire mesurée au repos | ⟪à relever [R2-01] : somme des working sets, install.yaml⟫ | ⟪à relever [R2-01] : somme des working sets, core-install.yaml⟫ |
+
+C'est le mode des labs de ce chapitre. Ce qu'il coûte, en contrepartie :
+
+- **Pas de webhook.** Le point d'entrée `/api/webhook` appartient à `argocd-server`. En mode core, Argo CD ne voit un nouveau commit qu'à son *polling* (ou sur demande).
+- **Pas d'AppProject `default` créé automatiquement.** C'est `argocd-server` qui le crée au démarrage (fonction `initializeDefaultProject` du code source) ; en mode core, il faut le déclarer soi-même, sinon toute Application est en erreur.
+- **La CLI `argocd` fonctionne quand même** avec `argocd login --core` : elle lance un serveur d'API local, le temps de la commande, avec tes droits kubeconfig. Mais le binaire pèse 251 Mo pour linux-arm64 : il n'est pas sur le poste des labs. On fait tout avec `kubectl`, ce qui a l'avantage de montrer les champs réels.
+
+```bash
+$ kubectl create namespace argocd
+$ kubectl apply -n argocd --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.6/manifests/core-install.yaml
+⟪à relever [R2-02] : sortie raccourcie (3 CRD, 4 ServiceAccounts…), et durée jusqu'à ce que les 4 Pods soient Ready⟫
+```
+
+`--server-side` n'est pas décoratif : le fichier fait 2 Mo, presque tout en schémas de CRD, et le CRD `applicationsets.argoproj.io` dépasse à lui seul la limite de 256 Kio de l'annotation `last-applied-configuration` d'un `apply` côté client.
+
+Il reste l'AppProject `default`, permissif comme celui que crée `argocd-server` :
+
+```yaml title="projet-default.yaml"
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: default
+  namespace: argocd
+spec:
+  sourceRepos: ["*"]
+  destinations:
+    - server: "*"
+      namespace: "*"
+  clusterResourceWhitelist:
+    - group: "*"
+      kind: "*"
+```
+
+## L'Application, champ par champ
+
+Une **Application** relie une source (un chemin dans un dépôt, à une révision) à une destination (un cluster, un namespace). Elle vit dans le namespace d'Argo CD, pas dans celui de l'appli.
+
+```yaml title="boutique.yaml"
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: boutique
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io   # supprimer l'Application supprime aussi ses objets
+spec:
+  project: default
+  source:
+    repoURL: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+    targetRevision: main            # branche, tag, SHA, ou HEAD
+    path: envs/prod                 # dossier : Kustomize si kustomization.yaml, Helm si Chart.yaml, sinon YAML brut
+  destination:
+    server: https://kubernetes.default.svc    # le cluster local
+    namespace: boutique             # namespace des objets qui n'en précisent pas
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true        # crée le namespace destination s'il manque
+```
+
+Quelques points qui ne sautent pas aux yeux :
+
+- **`targetRevision`** est résolu en SHA à chaque *refresh*. Une branche suit donc chaque nouveau commit ; un tag ou un SHA fige l'état. En production, beaucoup d'équipes suivent une branche pour la configuration et figent les tags d'image dans les fichiers.
+- **Le type de source se déduit du dossier** : `kustomization.yaml` → Kustomize, `Chart.yaml` → Helm (rendu par `helm template` : **il n'y a pas de release Helm** dans le cluster, `helm list` reste vide), sinon tous les `.yaml`, `.yml` et `.json` du dossier.
+- **Le finalizer** fait de la suppression de l'Application une suppression en cascade. Sans lui, supprimer l'Application laisse tous les objets en place, orphelins. C'est parfois ce qu'on veut (migrer une appli d'une Application à une autre) ; c'est souvent une surprise.
+- **`spec.sources`** (au pluriel) existe pour combiner plusieurs sources, typiquement un chart Helm public et un fichier de values dans ton dépôt.
+
+## La boucle de réconciliation
+
+Le controller traite chaque Application en quatre temps. Les délais viennent des valeurs par défaut de la v3.6.6.
+
+<Etapes>
+<Etape title="1. Refresh : quelle révision, quels manifestes">
+Le controller demande au repo-server de résoudre `targetRevision` (un `git ls-remote`). Si le SHA n'a pas changé et que l'Application non plus, les manifestes viennent du **cache** (Redis, 24 h par défaut). Sinon, le repo-server clone ou met à jour le dépôt et génère les manifestes. Ce *refresh* a lieu toutes les `timeout.reconciliation` (**120 s**) plus un aléa de 0 à `timeout.reconciliation.jitter` (**60 s**), donc **au plus 3 minutes** après un commit ; immédiatement sur webhook ou sur demande (annotation `argocd.argoproj.io/refresh`).
+</Etape>
+<Etape title="2. Comparaison : quels objets diffèrent">
+Le controller compare chaque manifeste à l'objet vivant, qu'il ne relit pas dans l'API : il tient un **cache de tout le cluster**, alimenté par des *watches* sur chaque type de ressource (le mécanisme des informers du chapitre 18). Conséquence clé : une modification à la main d'un objet géré est vue **en quelques secondes**, sans attendre le *polling* de Git. Chaque objet reçoit un statut `Synced` ou `OutOfSync` ; l'Application est `OutOfSync` si un seul de ses objets l'est.
+</Etape>
+<Etape title="3. Santé : est-ce que ça marche">
+Pour chaque objet, une règle de santé (codée en Go pour les types de base, en Lua pour des centaines de CRD) donne `Healthy`, `Progressing`, `Degraded`, `Suspended`, `Missing` ou `Unknown`. L'Application prend **la pire** santé de ses objets directs.
+</Etape>
+<Etape title="4. Synchronisation, si elle est demandée ou automatique">
+Si une politique automatique s'applique (voir plus bas), le controller crée une **opération** de synchronisation : il applique les manifestes, phase par phase et vague par vague, puis attend la santé. Sinon, l'Application reste `OutOfSync` jusqu'à ce que quelqu'un demande une synchronisation.
+</Etape>
+</Etapes>
+
+### Les deux statuts
+
+Ne confonds pas les deux axes : **la synchronisation dit si le cluster ressemble à Git, la santé dit si ça marche.** Une appli peut être `Synced` et `Degraded` (Git décrit une image qui n'existe pas : le cluster est conforme, et cassé), ou `OutOfSync` et `Healthy` (quelqu'un a mis 5 réplicas au lieu de 2 : tout marche, mais ce n'est pas l'état voulu).
+
+| Santé | Exemples de règles |
+| --- | --- |
+| `Healthy` | Deployment dont `observedGeneration` est à jour et toutes les répliques à jour et disponibles ; PVC `Bound` ; Service LoadBalancer avec une adresse |
+| `Progressing` | déploiement en cours ; Job en cours ; Ingress sans adresse encore |
+| `Degraded` | Deployment au-delà de `progressDeadlineSeconds` ; Pod en `CrashLoopBackOff` ou `ImagePullBackOff` ; Job échoué |
+| `Suspended` | Job suspendu ; Rollout en pause (leçon 5) ; CronJob suspendu |
+| `Missing` | l'objet est dans Git mais pas dans le cluster |
+| `Unknown` | la règle de santé a échoué, ou l'Application a une erreur de comparaison |
+
+<Encadre type="attention" title="Depuis la 3.0, la santé de chaque objet n'est plus dans l'Application">
+Jusqu'en 2.x, `status.resources[].health` donnait la santé de chaque objet dans l'objet Application. Ces écritures, à chaque changement de santé du moindre Pod, chargeaient le controller : depuis la 3.0, elles sont stockées ailleurs (`status.resourceHealthSource: appTree`). Un script qui lisait `status.resources[].health` lit désormais du vide. La santé globale, `status.health.status`, reste dans l'objet. Le réglage `controller.resource.health.persist: "true"` (ConfigMap `argocd-cmd-params-cm`) rétablit l'ancien comportement.
+</Encadre>
+
+## Expérience : une Application, de la création à la synchronisation
+
+Prérequis : Gitea et Argo CD core installés (c'est le point de départ du lab [Déployer depuis Git](/parcours/kubernetes/gitops/lab-argocd)), un dépôt `cursus/boutique` qui contient `envs/prod/` (un Deployment `web` de 2 réplicas et son Service).
+
+```bash
+$ kubectl apply -f projet-default.yaml -f boutique.yaml
+$ kubectl -n argocd get application boutique
+⟪à relever [R2-03] : NAME, SYNC STATUS (OutOfSync), HEALTH STATUS (Missing), quelques secondes après la création⟫
+```
+
+Les colonnes `SYNC STATUS` et `HEALTH STATUS` viennent du CRD ; le détail est dans le statut :
+
+```bash
+$ kubectl -n argocd get application boutique -o jsonpath='{.status.sync.revision}{"\n"}{range .status.resources[*]}{.kind}/{.name}: {.status}{"\n"}{end}'
+⟪à relever [R2-04] : le SHA résolu de main, puis Deployment/web: OutOfSync, Service/web: OutOfSync⟫
+```
+
+Argo CD a lu Git, généré les manifestes, constaté que rien n'existe : **il ne fait rien de plus**. Sans politique automatique, une synchronisation se demande. Avec la CLI, c'est `argocd app sync boutique`. Sans la CLI, on écrit l'opération directement dans l'objet : c'est exactement ce que fait la CLI.
+
+```bash
+$ kubectl -n argocd patch application boutique --type merge -p '{"operation":{"initiatedBy":{"username":"moi"},"sync":{"syncOptions":["CreateNamespace=true"],"syncStrategy":{"hook":{}}}}}'
+$ kubectl -n argocd get application boutique -o jsonpath='{.status.operationState.phase} {.status.operationState.message}{"\n"}'
+⟪à relever [R2-05] : Running, puis « Succeeded successfully synced (all tasks run) »⟫
+```
+
+Le champ `operation` est consommé par le controller : il le remplace par `status.operationState`, qui passe par `Running`, puis `Succeeded`, `Failed` ou `Error` (`Terminating` si on l'interrompt). Le détail de chaque objet appliqué est dans `status.operationState.syncResult.resources`.
+
+<Encadre type="attention" title="Une opération écrite à la main ne reprend pas les options de l'Application">
+Une synchronisation automatique copie `spec.syncPolicy.syncOptions` dans l'opération qu'elle crée. Une opération que tu écris avec `kubectl`, non : si l'Application a `CreateNamespace=true`, `ServerSideApply=true` ou `RespectIgnoreDifferences=true`, il faut les répéter sous `operation.sync.syncOptions`, sinon elles sont ignorées pour cette synchronisation. C'est pourquoi la commande ci-dessus répète `CreateNamespace=true` : sans elle, la synchronisation échoue avec `namespaces "boutique" not found`. (Les options posées sur un objet par l'annotation `argocd.argoproj.io/sync-options` s'appliquent toujours.)
+</Encadre>
+
+Regarde ce qu'Argo CD a posé sur les objets :
+
+```bash
+$ kubectl -n boutique get deployment web -o jsonpath='{.metadata.annotations.argocd\.argoproj\.io/tracking-id}{"\n"}'
+⟪à relever [R2-06] : boutique:apps/Deployment:boutique/web⟫
+```
+
+C'est l'**annotation de suivi**, au format `<application>:<groupe>/<kind>:<namespace>/<nom>`. Depuis la 3.0, c'est la méthode par défaut (avant, Argo CD utilisait le label `app.kubernetes.io/instance`, que beaucoup de charts Helm posent aussi, d'où des confusions). C'est elle qui permet le *prune* : un objet qui porte l'annotation d'une Application sans être dans ses manifestes est un objet à supprimer. Elle contient le nom et le namespace de l'objet : si un outil copie l'objet ailleurs (une copie de Secret dans un autre namespace), l'annotation ne correspond plus à l'objet qui la porte, et Argo CD ignore la copie au lieu de la supprimer.
+
+## Les synchronisations automatiques
+
+```yaml
+spec:
+  syncPolicy:
+    automated:
+      prune: true        # supprimer ce qui n'est plus dans Git (défaut : false)
+      selfHeal: true     # corriger les modifications faites dans le cluster (défaut : false)
+      allowEmpty: false  # refuser une synchronisation qui supprimerait tout (défaut)
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff: {duration: 5s, factor: 2, maxDuration: 3m}
+```
+
+`automated: {}` seul ne fait que la moitié du travail. Les règles exactes, lues dans le code du controller (`controller/appcontroller.go`, fonction `autoSync`), sont plus subtiles qu'on ne le croit :
+
+| Situation | Ce que fait la synchronisation automatique |
+| --- | --- |
+| Nouveau commit, l'Application est `OutOfSync` | synchronise, une fois par couple (révision, paramètres) |
+| Seuls des objets à supprimer restent, `prune: false` | ne fait rien (message « need to prune extra resources only but automated prune is disabled ») |
+| La synchronisation sur cette révision a **échoué** | **ne réessaie pas** avec la même révision : condition `SyncError` « Failed last sync attempt to … ». Il faut un nouveau commit, ou une synchronisation manuelle |
+| Déjà synchronisée sur cette révision, et quelqu'un modifie le cluster | sans `selfHeal` : rien, l'Application reste `OutOfSync`. Avec `selfHeal` : resynchronise les seuls objets en écart |
+| Tous les objets disparaîtraient (dossier vidé par erreur) | refuse, sauf `allowEmpty: true` |
+
+Les tentatives d'une synchronisation qui échoue en cours de route (un webhook d'admission indisponible, un CRD pas encore installé) suivent `retry` : 5 tentatives par défaut pour une synchronisation automatique, avec un délai qui double à partir de 5 secondes jusqu'à 3 minutes.
+
+### Le backoff de selfHeal
+
+`selfHeal` n'est pas une correction instantanée en boucle. Le controller compte les tentatives d'auto-correction sur une même révision (`SelfHealAttemptsCount`), et attend avant chacune un délai qui croît : 2 s, puis × 3 à chaque tentative, plafonné à 300 s (paramètres `controller.self.heal.backoff.timeout.seconds`, `.factor` et `.cap.seconds`, valeurs par défaut 2, 3 et 300). Le délai se mesure depuis **la fin de la dernière synchronisation** : une dérive isolée, une heure après la précédente, est donc corrigée tout de suite. Le backoff ne ralentit que les **batailles** : un autre contrôleur qui remodifie l'objet juste après chaque correction (un HPA, un opérateur, un script). Après cinq tours, Argo CD ne revient plus qu'une fois toutes les 2 min 42, puis toutes les 5 minutes, et l'Application clignote entre `Synced` et `OutOfSync`. Le compteur repart à zéro au commit suivant.
+
+## Expérience : la dérive détectée, puis corrigée
+
+<Etapes>
+<Etape title="Sans selfHeal">
+
+```bash
+$ kubectl -n argocd patch application boutique --type merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":false}}}}'
+$ kubectl -n boutique scale deployment web --replicas=5; date +%T
+$ kubectl -n argocd get application boutique -w
+⟪à relever [R2-07] : l'heure du scale, puis la transition Synced → OutOfSync (délai mesuré, attendu : quelques secondes)⟫
+```
+
+L'écart est vu tout de suite (le cache du controller a reçu l'événement du *watch*), mais rien ne le corrige : la révision est déjà synchronisée.
+</Etape>
+<Etape title="Avec selfHeal">
+
+```bash
+$ kubectl -n argocd patch application boutique --type merge -p '{"spec":{"syncPolicy":{"automated":{"selfHeal":true}}}}'
+$ kubectl -n boutique get deployment web -w
+⟪à relever [R2-08] : replicas 5 → 2, et le délai depuis le patch⟫
+```
+
+Puis relance trois `kubectl scale` à la suite, à quelques secondes d'intervalle, et mesure le délai de chaque correction : c'est le backoff.
+
+```bash
+⟪à relever [R2-09] : délais successifs de correction (attendu ≈ 2 s, 6 s, 18 s), et status.operationState.operation.sync.selfHealAttemptsCount⟫
+```
+</Etape>
+<Etape title="Ce qu'Argo CD a écrit">
+
+```bash
+$ kubectl -n argocd get events --field-selector involvedObject.name=boutique --sort-by=.lastTimestamp | tail -6
+⟪à relever [R2-10] : événements OperationStarted / OperationCompleted / ResourceUpdated, avec « Initiated automated sync to … »⟫
+```
+</Etape>
+</Etapes>
+
+## Les comparaisons qui mentent
+
+Une Application `OutOfSync` juste après une synchronisation réussie est le grand classique. Les causes, par ordre de fréquence :
+
+1. **Un champ défini par l'API ou un contrôleur.** Un webhook de mutation ajoute un label, le HPA change `spec.replicas`, un opérateur remplit un `caBundle`. Réponse : `ignoreDifferences` (leçon suivante), ou ne plus mettre ce champ dans Git.
+2. **Un manifeste « faux » que l'API corrige.** Une quantité écrite `1000m` que l'API normalise en `1`, un champ inconnu que l'API supprime silencieusement, une valeur numérique écrite comme chaîne. L'API a stocké autre chose que Git : écart permanent. Réponse : écrire la forme normalisée, ou passer en **diff côté serveur**.
+3. **Un objet dont `status` est dans Git.** Depuis la 3.0, `status` est ignoré pour tous les types (avant : seulement pour les CRD).
+
+Argo CD a trois stratégies de comparaison. L'ancienne (*legacy*), côté client, rejoue la logique de `kubectl apply` (différence à trois voies, avec `last-applied-configuration`). Le **diff côté serveur** envoie un dry-run de server-side apply à l'API server, qui calcule lui-même les défauts et passe par les webhooks d'admission : beaucoup moins de faux écarts, au prix d'une requête par objet (mise en cache, refaite à chaque nouvelle révision ou changement de l'objet). En 3.6, toute Application qui applique avec `ServerSideApply=true` compare automatiquement côté serveur ; l'annotation `argocd.argoproj.io/compare-options: ServerSideDiff=true` l'active sans changer la méthode d'application.
+
+<Encadre type="astuce" title="Un webhook qui refuse se voit dès la comparaison">
+Avec le diff côté serveur, les webhooks de validation participent à la comparaison : une ressource que [Kyverno](/parcours/kubernetes/admission/kyverno) refuserait apparaît comme une **erreur de comparaison** avant même qu'on tente de synchroniser, au lieu d'échouer au moment du `sync`.
+</Encadre>
+
+## Les erreurs fréquentes
+
+**`Application referencing project default which does not exist`** (condition `InvalidSpecError`). En mode core, personne n'a créé l'AppProject `default`. Crée-le (plus haut).
+
+**`ComparisonError` : `rpc error: code = Unknown desc = … authentication required`** ou `repository not found`. Le repo-server n'arrive pas à lire le dépôt. Dépôt privé : il faut un Secret de dépôt dans le namespace d'Argo CD, reconnu à son label :
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: depot-boutique
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: repository
+stringData:
+  type: git
+  url: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+  username: cursus
+  password: ⟪mot de passe ou jeton⟫
+```
+
+⟪à relever [R2-11] : message exact de la ComparisonError avec un dépôt Gitea privé sans Secret, et avec une URL fausse⟫
+
+Attention aussi aux redirections : Argo CD ne suit pas une réponse 301 (GitLab redirige `…/depot` vers `…/depot.git`). Écris l'URL exacte, avec `.git`.
+
+**Le nouveau commit n'arrive pas.** Pas de webhook, et 3 minutes ne sont pas écoulées. Pour forcer un *refresh* :
+
+```bash
+$ kubectl -n argocd annotate application boutique argocd.argoproj.io/refresh=normal --overwrite
+```
+
+`normal` relit la révision et ne régénère les manifestes que si elle a changé ; `hard` vide aussi le cache de manifestes (utile après la modification d'un chart distant sans changement de version). Le controller retire l'annotation une fois le *refresh* fait. Si tu changes `timeout.reconciliation` dans `argocd-cm`, redémarre le controller (`kubectl -n argocd rollout restart statefulset argocd-application-controller`) : la valeur n'est lue qu'au démarrage.
+
+**`Failed last sync attempt to <SHA>: …`** La synchronisation automatique a échoué sur ce commit et ne réessaiera pas. Corrige Git (nouveau commit) ou synchronise à la main une fois la cause réparée.
+
+**`the server could not find the requested resource`** au moment du dry-run : le dépôt contient un objet d'un CRD qui n'existe pas encore (le CRD est dans la même synchronisation, ou installé par une autre Application). Option `SkipDryRunOnMissingResource=true` sur l'objet, ou une vague plus tardive (leçon suivante).
+
+**`metadata.annotations: Too long: must have at most 262144 bytes`** : un gros CRD appliqué côté client. `syncOptions: [ServerSideApply=true]`.
+
+**`SharedResourceWarning`** : deux Applications revendiquent le même objet. L'une va défaire ce que fait l'autre.
+
+**Rien ne se supprime avec l'Application.** Le finalizer `resources-finalizer.argocd.argoproj.io` manquait : les objets sont orphelins, à supprimer à la main.
+
+## Essaie
+
+Le lab [Déployer depuis Git et corriger une dérive](/parcours/kubernetes/gitops/lab-argocd) installe Gitea et Argo CD core pour toi. Avant de faire ses questions, explore :
+
+1. `kubectl get crd | grep argoproj` puis `kubectl explain application.spec.syncPolicy.automated` : retrouve les quatre champs de la politique automatique (`enabled`, `prune`, `selfHeal`, `allowEmpty`).
+2. Mets une image qui n'existe pas dans Git et observe les deux statuts : `Synced` et `Degraded`. Combien de temps faut-il pour passer en `Degraded` ? (Indice : `progressDeadlineSeconds` du Deployment.)
+3. Retire le finalizer d'une Application de test et supprime-la : que deviennent ses objets ?
+
+## À retenir
+
+- Argo CD sépare la **génération** des manifestes (repo-server, sans droits) et leur **application** (controller, avec droits). Le mode **core** garde le moteur et retire API, interface, Dex et notifications, donc aussi les webhooks et la création de l'AppProject `default`.
+- Une Application relie une source (dépôt, révision, chemin) à une destination ; le type (Kustomize, Helm, YAML) se déduit du dossier ; Helm est **rendu**, pas installé.
+- Git est relu toutes les 2 à 3 minutes (120 s + jusqu'à 60 s d'aléa) ; le cluster est **surveillé en continu** par *watch*, donc une dérive est vue en secondes.
+- Synchronisation (conforme à Git ?) et santé (ça marche ?) sont deux axes indépendants. La santé de l'Application est la pire de ses objets.
+- Sans CLI, on synchronise en écrivant `operation` dans l'Application, et on suit `status.operationState`.
+- L'automatique ne réessaie pas une révision en échec, ne supprime rien sans `prune`, ne corrige la dérive qu'avec `selfHeal`, et `selfHeal` ralentit (2 s × 3ⁿ, jusqu'à 5 min) face à un contrôleur qui se bat avec lui.
+- Depuis la 3.0 : suivi par l'annotation `argocd.argoproj.io/tracking-id`, `status` ignoré partout, santé des objets hors de l'Application.

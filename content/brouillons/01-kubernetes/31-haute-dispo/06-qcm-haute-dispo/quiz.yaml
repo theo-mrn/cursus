@@ -1,0 +1,109 @@
+# Questions du quiz. « answer » : le texte exact de la bonne option, ou une liste s'il y en a plusieurs.
+questions:
+  - question: "Pour « tolérer plus de pannes », ton équipe passe de 3 à 4 control planes empilés (un membre etcd par control plane). Un an plus tard, deux de ces machines tombent en même temps. Que se passe-t-il ?"
+    options:
+      - "Le quorum de 4 membres est 3 : avec 2 membres vivants, etcd n'a plus de leader et l'API ne peut plus rien écrire. 4 membres tolèrent une panne, comme 3"
+      - "Le cluster continue : avec 4 membres, le quorum est de 2"
+      - "Le cluster continue en lecture et en écriture, mais refuse les ajouts de membres"
+      - "etcd élit un leader parmi les 2 survivants, car un nombre pair de membres permet de départager à égalité"
+    answer: "Le quorum de 4 membres est 3 : avec 2 membres vivants, etcd n'a plus de leader et l'API ne peut plus rien écrire. 4 membres tolèrent une panne, comme 3"
+    explanation: "Le quorum est la majorité stricte : n/2 + 1, soit 3 pour 4 membres. 4 membres tolèrent donc une seule panne, comme 3, tout en ajoutant une machine qui peut tomber et une réplication de plus à chaque écriture. C'est pour cela qu'on choisit 3 ou 5 membres, jamais un nombre pair."
+
+  - question: "Sur un cluster etcd sain de 3 membres, un collègue lance etcdctl member add etcd-4 --peer-urls=https://10.0.0.4:2380, sans --learner. Il se trompe d'adresse : etcd-4 ne démarrera jamais. Où en est le cluster ?"
+    options:
+      - "Il compte 4 votants dont un absent : le quorum passe à 3, et la moindre panne d'un des 3 membres restants bloque tout"
+      - "Rien n'a changé : un membre qui n'a jamais démarré n'est pas compté dans le quorum"
+      - "etcd retire automatiquement etcd-4 au bout de l'election timeout"
+      - "Le cluster est déjà bloqué : un membre ajouté et absent fait perdre le quorum immédiatement"
+    answer: "Il compte 4 votants dont un absent : le quorum passe à 3, et la moindre panne d'un des 3 membres restants bloque tout"
+    explanation: "Un membre ajouté sans --learner vote dès sa déclaration, qu'il ait démarré ou non. Le cluster est passé de « tolère une panne » à « tolère zéro panne ». Un learner, lui, ne vote pas et ne compte pas dans le quorum tant qu'il n'est pas promu ; c'est ce que fait kubeadm join --control-plane en 1.36. La réparation : etcdctl member remove de l'ID d'etcd-4."
+
+  - question: "Tu viens de démarrer un learner sur un cluster etcd de 3 Go. Ta commande etcdctl member promote, lancée aussitôt, répond « etcdserver: can only promote a learner member which is in sync with leader ». Que fais-tu ?"
+    options:
+      - "Tu attends qu'il ait rattrapé le journal du leader (en comparant RAFT APPLIED INDEX avec endpoint status), puis tu relances la promotion"
+      - "Tu supprimes le learner et tu le rajoutes sans --learner, qui est plus rapide"
+      - "Tu redémarres le leader pour forcer une synchronisation"
+      - "Tu augmentes --max-learners à 2 : la promotion passera"
+    answer: "Tu attends qu'il ait rattrapé le journal du leader (en comparant RAFT APPLIED INDEX avec endpoint status), puis tu relances la promotion"
+    explanation: "etcd refuse de promouvoir un learner qui n'a pas rattrapé au moins 90 % du journal du leader : le promouvoir trop tôt reviendrait à ajouter un votant qui ne peut pas encore suivre, exactement le risque que le learner évite. Sur une grosse base, recevoir l'instantané prend du temps. --max-learners limite le nombre de learners simultanés, il ne change rien à la promotion."
+
+  - question: "Plus aucun kubectl apply ne passe : « etcdserver: mvcc: database space exceeded ». etcdctl alarm list montre NOSPACE. Un collègue a déjà compacté à la dernière révision il y a dix minutes, sans effet. Que manque-t-il ?"
+    options:
+      - "Défragmenter chaque membre pour que le fichier rétrécisse, puis lever l'alarme avec etcdctl alarm disarm"
+      - "Rien : il faut attendre que l'API server lance sa propre défragmentation, toutes les 5 minutes"
+      - "Redémarrer les membres etcd un par un : l'alarme est effacée au redémarrage"
+      - "Supprimer des objets : dès que la base passe sous le quota, l'alarme disparaît d'elle-même"
+    answer: "Défragmenter chaque membre pour que le fichier rétrécisse, puis lever l'alarme avec etcdctl alarm disarm"
+    explanation: "La compaction libère des pages dans bbolt, mais le fichier garde sa taille : seule la défragmentation le réécrit, membre par membre (elle ne se réplique pas). Et l'alarme, enregistrée dans la base, reste levée tant qu'on ne l'a pas désarmée : ni un redémarrage ni une base revenue sous le quota ne l'effacent. L'API server compacte toutes les 5 minutes, mais ne défragmente jamais."
+
+  - question: "Pour récupérer de la place, tu lances etcdctl defrag --cluster en pleine journée sur un cluster etcd de 3 membres de 6 Go chacun. Pendant ce temps, des requêtes kubectl échouent par à-coups. Pourquoi, et quelle était la bonne façon de faire ?"
+    options:
+      - "Chaque défragmentation bloque le membre concerné le temps de réécrire le fichier ; on traite les followers un par un, le leader en dernier (ou après move-leader), en surveillant entre deux"
+      - "La défragmentation se réplique sur tous les membres en même temps : il fallait la lancer sur un seul"
+      - "defrag --cluster coupe le quorum ; il fallait d'abord retirer un membre du cluster"
+      - "La défragmentation compacte aussi l'historique, ce qui invalide les watches : il fallait prévenir les applis"
+    answer: "Chaque défragmentation bloque le membre concerné le temps de réécrire le fichier ; on traite les followers un par un, le leader en dernier (ou après move-leader), en surveillant entre deux"
+    explanation: "Un membre en cours de défragmentation ne sert ni lectures ni écritures : plusieurs secondes pour quelques Go. --cluster les enchaîne, et si c'est le leader qui est bloqué, toutes les écritures attendent. La défragmentation ne se réplique pas et ne touche pas à l'historique : c'est le rôle de la compaction."
+
+  - question: "controlplane-1 s'éteint net. Il portait le Lease kube-scheduler. Des Pods créés juste après restent Pending. Au bout de combien de temps environ seront-ils planifiés, avec les réglages par défaut ?"
+    options:
+      - "15 à 17 secondes : le temps que le bail (lease duration 15 s) expire et qu'un scheduler candidat, qui réessaie toutes les 2 s, le prenne"
+      - "50 secondes : le temps que controlplane-1 passe NotReady"
+      - "5 minutes et 50 secondes : la tolérance unreachable de 300 s s'ajoute au délai de grâce du nœud"
+      - "Immédiatement : les trois schedulers sont actifs en même temps"
+    answer: "15 à 17 secondes : le temps que le bail (lease duration 15 s) expire et qu'un scheduler candidat, qui réessaie toutes les 2 s, le prenne"
+    explanation: "Le scheduler est actif-passif : un seul leader, élu par un Lease du namespace kube-system. Les candidats attendent que le bail n'ait plus été renouvelé pendant 15 s. L'état NotReady du nœud (50 s) et la tolérance de 300 s concernent les Pods qui tournaient sur le nœud, pas l'élection du scheduler."
+
+  - question: "Deux control planes sur trois ont perdu leur disque, il y a vingt minutes. etcd n'a plus de quorum. Que constatent les utilisateurs de l'appli boutique, qui tourne sur les workers ?"
+    options:
+      - "Le site répond toujours : conteneurs, kube-proxy et CoreDNS n'ont pas besoin d'etcd. Mais un Pod supprimé ne sera pas remplacé, et aucun déploiement ne passe"
+      - "Le site est coupé : sans API server, kube-proxy efface ses règles"
+      - "Le site est coupé : le kubelet arrête les conteneurs qu'il ne peut plus confirmer auprès de l'API"
+      - "Le site répond, et le controller-manager survivant continue de remplacer les Pods en lisant le cache de l'API server"
+    answer: "Le site répond toujours : conteneurs, kube-proxy et CoreDNS n'ont pas besoin d'etcd. Mais un Pod supprimé ne sera pas remplacé, et aucun déploiement ne passe"
+    explanation: "Le plan de données vit sans le control plane : kube-proxy garde ses dernières règles, le kubelet relance même un conteneur qui plante. Ce qui s'arrête, c'est tout ce qui écrit : sans Lease renouvelable, le controller-manager perd son leadership et plus rien n'est réconcilié. Une perte de quorum courte est invisible ; une longue devient grave à la première panne non réparée."
+
+  - question: "Une coupure réseau isole controlplane-1 des deux autres control planes, qui forment encore une majorité. Croyant les deux autres perdus, un collègue ajoute --force-new-cluster au manifeste d'etcd de controlplane-1. Quelle est la situation quand le réseau revient ?"
+    options:
+      - "Deux clusters etcd ont accepté des écritures chacun de leur côté : il faut en choisir un et effacer les données de l'autre avant de le refaire rejoindre"
+      - "Les deux côtés se resynchronisent : Raft garde le journal du terme le plus élevé"
+      - "Rien de grave : --force-new-cluster est ignoré tant que d'autres membres répondent"
+      - "controlplane-1 redevient follower automatiquement et rattrape les écritures des deux autres"
+    answer: "Deux clusters etcd ont accepté des écritures chacun de leur côté : il faut en choisir un et effacer les données de l'autre avant de le refaire rejoindre"
+    explanation: "--force-new-cluster réécrit la configuration du membre en cluster d'un seul membre, sans rien demander aux autres. Si une majorité vivait encore, elle a continué de son côté : on a créé deux histoires divergentes, que Raft ne sait pas fusionner. L'option n'est légitime que si la majorité est perdue pour de bon, et elle se retire du manifeste aussitôt etcd reparti."
+
+  - question: "Sur controlplane-2, seul le Pod etcd plante en boucle (son disque est plein) ; l'API server du même nœud tourne. Le répartiteur devant les trois API servers ne teste que l'ouverture du port TCP 6443. Que voient les utilisateurs de kubectl ?"
+    options:
+      - "Une partie des requêtes échoue : l'API server de controlplane-2 accepte les connexions mais ne joint pas son etcd local, et le répartiteur continue de lui en envoyer"
+      - "Rien : l'API server de controlplane-2 bascule sur les etcd des deux autres control planes"
+      - "Tout échoue : etcd a perdu son quorum"
+      - "Rien : le répartiteur retire un API server dès que son Pod etcd redémarre"
+    answer: "Une partie des requêtes échoue : l'API server de controlplane-2 accepte les connexions mais ne joint pas son etcd local, et le répartiteur continue de lui en envoyer"
+    explanation: "En etcd empilé, kubeadm fait parler chaque API server à son seul etcd local (--etcd-servers=https://127.0.0.1:2379). Les deux autres membres gardent le quorum, mais l'API server de controlplane-2 est inutilisable. Son /readyz échoue ([-]etcd failed) : un répartiteur qui teste /readyz en HTTPS l'aurait retiré, un test TCP ne voit rien."
+
+  - question: "Un Deployment de 4 réplicas a une topologySpreadConstraint par zone, maxSkew 1, whenUnsatisfiable DoNotSchedule, sans autre réglage. La zone A tombe : ses nœuds reçoivent une taint NoExecute et ses Pods sont évincés. Les remplaçants restent Pending, « didn't match pod topology spread constraints ». Que changer ?"
+    options:
+      - "nodeTaintsPolicy: Honor, pour que les nœuds dont les taints ne sont pas tolérées ne comptent plus comme domaine"
+      - "minDomains: 2, pour que le scheduler accepte une seule zone"
+      - "matchLabelKeys: [\"pod-template-hash\"], pour ne compter que la version courante"
+      - "maxSkew: 0, pour une répartition stricte"
+    answer: "nodeTaintsPolicy: Honor, pour que les nœuds dont les taints ne sont pas tolérées ne comptent plus comme domaine"
+    explanation: "Par défaut (nodeTaintsPolicy: Ignore), la zone A, taintée, reste un domaine… avec 0 Pod. Mettre un Pod de plus en zone B creuserait l'écart au-delà de maxSkew : DoNotSchedule le refuse. Avec Honor, la zone A n'est plus comptée et les remplaçants vont en zone B. minDomains ferait l'inverse : il interdit justement de tout mettre dans une seule zone éligible."
+
+  - question: "Ta vitrine a 3 réplicas et une readinessProbe correcte. Pourtant, à chaque déploiement, quelques requêtes échouent en « connection refused ». Quelle est la cause la plus probable ?"
+    options:
+      - "Le SIGTERM et le retrait des Endpoints partent en parallèle : nginx s'arrête avant que kube-proxy ait mis ses règles à jour ; un preStop qui attend quelques secondes corrige la course"
+      - "La readinessProbe est trop fréquente et surcharge les Pods pendant le déploiement"
+      - "maxUnavailable vaut 25 % : il faut le mettre à 0 et rien d'autre"
+      - "Le Service doit passer en sessionAffinity: ClientIP"
+    answer: "Le SIGTERM et le retrait des Endpoints partent en parallèle : nginx s'arrête avant que kube-proxy ait mis ses règles à jour ; un preStop qui attend quelques secondes corrige la course"
+    explanation: "Quand un Pod est supprimé, le kubelet envoie le signal d'arrêt pendant que le contrôleur d'EndpointSlices retire son adresse, que kube-proxy applique ensuite sur chaque nœud. La readinessProbe ne protège que le démarrage. Un preStop (sleep de 5 s, par exemple) laisse le temps au retrait de se propager avant l'arrêt ; terminationGracePeriodSeconds doit le couvrir."
+
+  - question: "Mardi 15 h, un développeur supprime par erreur le namespace facturation. Tu as un instantané etcd de 14 h, une sauvegarde Velero du namespace de 14 h 30, et toutes les applis sont décrites dans Git (sauf les Secrets, dans un coffre). Que fais-tu ?"
+    options:
+      - "Restaurer le namespace avec Velero (et laisser GitOps resynchroniser) : un instantané etcd ferait reculer tout le cluster à 14 h"
+      - "Restaurer l'instantané etcd de 14 h : c'est le plus complet"
+      - "Restaurer l'instantané etcd, puis rejouer les changements depuis Git"
+      - "Rien : le namespace est encore dans l'historique MVCC d'etcd, il suffit de lire une ancienne révision"
+    answer: "Restaurer le namespace avec Velero (et laisser GitOps resynchroniser) : un instantané etcd ferait reculer tout le cluster à 14 h"
+    explanation: "Un instantané etcd, c'est tout ou rien : tous les namespaces, tous les Leases, tous les objets reculeraient d'une heure. Pour un namespace perdu, la restauration ciblée de Velero est la bonne granularité, Git rétablissant les déclarations. L'historique MVCC est compacté toutes les 5 minutes par l'API server : la suppression d'il y a une heure n'y est plus lisible."

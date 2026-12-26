@@ -1,0 +1,291 @@
+---
+title: "Durcir l'API server et le kubelet : accès anonyme, modes d'autorisation, ports, autorisation du kubelet"
+description: "Les options de l'API server qui comptent pour la sécurité (anonyme, modes d'autorisation, profilage, plugins d'admission, certificat des kubelets, durée des jetons), le duo Node authorizer et NodeRestriction démontré avec les identifiants d'un nœud, puis le kubelet : authentification, autorisation par webhook et sous-ressources fines (GA en 1.36), port en lecture seule, et ce qu'un kubelet ouvert donne à un attaquant."
+duration: 20
+---
+
+La leçon précédente a montré qu'un kubeadm récent ferme correctement la plupart des portes. « La plupart » : kube-bench y trouvait encore des `FAIL`, et surtout, rien n'empêche quelqu'un de **rouvrir** une porte en voulant dépanner. Cette leçon passe en revue les réglages de l'API server et du kubelet qui comptent vraiment, dit pour chacun ce qu'il protège, et montre ce qui se passe quand il est mal réglé.
+
+Tous ces réglages vivent dans deux fichiers du nœud (leçon [Anatomie d'un cluster](/parcours/kubernetes/administration/anatomie-d-un-cluster)) :
+
+- `/etc/kubernetes/manifests/kube-apiserver.yaml` : le manifeste statique de l'API server, ses options en ligne de commande ;
+- `/var/lib/kubelet/config.yaml` : la `KubeletConfiguration` de chaque nœud.
+
+## L'API server : les options d'un kubeadm 1.36
+
+```bash
+$ grep -E '^    - --' /etc/kubernetes/manifests/kube-apiserver.yaml
+⟪à relever : la liste complète des options de kube-apiserver posées par kubeadm 1.36 (advertise-address, allow-privileged, authorization-mode=Node,RBAC, client-ca-file, enable-admission-plugins=NodeRestriction, enable-bootstrap-token-auth, etcd-*, kubelet-client-*, kubelet-preferred-address-types, proxy-client-*, requestheader-*, secure-port, service-account-*, service-cluster-ip-range, tls-*)⟫
+```
+
+Ce qui est là compte autant que ce qui **manque**. Passons-les en revue par thème.
+
+### L'accès anonyme
+
+Une requête sans aucune preuve d'identité devient l'utilisateur `system:anonymous`, du groupe `system:unauthenticated` (leçon [Qui parle à l'API](/parcours/kubernetes/securite/qui-parle-a-l-api)). L'option `--anonymous-auth` vaut `true` par défaut et kubeadm ne la change pas. RBAC limite ensuite ce que peut faire l'anonyme : le ClusterRole `system:public-info-viewer` lui ouvre `/healthz`, `/livez`, `/readyz` et `/version`, et rien d'autre.
+
+```bash
+$ curl -sk https://controlplane:6443/version
+⟪à relever : le JSON de version en anonyme⟫
+$ curl -sk https://controlplane:6443/api/v1/namespaces
+⟪à relever : le Status 403 « namespaces is forbidden: User "system:anonymous" cannot list resource "namespaces" … »⟫
+```
+
+Le risque n'est pas l'anonyme lui-même, c'est **un RoleBinding** vers `system:anonymous` ou `system:unauthenticated`, ajouté un jour pour « tester ». Ce n'est pas théorique : des scans d'Internet trouvent régulièrement des milliers d'API servers qui donnent la liste de leurs Pods ou de leurs Secrets à n'importe qui. Cherche ces liaisons sur tes clusters :
+
+```bash
+$ kubectl get clusterrolebindings,rolebindings -A -o json | jq -r '.items[] | select(.subjects[]? | .name == "system:anonymous" or .name == "system:unauthenticated") | "\(.kind) \(.metadata.namespace // "-") \(.metadata.name) -> \(.roleRef.name)"'
+⟪à relever : la sortie sur un kubeadm neuf (attendu : ClusterRoleBinding - system:public-info-viewer -> system:public-info-viewer)⟫
+```
+
+Faut-il passer `--anonymous-auth=false`, comme le demande le CIS (1.2.1) ? Sur kubeadm, attention : les sondes `livenessProbe`, `readinessProbe` et `startupProbe` de l'API server interrogent `/livez` et `/readyz` en HTTPS **sans** identité. Sans accès anonyme, elles reçoivent un 401.
+
+```bash
+$ kubectl -n kube-system get events --field-selector involvedObject.name=kube-apiserver-controlplane
+⟪à relever : après --anonymous-auth=false, les événements Unhealthy (« Liveness probe failed: HTTP probe failed with statuscode: 401 ») et les redémarrages, ou l'absence de redémarrage⟫
+```
+
+La bonne solution, en 1.36, est la **configuration structurée** vue au chapitre 18 ([Authentification avancée](/parcours/kubernetes/api-en-profondeur/authentification-avancee)) : un bloc `anonymous` avec `conditions` qui limite l'accès anonyme aux trois chemins de santé. Même un RoleBinding malheureux n'ouvrirait alors rien d'autre.
+
+### Les modes d'autorisation
+
+`--authorization-mode=Node,RBAC` : une requête est soumise aux autorisateurs **dans l'ordre**. Chacun répond « oui », « non » ou « je ne sais pas » ; le premier qui tranche gagne, et si personne ne dit oui, c'est un refus. Les valeurs possibles :
+
+| Mode | Rôle |
+| --- | --- |
+| `Node` | autorise les kubelets (`system:node:<nom>`, groupe `system:nodes`) sur ce dont **leur** nœud a besoin, d'après le graphe Pods → nœud |
+| `RBAC` | les Roles et ClusterRoles |
+| `Webhook` | délègue à un service externe (SubjectAccessReview) |
+| `ABAC` | un fichier de règles statique, historique, à éviter |
+| `AlwaysAllow` | tout est permis. Le CIS (1.2.6) l'interdit, et à raison |
+| `AlwaysDeny` | tout est refusé, pour les tests |
+
+Depuis Kubernetes 1.32, l'option `--authorization-config` remplace `--authorization-mode` par un fichier `AuthorizationConfiguration` (stable) : plusieurs webhooks, chacun avec son délai, son comportement en cas de panne (`failurePolicy`), et des `matchConditions` en CEL pour ne lui envoyer que certaines requêtes. Le fichier est rechargé à chaud. C'est l'équivalent, pour l'autorisation, de ce que le chapitre 18 a montré pour l'authentification.
+
+### Le duo Node authorizer et NodeRestriction
+
+Le Node authorizer limite ce qu'un kubelet peut **lire** : les Secrets, ConfigMaps, PersistentVolumeClaims et jetons des Pods de son nœud. Il ne limite pas assez ce qu'il peut **écrire** : un kubelet doit pouvoir modifier son objet `Node` et le statut de ses Pods. Le plugin d'admission **NodeRestriction** (`--enable-admission-plugins=NodeRestriction`, posé par kubeadm) ferme le reste. Avec les identifiants du kubelet de `node01`, volés à la leçon précédente par un `hostPath` :
+
+```bash
+$ kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node controlplane pirate=oui
+⟪à relever : le refus de NodeRestriction (« node "node01" is not allowed to modify node "controlplane" »)⟫
+$ kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node node01 node-restriction.kubernetes.io/zone=sure
+⟪à relever : le refus sur le préfixe réservé⟫
+$ kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node node01 node-role.kubernetes.io/control-plane=
+⟪à relever : le refus (ou l'acceptation) du label node-role.kubernetes.io⟫
+$ kubectl --kubeconfig /etc/kubernetes/kubelet.conf label node node01 libre=oui
+⟪à relever : node/node01 labeled⟫
+```
+
+Pourquoi tant de soin sur les labels ? Parce que des workloads sensibles sont planifiés **par label de nœud**. Si un nœud compromis pouvait se donner le label qui attire les Pods de paiement, il les recevrait, avec leurs Secrets. Les labels sous `node-restriction.kubernetes.io/` sont réservés pour ça : un kubelet ne peut pas se les donner, seul un administrateur le peut. Place tes nœuds sensibles avec ces labels-là.
+
+### Le profilage
+
+`--profiling` vaut `true` par défaut : l'API server expose `/debug/pprof/`, le profileur de Go (tas mémoire, goroutines, profils CPU). L'accès demande une identité autorisée sur le chemin non-ressource `/debug/*` ; un administrateur y a donc accès :
+
+```bash
+$ kubectl get --raw /debug/pprof/ | head -5
+⟪à relever : le début de la page d'index pprof⟫
+```
+
+Un profil de tas contient des **morceaux de la mémoire** de l'API server, et donc potentiellement des objets qu'il manipulait, Secrets compris. Le CIS demande `--profiling=false` sur l'API server (1.2.15), le controller-manager (1.3.2) et le scheduler (1.4.1). Ensuite :
+
+```bash
+$ kubectl get --raw /debug/pprof/
+⟪à relever : la réponse avec --profiling=false (attendu : Error from server (NotFound))⟫
+```
+
+Le prix : quand l'API server consomme trop de mémoire en production, tu n'as plus d'outil pour comprendre pourquoi sans le redémarrer. Beaucoup d'équipes gardent le profilage, et limitent `/debug/*` à un groupe d'astreinte par RBAC. Les deux choix se défendent, à condition d'être écrits.
+
+### Les plugins d'admission
+
+kubeadm n'ajoute que `NodeRestriction` à la liste activée par défaut (`NamespaceLifecycle`, `ServiceAccount`, `LimitRanger`, `PodSecurity`, `ResourceQuota`, les webhooks et les politiques d'admission…, voir le chapitre 21 : [La chaîne d'admission](/parcours/kubernetes/admission/chaine-d-admission)). Trois autres reviennent dans les audits :
+
+- **`AlwaysPullImages`** : force `imagePullPolicy: Always`. Sur un cluster partagé, une image privée déjà présente sur un nœud peut être lancée par un autre locataire **sans** ses identifiants de registre. Kubernetes traite désormais ce problème côté kubelet : la fonctionnalité `KubeletEnsureSecretPulledImages` (bêta, activée par défaut depuis 1.35) revérifie les identifiants avant de réutiliser une image privée en cache. `AlwaysPullImages` reste l'option radicale, au prix d'un registre sollicité à chaque démarrage de Pod.
+- **`EventRateLimit`** : limite le débit des Events, pour qu'un composant fou ne sature pas etcd. Il demande un fichier de configuration.
+- **`DenyServiceExternalIPs`** : interdit le champ `externalIPs` des Services, par lequel un utilisateur pouvait intercepter le trafic vers une adresse arbitraire (CVE-2020-8554, jamais corrigée autrement).
+
+### Ce que kubeadm ne fait pas : vérifier les kubelets
+
+L'API server parle aux kubelets (pour `logs`, `exec`, `port-forward`) en HTTPS, avec un certificat client (`--kubelet-client-certificate`). Mais il ne **vérifie pas** le certificat serveur du kubelet : `--kubelet-certificate-authority` est absent, d'où le `FAIL` 1.2.5 de kube-bench. Par défaut, chaque kubelet génère lui-même un certificat **auto-signé** pour son port 10250, que personne ne peut vérifier.
+
+Conséquence : un attaquant capable de se faire passer pour un nœud sur le réseau (usurpation d'adresse, DNS) recevrait les commandes `exec` et pourrait lire leurs flux. La correction se fait en deux temps :
+
+1. `serverTLSBootstrap: true` dans la configuration des kubelets : chaque kubelet demande un certificat serveur par une **CertificateSigningRequest** (signataire `kubernetes.io/kubelet-serving`), au lieu de s'auto-signer ;
+2. approuver ces CSR (`kubectl certificate approve`, ou un approbateur automatique qui vérifie les noms), puis passer `--kubelet-certificate-authority=/etc/kubernetes/pki/ca.crt` à l'API server.
+
+Ces CSR ne sont **pas** approuvées automatiquement par Kubernetes, contrairement aux certificats clients des kubelets (leçon [Les certificats du cluster](/parcours/kubernetes/administration/certificats)) : sans approbateur, `kubectl logs` échoue sur les nouveaux nœuds.
+
+### Les jetons de ServiceAccount
+
+`--service-account-extend-token-expiration` vaut `true` par défaut : le jeton que le kubelet monte dans chaque Pod, demandé pour 3 607 secondes (cette valeur précise sert de signal), est en réalité émis pour **un an**. L'API server se contente de noter qu'un jeton « périmé » est encore utilisé : métrique `serviceaccount_stale_tokens_total` et annotation d'audit `authentication.k8s.io/stale-token`. C'est une période de transition pour les clients qui ne relisent pas leur jeton. Le CIS 2.0 (1.2.30) demande de la désactiver ; vérifie d'abord avec cette métrique qu'aucun client ne s'en sert encore.
+
+## Le kubelet : la porte la plus oubliée
+
+Le kubelet de chaque nœud expose une API HTTPS sur le port **10250**. Ce que kubeadm écrit dans sa configuration :
+
+```yaml title="/var/lib/kubelet/config.yaml (extrait, kubeadm 1.36)"
+authentication:
+  anonymous:
+    enabled: false                # une requête sans preuve : 401
+  webhook:
+    cacheTTL: 0s
+    enabled: true                 # jetons Bearer vérifiés par TokenReview auprès de l'API server
+  x509:
+    clientCAFile: /etc/kubernetes/pki/ca.crt   # certificats clients signés par la CA du cluster
+authorization:
+  mode: Webhook                   # chaque requête autorisée par SubjectAccessReview
+  webhook:
+    cacheAuthorizedTTL: 0s
+    cacheUnauthorizedTTL: 0s
+⟪à relever : vérifier ces valeurs (cacheTTL, cacheAuthorizedTTL) et l'absence de readOnlyPort sur un kubeadm 1.36⟫
+```
+
+Le kubelet ne prend donc aucune décision seul : il demande à l'API server **qui** parle (TokenReview) puis **s'il a le droit** (SubjectAccessReview). Ses droits sont des droits RBAC sur la ressource `nodes` et ses sous-ressources.
+
+### Comment une requête au kubelet devient une question RBAC
+
+| Chemin du kubelet | Sous-ressource en 1.36 | Ancienne sous-ressource |
+| --- | --- | --- |
+| `/pods`, `/runningpods` | `nodes/pods` | `nodes/proxy` |
+| `/healthz` | `nodes/healthz` | `nodes/proxy` |
+| `/configz` | `nodes/configz` | `nodes/proxy` |
+| `/metrics`, `/metrics/cadvisor` | `nodes/metrics` | `nodes/metrics` |
+| `/stats/…` | `nodes/stats` | `nodes/stats` |
+| `/logs/…` | `nodes/log` | `nodes/log` |
+| `/exec`, `/run`, `/attach`, `/portForward`, `/containerLogs` | `nodes/proxy` | `nodes/proxy` |
+
+Le verbe vient de la méthode HTTP : `GET` devient `get`, `POST` devient `create`, `PUT` devient `update`, `DELETE` devient `delete`.
+
+Historiquement, tout ce qui n'avait pas de sous-ressource propre tombait dans **`nodes/proxy`** : donner à un outil de supervision le droit de lire `/pods` lui donnait aussi `/exec`. La fonctionnalité **`KubeletFineGrainedAuthz`** (stable et verrouillée en 1.36) ajoute les sous-ressources `nodes/pods`, `nodes/healthz` et `nodes/configz`. Le kubelet vérifie d'abord la sous-ressource fine, puis, si elle est refusée, retombe sur `nodes/proxy` pour la compatibilité.
+
+### Expérience : parler au kubelet
+
+Depuis un Pod outil (`curlimages/curl`), vers le kubelet de `node01` :
+
+```bash
+$ curl -sk https://node01:10250/pods
+⟪à relever : réponse anonyme (attendu : Unauthorized)⟫
+$ curl -sk -H "Authorization: Bearer $TOKEN" https://node01:10250/pods
+⟪à relever : réponse avec le jeton d'un ServiceAccount sans droits (attendu : Forbidden (user=system:serviceaccount:vitrine:espion, verb=get, resource=nodes, subresource=…))⟫
+```
+
+Le premier refus vient de l'**authentification** (le kubelet ne sait pas qui tu es), le second de l'**autorisation** : le message dit exactement quel droit RBAC manquait. Donnons seulement les sous-ressources fines :
+
+```bash
+$ kubectl create clusterrole lire-pods-noeud --verb=get,list --resource=nodes/pods,nodes/healthz
+$ kubectl create clusterrolebinding espion-pods --clusterrole=lire-pods-noeud --serviceaccount=vitrine:espion
+$ curl -sk -H "Authorization: Bearer $TOKEN" https://node01:10250/pods | head -c 120
+⟪à relever : le début du PodList JSON⟫
+$ curl -sk -H "Authorization: Bearer $TOKEN" -X POST https://node01:10250/run/vitrine/racine/c -d cmd=id
+⟪à relever : le refus sur nodes/proxy, verb=create⟫
+```
+
+Lire la liste des Pods du nœud est permis, exécuter une commande ne l'est pas. Un agent de supervision n'a plus besoin de `nodes/proxy`.
+
+### Le piège du GET sur nodes/proxy
+
+Beaucoup d'outils de supervision ont encore, dans leur ClusterRole, `get` sur `nodes/proxy`, jugé « en lecture seule ». Or `/exec` s'ouvre en **WebSocket**, et une connexion WebSocket commence par une requête HTTP `GET` avec un en-tête `Upgrade`. Le verbe vu par l'autorisation est alors `get`, pas `create` :
+
+```bash
+$ curl -sk --no-buffer -H "Authorization: Bearer $TOKEN" -H "Sec-WebSocket-Protocol: v4.channel.k8s.io" "wss://node01:10250/exec/vitrine/racine/c?command=id&output=1&error=1"
+⟪à relever : la sortie de id (uid=0(root)…) obtenue avec seulement get nodes/proxy, ou le refus si le kubelet 1.36 traite ce cas⟫
+```
+
+Si la commande passe, un droit « en lecture » sur `nodes/proxy` équivaut à un `exec` dans **tous** les conteneurs du nœud, y compris ceux des composants système. La règle pratique ne dépend pas du résultat exact : **traite `nodes/proxy` comme un droit d'administration du nœud**, cherche-le dans tes ClusterRoles, et remplace-le par `nodes/pods`, `nodes/metrics` ou `nodes/stats` selon le besoin.
+
+```bash
+$ kubectl get clusterroles -o json | jq -r '.items[] | select(any(.rules[]?; (.resources // []) | index("nodes/proxy"))) | .metadata.name'
+⟪à relever : la liste sur un cluster neuf (attendu : system:kubelet-api-admin, et cluster-admin ne figure pas car il utilise *)⟫
+```
+
+### Le port en lecture seule, et un kubelet grand ouvert
+
+Le port **10255** sert les mêmes informations que 10250 (`/pods`, `/spec`, `/stats`), en HTTP, **sans aucune** authentification. Il est fermé quand `readOnlyPort` vaut 0, ce qui est la valeur par défaut d'un fichier `KubeletConfiguration`. Le CIS (4.2.4) demande de le vérifier, car de vieux guides d'installation l'ouvrent pour des outils de supervision.
+
+Pour voir ce que donne un kubelet mal configuré, on modifie celui de `node01` (cluster jetable) : accès anonyme, autorisation `AlwaysAllow`, port 10255 ouvert.
+
+```yaml title="/var/lib/kubelet/config.yaml (version dangereuse, pour l'expérience)"
+authentication:
+  anonymous:
+    enabled: true
+authorization:
+  mode: AlwaysAllow
+readOnlyPort: 10255
+```
+
+```bash
+$ systemctl restart kubelet
+$ curl -sk https://node01:10250/pods | jq -r '.items[].metadata.name'
+⟪à relever : la liste des Pods de node01, sans aucune identité⟫
+$ curl -sk -X POST https://node01:10250/run/vitrine/racine/c -d "cmd=chroot /host hostname"
+⟪à relever : node01⟫
+$ curl -s http://node01:10255/pods | head -c 120
+⟪à relever : le début du PodList, en HTTP clair⟫
+```
+
+Sans jeton, sans certificat, n'importe qui sur le réseau exécute des commandes dans les conteneurs du nœud. Comme le Pod `racine` monte `/` du nœud, c'est un shell root sur `node01`. C'est exactement ce qu'ont exploité des campagnes automatiques de minage de cryptomonnaie, comme le maliciel Hildegard (groupe TeamTNT, 2021), entré par des kubelets qui acceptaient l'anonyme. L'API server, lui, n'a rien vu : ces requêtes ne passent pas par lui, et **n'apparaissent dans aucun journal d'audit** (leçon suivante).
+
+Remettre la configuration sûre, puis vérifier :
+
+```bash
+$ systemctl restart kubelet
+$ curl -sk https://node01:10250/pods
+⟪à relever : Unauthorized⟫
+$ curl -s -m 3 http://node01:10255/pods; echo "code $?"
+⟪à relever : code 7 (connexion refusée)⟫
+```
+
+### Les autres réglages du kubelet
+
+| Champ de `KubeletConfiguration` | Pourquoi |
+| --- | --- |
+| `rotateCertificates: true` | renouvelle le certificat client du kubelet avant expiration (CIS 4.2.10) |
+| `serverTLSBootstrap: true` | certificat serveur signé par la CA (voir plus haut) |
+| `tlsMinVersion`, `tlsCipherSuites` | TLS 1.2 au minimum, suites robustes (CIS 4.2.12) |
+| `protectKernelDefaults: true` | le kubelet refuse de démarrer si les sysctls du noyau ne sont pas ceux qu'il attend, au lieu de les modifier |
+| `podPidsLimit` | limite le nombre de processus par Pod : une *fork bomb* ne fait plus tomber le nœud (CIS 4.2.13) |
+| `seccompDefault: true` | `RuntimeDefault` pour tous les Pods qui ne disent rien (leçon 5, CIS 4.2.14) |
+| `streamingConnectionIdleTimeout` | coupe les sessions `exec` et `port-forward` inactives (4 h par défaut, CIS 4.2.5) |
+
+Et etcd, pour finir : kubeadm le configure avec `--client-cert-auth=true` et `--peer-client-cert-auth=true`, et une **CA dédiée** (`/etc/kubernetes/pki/etcd/ca.crt`). Seul un client qui présente un certificat signé par elle peut lire la base, ce que montrait le `curl` sur 2379 de la leçon précédente. Le maillon faible n'est plus le réseau, c'est le fichier `/etc/kubernetes/pki/etcd/ca.key` sur le disque du control plane, et les **sauvegardes** d'etcd (leçon 4).
+
+## Essaie
+
+Dans le [lab de durcissement](/parcours/kubernetes/securite-avancee/lab-durcissement) : un cluster dont un nœud a un kubelet ouvert et dont l'API server a gardé de mauvaises habitudes.
+
+<Etapes>
+<Etape title="Le regard de l'attaquant">
+Depuis le poste, sans identifiant, interroge le kubelet de chaque nœud sur 10250 (`/pods`) et 10255. Lequel répond ?
+</Etape>
+<Etape title="Les sous-ressources fines">
+Donne à un ServiceAccount `get` sur `nodes/pods`, puis teste `/pods`, `/configz` et un `POST` sur `/run` avec son jeton. Recommence avec `get` sur `nodes/proxy`.
+</Etape>
+<Etape title="NodeRestriction">
+Sur un nœud (onglet ssh), utilise `/etc/kubernetes/kubelet.conf` pour étiqueter un autre nœud, puis le sien avec un label `node-restriction.kubernetes.io/…`. Lis les deux refus.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="Le kubelet ne redémarre plus après une modification de config.yaml">
+`systemctl status kubelet` puis `journalctl -u kubelet -n 30` : une indentation YAML cassée, ou un champ inconnu (`failed to load kubelet config file … strict decoding error: unknown field`). Le nœud passe `NotReady` au bout de quelques dizaines de secondes (délai `--node-monitor-grace-period` du controller-manager), et ses Pods restent en place mais ne sont plus surveillés.
+</Encadre>
+
+<Encadre type="attention" title="kubectl logs échoue : remote error: tls: internal error">
+Après `serverTLSBootstrap: true`, le kubelet attend que sa CSR soit approuvée et n'a pas encore de certificat serveur. `kubectl get csr` montre des demandes `Pending` du signataire `kubernetes.io/kubelet-serving`.
+</Encadre>
+
+<Encadre type="danger" title="Forbidden (user=…, verb=get, resource=nodes, subresource=proxy)">
+La solution n'est presque jamais de donner `nodes/proxy`. Lis le chemin demandé : `/pods`, `/healthz` ou `/configz` ont leur sous-ressource fine en 1.36 ; `/metrics` et `/stats` ont la leur depuis longtemps.
+</Encadre>
+
+## À retenir
+
+- L'API server : l'accès anonyme ne sert qu'aux chemins de santé, à condition qu'**aucun RoleBinding** ne vise `system:anonymous` ou `system:unauthenticated` ; en 1.36, limite-le avec le bloc `anonymous` et ses `conditions`, plutôt que `--anonymous-auth=false` qui gêne les sondes.
+- `--authorization-mode=Node,RBAC` (premier qui tranche gagne), jamais `AlwaysAllow` ; `--authorization-config` en donne la version structurée.
+- **Node authorizer** (ce qu'un nœud lit) + **NodeRestriction** (ce qu'il écrit) : un nœud compromis ne modifie que lui-même et ne peut pas se donner les labels `node-restriction.kubernetes.io/`.
+- `--profiling=false` sur les trois composants selon le CIS ; `--kubelet-certificate-authority` demande des certificats serveur de kubelet signés (`serverTLSBootstrap` et approbation des CSR).
+- Le kubelet : `anonymous.enabled: false`, `authorization.mode: Webhook`, `readOnlyPort: 0`. Ses droits sont des droits RBAC sur `nodes/<sous-ressource>`.
+- **`KubeletFineGrainedAuthz`** est stable en 1.36 : `nodes/pods`, `nodes/healthz`, `nodes/configz`. Traite **`nodes/proxy`** comme un droit d'administration du nœud, même en `get`.
+- Un kubelet ouvert, c'est un `exec` dans tous les conteneurs du nœud, **invisible** dans l'audit de l'API server.

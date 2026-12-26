@@ -1,0 +1,438 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⚠ NON TESTÉ (Docker en panne le 12/12/2026) : à passer dans lab-test.sh avant de sortir du brouillon.
+#
+# Préparation :
+# - Kyverno 1.20.0 (chart Helm 3.10.0, version figée, la même qu'au chapitre 21), sans cleanup controller.
+#   Mémoire : ⟪à relever : crictl stats des Pods kyverno après installation, cluster de lab⟫
+# - node02 réservé à l'équipe calcul : taint cursus.dev/equipe=calcul:NoSchedule et label cursus.dev/equipe=calcul.
+# - deux namespaces d'équipe créés « à la main » avant toute politique : paiement, et calcul (nœuds dédiés).
+# - busybox:1.37 préchargée sur node01 (les checks du trafic démarrent des Pods en moins de 30 s).
+# Les checks créent des namespaces jetables (préfixe v<horodatage>) et les suppriment en sortant.
+
+cluster:
+  workers: 2
+
+setup: |
+  helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version 3.10.0 -n kyverno --create-namespace --set cleanupController.enabled=false >/dev/null
+  kubectl taint node node02 cursus.dev/equipe=calcul:NoSchedule >/dev/null
+  kubectl label node node02 cursus.dev/equipe=calcul >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: paiement
+    labels:
+      cursus.dev/equipe: paiement
+      cursus.dev/taille: m
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: calcul
+    labels:
+      cursus.dev/equipe: calcul
+      cursus.dev/noeuds: dedies
+  ---
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: cursus-lab
+  EOF
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl run prechargement -n cursus-lab --image=busybox:1.37 --restart=Never --overrides='{"spec":{"nodeName":"node01"}}' -- true >/dev/null
+  kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=240s >/dev/null
+  kubectl -n cursus-lab wait --for=jsonpath='{.status.phase}'=Succeeded pod/prechargement --timeout=120s >/dev/null || true
+  kubectl -n cursus-lab delete pod prechargement --wait=false >/dev/null
+
+tasks:
+  - title: "Premier garde-fou : tout namespace qui porte le label cursus.dev/equipe doit recevoir, dès sa création, le profil Pod Security baseline en enforce et restricted en warn. Écris la MutatingPolicy equipe-pod-security."
+    hint: "Piste : le profil est un label du namespace lui-même ; il faut donc modifier le namespace pendant son admission, pas créer un objet à côté. Méthode : une MutatingPolicy (policies.kyverno.io/v1) sur les namespaces (CREATE et UPDATE), une matchCondition qui teste la présence du label ('cursus.dev/equipe' in object.metadata.?labels.orValue({})), et une mutation ApplyConfiguration qui ajoute les labels pod-security.kubernetes.io/enforce et warn. Commande pour tester : bash nouvelle-equipe.sh essai, puis kubectl get ns essai --show-labels."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: policies.kyverno.io/v1
+      kind: MutatingPolicy
+      metadata:
+        name: equipe-pod-security
+      spec:
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["namespaces"]
+        matchConditions:
+          - name: namespace-d-equipe
+            expression: "'cursus.dev/equipe' in object.metadata.?labels.orValue({})"
+        mutations:
+          - patchType: ApplyConfiguration
+            applyConfiguration:
+              expression: >
+                Object{
+                  metadata: Object.metadata{
+                    labels: {
+                      "pod-security.kubernetes.io/enforce": "baseline",
+                      "pod-security.kubernetes.io/enforce-version": "latest",
+                      "pod-security.kubernetes.io/warn": "restricted",
+                      "pod-security.kubernetes.io/warn-version": "latest"
+                    }
+                  }
+                }
+      Y
+      sleep 3
+      bash /root/nouvelle-equipe.sh essai
+      kubectl get ns essai --show-labels
+    check: |
+      ns=v$(date +%s%N)a; nu=v$(date +%s%N)b
+      trap "kubectl delete namespace $ns $nu --wait=false >/dev/null 2>&1" EXIT
+      kubectl create namespace $ns --dry-run=client -o json | jq '.metadata.labels["cursus.dev/equipe"] = "verif"' | kubectl create -f - >/dev/null
+      kubectl create namespace $nu >/dev/null
+      test "$(kubectl get ns $ns -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = "baseline"
+      test "$(kubectl get ns $ns -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/warn}')" = "restricted"
+      test -z "$(kubectl get ns $nu -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
+      out=$(kubectl run x -n $ns --image=busybox:1.37 --dry-run=server --overrides='{"spec":{"containers":[{"name":"x","image":"busybox:1.37","securityContext":{"privileged":true}}]}}' 2>&1 || true)
+      grep -q "violates PodSecurity" <<<"$out"
+
+  - title: "Chaque namespace d'équipe reçoit aussi un ResourceQuota quota-equipe (requests.cpu 4, requests.memory 8Gi, limits.memory 8Gi, pods 20, aucun NodePort ni LoadBalancer) et une LimitRange limites-par-defaut (par conteneur : defaultRequest 100m et 128Mi, default 500m et 256Mi, max 2 CPU et 2Gi). Écris la GeneratingPolicy equipe-socle, synchronisée."
+    hint: "Piste : ces objets vivent à côté du namespace ; c'est un travail de génération, et ils doivent revenir si on les supprime. Méthode : une GeneratingPolicy déclenchée par les namespaces (CREATE et UPDATE) avec la même matchCondition que la question 1, evaluation.synchronize.enabled: true, une variable ns = object.metadata.name, et un generate en template (interpolate: cel) qui contient les deux objets séparés par ---, chacun avec namespace: (( variables.ns )). Les quantités du quota s'écrivent entre guillemets (\"0\"). Commande pour vérifier le rendu sans cluster : il n'y a pas de CLI kyverno ici, donc kubectl get generatingpolicy (READY) puis bash nouvelle-equipe.sh essai2 et kubectl get quota,limitrange -n essai2."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: policies.kyverno.io/v1
+      kind: GeneratingPolicy
+      metadata:
+        name: equipe-socle
+      spec:
+        evaluation:
+          synchronize:
+            enabled: true
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["namespaces"]
+        matchConditions:
+          - name: namespace-d-equipe
+            expression: "'cursus.dev/equipe' in object.metadata.?labels.orValue({})"
+        variables:
+          - name: ns
+            expression: "object.metadata.name"
+        generate:
+          - template:
+              interpolate: cel
+              value: |
+                apiVersion: v1
+                kind: ResourceQuota
+                metadata:
+                  name: quota-equipe
+                  namespace: (( variables.ns ))
+                spec:
+                  hard:
+                    requests.cpu: "4"
+                    requests.memory: 8Gi
+                    limits.memory: 8Gi
+                    pods: "20"
+                    services.nodeports: "0"
+                    services.loadbalancers: "0"
+                ---
+                apiVersion: v1
+                kind: LimitRange
+                metadata:
+                  name: limites-par-defaut
+                  namespace: (( variables.ns ))
+                spec:
+                  limits:
+                    - type: Container
+                      defaultRequest: {cpu: 100m, memory: 128Mi}
+                      default: {cpu: 500m, memory: 256Mi}
+                      max: {cpu: "2", memory: 2Gi}
+      Y
+      sleep 3
+      bash /root/nouvelle-equipe.sh essai2
+      sleep 5
+      kubectl get quota,limitrange -n essai2
+    check: |
+      ns=v$(date +%s%N)q
+      trap "kubectl delete namespace $ns --wait=false >/dev/null 2>&1" EXIT
+      kubectl create namespace $ns --dry-run=client -o json | jq '.metadata.labels["cursus.dev/equipe"] = "verif"' | kubectl create -f - >/dev/null
+      for i in $(seq 1 20); do kubectl get limitrange limites-par-defaut -n $ns >/dev/null 2>&1 && kubectl get resourcequota quota-equipe -n $ns >/dev/null 2>&1 && break; sleep 1; done
+      test "$(kubectl get resourcequota quota-equipe -n $ns -o jsonpath='{.spec.hard.pods}')" = "20"
+      test "$(kubectl run x -n $ns --image=busybox:1.37 --dry-run=server -o jsonpath='{.spec.containers[0].resources.limits.memory}')" = "256Mi"
+      test "$(kubectl run x -n $ns --image=busybox:1.37 --dry-run=server -o jsonpath='{.spec.containers[0].resources.requests.cpu}')" = "100m"
+      out=$(kubectl run x -n $ns --image=busybox:1.37 --dry-run=server --overrides='{"spec":{"containers":[{"name":"x","image":"busybox:1.37","resources":{"limits":{"cpu":"3"}}}]}}' 2>&1 || true)
+      grep -qi "maximum cpu usage" <<<"$out"
+      out=$(kubectl create service nodeport web -n $ns --tcp=80:80 --dry-run=server 2>&1 || true)
+      grep -qi "exceeded quota" <<<"$out"
+      kubectl delete limitrange limites-par-defaut -n $ns >/dev/null
+      for i in $(seq 1 15); do kubectl get limitrange limites-par-defaut -n $ns >/dev/null 2>&1 && break; sleep 1; done
+      kubectl get limitrange limites-par-defaut -n $ns >/dev/null
+
+  - title: "Isole les équipes : dans un namespace d'équipe, les Pods n'acceptent que le trafic venu des namespaces de la même équipe (même valeur de cursus.dev/equipe). Ajoute à equipe-socle une NetworkPolicy isolation-equipe."
+    hint: "Piste : « même équipe » se lit sur un label de namespace, et ce label, seule la plateforme le pose. Méthode : ajoute une variable equipe = object.metadata.labels['cursus.dev/equipe'] et un troisième document au template : une NetworkPolicy avec podSelector {}, policyTypes [Ingress] et une seule règle from: namespaceSelector.matchLabels cursus.dev/equipe: (( variables.equipe )). Évite namespaceSelector: {} (tous les namespaces). Commande pour tester : un serveur busybox (httpd -f -p 8080) dans une équipe, puis wget -qO- -T 2 depuis un Pod d'une autre équipe (délai dépassé) et d'un autre namespace de la même équipe (404 de httpd : la connexion passe)."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: policies.kyverno.io/v1
+      kind: GeneratingPolicy
+      metadata:
+        name: equipe-socle
+      spec:
+        evaluation:
+          synchronize:
+            enabled: true
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["namespaces"]
+        matchConditions:
+          - name: namespace-d-equipe
+            expression: "'cursus.dev/equipe' in object.metadata.?labels.orValue({})"
+        variables:
+          - name: ns
+            expression: "object.metadata.name"
+          - name: equipe
+            expression: "object.metadata.labels['cursus.dev/equipe']"
+        generate:
+          - template:
+              interpolate: cel
+              value: |
+                apiVersion: v1
+                kind: ResourceQuota
+                metadata:
+                  name: quota-equipe
+                  namespace: (( variables.ns ))
+                spec:
+                  hard:
+                    requests.cpu: "4"
+                    requests.memory: 8Gi
+                    limits.memory: 8Gi
+                    pods: "20"
+                    services.nodeports: "0"
+                    services.loadbalancers: "0"
+                ---
+                apiVersion: v1
+                kind: LimitRange
+                metadata:
+                  name: limites-par-defaut
+                  namespace: (( variables.ns ))
+                spec:
+                  limits:
+                    - type: Container
+                      defaultRequest: {cpu: 100m, memory: 128Mi}
+                      default: {cpu: 500m, memory: 256Mi}
+                      max: {cpu: "2", memory: 2Gi}
+                ---
+                apiVersion: networking.k8s.io/v1
+                kind: NetworkPolicy
+                metadata:
+                  name: isolation-equipe
+                  namespace: (( variables.ns ))
+                spec:
+                  podSelector: {}
+                  policyTypes: [Ingress]
+                  ingress:
+                    - from:
+                        - namespaceSelector:
+                            matchLabels:
+                              cursus.dev/equipe: (( variables.equipe ))
+      Y
+    check: |
+      e=v$(date +%s%N); a=$e-a; b=$e-b; c=$e-c
+      trap "kubectl delete namespace $a $b $c --wait=false >/dev/null 2>&1" EXIT
+      mk() { kubectl create namespace $1 --dry-run=client -o json | jq --arg e "$2" '.metadata.labels["cursus.dev/equipe"] = $e' | kubectl create -f - >/dev/null; }
+      mk $a $e; mk $b $e; mk $c autre-$e
+      for i in $(seq 1 15); do kubectl get networkpolicy isolation-equipe -n $a >/dev/null 2>&1 && break; sleep 1; done
+      kubectl get networkpolicy isolation-equipe -n $a >/dev/null
+      kubectl run srv -n $a --image=busybox:1.37 -- httpd -f -p 8080 >/dev/null
+      kubectl run cli -n $b --image=busybox:1.37 -- sleep 300 >/dev/null
+      kubectl run cli -n $c --image=busybox:1.37 -- sleep 300 >/dev/null
+      kubectl wait --for=condition=Ready pod/srv -n $a --timeout=15s >/dev/null
+      kubectl wait --for=condition=Ready pod/cli -n $b --timeout=10s >/dev/null
+      kubectl wait --for=condition=Ready pod/cli -n $c --timeout=10s >/dev/null
+      ip=$(kubectl get pod srv -n $a -o jsonpath='{.status.podIP}')
+      out=$(kubectl exec -n $b cli -- wget -qO- -T 2 http://$ip:8080/ 2>&1 || true)
+      grep -q "404" <<<"$out"
+      # la règle met parfois un instant à s'appliquer sur le nœud : on réessaie quelques secondes
+      for i in 1 2 3 4 5 6; do
+        out=$(kubectl exec -n $c cli -- wget -qO- -T 2 http://$ip:8080/ 2>&1 || true)
+        grep -q "404" <<<"$out" || exit 0
+        sleep 1
+      done
+      exit 1
+
+  - title: "Les membres d'une équipe arrivent par le groupe OIDC equipe-<nom>. Ajoute à equipe-socle un RoleBinding equipe-edit qui leur donne le ClusterRole edit dans leurs namespaces, et seulement là. Vérifie qu'il est vraiment créé."
+    hint: "Piste : écris le RoleBinding comme les autres documents, puis regarde s'il apparaît dans un nouveau namespace. S'il manque, ce n'est pas ta politique : lis kubectl get updaterequests -n kyverno et les logs de deploy/kyverno-background-controller. Méthode : c'est le ServiceAccount du background controller qui crée l'objet, et Kubernetes refuse de lier un rôle dont il n'a pas tous les droits, sauf avec le verbe bind sur ce rôle. Donne-lui ce verbe par un ClusterRole qui porte le label rbac.kyverno.io/aggregate-to-background-controller: \"true\" (bind sur clusterroles, resourceNames [edit], plus get, list, watch sur rolebindings). Commande pour vérifier : kubectl auth can-i create deployments -n <ns> --as=jean --as-group=equipe-<nom>."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: kyverno:bind-edit
+        labels:
+          rbac.kyverno.io/aggregate-to-background-controller: "true"
+      rules:
+        - apiGroups: ["rbac.authorization.k8s.io"]
+          resources: ["rolebindings"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: ["rbac.authorization.k8s.io"]
+          resources: ["clusterroles"]
+          verbs: ["bind"]
+          resourceNames: ["edit"]
+      ---
+      apiVersion: policies.kyverno.io/v1
+      kind: GeneratingPolicy
+      metadata:
+        name: equipe-socle
+      spec:
+        evaluation:
+          synchronize:
+            enabled: true
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["namespaces"]
+        matchConditions:
+          - name: namespace-d-equipe
+            expression: "'cursus.dev/equipe' in object.metadata.?labels.orValue({})"
+        variables:
+          - name: ns
+            expression: "object.metadata.name"
+          - name: equipe
+            expression: "object.metadata.labels['cursus.dev/equipe']"
+        generate:
+          - template:
+              interpolate: cel
+              value: |
+                apiVersion: v1
+                kind: ResourceQuota
+                metadata:
+                  name: quota-equipe
+                  namespace: (( variables.ns ))
+                spec:
+                  hard:
+                    requests.cpu: "4"
+                    requests.memory: 8Gi
+                    limits.memory: 8Gi
+                    pods: "20"
+                    services.nodeports: "0"
+                    services.loadbalancers: "0"
+                ---
+                apiVersion: v1
+                kind: LimitRange
+                metadata:
+                  name: limites-par-defaut
+                  namespace: (( variables.ns ))
+                spec:
+                  limits:
+                    - type: Container
+                      defaultRequest: {cpu: 100m, memory: 128Mi}
+                      default: {cpu: 500m, memory: 256Mi}
+                      max: {cpu: "2", memory: 2Gi}
+                ---
+                apiVersion: networking.k8s.io/v1
+                kind: NetworkPolicy
+                metadata:
+                  name: isolation-equipe
+                  namespace: (( variables.ns ))
+                spec:
+                  podSelector: {}
+                  policyTypes: [Ingress]
+                  ingress:
+                    - from:
+                        - namespaceSelector:
+                            matchLabels:
+                              cursus.dev/equipe: (( variables.equipe ))
+                ---
+                apiVersion: rbac.authorization.k8s.io/v1
+                kind: RoleBinding
+                metadata:
+                  name: equipe-edit
+                  namespace: (( variables.ns ))
+                roleRef:
+                  apiGroup: rbac.authorization.k8s.io
+                  kind: ClusterRole
+                  name: edit
+                subjects:
+                  - apiGroup: rbac.authorization.k8s.io
+                    kind: Group
+                    name: (( 'equipe-' + variables.equipe ))
+      Y
+    check: |
+      ns=v$(date +%s%N)r
+      trap "kubectl delete namespace $ns --wait=false >/dev/null 2>&1" EXIT
+      kubectl create namespace $ns --dry-run=client -o json | jq --arg e "eq$ns" '.metadata.labels["cursus.dev/equipe"] = $e' | kubectl create -f - >/dev/null
+      for i in $(seq 1 20); do kubectl get rolebinding equipe-edit -n $ns >/dev/null 2>&1 && break; sleep 1; done
+      test "$(kubectl get rolebinding equipe-edit -n $ns -o jsonpath='{.roleRef.kind}/{.roleRef.name}')" = "ClusterRole/edit"
+      test "$(kubectl auth can-i create deployments -n $ns --as=jean --as-group=equipe-eq$ns 2>/dev/null || true)" = "yes"
+      test "$(kubectl auth can-i create deployments -n default --as=jean --as-group=equipe-eq$ns 2>/dev/null || true)" = "no"
+      test "$(kubectl auth can-i delete resourcequotas -n $ns --as=jean --as-group=equipe-eq$ns 2>/dev/null || true)" = "no"
+
+  - title: "paiement et calcul existaient avant tes politiques : ils n'ont ni socle ni labels Pod Security. Mets-les au niveau des autres, sans les recréer ni écrire leurs objets à la main."
+    hint: "Piste : tes deux politiques ne réagissent qu'aux admissions (CREATE, UPDATE) ; ces namespaces n'en ont vu aucune depuis. Méthode : provoque une admission UPDATE sur eux, par exemple une annotation : elle passe par la MutatingPolicy (labels Pod Security) et déclenche la GeneratingPolicy. Les alternatives propres à Kyverno sont evaluation.generateExisting (génération, au moment de la création de la politique) et evaluation.mutateExisting (mutation en arrière-plan, qui demande au background controller le droit de modifier les namespaces). Commande : kubectl annotate namespace paiement calcul cursus.dev/socle=v1 --overwrite."
+    solution: |
+      kubectl annotate namespace paiement calcul cursus.dev/socle=v1 --overwrite
+      sleep 5
+      kubectl get ns paiement calcul --show-labels
+      kubectl get quota,limitrange,networkpolicy,rolebinding -n paiement
+    check: |
+      for ns in paiement calcul; do
+        test "$(kubectl get ns $ns -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = "baseline"
+        kubectl get resourcequota quota-equipe -n $ns >/dev/null
+        kubectl get limitrange limites-par-defaut -n $ns >/dev/null
+        kubectl get networkpolicy isolation-equipe -n $ns >/dev/null
+        kubectl get rolebinding equipe-edit -n $ns >/dev/null
+      done
+      test "$(kubectl auth can-i create deployments -n paiement --as=jean --as-group=equipe-paiement 2>/dev/null || true)" = "yes"
+
+  - title: "node02 est réservé à l'équipe calcul (taint et label cursus.dev/equipe=calcul). Les Pods des namespaces marqués cursus.dev/noeuds=dedies doivent y aller tout seuls, sans que l'équipe écrive quoi que ce soit, et sans perdre les tolérances que Kubernetes leur ajoute déjà. Écris la MutatingPolicy noeuds-dedies."
+    hint: "Piste : il faut à la fois une tolérance (pour passer la taint) et un nodeSelector (pour être attiré) ; et tolerations comme nodeSelector sont des champs atomiques de l'API du Pod. Méthode : une MutatingPolicy sur les Pods (CREATE) avec un namespaceSelector sur cursus.dev/noeuds=dedies, l'équipe lue dans namespaceObject.metadata.labels, et une mutation JSONPatch (pas ApplyConfiguration, qui refuse les champs atomiques) : add sur /spec/tolerations/- si la liste existe, sinon sur /spec/tolerations ; même chose pour /spec/nodeSelector, avec jsonpatch.escapeKey(\"cursus.dev/equipe\"). Commande pour tester : kubectl run x -n calcul --image=busybox:1.37 --dry-run=server -o yaml."
+    solution: |
+      kubectl apply -f - <<'Y'
+      apiVersion: policies.kyverno.io/v1
+      kind: MutatingPolicy
+      metadata:
+        name: noeuds-dedies
+      spec:
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE"]
+              resources: ["pods"]
+          namespaceSelector:
+            matchLabels:
+              cursus.dev/noeuds: dedies
+        variables:
+          - name: equipe
+            expression: "namespaceObject.metadata.labels['cursus.dev/equipe']"
+          - name: tol
+            expression: >
+              dyn({"key": "cursus.dev/equipe", "operator": "Equal", "value": variables.equipe, "effect": "NoSchedule"})
+        mutations:
+          - patchType: JSONPatch
+            jsonPatch:
+              expression: >
+                (has(object.spec.tolerations) && object.spec.tolerations != null ?
+                  [JSONPatch{op: "add", path: "/spec/tolerations/-", value: variables.tol}] :
+                  [JSONPatch{op: "add", path: "/spec/tolerations", value: [variables.tol]}])
+                +
+                (has(object.spec.nodeSelector) && object.spec.nodeSelector != null ?
+                  [JSONPatch{op: "add", path: "/spec/nodeSelector/" + jsonpatch.escapeKey("cursus.dev/equipe"), value: variables.equipe}] :
+                  [JSONPatch{op: "add", path: "/spec/nodeSelector", value: dyn({"cursus.dev/equipe": variables.equipe})}])
+      Y
+      sleep 3
+      kubectl run x -n calcul --image=busybox:1.37 --dry-run=server -o yaml
+    check: |
+      p=v$(date +%s%N)
+      trap "kubectl delete pod $p -n calcul --wait=false >/dev/null 2>&1" EXIT
+      kubectl run x -n calcul --image=busybox:1.37 --dry-run=server -o json | jq -e '
+        (.spec.nodeSelector["cursus.dev/equipe"] == "calcul")
+        and ([.spec.tolerations[] | select(.key == "cursus.dev/equipe" and .value == "calcul" and .effect == "NoSchedule")] | length == 1)
+        and ([.spec.tolerations[] | select(.key == "node.kubernetes.io/not-ready")] | length == 1)' >/dev/null
+      kubectl run x -n paiement --image=busybox:1.37 --dry-run=server -o json | jq -e '((.spec.nodeSelector // {}) | has("cursus.dev/equipe") | not) and ([.spec.tolerations[]? | select(.key == "cursus.dev/equipe")] | length == 0)' >/dev/null
+      kubectl run $p -n calcul --image=busybox:1.37 -- sleep 60 >/dev/null
+      for i in $(seq 1 15); do n=$(kubectl get pod $p -n calcul -o jsonpath='{.spec.nodeName}'); [ -n "$n" ] && break; sleep 1; done
+      test "$n" = "node02"

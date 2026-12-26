@@ -1,0 +1,300 @@
+---
+title: "Gérer le trafic : nouvelles tentatives, délais, coupe-circuit, canary par Gateway API"
+description: "Une HTTPRoute attachée à un Service (GAMMA) pour le canary, timeouts.request et timeouts.backendRequest, les nouvelles tentatives et ce qu'Istio en fait vraiment dans Envoy, la détection des Pods défaillants et son maxEjectionPercent piégeux, les limites de connexions, l'injection de fautes, et la lecture des response flags."
+duration: 20
+---
+
+Le Service `stock` a quatre Pods. Deux sont sains. Le troisième, `stock-b`, répond `503` une fois sur deux (une fuite de connexions vers sa base, disons). Le quatrième, `stock-c`, met **2 secondes** à répondre (un disque saturé sur son nœud). Côté client :
+
+```bash
+$ kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 200 http://stock:8080/
+⟪à relever : les lignes Code 200 / Code 503 avec leurs pourcentages, les percentiles 50/90/99 et le nombre de sockets (script 04-trafic.sh, out/04-base.txt)⟫
+```
+
+Sans mesh, ou en ambient sans waypoint, la répartition se fait **par connexion** (kube-proxy, ou ztunnel en round robin). `fortio` garde 4 connexions ouvertes : chacune tombe sur un Pod et y reste. Selon le tirage, le client voit 0 %, 12 % ou 25 % d'erreurs, et une connexion entière bloquée sur le Pod lent. Avec `-keepalive=false` (une connexion par requête), on retrouve la moyenne attendue : environ un huitième de `503`, un quart de requêtes à 2 s ⟪à relever⟫.
+
+Cette leçon règle le problème avec le mesh, et montre ce que chaque réglage fait **réellement** dans Envoy, car c'est là que se cachent les surprises.
+
+## D'abord, un waypoint
+
+Toutes les fonctions de cette leçon sont de la couche 7 : il faut un **waypoint** pour le Service concerné ([leçon 2](/parcours/kubernetes/service-mesh/istio-ambient)). ztunnel ignore les routes HTTP.
+
+```bash
+$ istioctl waypoint apply -n boutique --enroll-namespace --wait
+```
+
+Dès ce moment, le waypoint répartit **par requête** : sur les mêmes 4 connexions, chaque requête est envoyée à un Pod différent. Le taux d'erreurs devient stable, autour de 12 % ⟪à relever : out/04-base.txt, section « Avec waypoint, sans aucune règle »⟫. Le waypoint applique aussi les nouvelles tentatives **par défaut** d'Istio, qu'on regarde plus bas.
+
+## Gateway API, côté mesh
+
+Au [chapitre 12](/parcours/kubernetes/ingress/gateway-api-avance), une `HTTPRoute` s'attachait à une **Gateway** : elle routait le trafic qui **entre** dans le cluster (nord-sud). L'initiative **GAMMA** de Gateway API permet de l'attacher à un **Service** : elle route alors le trafic **entre** services (est-ouest).
+
+```yaml title="web-canary.yaml"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: boutique
+spec:
+  parentRefs:
+    - group: ""
+      kind: Service
+      name: web
+      port: 8080
+  rules:
+    - matches:
+        - headers:
+            - name: x-canary
+              value: "oui"
+      backendRefs:
+        - name: web-v2
+          port: 8080
+    - backendRefs:
+        - name: web-v1
+          port: 8080
+          weight: 90
+        - name: web-v2
+          port: 8080
+          weight: 10
+```
+
+- `parentRefs` vise le **Service** `web` (le groupe de l'API de base s'écrit `""`) : la route s'applique à toute requête adressée à `web`, par son nom ou sa ClusterIP ;
+- les `backendRefs` sont d'autres Services, un par version (`web-v1`, `web-v2`, qui sélectionnent `version: v1` et `version: v2`) ;
+- la première règle envoie à `v2` toute requête qui porte `x-canary: oui` ; la seconde partage le reste à 90/10.
+
+```bash
+$ kubectl -n boutique exec curl -- sh -c 'for i in $(seq 200); do curl -s -D - -o /dev/null http://web:8080/ | grep -i "^version"; done | sort | uniq -c'
+⟪à relever : environ 180 « version: v1 » et 20 « version: v2 » (out/04-canary-fautes.txt)⟫
+```
+
+Le poids est appliqué **par requête**, par le waypoint de `web`, quel que soit le nombre de Pods de chaque version. Une limite, et elle compte : un client **hors mesh** ne passe pas par le waypoint, et voit la répartition de kube-proxy (proportionnelle au nombre de Pods), pas la route ⟪à relever : la même boucle depuis le namespace hors-mesh⟫.
+
+L'état de la route est dans son statut, comme au chapitre 12 : le parent n'est plus une Gateway mais le Service ⟪à relever : `kubectl -n boutique get httproute web -o yaml`, section status.parents, avec parentRef kind Service, controllerName istio.io/gateway-controller et les conditions Accepted et ResolvedRefs⟫.
+
+## Les délais
+
+Istio ne met **aucun** délai par défaut sur une route HTTP : une requête vers `stock-c` attend 2 s, et attendrait 2 heures si `stock-c` le faisait. Gateway API propose deux délais par règle :
+
+```yaml
+  rules:
+    - backendRefs:
+        - name: stock
+          port: 8080
+      timeouts:
+        request: 1s
+        backendRequest: 300ms
+```
+
+- **`request`** : la durée **totale** qu'un client peut attendre, nouvelles tentatives comprises. Dépassée, le waypoint répond `504` ;
+- **`backendRequest`** : la durée de **chaque tentative** vers un Pod. Elle doit être inférieure ou égale à `request`.
+
+Istio traduit `request` en délai de route d'Envoy, et `backendRequest` en `per_try_timeout` de la politique de nouvelles tentatives (ou en délai de route s'il n'y a pas de `retry`). Le choix des valeurs part de la mesure : un `backendRequest` un peu au-dessus du p99 normal du service, un `request` qui tient dans le délai de l'appelant **en amont**. Un délai d'appelant plus court que celui de l'appelé est un classique : le client abandonne, l'appelé continue de travailler pour rien.
+
+## Les nouvelles tentatives
+
+### Ce qu'Istio fait sans qu'on le demande
+
+Le code d'Istio 1.32 (fichier `pilot/pkg/networking/core/route/retry/retry.go`) fixe une politique par défaut, appliquée à toute route sans configuration :
+
+```text
+num_retries: 2
+retry_on: connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes
+retry_host_predicate: previous_hosts      (retenter sur un autre Pod)
+host_selection_retry_max_attempts: 5
+```
+
+Lis-la attentivement : **aucun code de statut** n'est dans la liste. Par défaut, Istio retente les échecs de connexion et les flux refusés, **pas** les `503` renvoyés par l'application. C'est pourquoi `stock-b` fait toujours des dégâts avec un waypoint sans règle.
+
+### Avec une HTTPRoute
+
+```yaml
+      retry:
+        attempts: 3
+        codes: [503]
+        backoff: 25ms
+```
+
+Istio traduit ce bloc (fichier `pilot/pkg/config/kube/gateway/conversion.go`) en :
+
+- `num_retries: 3` (2 si `attempts` est absent) ;
+- `retry_on: connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes`, avec `retriable_status_codes: [503]` ;
+- `previous_hosts` reste actif : la nouvelle tentative part vers **un autre Pod** que ceux déjà essayés ;
+- `backoff` devient l'intervalle de base du *backoff* exponentiel d'Envoy (25 ms par défaut, plafond à 10 fois la base).
+
+Avec `stock-b` seul fautif et `previous_hosts`, une requête qui tombe sur lui est retentée ailleurs : le client ne voit plus de `503` ⟪à relever : out/04-retries-timeouts.txt, « Retries sur 503 »⟫. La configuration générée se lit dans le waypoint :
+
+```bash
+$ istioctl proxy-config route deploy/waypoint -n boutique -o json | grep -A20 -m1 retryPolicy
+⟪à relever : retryOn, numRetries 3, retriableStatusCodes [503], retryHostPredicate previous_hosts, hostSelectionRetryMaxAttempts 5⟫
+```
+
+### Le piège : un délai par tentative n'est pas retenté
+
+Combinons `retry` et `backendRequest: 300ms`. On s'attend à ce qu'une requête tombée sur `stock-c` soit coupée à 300 ms puis retentée ailleurs. Ce n'est **pas** ce qui se passe. Dans Envoy, l'expiration d'un délai par tentative est traitée comme une réinitialisation du flux, et n'est retentée que si `retry_on` contient `5xx`, `gateway-error` ou `reset` (le code d'Envoy le dit en commentaire : *« non-hedged per try timeouts […] are only retried if the applicable retry policy specifies either RETRY_ON_5XX or RETRY_ON_GATEWAY_ERROR »*). La liste générée par Istio pour une HTTPRoute n'en contient aucun. Résultat : le client reçoit un **`504`** au bout de 300 ms, une fois sur quatre.
+
+⟪à relever : confirmer sur le cluster (out/04-retries-timeouts.txt, « + délais ») : environ 25 % de 504 rapides, response_flags="UT" dans istio_requests_total, et upstream_rq_per_try_timeout qui augmente sans upstream_rq_retry correspondant. Si Istio retente quand même, réécrire ce paragraphe.⟫
+
+Le délai a transformé une **lenteur** en **erreur rapide** : c'est déjà mieux pour le client, qui ne reste plus bloqué. Pour faire disparaître l'erreur, il faut cesser d'envoyer des requêtes à `stock-c` : c'est le rôle de la détection des Pods défaillants. (L'autre voie, une `VirtualService` avec `retryOn: 5xx`, est en alpha en ambient et ne doit pas être mélangée à une HTTPRoute sur le même Service.)
+
+### Les nouvelles tentatives multiplient la charge
+
+Une nouvelle tentative est une requête de plus pour un service peut-être déjà en difficulté. Trois règles d'ingénieur :
+
+- **retenter à un seul niveau** : si `front`, `panier` et `stock` retentent chacun 3 fois (4 essais), une panne de `stock` lui envoie jusqu'à 4 × 4 × 4 = 64 requêtes pour une seule requête utilisateur ;
+- **plafonner** : Istio fixe par défaut `max_retries` (le nombre de nouvelles tentatives **simultanées** vers un service, un coupe-circuit d'Envoy) à 2³²−1, c'est-à-dire sans limite. `connectionPool.http.maxRetries` d'une DestinationRule le borne ;
+- **ne retenter que l'idempotent** : une HTTPRoute ne filtre pas les nouvelles tentatives par méthode, mais une règle peut cibler les `GET` (`matches: [{method: GET}]`) et porter seule le `retry`, tandis qu'une autre règle, sans `retry`, prend les `POST`. Pense aussi à fixer `attempts: 0` sur une route non idempotente pour annuler les 2 tentatives par défaut… sur échec de connexion, qui sont sans risque : la requête n'est jamais partie.
+
+## Écarter les Pods malades : la DestinationRule
+
+Gateway API ne décrit pas encore la détection des Pods défaillants. Istio la configure par une **DestinationRule**, qui règle la façon dont un proxy parle à un service (la *destination*) : équilibrage, pool de connexions, détection des Pods défaillants, TLS. En ambient, elle s'applique dans le waypoint, et se combine sans problème avec une HTTPRoute.
+
+```yaml title="stock-dr.yaml"
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: stock
+  namespace: boutique
+spec:
+  host: stock.boutique.svc.cluster.local
+  trafficPolicy:
+    outlierDetection:
+      consecutive5xxErrors: 2
+      interval: 5s
+      baseEjectionTime: 1m
+      maxEjectionPercent: 50
+```
+
+Comment Envoy l'applique, pour chaque Pod de `stock`, dans chaque réplique du waypoint :
+
+- **`consecutive5xxErrors`** : au 2ᵉ échec consécutif, le Pod est **éjecté** de l'équilibrage, immédiatement. Par défaut (`splitExternalLocalOriginErrors: false`), les erreurs **locales** comptent comme des 5xx : un délai expiré ou une connexion refusée compte comme un `503` de l'application. C'est ce qui permet d'éjecter `stock-c`, qui ne renvoie pourtant jamais d'erreur lui-même ;
+- **`baseEjectionTime`** : durée de l'éjection, **multipliée par le nombre d'éjections** du Pod : 1 min la première fois, 2 min la deuxième… (plafond de 300 s par défaut dans Envoy, ou `baseEjectionTime` s'il est plus grand). À l'issue, le Pod revient, reçoit du trafic, et repart s'il échoue encore ;
+- **`interval`** : la période à laquelle Envoy réexamine les Pods (retours d'éjection, détection par pourcentage d'échecs) ;
+- **`maxEjectionPercent`** : la part maximale de Pods éjectés en même temps.
+
+### Le piège de maxEjectionPercent
+
+Sans `maxEjectionPercent`, Istio ne transmet rien à Envoy, qui applique sa valeur par défaut : **10 %**. Et Envoy calcule la part **après** l'éjection envisagée : il éjecte un Pod si `100 × (éjectés + 1) / total ≤ maxEjectionPercent`. Avec 4 Pods, la première éjection donnerait 25 % : refusée. **Avec moins de 10 Pods, la DestinationRule par défaut n'éjecte personne**, et rien ne le signale à part le compteur `outlier_detection.ejections_overflow` du waypoint. Sur un service de 4 Pods dont 2 malades, il faut au moins `50`.
+
+⟪à relever : out/04-outlier.txt : avec le défaut, aucun Pod en OUTLIER CHECK FAILED et ejections_overflow qui augmente ; avec 50, stock-b et stock-c éjectés et le taux d'erreurs sous 1 %⟫
+
+```bash
+$ istioctl proxy-config endpoint deploy/waypoint -n boutique | grep -E 'ENDPOINT|stock'
+⟪à relever : les 4 endpoints de stock, STATUS HEALTHY, et la colonne OUTLIER CHECK : OK pour stock-a, FAILED pour stock-b et stock-c⟫
+```
+
+Deux autres réglages, et leurs limites sur un petit service :
+
+- **`failurePercentageThreshold`** (nouveau dans Istio 1.32, 85 par défaut) : éjecte un Pod dont le pourcentage d'échecs dépasse le seuil sur un `interval`. Mais Envoy ne l'évalue que si le service a au moins **5 Pods** et le Pod au moins **50 requêtes** sur l'intervalle (valeurs par défaut d'Envoy, qu'Istio ne permet pas de changer). Sur `stock`, il ne se déclenchera jamais ;
+- **`minHealthPercent`** : Istio le met à **0** par défaut, ce qui désactive le *mode panique* d'Envoy (qui, sous 50 % de Pods sains, renverrait du trafic vers tous les Pods, malades compris).
+
+Et deux conséquences de conception à retenir :
+
+- la détection est **locale à chaque proxy** : deux répliques du waypoint ont chacune leur vue, et éjectent chacune de leur côté ;
+- elle ne remplace pas une **readiness probe** ([chapitre 10](/parcours/kubernetes/sante/readiness-et-trafic)) : la sonde retire le Pod de l'EndpointSlice pour tout le monde, clients hors mesh compris ; l'éjection agit vite, sur le trafic réel, et seulement dans ce proxy.
+
+## Limiter la pression : le pool de connexions
+
+La même DestinationRule borne ce qu'un proxy peut envoyer à un service :
+
+```yaml
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        maxConnections: 100
+      http:
+        http1MaxPendingRequests: 50
+        http2MaxRequests: 200
+        maxRequestsPerConnection: 0
+        maxRetries: 10
+```
+
+| Champ | Limite | Défaut d'Istio |
+| --- | --- | --- |
+| `tcp.maxConnections` | connexions HTTP/1.1 ou TCP vers **chaque** Pod | 2³²−1 |
+| `http.http1MaxPendingRequests` | requêtes en attente d'une connexion | 2³²−1 |
+| `http.http2MaxRequests` | requêtes actives vers le service | 2³²−1 |
+| `http.maxRequestsPerConnection` | requêtes par connexion (1 = pas de keep-alive) | 0 (illimité) |
+| `http.maxRetries` | nouvelles tentatives simultanées vers le service | 2³²−1 |
+
+Au-delà, Envoy répond tout de suite `503` avec le *response flag* **`UO`** (*upstream overflow*) au lieu de faire la queue : c'est le **coupe-circuit** au sens d'Envoy. Il protège le service appelé d'un afflux, et l'appelant d'une attente sans fin ⟪à relever : out/04-coupe-circuit.txt, avec maxConnections 1 et http1MaxPendingRequests 1 : des 503, response_flags="UO" et upstream_rq_pending_overflow⟫.
+
+## Injecter des fautes
+
+Pour tester qu'un client résiste, on fabrique la panne. Gateway API n'a pas d'injection de fautes ; Istio la propose dans la `VirtualService` :
+
+```yaml title="web-v1-fautes.yaml"
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: web-v1-fautes
+  namespace: boutique
+spec:
+  hosts:
+    - web-v1.boutique.svc.cluster.local
+  http:
+    - fault:
+        abort:
+          httpStatus: 503
+          percentage:
+            value: 20
+        delay:
+          fixedDelay: 1s
+          percentage:
+            value: 10
+      route:
+        - destination:
+            host: web-v1.boutique.svc.cluster.local
+```
+
+En ambient, la VirtualService est en **alpha**, et la documentation d'Istio est explicite : la mélanger avec une configuration Gateway API sur le même service donne un comportement indéfini. On la réserve donc à un Service **sans** HTTPRoute (ici `web-v1`, pas `web`), le temps d'un test. Les réponses fabriquées portent le corps `fault filter abort` et les flags **`FI`** (faute injectée) ou **`DI`** (délai injecté) ⟪à relever : out/04-canary-fautes.txt⟫.
+
+## Lire les response flags
+
+Chaque requête vue par un Envoy porte des *response flags*, dans ses journaux d'accès et dans le label `response_flags` de `istio_requests_total` (leçon 5). Ce sont les premiers mots à chercher quand un `5xx` arrive :
+
+| Flag | Signification | Cause typique |
+| --- | --- | --- |
+| `-` | rien de particulier | la réponse vient de l'application |
+| `UT` | délai de la requête dépassé (`504`) | `timeouts.request` ou `backendRequest` |
+| `UO` | débordement d'un coupe-circuit (`503`) | `connectionPool` |
+| `UH` | aucun Pod sain (`503`) | tous éjectés, ou aucun endpoint |
+| `UF` | échec de connexion au Pod | Pod qui meurt, politique L4 qui refuse le waypoint |
+| `URX` | nouvelles tentatives épuisées | `attempts` atteint |
+| `NR` | aucune route | HTTPRoute sans règle qui corresponde |
+| `FI` / `DI` | faute / délai injectés | VirtualService de test |
+
+Un `503` avec `-` vient de l'application ; un `503` avec `UO` ou `UH` vient du proxy. Sans ce réflexe, on cherche le bug au mauvais endroit.
+
+## Essaie
+
+Le [lab résilience](/parcours/kubernetes/service-mesh/lab-resilience) reprend `stock` et ses deux Pods malades. Ton objectif : que le client voie moins de 1 % d'erreurs, sans toucher aux Pods. Pour t'entraîner avant :
+
+<Etapes>
+<Etape title="Mesurer par connexion, puis par requête">
+`fortio load -qps 0 -c 4 -n 200` avec et sans `-keepalive=false`, avant puis après le waypoint. Explique la différence.
+</Etape>
+<Etape title="Lire la configuration générée">
+Après chaque objet appliqué, `istioctl proxy-config route deploy/waypoint -n boutique -o json` et `istioctl proxy-config cluster deploy/waypoint -n boutique -o json` : retrouve `retryPolicy`, `perTryTimeout`, `outlierDetection`.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+- **Une HTTPRoute sans effet** : pas de waypoint pour ce Service (`istioctl ztunnel-config services`), client hors mesh, ou `parentRefs` qui oublie `group: ""` et `kind: Service` (la route vise alors une Gateway inexistante). Lis `status.parents`.
+- **Des 504 réguliers après l'ajout d'un `backendRequest`** : les délais par tentative ne sont pas retentés ; ajoute la détection des Pods défaillants.
+- **Une DestinationRule qui n'éjecte rien** : `maxEjectionPercent` laissé à 10 % sur un service de moins de 10 Pods. Ou `host` écrit en nom court depuis un autre namespace (le nom court est résolu dans le namespace **de la règle**).
+- **`503` avec `UH`** : tous les Pods sont éjectés ou non prêts. `maxEjectionPercent: 100` sur un service où tout échoue vide l'équilibrage.
+- **Une charge multipliée pendant un incident** : nouvelles tentatives à plusieurs niveaux, sans `maxRetries`.
+- **Des comportements incohérents** : une VirtualService et une HTTPRoute sur le même Service en ambient.
+
+## À retenir
+
+- Le trafic se gère dans un **waypoint** : ztunnel équilibre par connexion, le waypoint par requête.
+- **GAMMA** : une `HTTPRoute` avec `parentRefs` vers un **Service** (`group: ""`, `kind: Service`) route le trafic est-ouest : poids, en-têtes, chemins. Elle ne s'applique qu'aux clients du mesh.
+- `timeouts.request` = total (nouvelles tentatives comprises), `timeouts.backendRequest` = par tentative. Istio n'a aucun délai par défaut.
+- Défaut d'Istio : 2 nouvelles tentatives, sur les échecs de connexion, **pas sur les 503**, vers un autre Pod (`previous_hosts`). `retry.codes` ajoute des codes ; un délai par tentative expiré **n'est pas retenté** avec une HTTPRoute.
+- Les nouvelles tentatives multiplient la charge : un seul niveau, `maxRetries` borné, seulement sur l'idempotent.
+- **DestinationRule** `outlierDetection` : `consecutive5xxErrors` compte aussi les délais et les échecs de connexion ; éjection de `baseEjectionTime` × n ; **`maxEjectionPercent` à 10 % par défaut n'éjecte personne sous 10 Pods** ; `failurePercentageThreshold` exige 5 Pods et 50 requêtes.
+- `connectionPool` : au-delà, `503` immédiat avec **`UO`**.
+- Injection de fautes : VirtualService, alpha en ambient, jamais avec une HTTPRoute sur le même Service.
+- Les **response flags** (`UT`, `UO`, `UH`, `UF`, `URX`, `NR`) disent qui a produit l'erreur.

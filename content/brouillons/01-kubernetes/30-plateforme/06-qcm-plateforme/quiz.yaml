@@ -1,0 +1,109 @@
+# Questions du quiz. « answer » : le texte exact de la bonne option, ou une liste s'il y en a plusieurs.
+questions:
+  - question: "Les équipes paiement et calcul ont chacune leur namespace, avec le rôle edit. L'équipe calcul installe par Helm un opérateur qui embarque la CRD jobs.batch.cursus.dev, déjà installée par paiement avec une version plus ancienne du même chart. Helm refuse avec « invalid ownership metadata ». Un membre de calcul obtient alors les droits de la CRD et fait kubectl apply de la nouvelle version. Quel est le risque pour paiement ?"
+    options:
+      - "Aucun : chaque namespace voit sa propre version de la CRD"
+      - "Les objets de paiement passent en lecture seule jusqu'à ce que Helm reprenne la propriété de la CRD"
+      - "La CRD est cluster-scoped : paiement utilise désormais le schéma de calcul, et les champs qui n'y figurent plus sont élagués de ses objets"
+      - "Kubernetes garde les deux versions de la CRD et les sert selon le namespace de la requête"
+    answer: "La CRD est cluster-scoped : paiement utilise désormais le schéma de calcul, et les champs qui n'y figurent plus sont élagués de ses objets"
+    explanation: "Une CRD n'appartient à aucun namespace : il n'y en a qu'une par nom dans le cluster. Le refus de Helm (annotations meta.helm.sh de l'autre release) était la bonne protection. En forçant, calcul remplace le schéma de tout le monde ; l'élagage (pruning) retire à l'écriture suivante les champs inconnus du nouveau schéma. Isoler des CRD par équipe demande un cluster virtuel ou un cluster séparé."
+
+  - question: "Jean n'a qu'un RoleBinding edit dans le namespace paiement. Il lance kubectl api-resources et découvre les CRD des opérateurs de toutes les autres équipes (sauvegardes, bases, files de messages). Pourquoi ?"
+    options:
+      - "La discovery est autorisée à tous les utilisateurs authentifiés par le ClusterRoleBinding system:discovery, et elle liste tous les types servis par l'API"
+      - "Le rôle edit inclut la lecture des CRD"
+      - "kubectl met en cache la discovery d'un administrateur sur le poste"
+      - "C'est un bug : la discovery devrait être filtrée par namespace"
+    answer: "La discovery est autorisée à tous les utilisateurs authentifiés par le ClusterRoleBinding system:discovery, et elle liste tous les types servis par l'API"
+    explanation: "system:discovery (avec system:basic-user et system:public-info-viewer) est lié au groupe system:authenticated. Les endpoints /api et /apis listent tous les groupes et ressources, CRD comprises, sans tenir compte du namespace. Ce n'est pas un bug : la discovery n'est pas filtrée. Si les noms de types sont eux-mêmes sensibles, il faut un cluster virtuel ou séparé."
+
+  - question: "Le contrôleur de CI de l'équipe calcul, mal configuré, lance des milliers de LIST par minute. Les kubectl des autres équipes deviennent lents et reçoivent parfois des 429. Le ResourceQuota de calcul est respecté. Quelle mesure isole les autres équipes de calcul ?"
+    options:
+      - "Baisser le ResourceQuota de calcul (pods et requests.cpu)"
+      - "Une LimitRange qui limite le CPU des Pods de calcul"
+      - "Une NetworkPolicy qui interdit au namespace calcul de joindre l'API server"
+      - "Une FlowSchema qui associe le groupe system:serviceaccounts:calcul à une PriorityLevelConfiguration dédiée, avec ses propres parts de concurrence"
+    answer: "Une FlowSchema qui associe le groupe system:serviceaccounts:calcul à une PriorityLevelConfiguration dédiée, avec ses propres parts de concurrence"
+    explanation: "ResourceQuota et LimitRange limitent des objets et des ressources de Pods, pas le débit de requêtes vers l'API. Par défaut, les ServiceAccounts de toutes les équipes tombent dans la même FlowSchema service-accounts et le même niveau workload-low. APF permet de donner à calcul son propre niveau : il sature son niveau sans prendre les sièges des autres. Couper l'accès réseau à l'API casserait les Pods qui en ont besoin."
+
+  - question: "Une GeneratingPolicy Kyverno crée dans chaque namespace d'équipe un ResourceQuota, une LimitRange, une NetworkPolicy et un RoleBinding vers le ClusterRole edit. Les trois premiers apparaissent, le RoleBinding jamais ; le background controller journalise un refus de l'API server. Que faut-il ajouter ?"
+    options:
+      - "Le verbe create sur rolebindings au background controller"
+      - "Le droit bind sur le ClusterRole edit (resourceNames: [edit]), dans un ClusterRole agrégé au background controller"
+      - "Le ClusterRole cluster-admin au background controller"
+      - "L'option generateExisting: true sur la politique"
+    answer: "Le droit bind sur le ClusterRole edit (resourceNames: [edit]), dans un ClusterRole agrégé au background controller"
+    explanation: "Les droits par défaut du background controller couvrent déjà la création de RoleBindings. Mais l'API server empêche l'escalade : on ne peut créer un RoleBinding vers un rôle que si l'on détient toutes ses permissions, ou le verbe bind sur ce rôle. Un ClusterRole portant le label rbac.kyverno.io/aggregate-to-background-controller: \"true\" et bind limité à edit suffit. cluster-admin marcherait, avec un rayon d'explosion énorme ; generateExisting ne change rien aux droits."
+
+  - question: "Le socle de chaque équipe est généré par Kyverno, avec la synchronisation activée, à partir du label cursus.dev/equipe posé sur le namespace. Pendant une migration, un administrateur retire ce label du namespace paiement « juste pour quelques minutes ». Que se passe-t-il ?"
+    options:
+      - "Rien : les objets générés restent tant que la politique existe"
+      - "Kyverno refuse la modification du label, car le namespace est un déclencheur"
+      - "Kyverno supprime le quota, la LimitRange, la NetworkPolicy et le RoleBinding de paiement : l'équipe perd ses droits et ses Pods ne sont plus isolés"
+      - "Les objets générés deviennent orphelins et ne sont plus synchronisés, mais restent en place"
+    answer: "Kyverno supprime le quota, la LimitRange, la NetworkPolicy et le RoleBinding de paiement : l'équipe perd ses droits et ses Pods ne sont plus isolés"
+    explanation: "Avec la synchronisation, quand le déclencheur ne correspond plus à la politique, les objets générés sont supprimés. Remettre le label les recrée, mais entre-temps l'équipe a perdu son RoleBinding et sa NetworkPolicy. Ces labels doivent être réservés à la plateforme (Git, ou une politique de validation). orphanDownstreamOnPolicyDelete ne concerne que la suppression de la politique elle-même."
+
+  - question: "Pour les nœuds dédiés de l'équipe calcul, une MutatingPolicy Kyverno ajoute une toleration et un nodeSelector aux Pods du namespace calcul, avec un patch de type ApplyConfiguration. Tous les Pods de calcul sont refusés avec « may not mutate atomic arrays, maps or structs: .spec.tolerations, .spec.nodeSelector ». Quelle correction est juste ?"
+    options:
+      - "Remplacer l'ApplyConfiguration par un JSONPatch qui ajoute des éléments à la liste des tolerations et des clés au nodeSelector"
+      - "Activer evaluation.useServerSideApply pour que les listes soient fusionnées"
+      - "Supprimer les tolerations par défaut (not-ready, unreachable) des Pods avant la mutation"
+      - "Utiliser le plugin d'admission PodTolerationRestriction, activé par défaut"
+    answer: "Remplacer l'ApplyConfiguration par un JSONPatch qui ajoute des éléments à la liste des tolerations et des clés au nodeSelector"
+    explanation: "Dans l'API core/v1, tolerations est une liste atomique et nodeSelector une map atomique : une ApplyConfiguration ne peut pas les fusionner, et Kubernetes la refuse. useServerSideApply remplacerait la liste entière, effaçant les tolerations existantes. Un JSONPatch « add » ajoute sans écraser (en créant la liste ou la map si elle manque). PodTolerationRestriction et PodNodeSelector sont des plugins alpha, désactivés par défaut."
+
+  - question: "L'équipe boutique a son vCluster equipe-a (namespace hôte vc-equipe-a). Elle y crée le Deployment web dans son namespace virtuel boutique. Que voit un administrateur de l'hôte ?"
+    options:
+      - "Un Deployment web dans un namespace boutique de l'hôte"
+      - "Un seul Pod equipe-a qui contient les conteneurs de tous les Pods virtuels"
+      - "Rien : les Pods virtuels tournent dans le control plane de vCluster"
+      - "Des Pods nommés comme web-…-x-boutique-x-equipe-a dans vc-equipe-a, et aucun Deployment ni ReplicaSet correspondant"
+    answer: "Des Pods nommés comme web-…-x-boutique-x-equipe-a dans vc-equipe-a, et aucun Deployment ni ReplicaSet correspondant"
+    explanation: "Les Deployments et ReplicaSets n'existent que dans l'API virtuelle, où le controller-manager virtuel les réconcilie. Le syncer ne copie sur l'hôte que les objets de bas niveau (Pods, Services, PVC, ConfigMaps et Secrets utilisés…) dans le namespace de l'instance, avec des noms traduits en NOM-x-NAMESPACE-x-VCLUSTER. Les Pods tournent sur les vrais nœuds, ordonnancés par le scheduler de l'hôte."
+
+  - question: "Deux équipes ont chacune un vCluster 0.38 sur le même hôte, avec la configuration par défaut. Un audit vérifie l'isolation. Quelle affirmation est vraie ?"
+    options:
+      - "Les CRD sont partagées avec l'hôte, mais le réseau est isolé par défaut"
+      - "Les deux équipes peuvent installer des versions différentes d'une même CRD, mais un Pod de l'une joint un Pod de l'autre par son IP"
+      - "Tout est isolé, noyau compris, car chaque vCluster a ses propres nœuds"
+      - "Rien n'est isolé : vCluster ne fait que renommer les objets"
+    answer: "Les deux équipes peuvent installer des versions différentes d'une même CRD, mais un Pod de l'une joint un Pod de l'autre par son IP"
+    explanation: "Chaque vCluster a son API server et son stockage : CRD, RBAC de cluster, webhooks et DNS sont isolés. Les Pods, eux, tournent sur les nœuds partagés, avec le même noyau et le même réseau. policies.networkPolicy.enabled est à false par défaut : il faut l'activer (et un CNI qui applique les NetworkPolicies) pour isoler le réseau. Les nœuds affichés dans le vCluster sont des nœuds fictifs."
+
+  - question: "Une XRD Crossplane 2.5 définit l'API Equipe en scope Namespaced. Sa Composition produit un Namespace, un ResourceQuota et un RoleBinding. L'objet Equipe reste SYNCED False. Que dit Crossplane, et que faut-il changer ?"
+    options:
+      - "« cannot apply cluster scoped composed resource » : un XR namespacé ne compose que dans son propre namespace ; l'XRD doit passer en scope: Cluster"
+      - "« no matches for kind Namespace » : il faut installer provider-kubernetes"
+      - "« claim not found » : il faut créer un claim EquipeClaim dans le namespace"
+      - "« readiness check failed » : il faut ajouter function-auto-ready"
+    answer: "« cannot apply cluster scoped composed resource » : un XR namespacé ne compose que dans son propre namespace ; l'XRD doit passer en scope: Cluster"
+    explanation: "En v2, un XR namespacé ne peut composer que des objets de son namespace, et donc pas un Namespace (cluster-scoped). Depuis la v2.5, même une fonction qui force metadata.namespace ne contourne plus la règle. Une XRD en scope: Cluster peut composer des objets cluster-scoped et dans n'importe quel namespace. Les claims n'existent plus dans l'API v2 des XRD, et provider-kubernetes n'est plus nécessaire pour le cluster local."
+
+  - question: "Après correction, l'Equipe delta est SYNCED True. Le namespace, le ResourceQuota, la LimitRange, la NetworkPolicy et le RoleBinding existent et fonctionnent. Mais READY reste False depuis une heure. La Composition utilise function-patch-and-transform sans readinessChecks. Pourquoi ?"
+    options:
+      - "Le RoleBinding n'est pas encore propagé dans le cache RBAC"
+      - "Crossplane attend que le namespace contienne au moins un Pod"
+      - "Sans readinessChecks, patch-and-transform attend une condition Ready=True, que ces objets n'ont jamais ; il faut readinessChecks: [{type: None}] ou un contrôle adapté"
+      - "Le ResourceQuota n'est prêt qu'une fois sa première utilisation calculée, ce qui peut prendre plusieurs heures"
+    answer: "Sans readinessChecks, patch-and-transform attend une condition Ready=True, que ces objets n'ont jamais ; il faut readinessChecks: [{type: None}] ou un contrôle adapté"
+    explanation: "Un XR est READY quand chacun de ses objets composés l'est. Par défaut, function-patch-and-transform cherche une condition Ready=True. Un ResourceQuota, une LimitRange, une NetworkPolicy ou un RoleBinding n'ont pas de conditions : l'XR n'est jamais prêt. On met type: None, ou MatchString sur status.phase = Active pour le Namespace. function-auto-ready ne connaît pas non plus ces types."
+
+  - question: "Une revue de sécurité de la plateforme découvre que les clusters de prod ont été ajoutés à l'Argo CD central avec argocd cluster add. Quel est le constat, et quelle correction proposer ?"
+    options:
+      - "Argo CD n'a qu'un accès en lecture : il faut lui donner edit pour qu'il puisse synchroniser"
+      - "Le jeton expire après une heure : il faut relancer argocd cluster add chaque heure"
+      - "argocd cluster add copie le kubeconfig personnel de l'administrateur : il faut le remplacer par un certificat client"
+      - "Chaque cluster a un ServiceAccount argocd-manager lié à un ClusterRole qui donne tous les verbes sur toutes les ressources, et son jeton est dans le namespace argocd du cluster central : créer un ServiceAccount aux droits limités (lecture de cluster, écriture dans les namespaces gérés) et restreindre le champ namespaces du Secret de cluster"
+    answer: "Chaque cluster a un ServiceAccount argocd-manager lié à un ClusterRole qui donne tous les verbes sur toutes les ressources, et son jeton est dans le namespace argocd du cluster central : créer un ServiceAccount aux droits limités (lecture de cluster, écriture dans les namespaces gérés) et restreindre le champ namespaces du Secret de cluster"
+    explanation: "argocd cluster add crée argocd-manager dans kube-system, lié à argocd-manager-role (* sur tout, nonResourceURLs compris), et range un jeton de longue durée dans un Secret de cluster du hub. Qui contrôle le hub contrôle le parc. Argo CD a besoin de get, list et watch au niveau du cluster pour son cache, mais l'écriture peut être limitée aux namespaces gérés, avec namespaces (et clusterResources) dans le Secret et des AppProjects."
+
+  - question: "Un cluster Cluster API a une MachineHealthCheck sur ses workers : Ready à Unknown depuis 5 minutes rend une machine malade, sans autre réglage. Une coupure réseau de 10 minutes sépare le cluster de gestion des 30 workers. Que risque-t-on ?"
+    options:
+      - "Rien : CAPI ne remplace jamais plus d'une machine à la fois"
+      - "Le remplacement de toutes les machines à la fois : le court-circuit unhealthyLessThanOrEqualTo vaut 100 % par défaut, donc il ne bloque jamais la remédiation"
+      - "Les machines sont réparées sur place par un redémarrage de kubelet"
+      - "La MachineHealthCheck se met en pause automatiquement dès que plus de la moitié des nœuds sont malades"
+    answer: "Le remplacement de toutes les machines à la fois : le court-circuit unhealthyLessThanOrEqualTo vaut 100 % par défaut, donc il ne bloque jamais la remédiation"
+    explanation: "Les Machines CAPI sont immuables : la remédiation par défaut supprime la machine et en crée une nouvelle. Le seuil remediation.triggerIf.unhealthyLessThanOrEqualTo vaut 100 % par défaut, ce qui désactive le court-circuit. Avec 40 % par exemple, une panne qui touche tout le parc bloque la remédiation au lieu de tout remplacer. On peut aussi mettre le cluster en pause (annotation cluster.x-k8s.io/paused) pendant une intervention."

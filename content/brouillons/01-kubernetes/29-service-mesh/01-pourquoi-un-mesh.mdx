@@ -1,0 +1,170 @@
+---
+title: "Pourquoi un service mesh, et quand s'en passer"
+description: "Ce qu'un service mesh apporte vraiment (des identités et du mTLS sans toucher au code, des politiques en couche 7, des nouvelles tentatives et des délais, une télémétrie uniforme), ce qu'il coûte en latence, en mémoire et en exploitation, comment il tombe en panne, et les cas où une NetworkPolicy, un CNI chiffrant ou une bibliothèque suffisent."
+duration: 15
+---
+
+Une boutique en ligne, trente microservices, quatre langages. Un audit de sécurité pose trois questions simples :
+
+1. Le trafic entre `front` et `paiement` est-il chiffré ? Réponse honnête : « certains services font du TLS, d'autres non, et personne ne sait lesquels ».
+2. Qui a le droit d'appeler `paiement` ? Une [NetworkPolicy](/parcours/kubernetes/securite/network-policies-avance) dit « les Pods qui portent `app=front` ». Mais n'importe qui pouvant créer un Pod avec ce label dans le namespace passe. Et la politique ne sait pas dire « `GET` oui, `DELETE` non ».
+3. Quand `stock` ralentit, qu'arrive-t-il à `panier` ? Ça dépend du langage : la bibliothèque HTTP du service Java retente trois fois avec un délai de 30 s ; le service Go n'a pas de délai du tout ; le service Python retente sans attendre et achève `stock` qui était déjà à genoux.
+
+Chacune de ces questions a une solution « dans l'application » : un certificat par service, un contrôle d'accès dans le code, une bibliothèque de résilience. Avec trente services, quatre langages et des équipes différentes, ces solutions divergent, vieillissent mal et ne se vérifient pas. Un **service mesh** propose de sortir ces fonctions du code et de les confier à l'infrastructure.
+
+Ce chapitre utilise **Istio 1.32.1** (publié le 2 décembre 2026, supporté sur Kubernetes 1.33 à 1.37). Cette première leçon reste générale : ce qu'un mesh fait vraiment, ce qu'il coûte, et quand il vaut mieux s'en passer.
+
+## Un plan de données, un plan de contrôle
+
+Un service mesh, ce sont deux couches, comme Kubernetes lui-même :
+
+- **le plan de données** (*data plane*) : des proxies placés **sur le chemin** de chaque connexion entre services. Ils chiffrent, authentifient, appliquent les politiques, retentent, mesurent. L'application envoie une requête HTTP en clair vers `http://paiement`, comme avant ; c'est le proxy qui fait le reste ;
+- **le plan de contrôle** (*control plane*) : un composant qui surveille l'API Kubernetes (Services, EndpointSlices, Pods, et les objets du mesh), calcule la configuration de chaque proxy, la leur pousse, et joue le rôle d'**autorité de certification** pour les identités. Chez Istio, c'est **istiod**.
+
+Le protocole entre les deux s'appelle **xDS** : une famille d'API de découverte (listeners, routes, clusters, endpoints, secrets) née avec le proxy **Envoy**. Le plan de contrôle pousse un état complet, puis des mises à jour, sur une connexion gRPC que chaque proxy garde ouverte. C'est le même principe que le *watch* de l'API Kubernetes ([watch et informers](/parcours/kubernetes/api-en-profondeur/watch-et-informers)) : pas d'interrogation périodique, des événements.
+
+Il existe deux façons de placer les proxies, et ce chapitre les compare en détail à la leçon suivante :
+
+| | Mode sidecar | Mode ambient (Istio) |
+| --- | --- | --- |
+| où est le proxy | un conteneur Envoy **dans chaque Pod** | un proxy L4 **par nœud** (ztunnel), plus des proxies L7 **partagés** (waypoints) là où il en faut |
+| ajouter un Pod au mesh | réécrire le Pod (webhook d'injection) et le **redémarrer** | poser un label sur le namespace, **sans redémarrage** |
+| coût | un Envoy par Pod | un ztunnel par nœud, un Envoy par waypoint |
+
+## Ce qu'il apporte vraiment
+
+### 1. Des identités et du mTLS, sans toucher au code
+
+C'est le cœur, et la raison la plus solide d'adopter un mesh. Chaque charge de travail reçoit un **certificat X.509** dont l'identité dérive de son **ServiceAccount** ([ServiceAccounts](/parcours/kubernetes/securite/serviceaccounts)), au format **SPIFFE** :
+
+```text
+spiffe://cluster.local/ns/boutique/sa/front
+         └── trust domain   └── namespace └── ServiceAccount
+```
+
+Les connexions entre proxies sont en **mTLS** (*mutual TLS*) : chaque côté présente son certificat et vérifie celui de l'autre. Trois conséquences concrètes :
+
+- **le chiffrement** : un `tcpdump` sur un nœud ne montre plus que du TLS (leçon 3) ;
+- **l'authentification** : `paiement` sait que la connexion vient de l'identité `front`, prouvée par une clé privée que seul le proxy de `front` détient. Ce n'est plus « une adresse IP qui porte tel label en ce moment » ;
+- **la rotation** : les certificats des charges de travail d'Istio valent **24 heures** et sont renouvelés automatiquement avant expiration. Personne ne gère de fichier `.pem`, personne n'oublie de renouveler un certificat qui expire un dimanche.
+
+Une NetworkPolicy filtre des **adresses** (traduites depuis des labels au moment où le CNI calcule ses règles). Une politique d'autorisation de mesh filtre des **identités cryptographiques**. La différence se voit dans le scénario de l'audit : avec une NetworkPolicy, un Pod `app=front` créé par n'importe qui passe ; avec une politique sur l'identité `sa/front`, il faut aussi pouvoir lancer un Pod sous ce ServiceAccount, ce que [le RBAC](/parcours/kubernetes/securite/rbac) contrôle.
+
+### 2. Des politiques en couche 7
+
+Puisque le proxy comprend HTTP (ou gRPC), la politique peut parler de **méthodes**, de **chemins**, d'**en-têtes**, de **jetons JWT** : « `front` peut faire `GET /produits/*` sur `api` ; seul `back-office` peut faire `DELETE` ». Le [chapitre 24](/parcours/kubernetes/reseau-avance/ebpf-et-cilium) a montré la même idée avec Cilium et son Envoy par nœud. Le mesh l'applique avec l'identité de l'appelant, et pas seulement son adresse.
+
+### 3. Des nouvelles tentatives, des délais, des coupe-circuits
+
+Le proxy de l'appelant peut :
+
+- **retenter** une requête qui a échoué (sur un autre Pod de préférence) ;
+- **couper** une requête trop lente, par tentative et au total ;
+- **écarter** temporairement un Pod qui accumule les erreurs (*outlier detection*) ;
+- **limiter** le nombre de connexions et de requêtes en attente vers un service (*circuit breaking*) ;
+- **répartir** le trafic par poids entre deux versions (canary), par en-tête, par chemin.
+
+Tout cela se configure par objet Kubernetes, pareil pour les quatre langages, et change sans redéployer. La leçon 4 montre aussi les pièges : une nouvelle tentative mal réglée **multiplie** la charge sur un service déjà malade.
+
+### 4. Une télémétrie uniforme
+
+Chaque proxy compte les requêtes, les codes de réponse et les durées, avec les mêmes noms de métriques et les mêmes labels pour tous les services (`istio_requests_total`, `istio_request_duration_milliseconds`). Les tableaux de bord RED du [chapitre 26](/parcours/kubernetes/observabilite/mesurer-ce-qui-compte) existent alors pour **chaque** service, y compris ceux qu'aucune équipe n'a instrumentés. La leçon 5 détaille ce qui est vraiment gratuit (les métriques) et ce qui ne l'est pas (les traces : l'application doit propager les en-têtes).
+
+## Ce qu'il ne fait pas
+
+- **Il ne corrige pas une application.** Une requête non idempotente (un paiement) retentée par le proxy est un paiement en double. Le mesh retente ce qu'on lui dit de retenter ; il ne sait pas ce qu'est un paiement.
+- **Il ne remplace pas les NetworkPolicy.** Istio ne court-circuite jamais une NetworkPolicy, et une NetworkPolicy reste utile en défense en profondeur : elle protège aussi ce qui n'est pas dans le mesh, et elle agit même si le proxy est contourné ou compromis.
+- **Il ne protège que ce qui passe par lui.** Un Pod hors du mesh, un Pod en `hostNetwork`, un appel direct vers une IP de Pod qui contourne le proxy L7 : autant de chemins à fermer explicitement (leçon 3).
+- **Il ne donne pas de traces sans effort.** Le proxy crée des *spans*, mais pour les relier en une trace, l'application doit recopier les en-têtes de contexte (`traceparent`) de la requête reçue vers les requêtes qu'elle émet.
+
+## Ce qu'il coûte
+
+### Latence
+
+Chaque proxy sur le chemin ajoute un passage en espace utilisateur, un chiffrement et un déchiffrement. Les chiffres publiés par Istio (banc d'essai de la version 1.24, machines physiques, HTTP/1.1, 1 Ko par requête, de 500 à 1 500 requêtes par seconde) comparent quatre configurations : sans mesh, ambient L4 (deux ztunnels), ambient L4 + L7 (deux ztunnels et un waypoint), sidecar (deux Envoy). L'ordre est toujours le même au p90 comme au p99 : sans mesh < ambient L4 < ambient L7 ≈ sidecar. Retiens l'ordre de grandeur plutôt qu'un chiffre : **une fraction de milliseconde par saut en L4, davantage dès qu'un Envoy analyse le HTTP**. C'est négligeable devant une requête de base de données, sensible pour un service qui répond en 2 ms et qu'on appelle dix fois par requête utilisateur.
+
+⟪à relever : p50 et p99 de `fortio load -qps 200 -t 30s` dans les trois configurations du lab résilience (hors mesh, ambient L4, ambient avec waypoint), pour donner un chiffre local (script 04-trafic.sh, out/04-base.txt ; ajouter une mesure hors mesh avant le label)⟫
+
+### Mémoire et CPU
+
+Toujours selon la documentation d'Istio, à 1 000 requêtes par seconde : un **sidecar** consomme environ **0,20 vCPU et 60 Mo**, un **waypoint** environ **0,25 vCPU et 60 Mo**, un **ztunnel** environ **0,06 vCPU et 12 Mo**. La différence de modèle compte plus que les chiffres : en sidecar, on paie **par Pod** ; en ambient, **par nœud** (ztunnel) et **par waypoint**. Sur 50 nœuds et 2 000 Pods, c'est 2 000 Envoy contre 50 ztunnels et quelques waypoints.
+
+Le plan de contrôle aussi a un prix : le chart Helm d'istiod demande par défaut **500m de CPU et 2 Gi de mémoire**. Sa consommation réelle croît avec le nombre de proxies connectés, de Services et d'objets de configuration, et avec le rythme des changements (chaque déploiement déclenche des envois xDS).
+
+### Complexité d'exploitation
+
+C'est le coût le plus sous-estimé :
+
+- **une couche de plus à dépanner** : une erreur `503` peut venir de l'application, du proxy de l'appelant, du proxy de l'appelé, d'une politique, d'un certificat. Il faut apprendre à lire les *response flags* d'Envoy (`UF`, `UH`, `UT`, `URX`…) et les journaux de ztunnel ;
+- **des mises à jour à orchestrer** : les CRD, le plan de contrôle, puis le plan de données (redémarrer tous les Pods en sidecar, ou faire tourner les ztunnels en ambient), en respectant l'écart de versions supporté ;
+- **de nouveaux modes de défaillance**, qu'on décrit plus bas ;
+- **de nouvelles API** : `PeerAuthentication`, `AuthorizationPolicy`, `DestinationRule`, `Telemetry`, plus Gateway API. le chart `base` d'Istio 1.32.1 installe **15 CRD** (de `authorizationpolicies` à `workloadgroups`), auxquelles s'ajoutent celles de Gateway API.
+
+## Comment un mesh tombe en panne
+
+Un ingénieur qui exploite un mesh doit connaître ces scénarios avant qu'ils arrivent :
+
+| Panne | Ce qui se passe | Pourquoi |
+| --- | --- | --- |
+| istiod indisponible | le trafic existant **continue** ; les nouveaux Pods ne reçoivent ni configuration ni certificat ; les changements de config ne sont plus appliqués | les proxies gardent leur dernière configuration xDS en mémoire |
+| istiod indisponible plus de 24 h | les certificats expirent, le mTLS échoue partout | durée de vie des certificats de charge de travail |
+| le webhook d'injection (sidecar) ne répond pas | les Pods sont créés **sans** sidecar, ou pas créés du tout, selon `failurePolicy` | admission ([chapitre 21](/parcours/kubernetes/admission/webhooks)) |
+| la redirection du trafic est contournable | les politiques ne s'appliquent plus | « si on peut contourner ztunnel, on peut contourner les politiques d'autorisation » (documentation d'Istio) |
+| nouvelles tentatives en cascade | un service lent reçoit 3 × 3 × 3 = 27 fois sa charge si trois niveaux retentent trois fois | chaque saut retente indépendamment |
+| mTLS `STRICT` trop tôt | les clients hors mesh (une sonde externe, un Prometheus hors mesh) sont refusés | ils parlent en clair |
+
+## Quand s'en passer
+
+Un mesh se justifie par un **besoin**, pas par une mode. Pour chaque besoin, il existe une alternative plus légère :
+
+| Besoin | Sans mesh | Le mesh devient utile quand… |
+| --- | --- | --- |
+| chiffrer le trafic entre nœuds | un CNI qui chiffre (WireGuard ou IPsec avec Cilium ou Calico) : transparent, une clé par nœud | il faut une **identité par charge de travail**, pas par nœud |
+| isoler en couche 3/4 | NetworkPolicy ([chapitre 13](/parcours/kubernetes/securite/network-policies)) | la règle doit porter sur l'identité, ou sur la méthode et le chemin |
+| router le trafic qui **entre** dans le cluster | un contrôleur Gateway API ([chapitre 12](/parcours/kubernetes/ingress/gateway-api)) | il faut router le trafic **entre** services (est-ouest) |
+| politique HTTP sur quelques services | Cilium et son Envoy par nœud ([chapitre 24](/parcours/kubernetes/reseau-avance/ebpf-et-cilium)) | les politiques doivent s'appuyer sur un mTLS de bout en bout |
+| retentes et délais | la bibliothèque du langage, ou gRPC avec sa propre configuration | les langages et les équipes sont nombreux et la cohérence compte |
+| métriques et traces | l'instrumentation OpenTelemetry ([chapitre 26](/parcours/kubernetes/observabilite/traces-et-opentelemetry)) | il faut des métriques RED identiques pour des services qu'on ne peut pas modifier |
+
+En pratique, un mesh vaut son coût quand **plusieurs** de ces lignes s'appliquent à la fois, et qu'une équipe plateforme peut l'exploiter. Pour cinq services d'une même équipe, en un seul langage, un CNI qui chiffre et des NetworkPolicy suffisent presque toujours.
+
+## Le paysage en 2026
+
+- **Istio** : projet gradué de la CNCF, deux modes (sidecar et ambient). Le mode ambient est stable depuis **Istio 1.24** (novembre 2024). C'est l'implémentation utilisée dans ce chapitre.
+- **Linkerd** : un micro-proxy écrit en Rust, en sidecar, réputé simple et léger. Depuis février 2024, le projet open source ne publie plus que des versions **edge** (la dernière : `edge-26.12.3`, le 11 décembre 2026) ; les versions **stables** numérotées (2.20, juin 2026) sont publiées par des distributions, dont celle de Buoyant, son créateur.
+- **Cilium Service Mesh** : le CNI eBPF du chapitre 24, avec un Envoy par nœud pour la couche 7 et une authentification mutuelle optionnelle.
+- **Gateway API pour le mesh** (initiative **GAMMA**) : une `HTTPRoute` peut viser un **Service** plutôt qu'une Gateway. Istio, Linkerd et Cilium la comprennent : la configuration du trafic devient portable d'un mesh à l'autre. La leçon 4 l'utilise.
+
+## Essaie
+
+Dans le [lab résilience](/parcours/kubernetes/service-mesh/lab-resilience), avant de répondre à la première question, mesure le coût du mesh sur la même charge :
+
+<Etapes>
+<Etape title="Hors mesh">
+`kubectl -n boutique exec deploy/client -- fortio load -qps 100 -t 20s http://stock:8080/?status=200` (le paramètre `status=200` force une réponse saine, même sur les Pods malades). Note le p50 et le p99 des lignes `# target`.
+</Etape>
+<Etape title="Ambient en couche 4">
+Inscris le namespace dans le mesh (`istio.io/dataplane-mode=ambient`), relance la même commande. Compare.
+</Etape>
+<Etape title="Avec un waypoint">
+Après la question 2 du lab, relance-la encore. Le waypoint ajoute un Envoy qui analyse chaque requête : le p99 bouge-t-il ?
+</Etape>
+</Etapes>
+
+⟪à relever : les trois séries p50/p99 de cet exercice, pour donner une sortie de référence dans la leçon⟫
+
+## Les erreurs et les modes de défaillance
+
+- **« Depuis le mesh, tout est plus lent »** : souvent des nouvelles tentatives empilées sur un service déjà saturé, pas le proxy lui-même. Regarde `istio_requests_total` avec le label `response_flags` (leçon 5) avant d'accuser la latence du proxy.
+- **Des sondes qui échouent juste après l'inscription d'un namespace** : une NetworkPolicy qui refuse tout en entrée bloque maintenant les sondes du kubelet, réécrites avec l'adresse `169.254.7.127` (leçon 2). Il faut l'autoriser.
+- **Un client hors mesh refusé** (`Connection reset by peer`, code de sortie 56 de curl) : le namespace appelé est passé en mTLS `STRICT`.
+- **Un `POST` facturé deux fois** : une nouvelle tentative configurée pour toutes les méthodes sur un service non idempotent.
+
+## À retenir
+
+- Un mesh = un **plan de données** (des proxies sur le chemin de chaque connexion) + un **plan de contrôle** (istiod : configuration par xDS et autorité de certification).
+- Apports réels : **identité SPIFFE** par ServiceAccount et **mTLS** à certificats de 24 h tournants ; **politiques L7** sur l'identité ; **nouvelles tentatives, délais, éjection** des Pods malades, canary ; **métriques uniformes**.
+- Il ne remplace ni les NetworkPolicy, ni la conception de l'application (idempotence), ni la propagation du contexte de trace.
+- Coûts : latence (fraction de ms par saut en L4, plus en L7), mémoire (par Pod en sidecar, par nœud et par waypoint en ambient), et surtout **exploitation**.
+- Modes de défaillance à connaître : istiod absent (rien ne change… jusqu'à l'expiration des certificats), webhooks, contournement du proxy, tempêtes de nouvelles tentatives, `STRICT` trop tôt.
+- S'en passer quand un CNI chiffrant, des NetworkPolicy, une Gateway et l'instrumentation suffisent. Le mesh vaut son prix quand plusieurs besoins se cumulent.

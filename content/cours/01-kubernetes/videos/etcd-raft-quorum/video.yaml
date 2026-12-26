@@ -1,0 +1,134 @@
+# Vidéo de l'étape haute-dispo/etcd-en-profondeur (muette).
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/etcd-raft-quorum
+# Fidèle à la leçon : etcd 3.6, heartbeat 100 ms, election timeout 1 000 ms (tiré entre 1 et 2 fois),
+# pré-vote et CheckQuorum actifs par défaut (un membre seul ne fait pas monter le terme),
+# vote seulement pour un journal au moins aussi à jour, quorum = majorité stricte,
+# learner qui ne vote pas, promotion refusée avant 90 % du journal du leader, kubeadm join --control-plane en 1.36.
+kicker: "<b>kubernetes</b> · haute disponibilité"
+
+scenes:
+  - title: "Trois membres, un leader"
+    beats:
+      - text: "Un cluster etcd de **trois membres**. Chacun garde une copie complète des données."
+        hide: [api, m4, m5, lrn, jr, qbox, tag-timeout, tag-even, recap, l-api, l-api3, hb-21, hb-23, v-31, l-3l]
+        focus: [m1, m2, m3]
+      - text: "Un seul est **leader**, etcd-2, élu au **terme 2** : lui seul écrit. Les autres sont **followers**."
+        focus: [m2]
+      - text: "Toutes les 100 ms, le leader envoie un **heartbeat** : « je suis toujours là »."
+        show: [hb-21, hb-23]
+        focus: [m2, m1, m3]
+        flow:
+          - { path: hb-21, at: 0.4, dur: 0.8 }
+          - { path: hb-23, at: 0.4, dur: 0.8 }
+          - { path: hb-21, at: 1.6, dur: 0.8 }
+          - { path: hb-23, at: 1.6, dur: 0.8 }
+
+  - title: "Une écriture"
+    beats:
+      - text: "L'API server envoie une écriture au leader."
+        show: [api, l-api]
+        focus: [api, m2]
+        flow: [{ path: l-api, at: 0.5, dur: 0.8 }]
+      - text: "Il l'ajoute à son **journal**, sur disque. Elle n'est pas encore validée."
+        show: [jr]
+        set: [{ id: jr-body, text: "120 put /registry/pods/…       <span class='ok'>validée</span>\n121 put /registry/configmaps/… <span class='amber'>en attente</span>" }]
+        focus: [m2, jr]
+      - text: "Il l'envoie aux followers. etcd-1 l'écrit et répond : avec le leader, **2 sur 3**, la majorité."
+        show: [qbox]
+        focus: [m1, m2, qbox]
+        flow:
+          - { path: hb-21, at: 0.3, dur: 0.9 }
+          - { path: hb-23, at: 0.3, dur: 0.9 }
+          - { path: hb-21, at: 1.5, dur: 0.9, reverse: true }
+      - text: "L'écriture est **validée** : le leader répond. etcd-3, plus lent, rattrapera."
+        set: [{ id: jr-body, text: "120 put /registry/pods/…       <span class='ok'>validée</span>\n121 put /registry/configmaps/… <span class='ok'>validée</span>" }]
+        focus: [api, m2, jr]
+        flow: [{ path: l-api, at: 0.4, dur: 0.8, reverse: true }]
+
+  - title: "Le leader tombe"
+    beats:
+      - text: "Le leader s'arrête net. Plus de heartbeat : après l'**election timeout** (1 à 2 s)…"
+        hide: [hb-21, hb-23, l-api]
+        cls: [{ id: m2, add: down }]
+        set: [{ id: m2-role, text: "arrêté" }]
+        focus: [m2]
+      - text: "… etcd-3 passe **candidat**, ouvre le **terme 3** et demande sa voix à etcd-1."
+        show: [v-31]
+        set: [{ id: m3-role, text: "candidat" }, { id: m3-state, text: "terme 3" }]
+        focus: [m3, m1]
+        flow: [{ path: v-31, at: 0.5, dur: 1.1 }]
+      - text: "etcd-1 accepte : ce journal est au moins aussi à jour que le sien. **2 voix sur 3**."
+        set: [{ id: m1-state, text: "terme 3" }]
+        focus: [m1, m3]
+        flow: [{ path: v-31, at: 0.4, dur: 1.1, reverse: true }]
+      - text: "etcd-3 est **leader**. Les écritures reprennent, après une à deux secondes."
+        show: [l-api3]
+        hide: [jr]
+        set: [{ id: m3-role, text: "leader" }]
+        cls: [{ id: m3-role, add: lead }]
+        focus: [m3, api]
+        flow:
+          - { path: l-api3, at: 0.6, dur: 0.9 }
+          - { path: v-31, at: 1.0, dur: 1.0 }
+
+  - title: "Une deuxième panne"
+    beats:
+      - text: "etcd-1 tombe à son tour. etcd-3 reste seul : **1 sur 3**."
+        hide: [v-31]
+        cls: [{ id: m1, add: down }, { id: qbox, add: bad }]
+        set: [{ id: m1-role, text: "arrêté" }, { id: qbox-body, text: "1 sur 3 · plus de majorité" }]
+        focus: [m3, qbox]
+      - text: "Plus rien n'est validé : l'API server attend, puis échoue."
+        show: [tag-timeout]
+        focus: [api, tag-timeout]
+        flow: [{ path: l-api3, at: 0.4, dur: 0.9 }]
+      - text: "etcd-3 **abdique**. Ses pré-votes échouent en boucle ; le terme ne monte pas."
+        hide: [tag-timeout, l-api3]
+        set: [{ id: m3-role, text: "sans leader" }]
+        cls: [{ id: m3-role, remove: lead }]
+        focus: [m3]
+      - text: "Rien n'est perdu. Qu'un membre revienne, et un leader est élu."
+        cls: [{ id: m1, remove: down }, { id: qbox, remove: bad }, { id: m3-role, add: lead }]
+        set: [{ id: m1-role, text: "follower" }, { id: m1-state, text: "terme 4" }, { id: m3-role, text: "leader" }, { id: m3-state, text: "terme 4" }, { id: qbox-body, text: "2 sur 3 · plus aucune panne tolérée" }]
+        focus: [m1, m3, qbox]
+
+  - title: "Combien de membres ?"
+    beats:
+      - text: "Le quorum est la **majorité stricte** : à 3 membres, 2. Une panne tolérée."
+        cls: [{ id: m2, remove: down }, { id: m2-role, remove: lead }]
+        set: [{ id: m2-role, text: "follower" }, { id: m2-state, text: "terme 4" }, { id: qbox-body, text: "3 membres · quorum 2 · 1 panne" }]
+        focus: [m1, m2, m3, qbox]
+      - text: "À **4**, le quorum passe à 3 : toujours **une seule** panne. Une machine de plus, pour rien."
+        show: [m4, tag-even]
+        set: [{ id: qbox-body, text: "4 membres · quorum 3 · 1 panne" }]
+        focus: [m4, tag-even, qbox]
+      - text: "À **5**, quorum 3 : **deux** pannes tolérées. D'où la règle : 3 ou 5 membres."
+        hide: [tag-even]
+        show: [m5]
+        set: [{ id: qbox-body, text: "5 membres · quorum 3 · 2 pannes" }]
+        focus: [m5, m4, qbox]
+
+  - title: "Ajouter un membre : le learner"
+    beats:
+      - text: "Un nouveau membre arrive vide : on l'ajoute comme **learner**. Il reçoit le journal, mais ne vote pas."
+        hide: [m4, m5]
+        set: [{ id: qbox-body, text: "3 membres · quorum 2 · 1 panne" }]
+        show: [lrn, l-3l]
+        focus: [lrn, m3]
+        flow:
+          - { path: l-3l, at: 0.5, dur: 0.6 }
+          - { path: l-3l, at: 1.4, dur: 0.6 }
+      - text: "Une fois à jour (90 % du journal du leader), on le **promeut** : il devient votant."
+        cls: [{ id: lrn, remove: learner }]
+        set: [{ id: lrn-role, text: "follower" }, { id: lrn-state, text: "votant" }, { id: qbox-body, text: "4 membres · quorum 3 · 1 panne" }]
+        focus: [lrn, qbox]
+      - text: "C'est ce que fait `kubeadm join --control-plane`."
+        focus: [lrn]
+
+  - title: En résumé
+    beats:
+      - text: "Devant une panne, une seule question : reste-t-il une majorité ?"
+        hide: [api, m1, m2, m3, lrn, jr, qbox, l-3l]
+        show: [recap]
+        hold: 8
+        focus: []

@@ -1,0 +1,733 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire.
+# Scripts de relevé et de test : content/brouillons/_sauvegarde-scratchpad/ch32/ (10-labs.sh, 21-releves-socle.sh).
+# À relever avant publication :
+#   - durée du setup (mêmes images que 28-gitops/lab-argocd : argocd v3.6.6 ≈ 200 Mo, gitea 68 Mo, plus busybox) ;
+#   - mémoire du cluster pendant le lab (estimation : 1,6 à 1,9 Go, poste compris ; voir la leçon) ;
+#   - message exact de la synchronisation refusée par l'AppProject (question 1) et de la ComparisonError Helm (question 2) ;
+#   - délai commit → Application générée → socle créé, avec l'annotation application-set-refresh (question 6, budget du check : 30 s) ;
+#   - délai de selfHeal sur les trois dérives de la question 5 (backoff plafonné à 10 s par le setup).
+#
+# Pile (versions figées le 12/12/2026, reprises du chapitre 28) : Argo CD v3.6.6 en mode core (core-install.yaml,
+# sans API server ni CLI), Gitea 28.4.0 rootless (fichiers/outils/gitea.yaml, copie de celui du chapitre 28),
+# busybox 1.37 préchargée sur node01 pour les tests de trafic. Les règles d'admission sont des
+# ValidatingAdmissionPolicy (stables depuis 1.30) : pas de Kyverno dans ce lab (mémoire et durée du setup).
+# Réglages d'Argo CD posés AVANT l'installation, comme au chapitre 28 :
+#   argocd-cm             timeout.reconciliation=30s, timeout.reconciliation.jitter=0s
+#   argocd-cmd-params-cm  controller.self.heal.backoff.cap.seconds=10
+#
+# Les pièges posés par le dépôt de départ (/root/plateforme, poussé dans Gitea sous cursus/plateforme) :
+#   - argocd/projets.yaml : le projet plateforme n'autorise pas les objets admissionregistration.k8s.io,
+#     donc l'Application politiques échoue (question 1) ;
+#   - equipes/catalogue/equipe.yaml : « taille: petite », que le chart refuse (fail) : ComparisonError sur la
+#     seule Application socle-catalogue (question 2) ;
+#   - argocd/politiques.yaml : automated sans selfHeal (question 5).
+# Les checks des questions 5 et 6 MODIFIENT le cluster (dérives provoquées) et le dépôt (commits « verif » par l'API
+# de Gitea) : l'index.mdx prévient l'apprenant (git pull --rebase).
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/gitops.sh <<'EOF'
+  # Fonctions du lab (Argo CD sans CLI : tout passe par les objets Application et ApplicationSet).
+  GITEA=http://node01:30300
+  GITEA_AUTH=cursus:cursus-gitops
+  # head_gitea : le SHA du dernier commit de main dans Gitea.
+  head_gitea() { curl -sSf "$GITEA/api/v1/repos/cursus/plateforme/branches/main" | jq -r '.commit.id'; }
+  app_json() { kubectl -n argocd get application "$1" -o json; }
+  # synchroniser <app> : l'équivalent de « argocd app sync ».
+  synchroniser() { kubectl -n argocd patch application "$1" --type merge -p '{"operation":{"initiatedBy":{"username":"cursus"},"sync":{"syncStrategy":{"hook":{}}}}}' >/dev/null; }
+  # rafraichir <app> : relire Git sans attendre le polling.
+  rafraichir() { kubectl -n argocd annotate application "$1" argocd.argoproj.io/refresh=normal --overwrite >/dev/null; }
+  # rafraichir_appset <appset> : relancer les générateurs d'un ApplicationSet (ce que ferait un webhook de Gitea).
+  rafraichir_appset() { kubectl -n argocd annotate applicationset "$1" argocd.argoproj.io/application-set-refresh=true --overwrite >/dev/null; }
+  # attendre_app <app> <sync> <santé> [secondes]
+  attendre_app() {
+    local s
+    for i in $(seq 1 $(( ${4:-90} / 3 ))); do
+      s=$(kubectl -n argocd get application "$1" -o jsonpath='{.status.sync.status} {.status.health.status}' 2>/dev/null || true)
+      [ "$s" = "$2 $3" ] && return 0
+      sleep 3
+    done
+    return 1
+  }
+  # attendre_revision <app> : jusqu'à ce que l'Application ait lu le dernier commit de Gitea.
+  attendre_revision() {
+    local h; h=$(head_gitea)
+    for i in $(seq 1 30); do
+      [ "$(kubectl -n argocd get application "$1" -o jsonpath='{.status.sync.revision}' 2>/dev/null || true)" = "$h" ] && return 0
+      rafraichir "$1" || true
+      sleep 3
+    done
+    return 1
+  }
+  # suivi_par <app> <type> <nom> [namespace] : l'objet existe et porte l'annotation de suivi de cette Application.
+  suivi_par() {
+    local ns=(); [ -n "${4:-}" ] && ns=(-n "$4")
+    kubectl get "$2" "$3" "${ns[@]}" -o json | jq -e --arg a "$1:" '(.metadata.annotations["argocd.argoproj.io/tracking-id"] // "") | startswith($a)' >/dev/null
+  }
+  EOF
+  # Gitea : le serveur Git du lab.
+  kubectl apply -f /root/outils/gitea.yaml >/dev/null
+  # Argo CD core, avec les réglages du lab posés d'abord.
+  kubectl create namespace argocd >/dev/null
+  kubectl -n argocd create configmap argocd-cm --from-literal=timeout.reconciliation=30s --from-literal=timeout.reconciliation.jitter=0s >/dev/null
+  kubectl -n argocd create configmap argocd-cmd-params-cm --from-literal=controller.self.heal.backoff.cap.seconds=10 >/dev/null
+  curl -sSfL https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.6/manifests/core-install.yaml \
+    | kubectl apply -n argocd --server-side --force-conflicts -f - >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/applications.argoproj.io crd/appprojects.argoproj.io crd/applicationsets.argoproj.io --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  # En mode core, personne ne crée le projet « default » (c'est le rôle de l'API server absent).
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: argoproj.io/v1alpha1
+  kind: AppProject
+  metadata:
+    name: default
+    namespace: argocd
+  spec:
+    sourceRepos: ["*"]
+    destinations:
+      - server: "*"
+        namespace: "*"
+    clusterResourceWhitelist:
+      - group: "*"
+        kind: "*"
+  YAML
+  # busybox préchargée sur node01 : les checks de trafic démarrent leurs Pods en quelques secondes.
+  kubectl create namespace cursus-lab >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl run prechargement -n cursus-lab --image=busybox:1.37 --restart=Never --overrides='{"spec":{"nodeName":"node01"}}' -- true >/dev/null
+  # Le dépôt : utilisateur cursus, puis premier push (Gitea crée le dépôt, public).
+  kubectl -n gitea rollout status deployment/gitea --timeout=180s >/dev/null
+  for i in $(seq 1 20); do
+    kubectl -n gitea exec deploy/gitea -- gitea admin user create --username cursus --password cursus-gitops --email cursus@cursus.local --admin --must-change-password=false >/dev/null 2>&1 && break
+    sleep 3
+  done
+  git config --global user.name cursus
+  git config --global user.email cursus@cursus.local
+  git config --global init.defaultBranch main
+  git config --global credential.helper store
+  git config --global pull.rebase true
+  echo "http://cursus:cursus-gitops@node01:30300" > /root/.git-credentials
+  chmod 600 /root/.git-credentials
+  cd /root/plateforme
+  git init -q
+  git add -A
+  git commit -qm "Plateforme : projets, politiques, chart du socle, équipes paiement et catalogue"
+  git remote add origin http://node01:30300/cursus/plateforme.git
+  for i in $(seq 1 20); do git push -q -u origin main 2>/dev/null && break; sleep 3; done
+  git rev-parse HEAD > /usr/local/lib/cursus/commit-initial
+  kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=180s >/dev/null
+  kubectl -n argocd rollout status deployment/argocd-repo-server deployment/argocd-redis deployment/argocd-applicationset-controller --timeout=180s >/dev/null
+  kubectl -n cursus-lab wait --for=jsonpath='{.status.phase}'=Succeeded pod/prechargement --timeout=120s >/dev/null || true
+  kubectl -n cursus-lab delete pod prechargement --wait=false >/dev/null
+
+tasks:
+  - title: "Amorce la plateforme. Une seule chose s'applique à la main : une Application racine « plateforme » (namespace argocd, projet default) qui synchronise le dossier argocd/ du dépôt cursus/plateforme, automatiquement, avec prune et selfHeal. Tout ce que ce dossier déclare doit finir Synced et Healthy, y compris l'Application politiques et ses règles."
+    hint: |
+      Piste : la racine se synchronise vite ; regarde ensuite l'Application qu'elle a créée, et pourquoi elle n'arrive pas à appliquer ses objets.
+      Méthode : status.operationState.message et status.conditions de l'Application politiques ; puis compare les types qu'elle déploie avec ce que son AppProject autorise (clusterResourceWhitelist). La correction se fait dans Git, pas dans le cluster : la racine écraserait une modification à la main.
+      Commande : kubectl -n argocd get application politiques -o jsonpath='{.status.operationState.message}{"\n"}' ; puis ajoute les deux types admissionregistration.k8s.io (ValidatingAdmissionPolicy et ValidatingAdmissionPolicyBinding) à argocd/projets.yaml, commit, push.
+    solution: |
+      mkdir -p /root/argocd
+      cat > /root/argocd/racine.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: Application
+      metadata:
+        name: plateforme
+        namespace: argocd
+      spec:
+        project: default
+        source:
+          repoURL: http://gitea-http.gitea.svc:3000/cursus/plateforme.git
+          targetRevision: main
+          path: argocd
+        destination:
+          server: https://kubernetes.default.svc
+          namespace: argocd
+        syncPolicy:
+          automated:
+            prune: true
+            selfHeal: true
+      EOF
+      kubectl apply -f /root/argocd/racine.yaml
+      kubectl -n argocd get applications
+      kubectl -n argocd get application politiques -o jsonpath='{.status.operationState.message}{"\n"}'
+      # ⟪à relever : … admissionregistration.k8s.io:ValidatingAdmissionPolicy is not permitted in project plateforme⟫
+      cd /root/plateforme
+      cat >> argocd/projets.yaml <<'EOF'
+          - group: admissionregistration.k8s.io
+            kind: ValidatingAdmissionPolicy
+          - group: admissionregistration.k8s.io
+            kind: ValidatingAdmissionPolicyBinding
+      EOF
+      git commit -qam "Projet plateforme : autoriser les politiques d'admission"
+      git push -q
+      kubectl -n argocd get applications      # plateforme et politiques : Synced, Healthy (compte une minute)
+    solve: |
+      mkdir -p /root/argocd
+      cat > /root/argocd/racine.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: Application
+      metadata:
+        name: plateforme
+        namespace: argocd
+      spec:
+        project: default
+        source:
+          repoURL: http://gitea-http.gitea.svc:3000/cursus/plateforme.git
+          targetRevision: main
+          path: argocd
+        destination:
+          server: https://kubernetes.default.svc
+          namespace: argocd
+        syncPolicy:
+          automated:
+            prune: true
+            selfHeal: true
+      EOF
+      kubectl apply -f /root/argocd/racine.yaml >/dev/null
+      cd /root/plateforme
+      cat >> argocd/projets.yaml <<'EOF'
+          - group: admissionregistration.k8s.io
+            kind: ValidatingAdmissionPolicy
+          - group: admissionregistration.k8s.io
+            kind: ValidatingAdmissionPolicyBinding
+      EOF
+      git commit -qam "Projet plateforme : autoriser les politiques d'admission"
+      git pull -q && git push -q
+      . /usr/local/lib/cursus/gitops.sh
+      attendre_revision plateforme
+      attendre_app plateforme Synced Healthy 45
+      synchroniser politiques || true
+      attendre_app politiques Synced Healthy 30
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      app_json plateforme | jq -e '
+        (.spec.source.repoURL | test("gitea-http\\.gitea(\\.svc(\\.cluster\\.local)?)?:3000/cursus/plateforme(\\.git)?$"))
+        and ((.spec.source.path // "") | sub("/$"; "")) == "argocd"
+        and .spec.destination.namespace == "argocd"
+        and .spec.syncPolicy.automated != null and (.spec.syncPolicy.automated.enabled != false)
+        and .spec.syncPolicy.automated.prune == true and .spec.syncPolicy.automated.selfHeal == true
+        and .status.sync.status == "Synced" and .status.health.status == "Healthy"' >/dev/null
+      app_json politiques | jq -e '.status.sync.status == "Synced" and .status.health.status == "Healthy"' >/dev/null
+      suivi_par plateforme appproject plateforme argocd
+      suivi_par politiques validatingadmissionpolicy images-taguees
+      kubectl -n argocd get appproject plateforme -o json | jq -e '[.spec.clusterResourceWhitelist[]? | select(.group == "admissionregistration.k8s.io" or .group == "*")] | length > 0' >/dev/null
+
+  - title: "Génère le socle des équipes déclarées dans equipes/. Livre par Git un ApplicationSet « equipes » qui crée, pour chaque fichier equipes/<nom>/equipe.yaml, une Application socle-<nom> (projet plateforme) : le chart socle/ rendu avec le nom et la taille de l'équipe, dans le namespace <nom>, en synchronisation automatique avec prune. Valide quand paiement et catalogue ont chacune leur socle complet."
+    hint: |
+      Piste : un générateur git de type files transforme le contenu de chaque fichier en paramètres ({{.nom}}, {{.taille}}). Si une seule des deux Applications reste en erreur, le générateur n'y est pour rien : lis son statut.
+      Méthode : goTemplate: true et missingkey=error ; source.path: socle et source.helm.parameters pour nom et taille ; destination.namespace '{{.nom}}'. Le chart contient déjà le Namespace : pas de CreateNamespace. Pour ne pas attendre le passage suivant du générateur (3 min par défaut) : requeueAfterSeconds, ou l'annotation argocd.argoproj.io/application-set-refresh=true sur l'ApplicationSet.
+      Commande : kubectl -n argocd get application socle-catalogue -o jsonpath='{.status.conditions}' ; la taille d'une équipe se corrige dans son fichier, par un commit.
+    solution: |
+      cd /root/plateforme
+      cat > argocd/equipes.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: ApplicationSet
+      metadata:
+        name: equipes
+        namespace: argocd
+      spec:
+        goTemplate: true
+        goTemplateOptions: ["missingkey=error"]
+        generators:
+          - git:
+              repoURL: http://gitea-http.gitea.svc:3000/cursus/plateforme.git
+              revision: main
+              requeueAfterSeconds: 30
+              files:
+                - path: equipes/*/equipe.yaml
+        template:
+          metadata:
+            name: 'socle-{{.nom}}'
+          spec:
+            project: plateforme
+            source:
+              repoURL: http://gitea-http.gitea.svc:3000/cursus/plateforme.git
+              targetRevision: main
+              path: socle
+              helm:
+                releaseName: '{{.nom}}'
+                parameters:
+                  - name: nom
+                    value: '{{.nom}}'
+                  - name: taille
+                    value: '{{.taille}}'
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: '{{.nom}}'
+            syncPolicy:
+              automated:
+                prune: true
+      EOF
+      git add argocd/equipes.yaml
+      git commit -qm "ApplicationSet equipes : un socle par équipe"
+      git push -q
+      kubectl -n argocd get applications                   # socle-paiement Synced, socle-catalogue Unknown
+      kubectl -n argocd get application socle-catalogue -o jsonpath='{.status.conditions[*].message}{"\n"}'
+      # ⟪à relever : ComparisonError … taille inconnue « petite » pour l'équipe catalogue : s, m ou l⟫
+      sed -i 's/^taille: petite$/taille: s/' equipes/catalogue/equipe.yaml
+      git commit -qam "Équipe catalogue : taille s"
+      git push -q
+      kubectl get resourcequota -A
+    solve: |
+      cd /root/plateforme
+      cat > argocd/equipes.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: ApplicationSet
+      metadata:
+        name: equipes
+        namespace: argocd
+      spec:
+        goTemplate: true
+        goTemplateOptions: ["missingkey=error"]
+        generators:
+          - git:
+              repoURL: http://gitea-http.gitea.svc:3000/cursus/plateforme.git
+              revision: main
+              requeueAfterSeconds: 30
+              files:
+                - path: equipes/*/equipe.yaml
+        template:
+          metadata:
+            name: 'socle-{{.nom}}'
+          spec:
+            project: plateforme
+            source:
+              repoURL: http://gitea-http.gitea.svc:3000/cursus/plateforme.git
+              targetRevision: main
+              path: socle
+              helm:
+                releaseName: '{{.nom}}'
+                parameters:
+                  - name: nom
+                    value: '{{.nom}}'
+                  - name: taille
+                    value: '{{.taille}}'
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: '{{.nom}}'
+            syncPolicy:
+              automated:
+                prune: true
+      EOF
+      sed -i 's/^taille: petite$/taille: s/' equipes/catalogue/equipe.yaml
+      git add -A
+      git commit -qm "ApplicationSet equipes ; équipe catalogue : taille s"
+      git pull -q && git push -q
+      . /usr/local/lib/cursus/gitops.sh
+      attendre_revision plateforme
+      for i in $(seq 1 20); do kubectl -n argocd get applicationset equipes >/dev/null 2>&1 && break; sleep 2; done
+      rafraichir_appset equipes
+      for i in $(seq 1 20); do kubectl -n argocd get application socle-paiement socle-catalogue >/dev/null 2>&1 && break; sleep 2; done
+      attendre_app socle-paiement Synced Healthy 30
+      attendre_app socle-catalogue Synced Healthy 30
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      suivi_par plateforme applicationset equipes argocd
+      for e in paiement catalogue; do
+        app_json socle-$e | jq -e --arg e "$e" '
+          any(.metadata.ownerReferences[]?; .kind == "ApplicationSet" and .name == "equipes")
+          and .spec.project == "plateforme"
+          and ((.spec.source.path // "") | sub("/$"; "")) == "socle"
+          and .spec.destination.namespace == $e
+          and .spec.syncPolicy.automated.prune == true
+          and .status.sync.status == "Synced" and .status.health.status == "Healthy"' >/dev/null
+        test "$(kubectl get ns $e -o jsonpath='{.metadata.labels.cursus\.dev/equipe}')" = "$e"
+        test "$(kubectl get ns $e -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" = "baseline"
+      done
+      test "$(kubectl -n paiement get resourcequota quota-equipe -o jsonpath='{.spec.hard.requests\.cpu}')" = "8"
+      test "$(kubectl -n catalogue get resourcequota quota-equipe -o jsonpath='{.spec.hard.requests\.cpu}')" = "4"
+      test "$(kubectl -n catalogue run x --image=busybox:1.37 --dry-run=server -o jsonpath='{.spec.containers[0].resources.limits.memory}' 2>/dev/null)" = "256Mi"
+      out=$(kubectl -n paiement create service nodeport web --tcp=80:80 --dry-run=server 2>&1 || true)
+      grep -qi "exceeded quota" <<<"$out"
+
+  - title: "Nouvelle règle, livrée par Git : dans les namespaces d'équipe, un Deployment doit déclarer requests.cpu, requests.memory et limits.memory pour chacun de ses conteneurs, et porter le label cursus.dev/equipe de son namespace. Un Deployment non conforme est refusé ; ailleurs, rien ne change. Écris la ValidatingAdmissionPolicy deploiements-conformes et son binding dans politiques/."
+    hint: |
+      Piste : pourquoi viser les Deployments et pas les Pods ? Essaie kubectl -n paiement run x --image=nginx:1.29 --dry-run=server -o yaml : la LimitRange a déjà complété le Pod quand la validation passe.
+      Méthode : matchConstraints sur apps/v1 deployments (CREATE, UPDATE) avec un namespaceSelector sur le label cursus.dev/equipe ; deux validations, l'une sur object.spec.template.spec.containers (forme sûre : 'cpu' in c.?resources.?requests.orValue({})), l'autre qui compare object.metadata.?labels['cursus.dev/equipe'] à namespaceObject.metadata.labels['cursus.dev/equipe'] ; un binding en Deny. Lis status.typeChecking après la synchronisation.
+      Commande : kubectl create deployment x -n paiement --image=nginx:1.29 --dry-run=server (refusé), puis la même chose en JSON complété avec jq (accepté).
+    solution: |
+      cd /root/plateforme
+      cat > politiques/deploiements-conformes.yaml <<'EOF'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata:
+        name: deploiements-conformes
+      spec:
+        failurePolicy: Fail
+        matchConstraints:
+          resourceRules:
+            - apiGroups: ["apps"]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["deployments"]
+          namespaceSelector:
+            matchExpressions:
+              - key: cursus.dev/equipe
+                operator: Exists
+        variables:
+          - name: conteneurs
+            expression: "object.spec.template.spec.containers + object.spec.template.spec.?initContainers.orValue([])"
+          - name: equipe
+            expression: "namespaceObject.metadata.labels['cursus.dev/equipe']"
+        validations:
+          - expression: >-
+              variables.conteneurs.all(c,
+                'cpu' in c.?resources.?requests.orValue({}) &&
+                'memory' in c.?resources.?requests.orValue({}) &&
+                'memory' in c.?resources.?limits.orValue({}))
+            messageExpression: "'le Deployment ' + object.metadata.name + ' doit déclarer requests.cpu, requests.memory et limits.memory pour chaque conteneur'"
+            reason: Invalid
+          - expression: "object.metadata.?labels['cursus.dev/equipe'].orValue('') == variables.equipe"
+            messageExpression: "'le Deployment ' + object.metadata.name + ' doit porter le label cursus.dev/equipe=' + variables.equipe"
+            reason: Invalid
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata:
+        name: deploiements-conformes
+      spec:
+        policyName: deploiements-conformes
+        validationActions: [Deny]
+      EOF
+      git add politiques/deploiements-conformes.yaml
+      git commit -qm "Politique : Deployments conformes dans les namespaces d'équipe"
+      git push -q
+      kubectl get validatingadmissionpolicy deploiements-conformes -o jsonpath='{.status.typeChecking}{"\n"}'
+      kubectl create deployment x -n paiement --image=nginx:1.29 --dry-run=server
+      # ⟪à relever : … ValidatingAdmissionPolicy 'deploiements-conformes' with binding 'deploiements-conformes' denied request: le Deployment x doit déclarer …⟫
+    solve: |
+      cd /root/plateforme
+      cat > politiques/deploiements-conformes.yaml <<'EOF'
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicy
+      metadata:
+        name: deploiements-conformes
+      spec:
+        failurePolicy: Fail
+        matchConstraints:
+          resourceRules:
+            - apiGroups: ["apps"]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["deployments"]
+          namespaceSelector:
+            matchExpressions:
+              - key: cursus.dev/equipe
+                operator: Exists
+        variables:
+          - name: conteneurs
+            expression: "object.spec.template.spec.containers + object.spec.template.spec.?initContainers.orValue([])"
+          - name: equipe
+            expression: "namespaceObject.metadata.labels['cursus.dev/equipe']"
+        validations:
+          - expression: >-
+              variables.conteneurs.all(c,
+                'cpu' in c.?resources.?requests.orValue({}) &&
+                'memory' in c.?resources.?requests.orValue({}) &&
+                'memory' in c.?resources.?limits.orValue({}))
+            messageExpression: "'le Deployment ' + object.metadata.name + ' doit déclarer requests.cpu, requests.memory et limits.memory pour chaque conteneur'"
+            reason: Invalid
+          - expression: "object.metadata.?labels['cursus.dev/equipe'].orValue('') == variables.equipe"
+            messageExpression: "'le Deployment ' + object.metadata.name + ' doit porter le label cursus.dev/equipe=' + variables.equipe"
+            reason: Invalid
+      ---
+      apiVersion: admissionregistration.k8s.io/v1
+      kind: ValidatingAdmissionPolicyBinding
+      metadata:
+        name: deploiements-conformes
+      spec:
+        policyName: deploiements-conformes
+        validationActions: [Deny]
+      EOF
+      git add politiques/deploiements-conformes.yaml
+      git commit -qm "Politique : Deployments conformes dans les namespaces d'équipe"
+      git pull -q && git push -q
+      . /usr/local/lib/cursus/gitops.sh
+      attendre_revision politiques
+      attendre_app politiques Synced Healthy 45
+      sleep 3
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      suivi_par politiques validatingadmissionpolicy deploiements-conformes
+      kubectl get validatingadmissionpolicybindings -o json | jq -e '[.items[] | select(.spec.policyName == "deploiements-conformes"
+        and ((.spec.validationActions // []) | index("Deny") != null)
+        and ((.metadata.annotations["argocd.argoproj.io/tracking-id"] // "") | startswith("politiques:")))] | length > 0' >/dev/null
+      dep() { kubectl create deployment x -n "$1" --image=nginx:1.29 --dry-run=client -o json | jq "$2"; }
+      ok='.metadata.labels["cursus.dev/equipe"] = "paiement" | .spec.template.spec.containers[0].resources = {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"memory": "128Mi"}}'
+      dep paiement "$ok" | kubectl create -f - --dry-run=server >/dev/null 2>&1
+      out=$(dep paiement '.metadata.labels["cursus.dev/equipe"] = "paiement"' | kubectl create -f - --dry-run=server 2>&1 || true)
+      grep -q "deploiements-conformes" <<<"$out"
+      out=$(dep paiement "$ok"' | .spec.template.spec.containers[0].resources.limits = {}' | kubectl create -f - --dry-run=server 2>&1 || true)
+      grep -q "deploiements-conformes" <<<"$out"
+      out=$(dep paiement "$ok"' | .metadata.labels["cursus.dev/equipe"] = "catalogue"' | kubectl create -f - --dry-run=server 2>&1 || true)
+      grep -q "deploiements-conformes" <<<"$out"
+      dep default '.' | kubectl create -f - --dry-run=server >/dev/null 2>&1
+      kubectl -n paiement run x --image=nginx:1.29 --dry-run=server >/dev/null 2>&1
+
+  - title: "Termine le socle, puis accueille l'équipe recherche (taille s) par un seul commit. Le socle doit isoler chaque équipe (ses Pods n'acceptent que le trafic des namespaces de la même équipe et de ceux de la plateforme, qui portent cursus.dev/plateforme=true) et donner au groupe equipe-<nom> le rôle edit dans son namespace, et seulement là."
+    hint: |
+      Piste : deux gabarits de plus dans socle/templates/, un fichier de plus dans equipes/. Rien d'autre : l'ApplicationSet fait le reste.
+      Méthode : une NetworkPolicy isolation-equipe (podSelector {}, policyTypes [Ingress], deux éléments dans from : un namespaceSelector par équipe, un par plateforme) et un RoleBinding equipe-edit vers le ClusterRole edit pour le Group equipe-{{ .Values.nom }}. Le controller d'Argo CD a tous les droits : il peut lier edit sans le verbe bind (comparer avec Kyverno au chapitre 30).
+      Commande : kubectl auth can-i create deployments -n recherche --as=jean --as-group=equipe-recherche ; pour le trafic, un serveur busybox (httpd -f -p 8080) et wget -qO- -T 2 depuis d'autres namespaces (un 404 de httpd prouve que la connexion passe).
+    solution: |
+      cd /root/plateforme
+      cat > socle/templates/networkpolicy.yaml <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: isolation-equipe
+        namespace: {{ .Values.nom }}
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    cursus.dev/equipe: {{ .Values.nom }}
+              - namespaceSelector:
+                  matchLabels:
+                    cursus.dev/plateforme: "true"
+      EOF
+      cat > socle/templates/rolebinding.yaml <<'EOF'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: equipe-edit
+        namespace: {{ .Values.nom }}
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: edit
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: Group
+          name: equipe-{{ .Values.nom }}
+      EOF
+      mkdir -p equipes/recherche
+      printf 'nom: recherche\ntaille: s\n' > equipes/recherche/equipe.yaml
+      git add -A
+      git commit -qm "Socle : isolation et RoleBinding ; arrivée de l'équipe recherche"
+      git push -q
+      kubectl -n argocd get applications
+      kubectl get networkpolicy,rolebinding -n recherche
+      kubectl auth can-i create deployments -n recherche --as=jean --as-group=equipe-recherche   # yes
+      kubectl auth can-i create deployments -n paiement --as=jean --as-group=equipe-recherche    # no
+    solve: |
+      cd /root/plateforme
+      cat > socle/templates/networkpolicy.yaml <<'EOF'
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: isolation-equipe
+        namespace: {{ .Values.nom }}
+      spec:
+        podSelector: {}
+        policyTypes: [Ingress]
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    cursus.dev/equipe: {{ .Values.nom }}
+              - namespaceSelector:
+                  matchLabels:
+                    cursus.dev/plateforme: "true"
+      EOF
+      cat > socle/templates/rolebinding.yaml <<'EOF'
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: equipe-edit
+        namespace: {{ .Values.nom }}
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: edit
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: Group
+          name: equipe-{{ .Values.nom }}
+      EOF
+      mkdir -p equipes/recherche
+      printf 'nom: recherche\ntaille: s\n' > equipes/recherche/equipe.yaml
+      git add -A
+      git commit -qm "Socle : isolation et RoleBinding ; arrivée de l'équipe recherche"
+      git pull -q && git push -q
+      . /usr/local/lib/cursus/gitops.sh
+      rafraichir_appset equipes
+      for i in $(seq 1 20); do kubectl -n argocd get application socle-recherche >/dev/null 2>&1 && break; sleep 2; done
+      attendre_revision socle-recherche
+      attendre_app socle-recherche Synced Healthy 30
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      fichier=$(curl -sSf "$GITEA/cursus/plateforme/raw/branch/main/equipes/recherche/equipe.yaml")
+      grep -Eq '^taille: *"?s"?$' <<<"$fichier"
+      app_json socle-recherche | jq -e 'any(.metadata.ownerReferences[]?; .kind == "ApplicationSet") and .status.sync.status == "Synced" and .status.health.status == "Healthy"' >/dev/null
+      test "$(kubectl -n recherche get resourcequota quota-equipe -o jsonpath='{.spec.hard.pods}')" = "20"
+      suivi_par socle-recherche networkpolicy isolation-equipe recherche
+      suivi_par socle-recherche rolebinding equipe-edit recherche
+      test "$(kubectl auth can-i create deployments -n recherche --as=jean --as-group=equipe-recherche 2>/dev/null || true)" = "yes"
+      test "$(kubectl auth can-i create deployments -n paiement --as=jean --as-group=equipe-recherche 2>/dev/null || true)" = "no"
+      test "$(kubectl auth can-i update resourcequotas -n recherche --as=jean --as-group=equipe-recherche 2>/dev/null || true)" = "no"
+      t=v$(date +%s%N)
+      trap "kubectl delete namespace $t-pf --wait=false >/dev/null 2>&1; kubectl -n recherche delete pod $t-srv $t-voisin --wait=false >/dev/null 2>&1; kubectl -n catalogue delete pod $t-cli --wait=false >/dev/null 2>&1" EXIT
+      kubectl create namespace $t-pf >/dev/null
+      kubectl label namespace $t-pf cursus.dev/plateforme=true >/dev/null
+      kubectl -n recherche run $t-srv --image=busybox:1.37 -- httpd -f -p 8080 >/dev/null 2>&1
+      kubectl -n recherche run $t-voisin --image=busybox:1.37 -- sleep 300 >/dev/null 2>&1
+      kubectl -n catalogue run $t-cli --image=busybox:1.37 -- sleep 300 >/dev/null 2>&1
+      for i in $(seq 1 10); do kubectl -n $t-pf get serviceaccount default >/dev/null 2>&1 && break; sleep 1; done
+      kubectl -n $t-pf run cli --image=busybox:1.37 -- sleep 300 >/dev/null 2>&1
+      kubectl -n recherche wait --for=condition=Ready pod/$t-srv pod/$t-voisin --timeout=15s >/dev/null
+      kubectl -n catalogue wait --for=condition=Ready pod/$t-cli --timeout=10s >/dev/null
+      kubectl -n $t-pf wait --for=condition=Ready pod/cli --timeout=10s >/dev/null
+      ip=$(kubectl -n recherche get pod $t-srv -o jsonpath='{.status.podIP}')
+      # httpd n'a rien à servir : un 404 prouve que la connexion est passée, un délai dépassé qu'elle a été bloquée.
+      out=$(kubectl -n recherche exec $t-voisin -- wget -qO- -T 2 http://$ip:8080/ 2>&1 || true)
+      grep -q "404" <<<"$out"
+      out=$(kubectl -n $t-pf exec cli -- wget -qO- -T 2 http://$ip:8080/ 2>&1 || true)
+      grep -q "404" <<<"$out"
+      out=$(kubectl -n catalogue exec $t-cli -- wget -qO- -T 2 http://$ip:8080/ 2>&1 || true)
+      case "$out" in *404*) exit 1 ;; esac
+
+  - title: "Un soir d'astreinte, trois « corrections » à la main : la NetworkPolicy de paiement supprimée « pour tester », le quota de catalogue porté à 999 Pods, et le binding de deploiements-conformes effacé « pour débloquer un déploiement ». Fais en sorte que la plateforme remette tout en place seule, en quelques secondes. Le check fera lui-même ces trois dérives et attendra la correction."
+    hint: |
+      Piste : la synchronisation automatique applique les nouveaux commits ; elle ne touche pas à ce qui change dans le cluster seul.
+      Méthode : selfHeal: true dans syncPolicy.automated, à la fois dans le gabarit de l'ApplicationSet (les socles) et dans l'Application politiques (les règles). Les deux se modifient dans Git : la racine a déjà selfHeal, elle remettrait aussitôt une modification faite avec kubectl edit.
+      Commande : après le push, teste toi-même : kubectl -n paiement delete networkpolicy isolation-equipe, puis kubectl -n paiement get networkpolicy pendant quelques secondes.
+    solution: |
+      cd /root/plateforme
+      # Dans argocd/equipes.yaml (template.spec.syncPolicy.automated) et argocd/politiques.yaml (spec.syncPolicy.automated) :
+      #   automated:
+      #     prune: true
+      #     selfHeal: true
+      sed -i 's/^\( *\)prune: true$/\1prune: true\n\1selfHeal: true/' argocd/equipes.yaml argocd/politiques.yaml
+      git diff
+      git commit -qam "selfHeal sur le socle des équipes et les politiques"
+      git push -q
+      kubectl -n paiement delete networkpolicy isolation-equipe
+      kubectl -n paiement get networkpolicy       # de retour en quelques secondes
+    solve: |
+      cd /root/plateforme
+      git pull -q
+      grep -q selfHeal argocd/equipes.yaml || sed -i 's/^\( *\)prune: true$/\1prune: true\n\1selfHeal: true/' argocd/equipes.yaml
+      grep -q selfHeal argocd/politiques.yaml || sed -i 's/^\( *\)prune: true$/\1prune: true\n\1selfHeal: true/' argocd/politiques.yaml
+      git commit -qam "selfHeal sur le socle des équipes et les politiques"
+      git push -q
+      . /usr/local/lib/cursus/gitops.sh
+      attendre_revision plateforme
+      attendre_app plateforme Synced Healthy 30
+      rafraichir_appset equipes
+      rafraichir politiques
+      attendre_app politiques Synced Healthy 20
+      attendre_app socle-paiement Synced Healthy 20
+      attendre_app socle-catalogue Synced Healthy 20
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      kubectl -n argocd get applicationset equipes -o json | jq -e '.spec.template.spec.syncPolicy.automated.selfHeal == true' >/dev/null
+      app_json politiques | jq -e '.spec.syncPolicy.automated.selfHeal == true' >/dev/null
+      b=$(kubectl get validatingadmissionpolicybindings -o json | jq -r '[.items[] | select(.spec.policyName == "deploiements-conformes")][0].metadata.name // empty')
+      test -n "$b"
+      kubectl -n paiement get networkpolicy isolation-equipe >/dev/null
+      kubectl -n paiement delete networkpolicy isolation-equipe --wait=false >/dev/null
+      kubectl -n catalogue patch resourcequota quota-equipe --type merge -p '{"spec":{"hard":{"pods":"999"}}}' >/dev/null
+      kubectl delete validatingadmissionpolicybinding "$b" --wait=false >/dev/null
+      for i in $(seq 1 25); do
+        sleep 1
+        kubectl -n paiement get networkpolicy isolation-equipe >/dev/null 2>&1 || continue
+        [ "$(kubectl -n catalogue get resourcequota quota-equipe -o jsonpath='{.spec.hard.pods}')" = "20" ] || continue
+        kubectl get validatingadmissionpolicybinding "$b" >/dev/null 2>&1 || continue
+        out=$(kubectl create deployment x -n paiement --image=nginx:1.29 --dry-run=server 2>&1 || true)
+        grep -q "deploiements-conformes" <<<"$out" && exit 0
+      done
+      exit 1
+
+  - title: "Dernière exigence : une équipe arrive et repart par un commit, sans aucun geste dans le cluster. Retirer son fichier de Git doit supprimer son namespace et tout ce qu'il contient. Le check ajoute lui-même une équipe jetable par l'API de Gitea, vérifie son socle, puis la retire et attend la disparition de son namespace."
+    hint: |
+      Piste : quand le générateur ne produit plus une équipe, l'ApplicationSet supprime son Application. Ce qui arrive alors aux objets dépend d'une seule ligne de l'Application.
+      Méthode : sans le finalizer resources-finalizer.argocd.argoproj.io, supprimer une Application laisse tous ses objets en place, namespace compris. Ajoute-le dans template.metadata.finalizers de l'ApplicationSet (et vérifie que preserveResourcesOnDeletion n'est pas à true). Le namespace est un objet du chart : c'est pour ça qu'il part aussi ; avec CreateNamespace=true, il resterait.
+      Commande : teste avec une équipe à toi : ajoute equipes/essai/equipe.yaml, push, attends le namespace essai, retire le fichier, push, et regarde kubectl get ns essai.
+    solution: |
+      cd /root/plateforme
+      git pull -q
+      # Dans argocd/equipes.yaml, sous template.metadata :
+      #     metadata:
+      #       name: 'socle-{{.nom}}'
+      #       finalizers:
+      #         - resources-finalizer.argocd.argoproj.io
+      sed -i "s/^\( *\)name: 'socle-{{.nom}}'$/&\n\1finalizers:\n\1  - resources-finalizer.argocd.argoproj.io/" argocd/equipes.yaml
+      git diff
+      git commit -qam "Socle : le départ d'une équipe supprime son namespace"
+      git push -q
+      kubectl -n argocd get application socle-paiement -o jsonpath='{.metadata.finalizers}{"\n"}'
+    solve: |
+      cd /root/plateforme
+      git pull -q
+      grep -q resources-finalizer argocd/equipes.yaml || sed -i "s/^\( *\)name: 'socle-{{.nom}}'$/&\n\1finalizers:\n\1  - resources-finalizer.argocd.argoproj.io/" argocd/equipes.yaml
+      git commit -qam "Socle : le départ d'une équipe supprime son namespace"
+      git push -q
+      . /usr/local/lib/cursus/gitops.sh
+      attendre_revision plateforme
+      attendre_app plateforme Synced Healthy 30
+      rafraichir_appset equipes
+      for i in $(seq 1 15); do
+        [ "$(kubectl -n argocd get application socle-paiement -o jsonpath='{.metadata.finalizers}')" != "" ] && break
+        sleep 2
+      done
+    check: |
+      . /usr/local/lib/cursus/gitops.sh
+      e=v$(date +%s%N)
+      url="$GITEA/api/v1/repos/cursus/plateforme/contents/equipes/$e/equipe.yaml"
+      contenu=$(printf 'nom: %s\ntaille: s\n' "$e" | base64 -w0)
+      sha=$(curl -sSf -u "$GITEA_AUTH" -H 'Content-Type: application/json' -X POST "$url" -d "{\"message\":\"verif : arrivée de $e\",\"content\":\"$contenu\"}" | jq -r '.content.sha')
+      test -n "$sha"
+      nettoyer() {
+        [ -n "$sha" ] && curl -sS -u "$GITEA_AUTH" -H 'Content-Type: application/json' -X DELETE "$url" -d "{\"message\":\"verif : départ de $e\",\"sha\":\"$sha\"}" >/dev/null 2>&1
+        rafraichir_appset equipes >/dev/null 2>&1 || true
+        kubectl delete namespace "$e" --wait=false >/dev/null 2>&1 || true
+      }
+      trap nettoyer EXIT
+      rafraichir_appset equipes
+      for i in $(seq 1 12); do
+        kubectl -n "$e" get resourcequota quota-equipe >/dev/null 2>&1 && kubectl -n "$e" get rolebinding equipe-edit >/dev/null 2>&1 && kubectl -n "$e" get networkpolicy isolation-equipe >/dev/null 2>&1 && break
+        sleep 1
+      done
+      test "$(kubectl -n "$e" get resourcequota quota-equipe -o jsonpath='{.spec.hard.pods}')" = "20"
+      kubectl -n "$e" get rolebinding equipe-edit >/dev/null
+      kubectl -n "$e" get networkpolicy isolation-equipe >/dev/null
+      test "$(kubectl get ns "$e" -o jsonpath='{.metadata.labels.cursus\.dev/equipe}')" = "$e"
+      curl -sSf -u "$GITEA_AUTH" -H 'Content-Type: application/json' -X DELETE "$url" -d "{\"message\":\"verif : départ de $e\",\"sha\":\"$sha\"}" >/dev/null
+      sha=""
+      rafraichir_appset equipes
+      for i in $(seq 1 12); do
+        sleep 1
+        p=$(kubectl get namespace "$e" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+        if [ -z "$p" ] || [ "$p" = "Terminating" ]; then exit 0; fi
+      done
+      exit 1
+
+  - type: choice
+    title: "Un collègue pressé crée à la main le namespace marketing, avec le label cursus.dev/equipe=marketing, et y lance ses Pods. Que se passe-t-il ? (Essaie-le si tu veux, puis supprime le namespace.)"
+    hint: "Qui lit quoi ? Le générateur de l'ApplicationSet lit Git ; Argo CD ne supprime que les objets qu'il suit ; les ValidatingAdmissionPolicy sélectionnent les namespaces par leurs labels."
+    options:
+      - "Argo CD le supprime à son prochain passage, puisqu'il n'est pas dans Git"
+      - "L'ApplicationSet le détecte et lui génère son socle"
+      - "Il n'a ni quota, ni LimitRange, ni NetworkPolicy, ni RoleBinding, mais les ValidatingAdmissionPolicy s'y appliquent"
+      - "L'API server refuse sa création : seul Argo CD peut créer un namespace d'équipe"
+    answer: "Il n'a ni quota, ni LimitRange, ni NetworkPolicy, ni RoleBinding, mais les ValidatingAdmissionPolicy s'y appliquent"
+    solution: |
+      kubectl create namespace marketing
+      kubectl label namespace marketing cursus.dev/equipe=marketing
+      kubectl get resourcequota,limitrange,networkpolicy,rolebinding -n marketing     # rien
+      kubectl create deployment x -n marketing --image=nginx:1.29 --dry-run=server    # refusé par deploiements-conformes
+      kubectl -n argocd get applications                                              # aucune socle-marketing
+      kubectl delete namespace marketing
+      # C'est la limite du « tout par Git » (chapitre 30, leçon garde-fous-par-equipe) : rien n'empêche un namespace créé hors Git.
+      # Deux parades : une VAP qui réserve le label cursus.dev/equipe au ServiceAccount du controller d'Argo CD
+      # (request.userInfo.username), ou une génération par Kyverno qui réagit à tout namespace, quelle que soit son origine.

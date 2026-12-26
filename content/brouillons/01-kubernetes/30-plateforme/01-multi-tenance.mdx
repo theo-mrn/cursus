@@ -1,0 +1,304 @@
+---
+title: "Multi-tenance : souple ou stricte, ce que les namespaces n'isolent pas"
+description: "Partager un cluster entre plusieurs équipes ou plusieurs clients : ce qu'un namespace sépare vraiment, et tout ce qu'il laisse en commun (ressources de cluster, CRD et webhooks, noyau, DNS, CPU, disque, ports de nœud, control plane). Des expériences pour le voir, APF par locataire, et les modèles de menace qui décident entre multi-tenance souple et stricte."
+duration: 18
+---
+
+Une entreprise a vingt équipes et un seul cluster de production. Chacune a son namespace, son RoleBinding `edit`, et tout va bien jusqu'au jour où :
+
+- l'équipe **data** installe un opérateur dont la CRD `backups.example.io` écrase celle, plus ancienne, de l'équipe **paiement**. Les objets de paiement ne passent plus la validation ;
+- un job de l'équipe **ml** lance 4 000 processus sur un nœud : plus aucun Pod ne démarre sur ce nœud, quelle que soit son équipe ;
+- un stagiaire de l'équipe **web** découvre qu'un `nslookup` lui donne l'adresse de chaque Service de chaque équipe, et que rien ne l'empêche d'y envoyer des requêtes.
+
+Aucun de ces incidents n'est un bug. C'est le comportement normal d'un cluster partagé dont on a cru que les namespaces suffisaient. Cette leçon fait l'inventaire de ce qu'un namespace isole, de ce qu'il n'isole pas, et des modèles de menace qui disent jusqu'où aller.
+
+Un **locataire** (*tenant*) est l'unité qu'on isole : une équipe, un client, parfois une appli. La **multi-tenance** (*multi-tenancy*), c'est faire vivre plusieurs locataires sur une infrastructure commune.
+
+## Deux cas d'usage, deux mondes
+
+La documentation de Kubernetes distingue deux situations, et presque toutes les décisions de ce chapitre en découlent :
+
+| | Plusieurs équipes (*multi-team*) | Plusieurs clients (*multi-customer*) |
+| --- | --- | --- |
+| Qui sont les locataires | des équipes de la même entreprise | des clients d'un service (SaaS) |
+| Accès à l'API | oui : chaque équipe déploie elle-même | souvent non : c'est la plateforme qui déploie pour eux |
+| Confiance | partielle : on craint surtout l'**accident** | aucune : on craint l'**attaque** |
+| Ce qu'on protège | la disponibilité, les secrets des autres équipes | tout : données, réseau, noyau, factures |
+
+Les mots « souple » (*soft*) et « stricte » (*hard*) décrivent le niveau d'isolation. La documentation insiste : ce n'est pas un interrupteur à deux positions, mais **un spectre**. Des namespaces bien gardés à un cluster par client sur du matériel dédié, chaque cran ajoute de l'isolation, et du coût.
+
+## Ce qu'un namespace sépare vraiment
+
+Rappel de la [leçon sur les namespaces](/parcours/kubernetes/organisation/namespaces) : un namespace sépare **les noms** et **les règles**. Concrètement, deux choses :
+
+1. les noms d'objets peuvent se répéter d'un namespace à l'autre ;
+2. beaucoup de politiques s'arrêtent à sa frontière : Role et RoleBinding, ResourceQuota, LimitRange, NetworkPolicy, le label de Pod Security.
+
+C'est tout. Un namespace n'a pas d'existence dans le noyau, ni dans le réseau, ni dans etcd (les clés sont juste préfixées : `/registry/pods/<namespace>/<nom>`). Toute l'isolation vient des politiques qu'on y attache. Un namespace vide de politiques n'isole **rien** d'autre que des noms.
+
+La suite de la leçon passe en revue ce qui reste partagé, couche par couche.
+
+## 1. Les ressources de cluster : CRD, webhooks, et le reste
+
+Une partie de l'API n'a pas de namespace. Pour la lister :
+
+```bash
+$ kubectl api-resources --namespaced=false -o name | wc -l
+⟪à relever : kubectl api-resources --namespaced=false -o name | wc -l, cluster de lab nu (kubeadm 1.36, kindnet, local-path)⟫
+```
+
+Parmi elles, plusieurs sont des **points de couplage** entre locataires :
+
+| Ressource | Pourquoi elle couple les locataires |
+| --- | --- |
+| `CustomResourceDefinition` | une seule définition par nom, pour tout le cluster. Deux équipes qui veulent deux versions du même opérateur sont en conflit |
+| `ValidatingWebhookConfiguration`, `MutatingWebhookConfiguration` | un webhook en `failurePolicy: Fail` qui tombe bloque les créations de **tout** le cluster ([leçon sur les webhooks](/parcours/kubernetes/admission/webhooks)) |
+| `ClusterRole`, `ClusterRoleBinding` | un ClusterRole agrégé grossit tout seul quand quelqu'un ajoute un rôle avec le bon label |
+| `StorageClass`, `PersistentVolume` | un PV en `Retain` libéré par une équipe peut être lié par une autre si on le recycle à la main |
+| `PriorityClass` | une équipe qui crée une classe à 1 000 000 peut **évincer** les Pods des autres en cas de manque de place |
+| `IngressClass`, `GatewayClass` | une seule passerelle partagée : un Ingress mal écrit (même hôte que celui d'une autre équipe) détourne du trafic |
+| `Namespace` lui-même | qui peut créer des namespaces peut s'en créer un sans aucune politique |
+
+Le cas des CRD est le plus fréquent en pratique. Le chart Helm d'un opérateur installe ses CRD ; un deuxième chart, dans un autre namespace, tente de les installer aussi :
+
+```bash
+$ helm install operateur-b ./operateur -n equipe-b
+⟪à relever : helm install d'un second chart qui embarque la même CRD que operateur-a (installé dans equipe-a), message « invalid ownership metadata », cluster de lab⟫
+```
+
+Helm refuse parce que la CRD porte les annotations `meta.helm.sh/release-name` et `meta.helm.sh/release-namespace` de la première release. C'est la bonne réaction. La mauvaise : une équipe force (`kubectl apply` de la CRD, ou `--skip-crds` suivi d'une mise à jour manuelle), et la CRD de l'autre équipe change sous ses pieds. Un champ disparu du nouveau schéma est **élagué** (*pruned*) : les objets de l'autre équipe le perdent ([chapitre 19, l'élagage](/parcours/kubernetes/crd/premiere-crd)).
+
+La règle de production qui en découle : **les CRD, les webhooks et les ClusterRoles appartiennent à l'équipe plateforme**. Les équipes ne reçoivent jamais le droit de les créer. Si une équipe a vraiment besoin de son propre opérateur, avec ses propres CRD, c'est le signal qu'un namespace ne suffit plus pour elle : c'est le cas d'usage des [clusters virtuels](/parcours/kubernetes/plateforme/clusters-virtuels).
+
+## 2. Lire ce qui n'a pas de namespace
+
+Une équipe a le ClusterRole `edit` sur son namespace, par un RoleBinding. Que voit-elle du reste du cluster ?
+
+```bash
+$ kubectl auth can-i list namespaces --as=system:serviceaccount:equipe-a:dev
+⟪à relever : réponse attendue « no »⟫
+$ kubectl auth can-i list nodes --as=system:serviceaccount:equipe-a:dev
+⟪à relever : réponse attendue « no »⟫
+$ kubectl auth can-i list customresourcedefinitions --as=system:serviceaccount:equipe-a:dev
+⟪à relever : réponse attendue « no »⟫
+```
+
+RBAC tient bon. Mais la **découverte** (*discovery*) est ouverte à tout utilisateur authentifié, par le ClusterRole `system:discovery` lié au groupe `system:authenticated` :
+
+```bash
+$ kubectl api-resources --as=system:serviceaccount:equipe-a:dev | grep -v '^NAME' | awk '{print $NF}' | sort | uniq -c | sort -rn | head
+⟪à relever : même commande, cluster du lab nouvelle-equipe (Kyverno installé), pour montrer que les kinds de Kyverno sont listés⟫
+```
+
+La documentation de RBAC l'assume : ces rôles permettent de lire « les informations d'API jugées sans danger à exposer publiquement (y compris les CustomResourceDefinitions) ». Sans pouvoir lire un seul objet de cluster, l'équipe sait quels opérateurs tournent (Kyverno, cert-manager, un opérateur de bases de données…) et en quelles versions d'API. Pour un attaquant, c'est la carte des cibles. Ce n'est pas réparable par RBAC sans casser `kubectl` : la découverte est nécessaire au client. C'est une fuite acceptée dans un modèle multi-équipes, gênante dans un modèle multi-clients.
+
+Autre fuite classique : les **noms des namespaces**. Une équipe ne peut pas les lister, mais un `kubectl get pods -n equipe-z` qui répond `Forbidden` plutôt que `NotFound`… ne dit pas si `equipe-z` existe : RBAC juge avant de chercher. En revanche, le DNS, lui, répond.
+
+## 3. Le DNS : tout le monde voit tout le monde
+
+CoreDNS sert les noms de **tous** les Services de **tous** les namespaces, à **tous** les Pods. C'est voulu : `api.paiement.svc.cluster.local` doit être joignable depuis n'importe où, sinon les appels entre équipes ne marcheraient pas.
+
+```bash
+$ kubectl run sonde -n equipe-a --image=busybox:1.37 --restart=Never --rm -it -- nslookup api.equipe-b.svc.cluster.local
+⟪à relever : nslookup depuis equipe-a d'un Service api dans equipe-b, cluster de lab⟫
+```
+
+Et le chemin inverse. CoreDNS (v1.14.2 dans kubeadm 1.36) publie un enregistrement **PTR** pour chaque adresse de Service et pour chaque Pod sélectionné par un Service : une adresse IP donne un nom, et ce nom contient le namespace.
+
+```bash
+$ kubectl run sonde -n equipe-a --image=busybox:1.37 --restart=Never --rm -it -- nslookup ⟪IP d'un Pod de equipe-b⟫
+⟪à relever : résolution inverse d'une IP de Pod de equipe-b depuis equipe-a, cluster de lab⟫
+```
+
+Parcourir une plage d'adresses en PTR suffit à cartographier le cluster. Une NetworkPolicy n'y change rien : elle bloque le **trafic** vers les Pods de l'autre équipe, pas les **questions** posées au DNS, qui sont du trafic vers CoreDNS, ouvert à tous.
+
+Ce qu'on peut faire, dans l'ordre de coût :
+
+- **accepter** la fuite (modèle multi-équipes : les noms ne sont pas des secrets) ;
+- **filtrer** dans CoreDNS : la documentation de Kubernetes renvoie au plugin externe *firewall* de CoreDNS (projet `coredns/policy`), qui peut refuser une requête selon le namespace du client. Il faut recompiler CoreDNS : c'est rare ;
+- **un DNS par locataire** : c'est ce qu'apporte gratuitement un cluster virtuel, qui a son propre CoreDNS.
+
+## 4. Le noyau : une seule frontière pour tout le monde
+
+Tous les Pods d'un nœud partagent **le même noyau**. Les namespaces Linux et les cgroups (chapitre 22, [cgroups v2](/parcours/kubernetes/performance/cgroups-v2)) cloisonnent ce que chaque conteneur voit et consomme, mais :
+
+```bash
+$ kubectl exec -n equipe-a deploy/web -- uname -r
+⟪à relever : uname -r dans un Pod de equipe-a⟫
+$ kubectl exec -n equipe-b deploy/web -- uname -r
+⟪à relever : uname -r dans un Pod de equipe-b, placé sur le même nœud (même valeur attendue)⟫
+```
+
+Une faille du noyau exploitée depuis un conteneur, et l'attaquant est sur le nœud, avec accès à tous les Pods qui y tournent, à leurs volumes, et aux identifiants du kubelet ([le modèle de menaces du chapitre 27](/parcours/kubernetes/securite-avancee/modele-de-menaces)). Pod Security `restricted`, seccomp et les user namespaces réduisent la surface ; ils ne la suppriment pas.
+
+Les ressources du noyau qui ne sont **pas** découpées par conteneur sont aussi des voisins bruyants, et c'est là que les incidents surprennent :
+
+| Ressource du noyau | Ce qui se passe | Garde-fou |
+| --- | --- | --- |
+| **PID** | un Pod qui forke sans fin épuise la table des processus du nœud : plus aucun conteneur ne démarre | `podPidsLimit` du kubelet. Valeur par défaut : **-1**, c'est-à-dire pas de limite |
+| **inotify** (`fs.inotify.max_user_instances`) | la limite est par **UID réel** sur le nœud. Tous les conteneurs qui tournent en root (UID 0, sans user namespaces) partagent le même compteur | user namespaces (`hostUsers: false`), relever la limite sur les nœuds |
+| **conntrack** | une table de suivi des connexions par nœud : un Pod qui ouvre des milliers de connexions courtes la remplit, et les paquets des autres sont jetés | dimensionner `nf_conntrack_max`, isoler les nœuds |
+| **page cache, entrées-sorties disque** | aucune limite d'**IOPS** n'est exposée par Kubernetes : un Pod qui écrit en boucle sur un `emptyDir` ralentit tous les autres du même disque | nœuds dédiés, `ephemeral-storage` (capacité seulement, pas débit) |
+
+L'expérience du fork sans fin, sur un nœud de lab qu'on peut casser :
+
+```bash
+$ kubectl run fourche -n equipe-b --image=busybox:1.37 --restart=Never --overrides='{"spec":{"nodeName":"node01"}}' -- sh -c 'i=0; while [ $i -lt 30000 ]; do sleep 600 & i=$((i+1)); done; wait'
+$ kubectl run victime -n equipe-a --image=nginx:1.27 --overrides='{"spec":{"nodeName":"node01"}}'
+$ kubectl get events -n equipe-a --field-selector involvedObject.name=victime
+⟪à relever : événements de victime pendant que fourche épuise les PID de node01 (kernel.pid_max du nœud de lab à relever aussi : sysctl kernel.pid_max)⟫
+```
+
+Le `podPidsLimit` du kubelet (dans `/var/lib/kubelet/config.yaml`) coupe court : les `fork()` du Pod fautif échouent, et lui seul en souffre. C'est un réglage de **nœud**, pas de namespace : il faut le poser partout. Le script de l'expérience complète est dans les sources du chapitre (`exp/01-multi-tenance.sh`).
+
+## 5. Les voisins bruyants : CPU, mémoire, ports de nœud
+
+La [leçon sur les quotas](/parcours/kubernetes/scheduling/quotas-et-limitranges) a montré qu'un ResourceQuota plafonne la **somme** des `requests` et des `limits` d'un namespace. Ce qu'il ne fait pas :
+
+- il ne dit rien de **l'usage réel**. Un Pod qui demande 100m de CPU et n'a pas de limite peut prendre tout le nœud quand il est libre, puis redescendre à sa part quand d'autres la réclament (le partage CFS, [chapitre 22](/parcours/kubernetes/performance/cpu-throttling)). La latence des voisins en pâtit pendant ces transitions ;
+- il ne protège pas le **nœud** : la mémoire au-delà des `requests` est prêtée. Si tout le monde la réclame en même temps, le kubelet évince, en commençant par les Pods qui dépassent le plus leurs `requests` ([pression sur les nœuds](/parcours/kubernetes/performance/pression-sur-les-noeuds)) ;
+- il ne voit pas les **ports de nœud**.
+
+Les ports de nœud sont l'exemple le plus net d'une ressource globale cachée. La plage NodePort (30000 à 32767 par défaut) est **une seule plage pour tout le cluster** :
+
+```bash
+$ kubectl create service nodeport web -n equipe-a --tcp=80:80 --node-port=30080
+$ kubectl create service nodeport web -n equipe-b --tcp=80:80 --node-port=30080
+⟪à relever : refus du second Service (port 30080 déjà alloué), message exact⟫
+```
+
+L'équipe B ne peut pas savoir **qui** a pris ce port (elle ne voit pas les Services de A), seulement qu'il est pris. Même chose pour `hostPort` : deux Pods qui demandent le même `hostPort` ne peuvent pas aller sur le même nœud, et le scheduler l'annonce par le filtre `NodePorts` :
+
+```bash
+$ kubectl describe pod web-hostport -n equipe-b | tail -3
+⟪à relever : événement FailedScheduling d'un Pod hostPort 8080 quand tous les nœuds ont déjà un Pod de equipe-a sur hostPort 8080⟫
+```
+
+Les remèdes : un quota `services.nodeports: "0"` (et `services.loadbalancers: "0"`) dans chaque namespace d'équipe, et le profil Pod Security `baseline` (ou `restricted`), qui interdit `hostPort` ([Pod Security](/parcours/kubernetes/securite/pod-security)). La [leçon suivante](/parcours/kubernetes/plateforme/garde-fous-par-equipe) les pose automatiquement.
+
+## 6. Le control plane : un API server pour tous
+
+Toutes les équipes parlent au même API server, stockent dans le même etcd, et dépendent des mêmes contrôleurs. Trois conséquences :
+
+1. **La taille d'etcd est commune.** Une équipe qui crée 200 000 ConfigMaps (un contrôleur bogué qui en génère une par événement) remplit la base de tout le monde. Le quota d'objets (`count/configmaps`, `count/secrets`…) est la seule protection par namespace. La limite d'etcd elle-même (2 Gio par défaut, l'alarme `NOSPACE`) est au [chapitre 31](/parcours/kubernetes/haute-dispo/etcd-en-profondeur).
+2. **Les contrôleurs sont communs.** Le contrôleur des Deployments, celui des Jobs, le garbage collector traitent les objets de tous les namespaces dans les **mêmes files de travail**. Une équipe qui crée 50 000 Jobs ralentit la réconciliation des Jobs des autres.
+3. **La capacité de l'API server est commune.** C'est ce que règle APF.
+
+### APF par locataire
+
+La [leçon sur APF](/parcours/kubernetes/api-en-profondeur/apf-et-limites) a montré que les requêtes de tous les ServiceAccounts tombent dans la FlowSchema `service-accounts`, niveau `workload-low`, avec `distinguisherMethod: ByUser`. À l'intérieur du niveau, chaque ServiceAccount est un **flux**, et le *shuffle sharding* l'empêche d'accaparer toutes les files. Mais :
+
+- les flux sont **par ServiceAccount**, pas par équipe. Une équipe avec 40 ServiceAccounts a 40 flux, une équipe avec un seul en a un ;
+- les humains sont dans `global-default`, ensemble ;
+- et surtout, tout ce monde se partage les **245 places** de `workload-low`.
+
+Pour donner à chaque équipe **sa** part, garantie et bornée, on crée un niveau de priorité par équipe (ou par classe d'équipes) et une FlowSchema qui y envoie le groupe de ses ServiceAccounts. Chaque ServiceAccount appartient automatiquement au groupe `system:serviceaccounts:<namespace>` :
+
+```yaml title="apf-equipe-a.yaml"
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata:
+  name: equipe-a
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: 20
+    lendablePercent: 50
+    limitResponse:
+      type: Queue
+      queuing:
+        queues: 32
+        handSize: 4
+        queueLengthLimit: 50
+---
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata:
+  name: equipe-a
+spec:
+  priorityLevelConfiguration:
+    name: equipe-a
+  matchingPrecedence: 5000
+  distinguisherMethod:
+    type: ByUser
+  rules:
+    - subjects:
+        - kind: Group
+          group:
+            name: system:serviceaccounts:equipe-a
+      resourceRules:
+        - verbs: ["*"]
+          apiGroups: ["*"]
+          resources: ["*"]
+          namespaces: ["*"]
+          clusterScope: true
+      nonResourceRules:
+        - verbs: ["*"]
+          nonResourceURLs: ["*"]
+```
+
+- `matchingPrecedence: 5000` : avant `service-accounts` (9000), après les FlowSchemas du système (`kube-system-service-accounts` à 900). Les contrôleurs du control plane gardent leur priorité ;
+- `nominalConcurrencyShares: 20` s'ajoute à la somme des parts : **chaque** niveau ajouté dilue un peu tous les autres. Avec 20 équipes à 20 parts, la somme passe de 245 à 645 et `workload-low` tombe de 245 à 94 places. On ne crée pas un niveau par équipe à la légère : souvent, trois classes (critique, standard, bac à sable) suffisent ;
+- `lendablePercent: 50` : la moitié de la part de l'équipe peut être prêtée aux autres quand elle ne s'en sert pas.
+
+```bash
+$ kubectl apply -f apf-equipe-a.yaml
+$ kubectl get --raw /metrics | grep 'nominal_limit_seats{'
+⟪à relever : limites nominales de tous les niveaux après création du niveau equipe-a, cluster de lab⟫
+$ kubectl get pods -n equipe-a --as=system:serviceaccount:equipe-a:dev -v=8 2>&1 | grep -i 'x-kubernetes-pf'
+⟪à relever : en-têtes X-Kubernetes-Pf-Flowschema-Uid et X-Kubernetes-Pf-Prioritylevel-Uid, à comparer aux UID de la FlowSchema et du niveau equipe-a⟫
+```
+
+## Les modèles de menace
+
+Toutes ces fuites ne se valent pas : ce qui compte, c'est **contre qui** on se protège. Quatre profils de locataires, du plus fréquent au plus dangereux :
+
+| Menace | Exemple | Ce qui suffit |
+| --- | --- | --- |
+| **L'accident** | un Deployment sans limites, une boucle qui crée des objets, un port déjà pris | quotas, LimitRange, `podPidsLimit`, APF, NodePort interdit |
+| **Le curieux** | un développeur qui lit les Secrets d'une autre équipe « pour déboguer » | RBAC strict par namespace, NetworkPolicy par défaut, pas de droits sur les ressources de cluster |
+| **Le compromis** | une dépendance vérolée qui s'exécute dans un Pod d'équipe | Pod Security `restricted`, egress fermé, images signées, détection à l'exécution ([chapitre 27](/parcours/kubernetes/securite-avancee/securite-a-l-execution)) |
+| **L'hostile** | un client qui exécute volontairement du code pour sortir de son conteneur | noyau isolé (gVisor, Kata), nœuds dédiés, control plane séparé, voire cluster séparé |
+
+Un cluster interne de vingt équipes est surtout exposé aux deux premières lignes, un peu à la troisième. Une plateforme SaaS qui exécute le code de ses clients est dans la quatrième, et là, un namespace avec des politiques ne suffit pas : le noyau partagé est une frontière trop mince.
+
+Ce qui sépare réellement chaque niveau, de la plus souple à la plus stricte :
+
+| Niveau | Partagé | Isolé en plus | Coût |
+| --- | --- | --- | --- |
+| namespace + politiques | control plane, nœuds, noyau, DNS, CRD | noms, droits, quotas, réseau des Pods | quasi nul |
+| + nœuds dédiés (taints) | control plane, CRD, DNS | noyau, CPU, disque, conntrack, PID | nœuds sous-utilisés |
+| + bac à sable (gVisor, Kata) | control plane, CRD | le noyau, même sur un nœud partagé | performance, compatibilité |
+| control plane virtuel (vCluster) | nœuds, noyau (sauf combiné) | API, CRD, webhooks, DNS, RBAC de cluster | un control plane par locataire (mesuré à la [leçon 3](/parcours/kubernetes/plateforme/clusters-virtuels)) |
+| cluster dédié | rien, sauf le réseau et le cloud | tout | un cluster à opérer par locataire |
+
+L'erreur fréquente est de choisir une seule ligne pour tout le monde. En pratique, on **combine** : namespaces gardés pour les équipes internes, nœuds dédiés pour l'équipe qui fait du calcul intensif, vCluster pour celles qui ont besoin de leurs propres CRD, un cluster à part pour le client qui l'exige par contrat.
+
+## Essaie
+
+Dans le [lab nouvelle équipe](/parcours/kubernetes/plateforme/lab-nouvelle-equipe), ou le playground Kubernetes avec deux namespaces `equipe-a` et `equipe-b` :
+
+1. Crée un ServiceAccount `dev` dans `equipe-a`, lie-lui `edit` par un RoleBinding. Avec `--as=system:serviceaccount:equipe-a:dev`, essaie de lister les namespaces, les nœuds, les CRD. Puis lance `kubectl api-resources` avec la même identité : qu'apprends-tu quand même ?
+2. Crée un Service `api` dans `equipe-b`, puis résous `api.equipe-b.svc.cluster.local` depuis un Pod de `equipe-a`. Pose une NetworkPolicy qui refuse toutes les entrées dans `equipe-b` : la résolution marche-t-elle toujours ? Et la connexion ?
+3. Prends le NodePort 30080 dans `equipe-a`, puis essaie de le prendre dans `equipe-b`. Pose dans `equipe-b` un quota `services.nodeports: "0"` et refais l'essai : le message change-t-il ?
+4. Sur `controlplane`, lis `podPidsLimit` dans `/var/lib/kubelet/config.yaml`. Est-il présent ?
+
+## Erreurs et modes de défaillance
+
+- **« Chaque équipe a son namespace, donc c'est isolé. »** Sans NetworkPolicy, tout Pod parle à tout Pod. Sans quota, une équipe prend tout le cluster. Sans Pod Security, un Pod privilégié est root sur le nœud. Un namespace est un **support** de politiques, pas une politique.
+- **Donner `admin` au lieu de `edit`.** `admin` permet de créer des Roles et des RoleBindings dans le namespace (dans la limite de ses propres droits) : l'équipe peut alors donner l'accès à n'importe qui. C'est parfois voulu (déléguer), jamais par défaut.
+- **Laisser les équipes créer leurs namespaces** sans automatisme : le nouveau namespace naît sans aucune politique. La création doit passer par la plateforme ([leçon suivante](/parcours/kubernetes/plateforme/garde-fous-par-equipe)).
+- **Laisser les équipes installer des CRD ou des webhooks.** Une seule CRD par nom pour tout le cluster, un webhook en `Fail` qui tombe bloque tout le monde.
+- **Oublier `podPidsLimit`** : une fourche sans fin dans un Pod rend un nœud entier inutilisable, pour toutes les équipes.
+- **Une PriorityClass créée par une équipe** : à haute valeur, elle évince les Pods des autres. La création de PriorityClass est réservée à la plateforme, et un quota sur `count/…` ne suffit pas (c'est un objet de cluster). On restreint son **usage** par namespace avec un ResourceQuota à `scopeSelector` sur `PriorityClass`.
+
+## À retenir
+
+- Un namespace sépare les **noms** et porte les **politiques** ; il n'isole rien d'autre par lui-même.
+- Restent partagés : les **ressources de cluster** (CRD, webhooks, ClusterRoles, StorageClasses, PriorityClasses, la plage NodePort), la **découverte** de l'API, le **DNS** (noms et PTR), le **noyau** et ses tables (PID, inotify, conntrack), le **disque** (pas de limite d'IOPS), et le **control plane** (etcd, contrôleurs, capacité de l'API server).
+- `podPidsLimit` vaut -1 par défaut ; `services.nodeports: "0"` et Pod Security `baseline` ferment les ports de nœud.
+- APF par locataire : un niveau de priorité et une FlowSchema sur le groupe `system:serviceaccounts:<namespace>`. Chaque niveau ajouté dilue les autres : par classes d'équipes plutôt qu'une par équipe.
+- **Souple ou stricte** dépend du modèle de menace : accident et curiosité (équipes internes) se traitent par politiques ; code hostile (clients) demande un noyau isolé, un control plane séparé, ou un cluster à part.
+- On combine les niveaux selon les locataires, et c'est l'équipe plateforme qui les applique, automatiquement.
+
+<Schema src="/schemas/kubernetes/multi-tenance.png" alt="Un cluster partagé par deux équipes : chaque namespace isole ses noms, son RBAC, ses quotas et son réseau, mais l'API server, etcd, les CRD, les webhooks, CoreDNS, le noyau des nœuds et la plage NodePort restent communs." />

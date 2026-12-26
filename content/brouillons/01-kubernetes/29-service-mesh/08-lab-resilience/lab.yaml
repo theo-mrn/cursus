@@ -1,0 +1,229 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne de Docker (12/12/2026). Avant lab:test : 01-faisabilite.sh, puis
+# 04-trafic.sh (comportements d'Envoy à confirmer) et 06-labs.sh lab-resilience, dans
+# content/brouillons/_sauvegarde-scratchpad/ch29/. Points à vérifier en priorité :
+#   - Q4 : un délai par tentative (backendRequest) n'est pas retenté avec une HTTPRoute (retryOn généré
+#     par Istio sans 5xx/gateway-error/reset) : le client voit des 504 « UT » jusqu'à la Q6 ;
+#   - Q6 : avec maxEjectionPercent 10 (défaut), aucun des 4 Pods n'est éjecté ; avec 50, stock-b et stock-c
+#     le sont, et le taux d'erreurs passe sous 1 % ;
+#   - chaque check tient en 30 s (fortio : 80, 60 et 60 + 300 requêtes).
+#
+# Préparation :
+# 1. Istio 1.32.1 en mode ambient, comme le lab mTLS (istioctl, Gateway API v1.7.0, 4 charts Helm figés).
+# 2. boutique (hors du mesh) : Service stock:8080 devant 4 Pods fortio 1.77.0 :
+#    stock-a (2 Pods sains), stock-b (1 Pod : 503 une fois sur deux, -echo-server-default-params status=503:50),
+#    stock-c (1 Pod : 2 s de délai à chaque réponse, delay=2s avec -max-echo-delay 5s).
+#    client : fortio, d'où l'on lance « fortio load ». L'image n'a pas de shell : on exécute le binaire.
+# 3. Image du waypoint (proxyv2 distroless) téléchargée d'avance sur node01.
+# Les checks des questions 3, 4 et 6 vérifient aussi que les Pods, leurs arguments et le Service stock
+# sont intacts (on corrige le trafic, pas les Pods).
+
+cluster:
+  workers: 1
+
+setup: |
+  A=amd64; case "$(uname -m)" in aarch64|arm64) A=arm64 ;; esac
+  curl -sfL https://github.com/istio/istio/releases/download/1.32.1/istioctl-1.32.1-linux-$A.tar.gz | tar -xz -C /usr/local/bin istioctl
+  C=https://blob.istio.io/istio-release/charts
+  kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml >/dev/null
+  helm install istio-base $C/base-1.32.1.tgz -n istio-system --create-namespace >/dev/null
+  helm install istiod $C/istiod-1.32.1.tgz -n istio-system --set profile=ambient --set autoscaleEnabled=false --set resources.requests.cpu=100m --set resources.requests.memory=256Mi >/dev/null
+  helm install istio-cni $C/cni-1.32.1.tgz -n istio-system --set profile=ambient >/dev/null
+  helm install ztunnel $C/ztunnel-1.32.1.tgz -n istio-system --set resources.requests.cpu=50m --set resources.requests.memory=64Mi >/dev/null
+  kubectl run prechargement --image=docker.io/istio/proxyv2:1.32.1-distroless --restart=Never --command -- pilot-agent version >/dev/null
+  kubectl apply -f - >/dev/null <<'YAML'
+  apiVersion: v1
+  kind: Namespace
+  metadata: {name: boutique}
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: stock-a, namespace: boutique}
+  spec:
+    replicas: 2
+    selector: {matchLabels: {app: stock, version: a}}
+    template:
+      metadata: {labels: {app: stock, version: a}}
+      spec:
+        containers:
+          - {name: fortio, image: "fortio/fortio:1.77.0", args: ["server"], ports: [{containerPort: 8080}]}
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: stock-b, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: stock, version: b}}
+    template:
+      metadata: {labels: {app: stock, version: b}}
+      spec:
+        containers:
+          - name: fortio
+            image: "fortio/fortio:1.77.0"
+            args: ["server", "-echo-server-default-params", "status=503:50"]
+            ports: [{containerPort: 8080}]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: stock-c, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: stock, version: c}}
+    template:
+      metadata: {labels: {app: stock, version: c}}
+      spec:
+        containers:
+          - name: fortio
+            image: "fortio/fortio:1.77.0"
+            args: ["server", "-max-echo-delay", "5s", "-echo-server-default-params", "delay=2s"]
+            ports: [{containerPort: 8080}]
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata: {name: stock, namespace: boutique}
+  spec:
+    selector: {app: stock}
+    ports: [{name: http, port: 8080}]
+  ---
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata: {name: client, namespace: boutique}
+  spec:
+    selector: {matchLabels: {app: client}}
+    template:
+      metadata: {labels: {app: client}}
+      spec:
+        containers: [{name: fortio, image: "fortio/fortio:1.77.0", args: ["server"]}]
+  YAML
+  kubectl -n istio-system rollout status deploy/istiod ds/istio-cni-node ds/ztunnel --timeout=180s >/dev/null
+  kubectl -n boutique rollout status deploy/stock-a deploy/stock-b deploy/stock-c deploy/client --timeout=120s >/dev/null
+  kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/prechargement --timeout=120s >/dev/null || true
+  kubectl delete pod prechargement --wait=false >/dev/null
+  kubectl -n boutique exec deploy/client -- fortio curl -quiet http://stock:8080/?status=200 >/dev/null
+
+tasks:
+  - type: choice
+    title: "Le client se plaint d'erreurs et de lenteurs sur stock. Interroge chacun des 4 Pods de stock directement, par son IP : lesquels posent problème, et comment ?"
+    hint: "Piste : kubectl -n boutique get pods -l app=stock -o wide donne les IP. Méthode : depuis le client, kubectl -n boutique exec deploy/client -- fortio load -qps 0 -n 20 http://<IP>:8080/ pour chaque Pod, et lis les lignes « Code … » et les percentiles « # target »."
+    options:
+      - "stock-b renvoie 503 environ une fois sur deux ; stock-c répond toujours 200, mais en 2 s environ"
+      - "stock-a renvoie des 503 une fois sur deux ; stock-b est lent"
+      - "stock-c renvoie des 504 ; les autres Pods sont sains"
+      - "Tous les Pods renvoient quelques 503 au hasard : c'est le réseau"
+    answer: "stock-b renvoie 503 environ une fois sur deux ; stock-c répond toujours 200, mais en 2 s environ"
+    solution: |
+      kubectl -n boutique get pods -l app=stock -o wide
+      for ip in $(kubectl -n boutique get pods -l app=stock -o jsonpath='{.items[*].status.podIP}'); do
+        echo "== $ip"; kubectl -n boutique exec deploy/client -- fortio load -qps 0 -n 20 http://$ip:8080/ 2>&1 | grep -E '^Code|# target 50%'
+      done
+    solve: kubectl -n boutique get pods -l app=stock -o wide
+
+  - title: "Fais entrer boutique dans le mesh en mode ambient, avec un waypoint par lequel passe le trafic adressé au Service stock."
+    hint: "Piste : les nouvelles tentatives, les délais et l'éjection des Pods sont de la couche 7 : ztunnel ne les fait pas. Méthode : le label istio.io/dataplane-mode=ambient sur le namespace, puis istioctl waypoint apply -n boutique --enroll-namespace --wait. Contrôle : istioctl ztunnel-config services, colonne WAYPOINT de stock."
+    solution: |
+      kubectl label namespace boutique istio.io/dataplane-mode=ambient
+      istioctl waypoint apply -n boutique --enroll-namespace --wait
+      istioctl ztunnel-config services | grep -E 'NAMESPACE|stock'     # WAYPOINT : waypoint
+    solve: |
+      kubectl label namespace boutique istio.io/dataplane-mode=ambient --overwrite
+      istioctl waypoint apply -n boutique --enroll-namespace
+    check: |
+      test "$(kubectl get ns boutique -o jsonpath='{.metadata.labels.istio\.io/dataplane-mode}')" = ambient
+      WP=$(kubectl -n boutique get svc stock -o jsonpath='{.metadata.labels.istio\.io/use-waypoint}')
+      [ -n "$WP" ] || WP=$(kubectl get ns boutique -o jsonpath='{.metadata.labels.istio\.io/use-waypoint}')
+      test -n "$WP"; test "$WP" != none
+      test "$(kubectl -n boutique get gateway "$WP" -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}')" = True
+      grep -qw "$WP" <<<"$(istioctl ztunnel-config services 2>/dev/null | awk '$1=="boutique" && $2=="stock"')"
+
+  - title: "Plus aucun 503 de stock-b ne doit atteindre le client, sans toucher aux Pods ni au Service stock."
+    hint: "Piste : par défaut, Istio retente les échecs de connexion, pas les 503 de l'application. Méthode : une HTTPRoute (gateway.networking.k8s.io/v1) dont le parentRefs est le Service stock (group \"\", kind Service, port 8080), un backendRefs vers stock, et un bloc retry avec attempts et codes. Contrôle : kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 80 -timeout 5s http://stock:8080/ ne doit plus afficher de « Code 503 »."
+    solution: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: stock
+        namespace: boutique
+      spec:
+        parentRefs:
+          - group: ""
+            kind: Service
+            name: stock
+            port: 8080
+        rules:
+          - backendRefs:
+              - name: stock
+                port: 8080
+            retry:
+              attempts: 3
+              codes: [503]
+      EOF
+      kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 80 -timeout 5s http://stock:8080/ 2>&1 | grep '^Code'
+    check: |
+      for d in stock-a:2 stock-b:1 stock-c:1; do test "$(kubectl -n boutique get deploy ${d%:*} -o jsonpath='{.status.readyReplicas}')" = "${d#*:}"; done
+      grep -q 'status=503:50' <<<"$(kubectl -n boutique get deploy stock-b -o jsonpath='{.spec.template.spec.containers[0].args}')"
+      grep -q 'delay=2s' <<<"$(kubectl -n boutique get deploy stock-c -o jsonpath='{.spec.template.spec.containers[0].args}')"
+      test "$(kubectl -n boutique get svc stock -o jsonpath='{.spec.selector}')" = '{"app":"stock"}'
+      OUT=$(kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 80 -timeout 5s http://stock:8080/ 2>&1 || true)
+      grep -q '^Code 200' <<<"$OUT"
+      if grep -q '^Code 503' <<<"$OUT"; then exit 1; fi
+
+  - title: "Aucune requête du client ne doit plus attendre 1 s ou davantage : une réponse trop lente doit être coupée par le mesh."
+    hint: "Piste : Gateway API a deux délais par règle de route : request (total, nouvelles tentatives comprises) et backendRequest (par tentative). Méthode : ajoute timeouts à la règle de ton HTTPRoute, par exemple request 1s et backendRequest 500ms (backendRequest ≤ request). Contrôle : la valeur « max » de la ligne « Aggregated Function Time » de fortio load doit rester sous 1 (secondes)."
+    solution: |
+      kubectl -n boutique patch httproute stock --type=json -p '[{"op":"add","path":"/spec/rules/0/timeouts","value":{"request":"900ms","backendRequest":"500ms"}}]'
+      kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 60 -timeout 5s http://stock:8080/ 2>&1 | grep -E '^Code|Aggregated Function'
+      # des 504 apparaissent : le délai a transformé la lenteur en erreur (voir la question suivante)
+    check: |
+      for d in stock-a:2 stock-b:1 stock-c:1; do test "$(kubectl -n boutique get deploy ${d%:*} -o jsonpath='{.status.readyReplicas}')" = "${d#*:}"; done
+      grep -q 'delay=2s' <<<"$(kubectl -n boutique get deploy stock-c -o jsonpath='{.spec.template.spec.containers[0].args}')"
+      test "$(kubectl -n boutique get svc stock -o jsonpath='{.spec.selector}')" = '{"app":"stock"}'
+      OUT=$(kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 60 -timeout 5s http://stock:8080/ 2>&1 || true)
+      MAX=$(echo "$OUT" | awk '/^Aggregated Function Time/ {for (i = 1; i < NF; i++) if ($i == "max") print $(i+1)}')
+      test -n "$MAX"
+      awk -v m="$MAX" 'BEGIN { exit !(m < 1.0) }'
+
+  - type: input
+    title: "Depuis ton délai, certaines requêtes reviennent en 504. Dans les métriques du waypoint, quelle valeur du label response_flags porte ces requêtes coupées ?"
+    hint: "Piste : le waypoint publie ses métriques sur son port 15020, chemin /stats/prometheus. Méthode : kubectl -n boutique port-forward deploy/waypoint 15020:15020 & puis curl -s localhost:15020/stats/prometheus | grep '^istio_requests_total' | grep 'response_code=\"504\"'. Réponds avec la valeur seule (deux lettres)."
+    answer: "UT"
+    solution: |
+      kubectl -n boutique port-forward deploy/waypoint 15020:15020 >/dev/null &
+      sleep 2
+      curl -s localhost:15020/stats/prometheus | grep '^istio_requests_total' | grep 'response_code="504"'
+      # … response_flags="UT" … : Upstream request Timeout, le délai de la route
+    solve: kubectl -n boutique get deploy waypoint
+
+  - title: "Objectif final : le client doit voir moins de 1 % d'erreurs, et aucune requête ne doit dépasser 1 s. Ne touche ni aux Pods ni au Service stock, et laisse stock comme seul backend de ta route : le mesh doit cesser d'envoyer du trafic aux Pods malades."
+    hint: "Piste : les nouvelles tentatives ne rattrapent pas un délai par tentative expiré ; il faut écarter les Pods qui échouent (outlier detection). Méthode : une DestinationRule (networking.istio.io/v1) sur stock.boutique.svc.cluster.local, avec trafficPolicy.outlierDetection : consecutive5xxErrors bas (2), baseEjectionTime d'au moins 1m. Puis regarde combien de Pods sont éjectés : istioctl proxy-config endpoint deploy/waypoint -n boutique | grep stock. Avec 4 Pods dont 2 malades, quel maxEjectionPercent faut-il ?"
+    solution: |
+      cat <<'EOF' | kubectl apply -f -
+      apiVersion: networking.istio.io/v1
+      kind: DestinationRule
+      metadata:
+        name: stock
+        namespace: boutique
+      spec:
+        host: stock.boutique.svc.cluster.local
+        trafficPolicy:
+          outlierDetection:
+            consecutive5xxErrors: 2
+            interval: 5s
+            baseEjectionTime: 2m
+            maxEjectionPercent: 50
+      EOF
+      kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 60 -timeout 3s http://stock:8080/ >/dev/null 2>&1
+      istioctl proxy-config endpoint deploy/waypoint -n boutique | grep -E 'ENDPOINT|stock'    # stock-b et stock-c : OUTLIER CHECK FAILED
+      kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 300 -timeout 3s http://stock:8080/ 2>&1 | grep -E '^Code|Aggregated Function'
+    check: |
+      for d in stock-a:2 stock-b:1 stock-c:1; do test "$(kubectl -n boutique get deploy ${d%:*} -o jsonpath='{.status.readyReplicas}')" = "${d#*:}"; done
+      grep -q 'status=503:50' <<<"$(kubectl -n boutique get deploy stock-b -o jsonpath='{.spec.template.spec.containers[0].args}')"
+      grep -q 'delay=2s' <<<"$(kubectl -n boutique get deploy stock-c -o jsonpath='{.spec.template.spec.containers[0].args}')"
+      test "$(kubectl -n boutique get svc stock -o jsonpath='{.spec.selector}')" = '{"app":"stock"}'
+      for b in $(kubectl -n boutique get httproute -o jsonpath='{range .items[*].spec.rules[*].backendRefs[*]}{.name}{" "}{end}'); do test "$b" = stock; done
+      kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 60 -timeout 3s http://stock:8080/ >/dev/null 2>&1 || true
+      OUT=$(kubectl -n boutique exec deploy/client -- fortio load -qps 0 -c 4 -n 300 -timeout 3s http://stock:8080/ 2>&1 || true)
+      OK=$(echo "$OUT" | awk '/^Code 200 / {print $4}')
+      test -n "$OK"
+      test $((300 - OK)) -lt 3
+      MAX=$(echo "$OUT" | awk '/^Aggregated Function Time/ {for (i = 1; i < NF; i++) if ($i == "max") print $(i+1)}')
+      awk -v m="$MAX" 'BEGIN { exit !(m < 1.0) }'

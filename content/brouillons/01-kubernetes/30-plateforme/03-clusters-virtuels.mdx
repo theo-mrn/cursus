@@ -1,0 +1,251 @@
+---
+title: "Des clusters virtuels avec vCluster"
+description: "vCluster 0.38 : un control plane Kubernetes complet (API server, controller manager, SQLite par kine) qui tourne dans un namespace du cluster hôte, et un syncer qui recopie les Pods vers l'hôte en traduisant leurs noms. Ce qui est synchronisé et ce qui reste virtuel, les jetons de ServiceAccount, ce que l'isolation apporte et ce qu'elle n'apporte pas, la CLI, et le coût mesuré."
+duration: 18
+video: /videos/kubernetes/vcluster-syncer.mp4
+---
+
+L'équipe **data** veut installer un opérateur Kafka, avec ses CRD, ses webhooks, et un ClusterRole. L'équipe **paiement** utilise le même opérateur, dans une autre version. La [leçon 1](/parcours/kubernetes/plateforme/multi-tenance) l'a montré : dans un cluster partagé, c'est un conflit, et la [leçon 2](/parcours/kubernetes/plateforme/garde-fous-par-equipe) n'y peut rien, puisque les CRD et les webhooks sont des objets de cluster qu'on réserve à la plateforme.
+
+Les deux réponses classiques coûtent cher :
+
+- **un cluster par équipe** : un control plane, des nœuds, des mises à jour, une supervision, multipliés par le nombre d'équipes ;
+- **dire non** : l'équipe data attendra que la plateforme installe et maintienne son opérateur.
+
+Un **cluster virtuel** est la troisième voie, celle que la documentation de Kubernetes appelle « un control plane virtuel par locataire » : chaque équipe reçoit son propre API server, avec ses CRD, son RBAC de cluster et ses webhooks ; mais ses Pods tournent sur les nœuds du cluster partagé, qu'on appelle alors le cluster **hôte** (*host cluster*).
+
+## vCluster, en version 0.38
+
+**vCluster** (Loft Labs, open source) est l'implémentation la plus répandue. La version de ce cours est **v0.38.0** (17 novembre 2026). Depuis la 0.38, chaque version mineure est maintenue six mois.
+
+Quelques repères de son histoire récente, utiles pour lire les tutoriels :
+
+| Version | Changement |
+| --- | --- |
+| 0.25 | k3s et k0s dépréciés comme distributions du control plane |
+| 0.26 | k0s retiré ; arrivée des modes *private nodes* et *standalone* |
+| 0.33 | k3s retiré : **Kubernetes standard est la seule distribution** |
+| 0.35 | dépendances passées à Kubernetes 1.36 |
+
+Un tutoriel qui parle de `--distro k3s` ou d'un `values.yaml` à plat (`syncer:`, `vcluster:`) date d'avant 0.20 : la configuration s'écrit aujourd'hui dans un fichier `vcluster.yaml` structuré (`controlPlane`, `sync`, `policies`…).
+
+Par défaut, le cluster virtuel est un **Kubernetes v1.36.6**. La matrice de compatibilité publiée couvre les hôtes 1.34 à 1.36 et les versions virtuelles 1.34 à 1.36 ; seules les combinaisons identiques (hôte 1.36, virtuel 1.36) sont marquées testées.
+
+## L'architecture
+
+```bash
+$ vcluster create equipe-a -n vc-equipe-a -f vcluster.yaml --connect=false
+⟪à relever : sortie de vcluster create, CLI 0.38.0, cluster de lab⟫
+$ kubectl get statefulset,pods,services,pvc -n vc-equipe-a
+⟪à relever : objets du namespace hôte vc-equipe-a après création (StatefulSet equipe-a, Pod equipe-a-0, Pod coredns-…-x-kube-system-x-equipe-a, Services equipe-a et equipe-a-headless, PVC data-equipe-a-0)⟫
+```
+
+Dans le namespace hôte, deux Pods :
+
+- **`equipe-a-0`**, le control plane, géré par un StatefulSet. Dans **un seul conteneur**, un seul processus fait tourner :
+  - un **kube-apiserver** ;
+  - un **kube-controller-manager** (c'est lui qui transforme un Deployment virtuel en ReplicaSet, puis en Pods virtuels) ;
+  - la **base de données** : SQLite par défaut, derrière *kine*, un adaptateur qui présente une base SQL comme si c'était etcd. Le fichier vit sur un PVC de 5 Gio (il faut donc une StorageClass par défaut sur l'hôte) ;
+  - le **syncer**, le cœur de vCluster, décrit plus bas.
+
+  Pas de **scheduler** par défaut : vCluster réutilise celui de l'hôte. Un conteneur d'initialisation recopie les binaires de Kubernetes depuis l'image `ghcr.io/loft-sh/kubernetes:v1.36.6`.
+- **CoreDNS**, déployé dans le `kube-system` **virtuel**, et donc lui-même synchronisé vers l'hôte, sous un nom traduit.
+
+Deux images possibles pour le control plane : `ghcr.io/loft-sh/vcluster-pro:0.38.0` (le défaut, qui contient des modules payants désactivés) ou `ghcr.io/loft-sh/vcluster-oss:0.38.0` (le code open source seul). Ce cours utilise la seconde, par ce `vcluster.yaml` :
+
+```yaml title="vcluster.yaml"
+controlPlane:
+  statefulSet:
+    image:
+      repository: loft-sh/vcluster-oss
+```
+
+Le **backing store** par défaut (SQLite) suffit pour une équipe et un lab. La documentation recommande autre chose en production : une base externe (MySQL ou PostgreSQL, toujours par kine), un etcd déployé à côté (`controlPlane.backingStore.etcd.deploy`), ou un etcd embarqué (fonction payante).
+
+## Le syncer : deux mondes, une traduction
+
+Dans le cluster virtuel, l'équipe crée un Deployment. Le controller manager **virtuel** crée le ReplicaSet, puis les Pods, tous **virtuels** : ils n'existent que dans la base SQLite. Personne ne les fera tourner, puisque le cluster virtuel n'a pas de nœuds.
+
+Le **syncer** surveille les deux API. Quand un Pod virtuel apparaît, il crée sur l'hôte un **vrai** Pod, dans le namespace du cluster virtuel, que le scheduler et les kubelets de l'hôte prennent en charge. Puis il recopie le statut du Pod hôte dans le Pod virtuel. L'équipe voit ses Pods passer `Running` sans savoir où ils tournent.
+
+La vidéo en tête de leçon suit ce trajet, d'un Deployment virtuel jusqu'aux Pods de l'hôte.
+
+### Ce qui descend vers l'hôte, et ce qui reste virtuel
+
+Les valeurs par défaut de `sync.toHost` en 0.38 :
+
+| Synchronisé vers l'hôte | Reste virtuel |
+| --- | --- |
+| `pods` | Deployments, ReplicaSets, StatefulSets, DaemonSets, Jobs |
+| `services`, `endpoints`, `endpointSlices` | CRD et objets personnalisés |
+| `persistentVolumeClaims` | Roles, ClusterRoles, RoleBindings |
+| `configMaps` et `secrets`, **seulement ceux qu'un Pod utilise** | webhooks d'admission, politiques |
+| | Namespaces (tous rabattus dans **un seul** namespace hôte) |
+
+Les Ingress, NetworkPolicies, PriorityClasses, ServiceAccounts, StorageClasses et PersistentVolumes **ne** descendent **pas** par défaut (chacun s'active dans `sync.toHost`). Dans l'autre sens (`sync.fromHost`), seuls les **événements** remontent par défaut. Les nœuds non plus : le cluster virtuel affiche des **faux nœuds** (*fake nodes*), un par nœud hôte où tourne un de ses Pods, sans rien révéler du reste de l'hôte.
+
+C'est le principe : vCluster ne synchronise que les objets **de bas niveau**, ceux qu'il faut à un kubelet pour faire tourner un Pod. Tout ce qui est logique (contrôleurs, CRD, RBAC) reste dans le cluster virtuel. Les opérateurs de l'équipe tournent eux aussi comme des Pods synchronisés, et parlent à l'API **virtuelle**.
+
+### La traduction des noms
+
+Tous les namespaces virtuels tombent dans un seul namespace hôte. Pour éviter les collisions, le syncer **renomme** :
+
+```text
+<nom>-x-<namespace virtuel>-x-<nom du vCluster>
+```
+
+Le Pod `web-7d4b9c-abcde` du namespace virtuel `boutique`, dans le vCluster `equipe-a`, devient sur l'hôte `web-7d4b9c-abcde-x-boutique-x-equipe-a`, dans `vc-equipe-a`. Si le résultat dépasse 63 caractères (la limite d'un nom DNS), il est coupé à 52 caractères, suivi d'un tiret et des 10 premiers caractères hexadécimaux de son empreinte SHA-256.
+
+```bash
+$ vcluster connect equipe-a -n vc-equipe-a -- kubectl create deployment web -n boutique --image=nginx:1.27 --replicas=2
+$ vcluster connect equipe-a -n vc-equipe-a -- kubectl get pods -n boutique
+⟪à relever : Pods web vus depuis le cluster virtuel⟫
+$ kubectl get pods -n vc-equipe-a
+⟪à relever : les mêmes Pods vus depuis l'hôte, noms traduits, plus equipe-a-0 et coredns⟫
+$ kubectl get deployments -n vc-equipe-a
+⟪à relever : aucun Deployment web sur l'hôte (No resources found)⟫
+```
+
+Le syncer marque chaque objet hôte pour retrouver son original :
+
+```bash
+$ kubectl get pod -n vc-equipe-a -l vcluster.loft.sh/namespace=boutique -o jsonpath='{.items[0].metadata.labels}{"\n"}{.items[0].metadata.annotations}{"\n"}' 
+⟪à relever : labels (vcluster.loft.sh/managed-by, vcluster.loft.sh/namespace, app=web…) et annotations (vcluster.loft.sh/object-name, object-namespace, object-uid, vcluster.loft.sh/token-…) d'un Pod web sur l'hôte⟫
+```
+
+- labels : `vcluster.loft.sh/managed-by: equipe-a`, `vcluster.loft.sh/namespace: boutique`, et les labels de l'équipe recopiés. Un label de l'équipe qui porterait une clé réservée par vCluster est réécrit (`vcluster.loft.sh/label-<vcluster>-x-<hash>`) ;
+- annotations : `vcluster.loft.sh/object-name`, `object-namespace`, `object-uid` du Pod virtuel.
+
+### Les jetons de ServiceAccount
+
+Un Pod virtuel a un ServiceAccount **virtuel**, et ses appels à l'API doivent arriver à l'API server **virtuel**. Le syncer fait trois choses sur le Pod hôte :
+
+1. il le fait tourner avec un ServiceAccount hôte commun, `vc-workload-equipe-a`, avec `automountServiceAccountToken: false` : aucun jeton de l'hôte n'est monté ;
+2. il demande lui-même un jeton à l'API server **virtuel** (TokenRequest) pour le ServiceAccount virtuel, et le range dans une annotation du Pod hôte (`vcluster.loft.sh/token-…`) ;
+3. il remplace le volume projeté du jeton par une projection `downwardAPI` qui lit cette annotation.
+
+Le conteneur trouve donc, au chemin habituel (`/var/run/secrets/kubernetes.io/serviceaccount/token`), un jeton valable **uniquement** dans le cluster virtuel. Et l'adresse de l'API (`KUBERNETES_SERVICE_HOST`) pointe vers le Service du control plane virtuel. Conséquence à connaître : quiconque peut lire les Pods du namespace hôte (`get pods`) lit ces jetons. Le namespace hôte d'un vCluster est à protéger comme un Secret.
+
+## Ce que l'isolation apporte, et ce qu'elle n'apporte pas
+
+| Isolé par vCluster | Pas isolé (toujours partagé avec l'hôte) |
+| --- | --- |
+| l'API : CRD, webhooks, RBAC de cluster, namespaces | les **nœuds** et le **noyau** |
+| le DNS (un CoreDNS par cluster virtuel) | le **réseau des Pods** : par défaut, un Pod de `equipe-b` joint un Pod de `equipe-a` par son IP |
+| la base (SQLite ou etcd par vCluster) | la plage NodePort, les StorageClasses, les classes d'Ingress |
+| la charge de l'API server (chaque équipe a le sien) | les politiques de l'hôte, qui s'appliquent aux Pods synchronisés |
+
+Trois points méritent un détail.
+
+**Les droits du syncer sur l'hôte.** Par défaut, vCluster n'a sur l'hôte qu'un **Role**, limité à son namespace ; un ClusterRole n'est créé que si la configuration en a besoin (`rbac.clusterRole.enabled: auto`, par exemple pour synchroniser les vrais nœuds). Un cluster virtuel compromis ne déborde pas de son namespace hôte par l'API. Par les nœuds, si : c'est le même noyau.
+
+**Le réseau.** vCluster sait déployer des NetworkPolicies sur l'hôte (`policies.networkPolicy.enabled: true`, **désactivé par défaut**) : les Pods d'un cluster virtuel n'acceptent alors que le trafic de leur control plane et de leurs voisins du même vCluster, et ne sortent que vers Internet (les plages privées 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 et 100.64.0.0/10 sont exclues). Le CNI de l'hôte doit appliquer les NetworkPolicies.
+
+**Les politiques de l'hôte s'appliquent quand même.** Un Pod virtuel devient un Pod hôte : il traverse l'admission de l'**hôte** (Pod Security du namespace hôte, Kyverno, quotas). Si l'hôte refuse, le Pod virtuel reste en attente, et le syncer publie un événement `SyncError` dans le cluster virtuel. Les webhooks que l'équipe installe dans son cluster virtuel, eux, ne voient que les objets virtuels. C'est ce qui rend le modèle sûr : l'équipe est administratrice **chez elle**, la plateforme reste maîtresse de ce qui tourne vraiment.
+
+vCluster propose aussi ses propres garde-fous dans `policies` : un ResourceQuota et une LimitRange sur le namespace hôte (`policies.resourceQuota.enabled`, `policies.limitRange.enabled`, désactivés par défaut), et un profil Pod Security appliqué aux namespaces virtuels (`policies.podSecurityStandard: baseline`). Tu peux aussi, tout simplement, étiqueter le namespace hôte `cursus.dev/equipe=…` : le socle de la leçon 2 s'y applique comme à n'importe quel namespace.
+
+## Expérience : une CRD qui ne touche pas l'hôte
+
+```yaml title="crd-sauvegarde.yaml"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sauvegardes.data.cursus.dev
+spec:
+  group: data.cursus.dev
+  scope: Namespaced
+  names: {kind: Sauvegarde, plural: sauvegardes, singular: sauvegarde}
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                planning: {type: string}
+```
+
+```bash
+$ vcluster connect equipe-a -n vc-equipe-a -- kubectl apply -f crd-sauvegarde.yaml
+⟪à relever⟫
+$ vcluster connect equipe-a -n vc-equipe-a -- kubectl api-resources --api-group=data.cursus.dev
+⟪à relever : la ressource sauvegardes servie par l'API virtuelle⟫
+$ kubectl get crd sauvegardes.data.cursus.dev
+⟪à relever : NotFound sur l'hôte⟫
+$ vcluster connect equipe-a -n vc-equipe-a -- kubectl get --raw /version
+⟪à relever : version de l'API virtuelle (v1.36.6 attendu)⟫
+$ kubectl get --raw /version
+⟪à relever : version de l'hôte (v1.36.4 sur le cluster de lab)⟫
+```
+
+Deux API server, deux versions, deux jeux de CRD. Une deuxième équipe peut installer `sauvegardes.data.cursus.dev` dans une autre version, dans son propre vCluster : c'est le conflit de la leçon 1, résolu.
+
+## La CLI
+
+La CLI `vcluster` est un binaire Go d'environ 100 Mo (`vcluster-linux-amd64` : 103 600 290 octets en 0.38.0), à télécharger depuis les publications GitHub du projet. Elle **n'embarque pas Helm** : elle appelle le binaire `helm` de la machine, et en télécharge un (Helm 3) dans `~/.vcluster` s'il n'y en a pas.
+
+| Commande | Effet |
+| --- | --- |
+| `vcluster create NOM -n NS -f vcluster.yaml` | installe le chart `vcluster` (dépôt `https://charts.loft.sh`, même version que la CLI) puis, par défaut, **se connecte** et change le contexte courant. `--connect=false` évite ce changement |
+| `vcluster connect NOM -n NS -- <commande>` | ouvre un *port-forward* vers le control plane, lance la commande avec un kubeconfig temporaire, puis referme |
+| `vcluster connect NOM -n NS --print` | affiche le kubeconfig du cluster virtuel |
+| `vcluster list` | les vClusters du cluster hôte |
+| `vcluster pause NOM -n NS` / `resume` | met le control plane à zéro réplica et supprime les Pods de l'équipe (les PVC et Services restent) ; `resume` les recrée |
+| `vcluster delete NOM -n NS` | désinstalle, et supprime le namespace s'il a été créé par la CLI |
+
+Sans la CLI, le chart s'installe avec Helm : `helm upgrade --install equipe-a vcluster --repo https://charts.loft.sh --version 0.38.0 -n vc-equipe-a --create-namespace -f vcluster.yaml`. Le kubeconfig est alors dans le Secret `vc-equipe-a` du namespace hôte, avec un serveur à joindre par port-forward ou par un Service exposé.
+
+`vcluster connect` sans commande change le contexte courant de ton kubeconfig, et, faute de Docker sur la machine pour un proxy en arrière-plan, garde le port-forward ouvert dans le terminal (« you will need to leave this terminal open »). Dans un script, préfère toujours la forme `-- <commande>`.
+
+## Le coût
+
+Un cluster virtuel n'est pas gratuit : un API server, un controller manager et une base par équipe. Les valeurs du chart 0.38.0 réservent, pour le conteneur du control plane, **200m de CPU et 256 Mio de mémoire** (`requests`), avec une limite à 4 Gio ; CoreDNS demande 20m et 64 Mio. La documentation ne donne pas de consommation typique, seulement un prérequis : « au moins 2 vCPU et 2 Go de RAM disponibles » sur l'hôte. Mesuré sur le cluster de lab :
+
+```bash
+⟪à relever : mémoire de travail (crictl stats sur node01) du conteneur syncer de equipe-a-0 et de CoreDNS, à vide puis avec 2 Pods nginx et une CRD ; même chose pour un second vCluster⟫
+```
+
+⟪à relever : phrase de synthèse sur le coût mesuré par cluster virtuel, comparé à un cluster kubeadm du lab⟫
+
+## vCluster, ou autre chose ?
+
+| Besoin | Réponse |
+| --- | --- |
+| des équipes qui déploient des applis | namespaces + socle de la leçon 2 |
+| une équipe qui a besoin de ses CRD, de ses webhooks, d'être `cluster-admin` | **vCluster** |
+| des environnements jetables (une branche, une revue de code, une CI) | **vCluster** : créé en quelques secondes, supprimé avec son namespace |
+| des clients qui ne se font pas confiance, du code hostile | vCluster **plus** isolation du data plane (nœuds dédiés, gVisor ou Kata), ou des clusters séparés ([leçon 5](/parcours/kubernetes/plateforme/plusieurs-clusters)) |
+
+D'autres projets hébergent des control planes comme des Pods (Kamaji, k0smotron) ; la différence avec vCluster est que leurs nœuds sont de **vrais nœuds** dédiés, qui rejoignent le control plane hébergé. vCluster va dans la même direction avec ses modes *private nodes* et *standalone*, hors du cadre de ce cours.
+
+## Essaie
+
+Dans le [lab vCluster](/parcours/kubernetes/plateforme/lab-vcluster) :
+
+1. Crée un vCluster, puis compare `kubectl get nodes` dans le cluster virtuel et sur l'hôte. Combien de nœuds voit l'équipe ? Qu'est-ce qu'un faux nœud ?
+2. Crée un Deployment dans un namespace virtuel `boutique`, et trouve ses Pods sur l'hôte par le label `vcluster.loft.sh/namespace=boutique`.
+3. Dans le cluster virtuel, lis le jeton de ServiceAccount d'un Pod (`kubectl exec … -- cat /var/run/secrets/kubernetes.io/serviceaccount/token`) et décode sa partie centrale (`base64 -d`). Quel est son émetteur (`iss`) ? Compare avec un Pod de l'hôte.
+4. Pose sur le namespace hôte un profil Pod Security `restricted`, puis crée un Pod nginx dans le cluster virtuel. Lis les événements du Pod **virtuel**.
+
+## Erreurs et modes de défaillance
+
+- **Le control plane reste `Pending`** : pas de StorageClass par défaut sur l'hôte, le PVC `data-<nom>-0` ne se lie pas.
+- **`vcluster create` change ton contexte** : tu crois parler à l'hôte, tu parles au cluster virtuel. Utilise `--connect=false`, ou vérifie `kubectl config current-context`.
+- **Un Pod virtuel reste `Pending` sans raison visible** : l'hôte l'a refusé (Pod Security, quota, politique Kyverno). L'explication est dans un événement `SyncError` du Pod virtuel, ou dans les logs de `<nom>-0`.
+- **Un Ingress, une NetworkPolicy ou une PriorityClass créés dans le cluster virtuel n'ont aucun effet** : ces types ne sont pas synchronisés par défaut. Active-les dans `sync.toHost`.
+- **Croire le réseau isolé** : sans `policies.networkPolicy.enabled`, les Pods de deux vClusters se joignent librement.
+- **Lire un tutoriel d'avant 0.20** : `--distro k3s`, `syncer.extraArgs`, `vcluster.image` n'existent plus.
+
+## À retenir
+
+- Un cluster virtuel = un control plane complet (API server, controller manager, SQLite par kine) dans **un Pod** d'un namespace hôte, plus CoreDNS ; les Pods tournent sur les nœuds de l'hôte, avec le scheduler de l'hôte.
+- vCluster **v0.38.0** : Kubernetes virtuel v1.36.6, seule distribution `k8s` depuis 0.33, configuration dans `vcluster.yaml`, image `vcluster-oss` pour le code ouvert seul.
+- Le **syncer** recopie vers l'hôte les objets de bas niveau (Pods, Services, Endpoints, PVC, et les ConfigMaps et Secrets utilisés) ; Deployments, CRD, RBAC et webhooks restent virtuels. Noms traduits en `<nom>-x-<namespace>-x-<vcluster>`.
+- Les jetons de ServiceAccount viennent de l'API **virtuelle**, posés par le syncer dans une annotation du Pod hôte : le namespace hôte est sensible.
+- Isolé : l'API, les CRD, le RBAC de cluster, les webhooks, le DNS. Partagé : nœuds, noyau, réseau (NetworkPolicies vCluster désactivées par défaut), et les politiques de l'hôte s'appliquent aux Pods synchronisés.
+- La CLI (~100 Mo) appelle Helm ; `--connect=false` à la création, `vcluster connect … -- <commande>` dans les scripts.

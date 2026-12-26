@@ -1,0 +1,398 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire.
+# Scripts de relevé et de test : content/brouillons/_sauvegarde-scratchpad/ch32/ (10-labs.sh, 22-releves-production.sh).
+# À relever avant publication :
+#   - durée du setup : c'est le lab le plus lourd (≈ 600 Mo d'images : prometheus-operator, prometheus, alertmanager,
+#     config-reloader, keda ×3, velero + plugin AWS, versitygw, podinfo, nginx, python, busybox ; plus la CLI velero).
+#     Les trois installations tournent en parallèle ; si le setup dépasse 4 min 30, retirer le recepteur (python)
+#     et vérifier le routage par l'API d'Alertmanager seulement ;
+#   - mémoire (estimation : 2,1 à 2,6 Go au repos, poste compris, jusqu'à ~2,8 Go pendant la copie Kopia) ;
+#   - chemin de la configuration générée dans le Pod alertmanager-main-0 (/etc/alertmanager/config_out/alertmanager.env.yaml) ;
+#   - format de GET /fault_injection/status de podinfo 7.0.0 (affiché par panne.sh etat ; les checks n'en dépendent pas :
+#     ils mesurent la part de 5xx sur 1 min) ;
+#   - délais : panne → ApiBudgetRapide firing (attendu < 1 min 30), charge → 4 Pods (attendu < 2 min),
+#     suppression + restauration du namespace (solve de la question 7 : 90 s au plus).
+#
+# Pile (versions figées le 12/12/2026, reprises des chapitres 25, 26 et 23) :
+#   Prometheus Operator v0.95.2, Prometheus v3.17.0, Alertmanager v0.35.1 (chapitre 26), sans kube-state-metrics ni
+#   node-exporter : version minimale, l'appli seule est mesurée ; recepteur python:3.15.3-alpine ;
+#   KEDA 2.21.1, manifeste officiel en server-side apply (chapitre 23) ;
+#   Velero v1.19.0 + velero-plugin-for-aws v1.15.0, node-agent, versitygw v1.12.0 (chapitre 25) ;
+#   podinfo 7.0.0, nginx 1.29, busybox 1.37.
+# État de départ : le socle de paiement tel que le lab 1 le produit (fichiers/socle/paiement.yaml, appliqué sans Argo CD)
+# et les deux ValidatingAdmissionPolicy de la plateforme. Le piège de la question 1 : la NetworkPolicy du socle
+# n'accepte que la même équipe et les namespaces marqués cursus.dev/plateforme=true ; monitoring ne l'est pas.
+# Trafic normal : 10 % de 404 et 1 % de 503. Un SLI qui compte les 404 comme des erreurs déclenche une fausse
+# alerte (11 % > 7,2 %) : le check de la question 2 l'interdit.
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/prod.sh <<'EOF'
+  # Fonctions du lab : Prometheus et Alertmanager par le proxy de l'API server.
+  PROM=/api/v1/namespaces/monitoring/services/prometheus:9090/proxy
+  AM=/api/v1/namespaces/monitoring/services/alertmanager:9093/proxy
+  prom_get() { kubectl get --raw "$PROM/api/v1/$1"; }
+  prom_query() { kubectl get --raw "$PROM/api/v1/query?query=$(jq -rn --arg q "$1" '$q|@uri')"; }
+  # valeur '<PromQL>' : la valeur du premier résultat, ou rien.
+  valeur() { prom_query "$1" | jq -r '.data.result[0].value[1] // empty'; }
+  # regle <nom> : la règle (JSON) telle que Prometheus l'a chargée, ou rien.
+  regle() { prom_get rules | jq -c --arg n "$1" '[.data.groups[].rules[] | select(.name == $n)][0] // empty'; }
+  attendre_regle() { for i in $(seq 1 28); do [ -n "$(regle "$1")" ] && return 0; sleep 3; done; return 0; }
+  # alertes_am '<filtre>' : les alertes vues par Alertmanager, ex. alertes_am 'alertname="ApiBudgetRapide"'.
+  alertes_am() { kubectl get --raw "$AM/api/v2/alerts?filter=$(jq -rn --arg f "$1" '$f|@uri')"; }
+  # route <label=valeur…> : le récepteur qu'Alertmanager choisirait pour ces labels.
+  route() { kubectl -n monitoring exec alertmanager-main-0 -c alertmanager -- amtool config routes test --config.file=/etc/alertmanager/config_out/alertmanager.env.yaml "$@"; }
+  EOF
+  A=$(dpkg --print-architecture)
+  # 1. Sauvegardes, en arrière-plan : CLI velero, stockage S3, serveur Velero et node-agent (chapitre 25).
+  (
+    curl -sfL https://github.com/vmware-tanzu/velero/releases/download/v1.19.0/velero-v1.19.0-linux-$A.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 velero-v1.19.0-linux-$A/velero
+    velero completion bash > /usr/share/bash-completion/completions/velero
+    printf '[default]\naws_access_key_id = velero\naws_secret_access_key = velero-secret-123\n' > /root/.credentials-velero
+    kubectl apply -f /root/pile/stockage-objet.yaml
+    kubectl -n stockage-objet rollout status deploy/s3 --timeout=200s
+    velero install --provider aws --plugins velero/velero-plugin-for-aws:v1.15.0 --image velero/velero:v1.19.0 \
+      --bucket velero --secret-file /root/.credentials-velero \
+      --backup-location-config region=us-east-1,s3ForcePathStyle=true,s3Url=http://s3.stockage-objet.svc:7070 \
+      --use-volume-snapshots=false --use-node-agent --wait
+    kubectl -n velero rollout status daemonset/node-agent --timeout=200s
+  ) > /tmp/setup-velero.log 2>&1 &
+  velero_pid=$!
+  # 2. KEDA, en arrière-plan (chapitre 23).
+  (
+    curl -sSfL -o /tmp/keda-2.21.1.yaml https://github.com/kedacore/keda/releases/download/v2.21.1/keda-2.21.1.yaml
+    kubectl apply --server-side -f /tmp/keda-2.21.1.yaml
+    kubectl -n keda wait --for=condition=Available deployment --all --timeout=240s
+  ) > /tmp/setup-keda.log 2>&1 &
+  keda_pid=$!
+  # 3. Supervision (chapitre 26), version minimale.
+  kubectl create namespace monitoring >/dev/null
+  curl -sSfL https://github.com/prometheus-operator/prometheus-operator/releases/download/v0.95.2/bundle.yaml \
+    | sed 's/^  namespace: default$/  namespace: monitoring/' | kubectl apply --server-side -f - >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/prometheuses.monitoring.coreos.com crd/alertmanagers.monitoring.coreos.com crd/prometheusrules.monitoring.coreos.com crd/podmonitors.monitoring.coreos.com --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  kubectl -n monitoring create secret generic alertmanager-main --from-file=alertmanager.yaml=/root/pile/alertmanager.yaml >/dev/null
+  kubectl -n monitoring rollout status deployment/prometheus-operator --timeout=150s >/dev/null
+  kubectl apply -f /root/pile/prometheus.yaml >/dev/null
+  # 4. Le socle de paiement (sortie du lab 1), les règles d'admission, puis l'appli.
+  kubectl apply -f /root/socle/paiement.yaml >/dev/null
+  until kubectl -n paiement get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  sleep 2
+  kubectl apply -f /root/appli/paiement.yaml >/dev/null
+  kubectl -n paiement rollout status deployment/factures --timeout=200s >/dev/null
+  kubectl -n paiement exec deploy/factures -- sh -c '
+    cd /usr/share/nginx/html && mkdir -p factures
+    for i in $(seq -w 1 64); do echo "<h1>Facture 2026-12-$i</h1><p>Montant : $((${i#0} * 17)) EUR</p>" > factures/f$i.html; done
+    echo "<h1>Factures de paiement</h1><p>64 factures émises en décembre.</p>" > index.html
+  '
+  kubectl get namespace paiement -o jsonpath='{.metadata.uid}' > /usr/local/lib/cursus/uid-paiement
+  kubectl -n paiement rollout status deployment/api deployment/trafic --timeout=200s >/dev/null
+  until kubectl -n monitoring get pod prometheus-main-0 alertmanager-main-0 >/dev/null 2>&1; do sleep 2; done
+  kubectl -n monitoring wait --for=condition=Ready pod/prometheus-main-0 pod/alertmanager-main-0 --timeout=200s >/dev/null
+  kubectl -n monitoring rollout status deployment/recepteur --timeout=120s >/dev/null
+  wait $keda_pid
+  wait $velero_pid
+  for i in $(seq 1 60); do [ "$(kubectl -n velero get bsl default -o jsonpath='{.status.phase}')" = Available ] && break; sleep 2; done
+  chmod +x /root/panne.sh /root/charge.sh
+
+tasks:
+  - title: "L'équipe paiement passe en production. D'abord, Prometheus doit suivre ses Pods api : leurs métriques (port http-metrics) doivent être collectées, et chaque cible doit être en bonne santé (up = 1). Sans ouvrir paiement à tout le cluster."
+    hint: |
+      Piste : deux étages. Prometheus doit savoir que ces Pods existent ; puis il doit pouvoir les joindre. Lis l'erreur de la cible dans /api/v1/targets.
+      Méthode : un PodMonitor api dans paiement (selector app: api, podMetricsEndpoints port http-metrics). Si la cible reste down avec un délai dépassé, relis la NetworkPolicy du socle : elle laisse entrer la même équipe et les namespaces de la plateforme, à une condition.
+      Commande : kubectl get --raw /api/v1/namespaces/monitoring/services/prometheus:9090/proxy/api/v1/targets | jq '.data.activeTargets[] | {pool: .scrapePool, health, lastError}'
+    solution: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: monitoring.coreos.com/v1
+      kind: PodMonitor
+      metadata:
+        name: api
+        namespace: paiement
+      spec:
+        selector:
+          matchLabels: {app: api}
+        podMetricsEndpoints:
+          - port: http-metrics
+      EOF
+      # Une minute plus tard : health down, lastError « … context deadline exceeded » ⟪à relever⟫
+      kubectl -n paiement get networkpolicy isolation-equipe -o yaml
+      # monitoring est un namespace de la plateforme : c'est lui qui doit porter le label, pas paiement qu'il faut ouvrir.
+      kubectl label namespace monitoring cursus.dev/plateforme=true
+    solve: |
+      kubectl apply -f - >/dev/null <<'EOF'
+      apiVersion: monitoring.coreos.com/v1
+      kind: PodMonitor
+      metadata:
+        name: api
+        namespace: paiement
+      spec:
+        selector:
+          matchLabels: {app: api}
+        podMetricsEndpoints:
+          - port: http-metrics
+      EOF
+      kubectl label namespace monitoring cursus.dev/plateforme=true --overwrite >/dev/null
+      . /usr/local/lib/cursus/prod.sh
+      for i in $(seq 1 28); do
+        [ "$(valeur 'count(up{namespace="paiement", pod=~"api-.*"} == 1)')" = "2" ] && break
+        sleep 3
+      done
+    check: |
+      . /usr/local/lib/cursus/prod.sh
+      n=$(kubectl -n paiement get deployment api -o jsonpath='{.status.readyReplicas}')
+      test "$n" -ge 2
+      r=$(prom_query 'up{namespace="paiement", pod=~"api-.*"}')
+      echo "$r" | jq -e --argjson n "$n" '[.data.result[] | select(.value[1] == "1")] | length >= $n' >/dev/null
+      echo "$r" | jq -e '[.data.result[] | select(.value[1] != "1")] | length == 0' >/dev/null
+      test -n "$(valeur 'sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*"}[1m]))')"
+      kubectl -n paiement get networkpolicy isolation-equipe >/dev/null
+      kubectl -n paiement get networkpolicy -o json | jq -e '[.items[].spec.ingress[]? | select(((.from // []) | length) == 0 or any(.from[]; . == {namespaceSelector: {}}))] | length == 0' >/dev/null
+
+  - title: "Le SLO de disponibilité de l'api est de 99,5 % sur 30 jours ; une requête valide est une requête qui n'est pas une erreur du client (4xx). Crée la PrometheusRule slo-api (namespace paiement) : deux règles d'enregistrement, slo:api_erreurs:ratio_rate5m et slo:api_erreurs:ratio_rate1h (part des 5xx parmi les requêtes valides de l'api), et l'alerte ApiBudgetRapide, severity page, qui sonne quand le budget brûle 14,4 fois trop vite sur les deux fenêtres à la fois. Route les alertes severity=page vers le récepteur astreinte d'Alertmanager. Le trafic normal ne doit déclencher aucune alerte."
+    hint: |
+      Piste : le trafic normal contient 10 % de 404 et 1 % de 503. Si ton alerte sonne sans panne, ton SLI compte ce qu'il ne devrait pas. Et une PrometheusRule que Prometheus ne charge pas n'existe pas pour lui (relis son ruleSelector).
+      Méthode : sum(rate(…{status=~"5.."}[5m])) / sum(rate(…{status!~"4.."}[5m])), filtrés sur namespace="paiement" et pod=~"api-.*" ; l'alerte combine les deux séries avec and, au seuil 14.4 * 0.005. Dans /root/pile/alertmanager.yaml, une sous-route (routes, matchers severity="page") vers astreinte, puis le Secret alertmanager-main.
+      Commande : kubectl get --raw …/prometheus:9090/proxy/api/v1/rules | jq '.data.groups[].rules[] | {name, health, lastError}' ; puis la fonction route de /usr/local/lib/cursus/prod.sh : route severity=page.
+    solution: |
+      cat > /root/slo-api.yaml <<'EOF'
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: slo-api
+        namespace: paiement
+        labels: {role: alertes}
+      spec:
+        groups:
+          - name: slo-api
+            rules:
+              - record: slo:api_erreurs:ratio_rate5m
+                expr: |
+                  sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status=~"5.."}[5m]))
+                  /
+                  sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status!~"4.."}[5m]))
+              - record: slo:api_erreurs:ratio_rate1h
+                expr: |
+                  sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status=~"5.."}[1h]))
+                  /
+                  sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status!~"4.."}[1h]))
+              - alert: ApiBudgetRapide
+                expr: slo:api_erreurs:ratio_rate1h > (14.4 * 0.005) and slo:api_erreurs:ratio_rate5m > (14.4 * 0.005)
+                labels:
+                  severity: page
+                annotations:
+                  summary: "api de paiement : {{ $value | humanizePercentage }} d'erreurs sur 1 h, le budget de 30 jours brûle plus de 14,4 fois trop vite"
+      EOF
+      kubectl apply -f /root/slo-api.yaml
+      # Dans /root/pile/alertmanager.yaml, sous route: (au même niveau que receiver:) :
+      #   routes:
+      #     - matchers: ['severity="page"']
+      #       receiver: astreinte
+      kubectl -n monitoring create secret generic alertmanager-main --from-file=alertmanager.yaml=/root/pile/alertmanager.yaml --dry-run=client -o yaml | kubectl apply -f -
+      . /usr/local/lib/cursus/prod.sh; route severity=page      # astreinte (compte une minute pour le rechargement)
+    solve: |
+      cat > /root/slo-api.yaml <<'EOF'
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: slo-api
+        namespace: paiement
+        labels: {role: alertes}
+      spec:
+        groups:
+          - name: slo-api
+            rules:
+              - record: slo:api_erreurs:ratio_rate5m
+                expr: |
+                  sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status=~"5.."}[5m]))
+                  /
+                  sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status!~"4.."}[5m]))
+              - record: slo:api_erreurs:ratio_rate1h
+                expr: |
+                  sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status=~"5.."}[1h]))
+                  /
+                  sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status!~"4.."}[1h]))
+              - alert: ApiBudgetRapide
+                expr: slo:api_erreurs:ratio_rate1h > (14.4 * 0.005) and slo:api_erreurs:ratio_rate5m > (14.4 * 0.005)
+                labels:
+                  severity: page
+                annotations:
+                  summary: "api de paiement : {{ $value | humanizePercentage }} d'erreurs sur 1 h"
+      EOF
+      kubectl apply -f /root/slo-api.yaml >/dev/null
+      sed -i 's/^  repeat_interval: 4h$/  repeat_interval: 4h\n  routes:\n    - matchers: ['"'"'severity="page"'"'"']\n      receiver: astreinte/' /root/pile/alertmanager.yaml
+      kubectl -n monitoring create secret generic alertmanager-main --from-file=alertmanager.yaml=/root/pile/alertmanager.yaml --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      . /usr/local/lib/cursus/prod.sh
+      attendre_regle ApiBudgetRapide
+      for i in $(seq 1 20); do [ "$(route severity=page 2>/dev/null | tr -d '[:space:]')" = astreinte ] && break; sleep 3; done
+    check: |
+      . /usr/local/lib/cursus/prod.sh
+      for r in slo:api_erreurs:ratio_rate5m slo:api_erreurs:ratio_rate1h ApiBudgetRapide; do test -n "$(regle $r)"; done
+      regle ApiBudgetRapide | jq -e '.labels.severity == "page" and .health == "ok"' >/dev/null
+      v5=$(valeur 'slo:api_erreurs:ratio_rate5m'); v1=$(valeur 'slo:api_erreurs:ratio_rate1h')
+      test -n "$v5" && test -n "$v1"
+      awk -v a="$v5" -v b="$v1" 'BEGIN { exit !(a > 0 && a < 0.05 && b > 0 && b < 0.05) }'
+      prom_get alerts | jq -e '[.data.alerts[] | select(.labels.alertname == "ApiBudgetRapide")] | length == 0' >/dev/null
+      test "$(route severity=page namespace=paiement | tr -d '[:space:]')" = "astreinte"
+      test "$(route severity=warning namespace=paiement | tr -d '[:space:]')" = "equipe"
+
+  - title: "Exercice d'astreinte : injecte la panne (bash ~/panne.sh on) et prouve que la chaîne fonctionne de bout en bout. ApiBudgetRapide doit sonner, arriver à Alertmanager routée vers astreinte, et le récepteur doit avoir reçu la page. Laisse la panne en place pour la question suivante."
+    hint: |
+      Piste : compte le délai de bout en bout : scrape, fenêtre de 5 min, évaluation, routage, group_wait (10 s ici).
+      Méthode : suis l'alerte dans Prometheus (pending, puis firing), puis dans Alertmanager (/api/v2/alerts, champ receivers), puis dans les logs du recepteur.
+      Commande : bash ~/panne.sh etat ; . /usr/local/lib/cursus/prod.sh ; alertes_am 'alertname="ApiBudgetRapide"' | jq '.[] | {state: .status.state, receivers: [.receivers[].name]}' ; kubectl -n monitoring logs deploy/recepteur | cut -c1-120
+    solution: |
+      bash ~/panne.sh on
+      . /usr/local/lib/cursus/prod.sh
+      valeur 'slo:api_erreurs:ratio_rate5m'           # monte vers 1 en une à deux minutes
+      prom_get alerts | jq '.data.alerts[] | {alertname: .labels.alertname, state}'
+      alertes_am 'alertname="ApiBudgetRapide"' | jq '.[] | {state: .status.state, receivers: [.receivers[].name]}'
+      kubectl -n monitoring logs deploy/recepteur | cut -c1-120     # POST /astreinte firing ApiBudgetRapide …
+    solve: |
+      bash /root/panne.sh on >/dev/null
+      . /usr/local/lib/cursus/prod.sh
+      for i in $(seq 1 28); do
+        [ "$(alertes_am 'alertname="ApiBudgetRapide"' | jq 'length')" -gt 0 ] && break
+        sleep 3
+      done
+    check: |
+      . /usr/local/lib/cursus/prod.sh
+      v=$(valeur 'sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status=~"5.."}[1m])) / sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status!~"4.."}[1m]))')
+      awk -v v="$v" 'BEGIN { exit !(v > 0.5) }'
+      a=$(alertes_am 'alertname="ApiBudgetRapide"')
+      echo "$a" | jq -e '[.[] | select(.status.state == "active" and any(.receivers[]; .name == "astreinte"))] | length > 0' >/dev/null
+      logs=$(kubectl -n monitoring logs deploy/recepteur 2>/dev/null | cut -c1-200)
+      grep -q "POST /astreinte firing ApiBudgetRapide" <<<"$logs"
+
+  - type: choice
+    title: "Pendant la panne, toutes les requêtes valides échouent. À ce rythme, combien de fois trop vite le budget d'erreurs brûle-t-il, et en combien de temps le budget de 30 jours serait-il épuisé ?"
+    hint: "Burn rate = taux d'erreurs / (1 − SLO). Le budget, lui, vaut (1 − SLO) × 30 jours. Leçon « Alertes et SLO » du chapitre 26."
+    options:
+      - "14,4 fois : en un peu plus de 2 jours"
+      - "100 fois : en 7 h 12 min"
+      - "200 fois : en 3 h 36 min"
+      - "200 fois : en 43 min 12 s"
+      - "On ne peut pas le dire sans connaître le nombre de requêtes"
+    answer: "200 fois : en 3 h 36 min"
+    solution: |
+      # taux d'erreurs = 1 ; 1 − SLO = 0,005 ; burn rate = 1 / 0,005 = 200.
+      # budget = 0,005 × 30 j = 0,15 j = 3,6 h = 216 min ; à 200×, il est consommé en 30 j / 200 = 3,6 h = 3 h 36 min.
+      # 14,4 est le SEUIL de la page (2 % du budget en 1 h), pas le rythme de cette panne. 43 min 12 s est le budget d'un SLO à 99,9 %.
+      . /usr/local/lib/cursus/prod.sh; valeur 'slo:api_erreurs:ratio_rate5m / (1 - 0.995)'
+
+  - title: "Fin de l'exercice : retire la panne (bash ~/panne.sh off). Puis fais grossir l'api sur son trafic réel : un ScaledObject api (KEDA) qui vise 10 requêtes par seconde et par Pod, mesurées par Prometheus, entre 2 et 8 Pods. Envoie ensuite la charge d'une campagne (bash ~/charge.sh 5, environ 40 requêtes/s). Valide quand l'api tient la charge avec au moins 4 Pods."
+    hint: |
+      Piste : KEDA ne lit pas les Pods, il pose une requête PromQL à Prometheus et en fait une métrique External pour le HPA qu'il crée. En AverageValue, le HPA divise la valeur par la cible : il te faut le débit TOTAL de l'api, pas par Pod.
+      Méthode : spec.scaleTargetRef.name api, minReplicaCount 2, maxReplicaCount 8, un déclencheur prometheus avec serverAddress http://prometheus.monitoring.svc:9090, query sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*"}[1m])) et threshold "10". La fenêtre de 1 min et le polling de KEDA font qu'il faut une à deux minutes pour réagir.
+      Commande : kubectl -n paiement get scaledobject,hpa ; kubectl -n paiement describe hpa keda-hpa-api | tail -5 ; kubectl -n paiement get deploy api -w (Ctrl+C).
+    solution: |
+      bash ~/panne.sh off
+      kubectl apply -f - <<'EOF'
+      apiVersion: keda.sh/v1alpha1
+      kind: ScaledObject
+      metadata:
+        name: api
+        namespace: paiement
+      spec:
+        scaleTargetRef:
+          name: api
+        minReplicaCount: 2
+        maxReplicaCount: 8
+        pollingInterval: 15
+        triggers:
+          - type: prometheus
+            metadata:
+              serverAddress: http://prometheus.monitoring.svc:9090
+              query: sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*"}[1m]))
+              threshold: "10"
+      EOF
+      kubectl -n paiement get scaledobject api          # READY True
+      bash ~/charge.sh 5
+      kubectl -n paiement get hpa keda-hpa-api -w        # TARGETS ~ 40/10 (avg) ; REPLICAS 2 → 4 ou 5 (Ctrl+C)
+    solve: |
+      bash /root/panne.sh off >/dev/null
+      kubectl apply -f - >/dev/null <<'EOF'
+      apiVersion: keda.sh/v1alpha1
+      kind: ScaledObject
+      metadata:
+        name: api
+        namespace: paiement
+      spec:
+        scaleTargetRef:
+          name: api
+        minReplicaCount: 2
+        maxReplicaCount: 8
+        pollingInterval: 15
+        triggers:
+          - type: prometheus
+            metadata:
+              serverAddress: http://prometheus.monitoring.svc:9090
+              query: sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*"}[1m]))
+              threshold: "10"
+      EOF
+      bash /root/charge.sh 5 >/dev/null
+      for i in $(seq 1 25); do
+        [ "$(kubectl -n paiement get deployment api -o jsonpath='{.spec.replicas}')" -ge 4 ] && break
+        sleep 3
+      done
+    check: |
+      . /usr/local/lib/cursus/prod.sh
+      v=$(valeur 'sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status=~"5.."}[1m])) / sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*", status!~"4.."}[1m]))')
+      awk -v v="$v" 'BEGIN { exit !(v != "" && v < 0.1) }'
+      kubectl -n paiement get scaledobject api -o json | jq -e '
+        .spec.scaleTargetRef.name == "api" and .spec.minReplicaCount == 2 and .spec.maxReplicaCount == 8
+        and any(.spec.triggers[]; .type == "prometheus")
+        and any(.status.conditions[]?; .type == "Ready" and .status == "True")' >/dev/null
+      kubectl -n paiement get hpa keda-hpa-api -o json | jq -e '.spec.minReplicas == 2 and .spec.maxReplicas == 8 and any(.spec.metrics[]; .type == "External")' >/dev/null
+      test "$(kubectl -n paiement get deployment trafic -o jsonpath='{.spec.replicas}')" -ge 5
+      taux=$(valeur 'sum(rate(http_requests_total{namespace="paiement", pod=~"api-.*"}[1m]))')
+      awk -v t="$taux" 'BEGIN { exit !(t >= 30) }'
+      test "$(kubectl -n paiement get deployment api -o jsonpath='{.spec.replicas}')" -ge 4
+
+  - title: "Avant les fêtes, sauvegarde le namespace paiement dans « paiement-avant-noel », avec le contenu du volume des factures (local-path : pas de snapshot possible). Mais on ne sauvegarde pas ce qu'un contrôleur régénère : le HPA appartient à KEDA, il ne doit pas être dans la sauvegarde."
+    hint: |
+      Piste : sans option, Velero ne sauvegarde que les objets, pas les fichiers des volumes. Et une sauvegarde peut exclure des types.
+      Méthode : velero backup create avec --include-namespaces, --default-volumes-to-fs-backup (copie de fichiers par le node-agent, Kopia) et --exclude-resources horizontalpodautoscalers.autoscaling, puis --wait. Restauré, le HPA arriverait avec une ownerReference vers un ScaledObject dont l'UID aura changé.
+      Commande : velero backup describe paiement-avant-noel --details ; kubectl -n velero get podvolumebackups -l velero.io/backup-name=paiement-avant-noel
+    solution: |
+      velero backup create paiement-avant-noel --include-namespaces paiement --default-volumes-to-fs-backup --exclude-resources horizontalpodautoscalers.autoscaling --wait
+      velero backup describe paiement-avant-noel --details
+      kubectl -n velero get podvolumebackups -l velero.io/backup-name=paiement-avant-noel
+    solve: |
+      velero backup create paiement-avant-noel --include-namespaces paiement --default-volumes-to-fs-backup --exclude-resources horizontalpodautoscalers.autoscaling --wait >/dev/null
+    check: |
+      kubectl -n velero get backup paiement-avant-noel -o json | jq -e '
+        .status.phase == "Completed"
+        and ((.spec.includedNamespaces // []) | index("paiement") != null)
+        and ((.spec.excludedResources // []) | any(test("^horizontalpodautoscalers")))' >/dev/null
+      kubectl -n velero get podvolumebackups -l velero.io/backup-name=paiement-avant-noel -o json | jq -e '[.items[] | select(.spec.volume == "donnees" and .status.phase == "Completed")] | length >= 1' >/dev/null
+
+  - title: "Le jour J : quelqu'un a supprimé le namespace paiement. Supprime-le pour de bon (attends qu'il ait disparu), puis restaure-le depuis paiement-avant-noel. La production doit revenir entière : les 64 factures, l'api prête et de nouveau suivie par Prometheus, son autoscaling actif, et l'isolation du socle en place."
+    hint: |
+      Piste : une restauration Velero recrée les objets, puis bloque les Pods qui ont un volume le temps que le node-agent recopie les fichiers (init container restore-wait). Tout ce qui vit hors du namespace (le label du namespace monitoring, les règles d'admission, KEDA) n'a pas bougé.
+      Méthode : kubectl delete namespace paiement --wait, puis velero restore create --from-backup paiement-avant-noel --wait. Vérifie ensuite chaque promesse : factures, cibles Prometheus, ScaledObject prêt, HPA recréé par KEDA.
+      Commande : velero restore describe <nom> --details ; kubectl -n paiement get pods,scaledobject,hpa,networkpolicy
+    solution: |
+      kubectl delete namespace paiement --wait --timeout=120s
+      velero restore create paiement-retour --from-backup paiement-avant-noel --wait
+      velero restore describe paiement-retour --details
+      kubectl -n paiement get pods,scaledobject,hpa,networkpolicy
+      kubectl -n paiement exec deploy/factures -- sh -c 'ls /usr/share/nginx/html/factures | wc -l'    # 64
+    solve: |
+      kubectl delete namespace paiement --wait --timeout=60s >/dev/null
+      velero restore create paiement-retour --from-backup paiement-avant-noel --wait >/dev/null
+      kubectl -n paiement rollout status deployment/factures --timeout=30s >/dev/null || true
+    check: |
+      . /usr/local/lib/cursus/prod.sh
+      test "$(kubectl get namespace paiement -o jsonpath='{.metadata.uid}')" != "$(cat /usr/local/lib/cursus/uid-paiement)"
+      kubectl -n velero get restores -o json | jq -e '[.items[] | select(.spec.backupName == "paiement-avant-noel" and .status.phase == "Completed")] | length > 0' >/dev/null
+      kubectl -n paiement rollout status deployment/factures --timeout=5s >/dev/null
+      test "$(kubectl -n paiement exec deploy/factures -- sh -c 'ls /usr/share/nginx/html/factures | wc -l' | tr -d ' ')" = "64"
+      test "$(kubectl -n paiement get deployment api -o jsonpath='{.status.readyReplicas}')" -ge 2
+      kubectl -n paiement get networkpolicy isolation-equipe >/dev/null
+      kubectl -n paiement get scaledobject api -o json | jq -e 'any(.status.conditions[]?; .type == "Ready" and .status == "True")' >/dev/null
+      kubectl -n paiement get hpa keda-hpa-api >/dev/null
+      test "$(valeur 'count(up{namespace="paiement", pod=~"api-.*"} == 1)')" -ge 2

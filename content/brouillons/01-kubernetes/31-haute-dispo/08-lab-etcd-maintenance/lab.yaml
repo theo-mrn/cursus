@@ -1,0 +1,238 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   durée du remplissage (~40 kubectl exec), nombre d'écritures avant l'alarme, taille de la base après
+#   compaction puis défragmentation (seuil du check de la question 4 : 8 Mio), message exact du put refusé,
+#   format JSON d'endpoint status (dbSize, dbSizeInUse) et de get -w json (create_revision, version),
+#   valeur exposée par etcd_server_quota_backend_bytes (notation 6.7108864e+07 attendue).
+#
+# Un etcd d'un seul membre, dans un Pod (StatefulSet etcd-plein/etcd, image officielle figée v3.6.17), avec un quota
+# minuscule (--quota-backend-bytes=16777216, 16 Mio au lieu de 2 Gio) et sans compaction automatique (le défaut
+# d'etcd). Le setup réécrit la même clé /app/config (512 Kio aléatoires) jusqu'à « database space exceeded » :
+# une seule clé vivante, des dizaines de révisions gardées par MVCC, l'alarme NOSPACE levée.
+# Manifeste et script d'essai : content/brouillons/_sauvegarde-scratchpad/ch31/ (manifestes/etcd-plein.yaml, 11-lab-etcd-maintenance.sh).
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/etcd-plein.sh <<'EOF'
+  NS=etcd-plein
+  ectl() { kubectl -n $NS exec etcd-0 -c etcd -- etcdctl --command-timeout=5s "$@"; }
+  ectl_in() { kubectl -n $NS exec -i etcd-0 -c etcd -- etcdctl --command-timeout=5s "$@"; }
+  statut() { ectl endpoint status -w json | jq '.[0].Status'; }
+  metrique() { kubectl get --raw "/api/v1/namespaces/$NS/pods/etcd-0:8080/proxy/metrics" | awk -v m="$1" '$1 == m {print $2}'; }
+  EOF
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: etcd-plein
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: etcd
+    namespace: etcd-plein
+  spec:
+    clusterIP: None
+    publishNotReadyAddresses: true
+    selector:
+      app: etcd
+    ports:
+      - name: client
+        port: 2379
+      - name: metrics
+        port: 8080
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: etcd
+    namespace: etcd-plein
+  spec:
+    serviceName: etcd
+    replicas: 1
+    selector:
+      matchLabels:
+        app: etcd
+    template:
+      metadata:
+        labels:
+          app: etcd
+      spec:
+        terminationGracePeriodSeconds: 10
+        containers:
+          - name: etcd
+            image: gcr.io/etcd-development/etcd:v3.6.17
+            command: ["/usr/local/bin/etcd"]
+            args:
+              - --name=etcd-0
+              - --data-dir=/data
+              - --listen-client-urls=http://0.0.0.0:2379
+              - --advertise-client-urls=http://etcd-0.etcd:2379
+              - --initial-advertise-peer-urls=http://localhost:2380
+              - --initial-cluster=etcd-0=http://localhost:2380
+              - --listen-metrics-urls=http://0.0.0.0:8080
+              - --quota-backend-bytes=16777216
+            ports:
+              - name: client
+                containerPort: 2379
+              - name: metrics
+                containerPort: 8080
+            readinessProbe:
+              httpGet:
+                path: /readyz
+                port: 8080
+              periodSeconds: 5
+            livenessProbe:
+              httpGet:
+                path: /livez
+                port: 8080
+              initialDelaySeconds: 15
+              periodSeconds: 10
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+              limits:
+                memory: 256Mi
+            volumeMounts:
+              - name: data
+                mountPath: /data
+    volumeClaimTemplates:
+      - metadata:
+          name: data
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 1Gi
+  EOF
+  kubectl -n etcd-plein rollout status statefulset/etcd --timeout=180s >/dev/null
+  . /usr/local/lib/cursus/etcd-plein.sh
+  ectl put /app/nom vitrine >/dev/null
+  ectl put /app/version 3.2.0 >/dev/null
+  # Une appli qui réécrit sans cesse sa configuration : 512 Kio à chaque fois, jusqu'au refus.
+  for i in $(seq 1 80); do
+    if ! head -c 393216 /dev/urandom | base64 -w0 | ectl_in put /app/config >/dev/null 2>/tmp/put.err; then
+      grep -q 'database space exceeded' /tmp/put.err && break
+    fi
+  done
+  grep -q NOSPACE <<<"$(ectl alarm list)"
+
+tasks:
+  - type: input
+    title: "L'appli ne peut plus écrire dans son etcd (namespace etcd-plein). Quelle alarme etcd a-t-il levée ?"
+    hint: "Essaie d'abord d'écrire : kubectl -n etcd-plein exec etcd-0 -- etcdctl put /app/essai 1. Puis demande la liste des alarmes à etcd (etcdctl alarm …)."
+    answer: NOSPACE
+    solve: "true"
+    solution: |
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl put /app/essai 1
+      # Error: etcdserver: mvcc: database space exceeded
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl alarm list
+      # memberID:… alarm:NOSPACE
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl endpoint status -w table   # DB SIZE ≈ QUOTA (16 MB)
+
+  - type: input
+    title: "Pourtant, etcd ne contient que trois clés. Combien de fois la clé /app/config a-t-elle été écrite depuis sa création (sa « version ») ?"
+    hint: "etcdctl get --prefix /app --keys-only liste les clés. La sortie JSON d'un get (-w json) donne, pour chaque clé, create_revision, mod_revision et version. Pas de jq dans le Pod : pipe la sortie vers jq sur le poste."
+    answer_cmd: ". /usr/local/lib/cursus/etcd-plein.sh; ectl get /app/config -w json | jq '.kvs[0].version'"
+    solution: |
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl get /app --prefix --keys-only
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl get /app/config -w json | jq '.kvs[0] | {create_revision, mod_revision, version}'
+      # version : le nombre d'écritures. etcd garde chacune d'elles (MVCC) tant qu'on ne compacte pas.
+
+  - title: "Libère l'historique : compacte etcd jusqu'à sa révision actuelle. Les anciennes versions de /app/config doivent devenir illisibles."
+    hint: "La révision actuelle est dans l'en-tête de toute réponse (header.revision de endpoint status -w json, ou de get -w json). etcdctl compact <révision>. Ensuite, essaie de lire /app/config à sa create_revision avec get --rev=… : l'erreur doit parler de compaction. La compaction est permise malgré l'alarme : elle n'ajoute rien."
+    solution: |
+      rev=$(kubectl -n etcd-plein exec etcd-0 -- etcdctl endpoint status -w json | jq '.[0].Status.header.revision')
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl compact $rev
+      # compacted revision …
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl endpoint status -w table   # IN USE chute, DB SIZE ne bouge pas
+    solve: |
+      . /usr/local/lib/cursus/etcd-plein.sh
+      ectl compact "$(statut | jq '.header.revision')"
+    check: |
+      . /usr/local/lib/cursus/etcd-plein.sh
+      cr=$(ectl get /app/config -w json | jq '.kvs[0].create_revision')
+      if ectl get /app/config --rev="$cr" >/dev/null 2>/tmp/rev.err; then exit 1; fi
+      grep -q 'compacted' /tmp/rev.err
+
+  - title: "Rends l'espace libéré au système de fichiers : la base d'etcd doit retomber sous 8 Mio."
+    hint: "Après une compaction, les pages libérées restent dans le fichier (fragmentation) : DB SIZE ne baisse pas, seul IN USE baisse. La commande qui réécrit le fichier s'appelle defrag. Sur un cluster à plusieurs membres, on la lance membre par membre : elle bloque le membre le temps de la réécriture."
+    solution: |
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl defrag
+      # Finished defragmenting etcd member[127.0.0.1:2379]. took …
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl endpoint status -w table
+    solve: |
+      . /usr/local/lib/cursus/etcd-plein.sh
+      ectl defrag
+    check: |
+      . /usr/local/lib/cursus/etcd-plein.sh
+      test "$(statut | jq '.dbSize')" -lt 8388608
+
+  - title: "Remets etcd en service : l'appli doit pouvoir écrire de nouveau."
+    hint: "L'espace est revenu, mais l'alarme, elle, reste levée tant qu'on ne l'a pas retirée (elle est même enregistrée dans la base : un redémarrage ne l'efface pas). Une sous-commande d'etcdctl alarm s'en charge. Puis prouve-le avec un put."
+    solution: |
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl alarm disarm
+      # memberID:… alarm:NOSPACE
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl alarm list                 # (vide)
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl put /app/essai 1           # OK
+    solve: |
+      . /usr/local/lib/cursus/etcd-plein.sh
+      ectl alarm disarm
+    check: |
+      . /usr/local/lib/cursus/etcd-plein.sh
+      test -z "$(ectl alarm list)"
+      ectl put /lab/sonde ok >/dev/null
+
+  - title: "Pour que ça ne se reproduise pas, modifie le StatefulSet : etcd doit compacter seul (au plus toutes les 10 minutes), avec un quota de 64 Mio (67108864 octets). Les données de l'appli (/app/nom) doivent survivre au changement."
+    hint: "Deux options d'etcd : --auto-compaction-mode (periodic ou revision) et --auto-compaction-retention ; puis --quota-backend-bytes. En mode periodic, une rétention sans unité compte en heures : écris 5m, pas 5. Le StatefulSet redémarre le Pod, mais le volume reste. Pour prouver que le processus a bien pris le nouveau quota, lis la métrique etcd_server_quota_backend_bytes : kubectl get --raw /api/v1/namespaces/etcd-plein/pods/etcd-0:8080/proxy/metrics | grep quota."
+    solution: |
+      kubectl -n etcd-plein edit statefulset etcd
+      # dans args :
+      #   - --quota-backend-bytes=67108864
+      #   - --auto-compaction-mode=periodic
+      #   - --auto-compaction-retention=5m
+      kubectl -n etcd-plein rollout status statefulset etcd
+      kubectl get --raw /api/v1/namespaces/etcd-plein/pods/etcd-0:8080/proxy/metrics | grep ^etcd_server_quota_backend_bytes
+      kubectl -n etcd-plein exec etcd-0 -- etcdctl get /app/nom
+    solve: |
+      kubectl -n etcd-plein patch statefulset etcd --type=json -p='[{"op":"replace","path":"/spec/template/spec/containers/0/args/7","value":"--quota-backend-bytes=67108864"},{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--auto-compaction-mode=periodic"},{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--auto-compaction-retention=5m"}]'
+      kubectl -n etcd-plein rollout status statefulset etcd --timeout=120s
+    check: |
+      . /usr/local/lib/cursus/etcd-plein.sh
+      args=$(kubectl -n etcd-plein get pod etcd-0 -o jsonpath='{.spec.containers[0].args}')
+      mode=$(echo "$args" | jq -r '.[] | select(startswith("--auto-compaction-mode=")) | sub(".*="; "")' | tail -1)
+      ret=$(echo "$args" | jq -r '.[] | select(startswith("--auto-compaction-retention=")) | sub(".*="; "")' | tail -1)
+      test -n "$ret" && test "$ret" != "0"
+      if [ "$mode" != "revision" ]; then
+        # periodic (le défaut) : une durée Go de 10 min au plus ; un nombre seul compte en heures
+        case "$ret" in
+          *h*) exit 1 ;;
+          *m) test "${ret%m}" -le 10 ;;
+          *s) test "${ret%s}" -le 600 ;;
+          *) exit 1 ;;
+        esac
+      fi
+      q=$(metrique etcd_server_quota_backend_bytes)
+      test "$(printf '%.0f' "$q")" = "67108864"
+      test "$(ectl get /app/nom --print-value-only)" = "vitrine"
+
+  - type: choice
+    title: "Et l'etcd du vrai cluster, celui de kubeadm, qui n'a pas d'option --auto-compaction-retention : qui le compacte ?"
+    hint: "Regarde les options de kube-apiserver qui commencent par --etcd- (kube-apiserver -h, ou la documentation). Sur le nœud : ps -ef | grep -o 'etcd-[a-z-]*' ne montre que celles qui sont réglées."
+    options:
+      - "Personne : il faut un CronJob de compaction"
+      - "kube-apiserver, toutes les 5 minutes par défaut (--etcd-compaction-interval)"
+      - "kubeadm, à chaque kubeadm upgrade"
+      - "etcd lui-même, toutes les heures, par défaut"
+      - "Le kubelet du control plane, au ramasse-miettes des images"
+    answer: "kube-apiserver, toutes les 5 minutes par défaut (--etcd-compaction-interval)"
+    solve: "true"
+    solution: |
+      # Le défaut d'etcd est --auto-compaction-retention=0 (pas de compaction automatique).
+      # C'est kube-apiserver qui compacte : --etcd-compaction-interval, 5m par défaut (0 désactive).
+      # Il ne défragmente pas : la défragmentation reste une tâche d'exploitation (membre par membre).

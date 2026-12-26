@@ -1,0 +1,239 @@
+---
+title: "Flux : la même idée, une autre architecture"
+description: "Flux comme boîte à outils de contrôleurs spécialisés : la source qui devient un artefact servi en HTTP, la Kustomization qui applique par server-side apply et corrige la dérive à chaque intervalle, le HelmRelease qui fait de vraies releases Helm, l'inventaire et le prune, et la comparaison point par point avec Argo CD (détection de dérive, multi-tenance, Helm, secrets, mémoire)."
+duration: 15
+---
+
+**Flux** est l'autre grand contrôleur GitOps, diplômé de la CNCF comme Argo CD. Il applique les mêmes quatre principes, mais avec un découpage très différent : au lieu d'un controller central qui surveille tout, une **boîte à outils** (*GitOps Toolkit*) de contrôleurs indépendants, chacun avec son CRD, qui communiquent par des objets et des événements Kubernetes. Comprendre ce découpage, c'est comprendre pourquoi Flux détecte la dérive autrement, et pourquoi on choisit l'un ou l'autre. Version figée : **Flux v2.10.2** (publiée le 10 décembre 2026).
+
+## Les contrôleurs
+
+| Contrôleur | Version (dans Flux 2.10.2) | CRD principaux | Rôle |
+| --- | --- | --- | --- |
+| `source-controller` | v1.10.3 | `GitRepository`, `OCIRepository`, `HelmRepository`, `HelmChart`, `Bucket` | récupère une source et la publie comme **artefact** (une archive `.tar.gz`) |
+| `kustomize-controller` | v1.10.3 | `Kustomization` | construit (Kustomize) et **applique** un dossier d'un artefact, déchiffre SOPS |
+| `helm-controller` | v1.7.3 | `HelmRelease` | installe et met à jour une **vraie** release Helm (SDK Helm v4.3.3) |
+| `notification-controller` | v1.10.2 | `Receiver`, `Alert`, `Provider` | reçoit les webhooks (Gitea, GitHub…), envoie les alertes |
+| `image-reflector-controller` et `image-automation-controller` | v1.3.1 | `ImageRepository`, `ImagePolicy`, `ImageUpdateAutomation` | surveillent un registre et **committent** le nouveau tag dans Git |
+| `source-watcher` | v2.3.2 | `ArtifactGenerator` | compose de nouveaux artefacts à partir d'autres sources |
+
+`flux install` installe par défaut les quatre premiers ; les contrôleurs d'images et `source-watcher` sont des extras (`--components-extra`). Le fichier `install.yaml` de la publication, lui, contient **les sept** : c'est celui qu'on applique sans la CLI. Chaque contrôleur demande 64 Mio de mémoire et est plafonné à 1 Gio.
+
+⟪à relever [R4-01] : mémoire mesurée des contrôleurs Flux au repos (4 composants par défaut, puis les 7 de install.yaml), à comparer avec Argo CD core (R2-01)⟫
+
+## Le trajet d'un commit
+
+<Etapes>
+<Etape title="GitRepository : de Git à un artefact">
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: boutique
+  namespace: flux-system
+spec:
+  interval: 1m
+  url: http://gitea-http.gitea.svc:3000/cursus/boutique.git
+  ref:
+    branch: main
+```
+
+Toutes les `interval`, `source-controller` interroge Git (délai maximal `timeout`, 60 s par défaut). Si la révision a changé, il clone, retire les fichiers inutiles (`.git/`, images, configuration de CI, et même `.sops.yaml`), emballe le reste dans une archive et la sert **en HTTP depuis son propre Pod**. Le statut donne l'adresse et l'empreinte :
+
+```yaml
+status:
+  artifact:
+    revision: main@sha1:363a6a8fe6a7f13e05d34c163b0ef02a777da20a
+    digest: sha256:e750c7a4…
+    url: http://source-controller.flux-system.svc.cluster.local./gitrepository/flux-system/boutique/363a6a8f….tar.gz
+```
+
+Puis `source-controller` émet un **événement**, que les contrôleurs consommateurs reçoivent.
+</Etape>
+<Etape title="Kustomization : de l'artefact au cluster">
+
+```yaml
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: boutique
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  timeout: 2m
+  sourceRef:
+    kind: GitRepository
+    name: boutique
+  path: ./envs/prod
+  targetNamespace: boutique
+  prune: true
+  wait: true
+```
+
+À la nouvelle révision (immédiatement, grâce à l'événement) et **toutes les `interval`** quoi qu'il arrive, `kustomize-controller` télécharge l'archive, lance `kustomize build` sur `path` (un `kustomization.yaml` est généré s'il n'y en a pas), déchiffre ce qui doit l'être, puis applique tout par **server-side apply**, en plusieurs étapes (CRD et namespaces d'abord, le reste ensuite). Avec `wait: true`, il attend que tous les objets soient prêts (au sens de *kstatus*, la convention de statut des objets Kubernetes), dans la limite de `timeout`.
+</Etape>
+<Etape title="Le statut">
+
+Le CRD `Kustomization` de Flux porte **le même nom** que le fichier `kustomization.yaml` de Kustomize, mais ce n'est pas la même chose : l'un est un objet de l'API qui pointe vers un dossier, l'autre est un fichier dans ce dossier. Le statut tient en une condition `Ready` :
+
+```bash
+$ kubectl -n flux-system get gitrepositories,kustomizations
+⟪à relever [R4-02] : READY True, STATUS « stored artifact for revision 'main@sha1:…' » et « Applied revision: main@sha1:… »⟫
+```
+</Etape>
+</Etapes>
+
+L'architecture est bien plus découplée que celle d'Argo CD : la source ne sait rien de qui la consomme, une même source peut nourrir dix `Kustomization`, et une `Kustomization` peut dépendre d'une autre (`dependsOn`) pour ordonner l'installation d'un opérateur avant ses objets. C'est l'équivalent des vagues, mais **entre objets Flux** plutôt qu'entre manifestes d'un même dossier.
+
+## La boucle de Flux : appliquer à chaque intervalle
+
+C'est **la** différence de fond avec Argo CD.
+
+Argo CD surveille en continu, par *watch*, tous les objets qu'il gère, et peut donc dire à tout moment « cet objet est `OutOfSync` », puis le corriger (ou pas, selon `selfHeal`). Flux **ne surveille pas** les objets qu'il a appliqués. À chaque `interval`, la `Kustomization` refait un server-side apply complet en dry-run, et corrige ce qui a changé. Les conséquences :
+
+- **La dérive dure jusqu'au prochain intervalle.** Avec `interval: 10m`, un `kubectl scale` reste en place jusqu'à 10 minutes. Il n'y a pas d'état « `OutOfSync` » à afficher entre deux passages : le statut dit seulement si le dernier passage a réussi.
+- **La correction n'est pas optionnelle.** Pas de `selfHeal` à activer : chaque passage remet l'état de Git. Pour qu'un champ ne soit pas repris, on annote l'objet (tableau ci-dessous) ou on ne met pas le champ dans Git.
+- **Le coût est prévisible.** Un passage par intervalle et par `Kustomization`, quel que soit le nombre de modifications dans le cluster. Argo CD, lui, paie un cache mémoire de tous les objets surveillés.
+
+Pour le *prune*, Flux tient un **inventaire** dans `status.inventory` : une entrée par objet appliqué, au format `<namespace>_<nom>_<groupe>_<kind>` plus la version. Un objet présent dans l'inventaire précédent et absent du nouveau rendu est supprimé (avec `prune: true`). Les objets portent aussi les labels `kustomize.toolkit.fluxcd.io/name` et `kustomize.toolkit.fluxcd.io/namespace`.
+
+```bash
+$ kubectl -n flux-system get kustomization boutique -o jsonpath='{range .status.inventory.entries[*]}{.id} {.v}{"\n"}{end}'
+⟪à relever [R4-03] : boutique_web_apps_Deployment v1, boutique_web__Service v1⟫
+```
+
+Les annotations qui changent le comportement d'un objet précis :
+
+| Annotation (ou label) | Valeurs | Effet |
+| --- | --- | --- |
+| `kustomize.toolkit.fluxcd.io/ssa` | `Override` (défaut), `Merge`, `IfNotPresent`, `Ignore` | `Merge` garde les champs ajoutés par d'autres ; `IfNotPresent` crée l'objet une fois puis n'y touche plus (un Secret rempli ensuite par cert-manager) ; `Ignore` ne l'applique pas |
+| `kustomize.toolkit.fluxcd.io/prune` | `Disabled` | ne jamais supprimer (namespaces, PVC) |
+| `kustomize.toolkit.fluxcd.io/force` | `Enabled` | recréer l'objet si un champ immuable change (un Job dont l'image change) |
+| `kustomize.toolkit.fluxcd.io/reconcile` | `disabled` | posé **dans le cluster** : Flux ne touche plus à cet objet (ni application, ni suppression), le bris de glace objet par objet |
+
+Pour la Kustomization entière : `spec.suspend: true`. Pour forcer un passage sans attendre l'intervalle, la CLI fait `flux reconcile kustomization boutique --with-source` ; sans la CLI, on pose une annotation, avec une valeur différente à chaque fois :
+
+```bash
+$ kubectl -n flux-system annotate --field-manager=flux-client-side-apply --overwrite kustomization/boutique reconcile.fluxcd.io/requestedAt="$(date +%s)"
+```
+
+Le *field manager* `flux-client-side-apply` n'est pas un détail : c'est le seul gestionnaire de champs que `kustomize-controller` ne considère pas comme une modification à défaire.
+
+### Expérience : la dérive selon Flux
+
+Même dépôt, même Deployment `web` (2 réplicas) que pour Argo CD, cette fois géré par la `Kustomization` ci-dessus avec `interval: 10m`.
+
+```bash
+$ kubectl -n boutique scale deployment web --replicas=5; date +%T
+$ kubectl -n boutique get deployment web -w
+⟪à relever [R4-04] : replicas reste à 5 jusqu'au prochain passage (heure mesurée), puis revient à 2 ; à comparer avec Argo CD + selfHeal (R2-08)⟫
+$ kubectl -n flux-system get events --field-selector involvedObject.kind=Kustomization --sort-by=.lastTimestamp | tail -3
+⟪à relever [R4-05] : événement « Deployment/boutique/web configured » puis « Reconciliation finished in …, next run in 10m0s »⟫
+```
+
+## HelmRelease : une vraie release Helm
+
+Argo CD **rend** un chart avec `helm template` et applique le YAML : pas de release, pas de hooks Helm (il les traduit en hooks Argo CD), `helm list` vide. Flux fait l'inverse : `helm-controller` utilise le **SDK Helm** et crée de vraies releases, avec leur historique dans des Secrets `sh.helm.release.v1.*` comme au chapitre 16, leurs hooks, `helm test`, et `helm rollback`.
+
+```yaml
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: podinfo
+  namespace: boutique
+spec:
+  interval: 15m
+  chart:
+    spec:
+      chart: podinfo
+      version: "7.0.*"             # plage semver : suit les correctifs 7.0.x
+      sourceRef:
+        kind: HelmRepository
+        name: podinfo
+        namespace: flux-system
+  values:
+    replicaCount: 2
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3                   # défaut : 0, c'est-à-dire aucune nouvelle tentative
+      strategy: rollback           # défaut : rollback
+  driftDetection:
+    mode: enabled                  # défaut : désactivé
+    ignore:
+      - paths: ["/spec/replicas"]
+        target:
+          kind: Deployment
+```
+
+Le `HelmRepository` `podinfo` pointe vers `https://stefanprodan.github.io/podinfo` (dernière version du chart : 7.0.0, celle de l'image utilisée au chapitre 26).
+
+Deux points qui surprennent : sans `driftDetection`, **un HelmRelease ne corrige pas la dérive** (il compare la release stockée à la configuration voulue, pas au cluster). Et un `upgrade` qui échoue n'est **pas réessayé** par défaut (`retries: 0`) : le HelmRelease reste en échec jusqu'au prochain changement. En production, on règle toujours `remediation`.
+
+La version de Helm compte : `helm-controller` v1.7.3 embarque Helm **v4.3.3**, comme le poste des labs (Helm 4.3.2). Argo CD 3.5 est aussi passé à Helm 4 ; certaines Applications ont changé de rendu (gestion des valeurs `null`), la note de mise à jour 3.4 → 3.5 en donne des exemples.
+
+## Réagir tout de suite : les webhooks
+
+Comme Argo CD, Flux interroge Git à intervalle. Pour réagir à un `git push` en une seconde, `notification-controller` expose des **Receivers** : un objet `Receiver` de type `gitea` (ou `github`, `gitlab`, `generic`…) publie un chemin secret, `/hook/<empreinte>`, qui, appelé par le serveur Git, déclenche immédiatement la relecture des sources listées. Contrairement au mode core d'Argo CD, ce point d'entrée existe dans l'installation de base.
+
+⟪à relever [R4-07] : statut d'un Receiver de type gitea (« Receiver initialised for path: /hook/… »), puis délai entre git push et « Applied revision » avec et sans webhook⟫
+
+## Argo CD ou Flux ?
+
+| | Argo CD | Flux |
+| --- | --- | --- |
+| Modèle | un controller central, une Application = source + destination | des contrôleurs spécialisés reliés par des objets (source → Kustomization ou HelmRelease) |
+| Dérive | **surveillée en continu** (*watch*) : écart visible en secondes ; correction si `selfHeal` | corrigée **à chaque intervalle** par server-side apply ; pas d'état « en écart » entre deux passages |
+| Comparaison | client (3 voies) ou serveur (dry-run SSA) | toujours dry-run SSA |
+| Helm | rendu (`helm template`), pas de release | vraie release (SDK Helm), hooks, tests, rollback |
+| Ordre | phases, vagues et hooks dans une Application | `dependsOn` entre Kustomizations et HelmReleases, `wait` |
+| Interface | interface web riche (hors mode core) | aucune dans le projet ; CLI `flux` |
+| Multi-tenance | AppProjects (et RBAC propre à Argo CD) | RBAC Kubernetes : chaque Kustomization agit avec le ServiceAccount de l'équipe (`serviceAccountName`, imposable) |
+| Multi-cluster | un Argo CD central pousse vers N clusters (identifiants dans des Secrets) | un Flux par cluster, chacun tire son dossier (ou `kubeConfig` pour piloter un autre cluster) |
+| Secrets SOPS | par plugin (KSOPS, helm-secrets, plugin de gestion de configuration) | **natif** (`spec.decryption`) |
+| Mise à jour d'images | Argo CD Image Updater (projet à part) | contrôleurs d'images intégrés (en extra) |
+| Coût mémoire | proportionnel au nombre d'objets surveillés (cache) | proportionnel au nombre d'objets Flux et à leur fréquence |
+
+Il n'y a pas de mauvais choix. Les équipes qui veulent une interface pour les développeurs et un point de contrôle central pour des dizaines de clusters choisissent souvent Argo CD. Les équipes plateforme qui veulent du « tout Kubernetes » (RBAC natif, pas d'API en plus), une installation par cluster et le chiffrement SOPS natif choisissent souvent Flux.
+
+## Les erreurs fréquentes
+
+**`Kustomization` en `Ready=False`, `kustomize build failed: … accumulating resources`** : un chemin faux dans `path` ou dans un `kustomization.yaml`. Le message cite le fichier ; reproduis avec `kubectl kustomize` sur ta copie du dépôt.
+
+**`dependency 'flux-system/infra' is not ready`** : la Kustomization attend une dépendance (`dependsOn`) qui n'est pas prête. Normal pendant l'installation ; bloquant si la dépendance est cassée.
+
+**`… field is immutable`** : un champ immuable a changé (le `selector` d'un Deployment, un Job). Annotation `kustomize.toolkit.fluxcd.io/force: Enabled`, ou `spec.force: true` pour toute la Kustomization (avec prudence).
+
+**`GitRepository` en `Ready=False`, `failed to checkout and determine revision: unable to clone … authentication required`** : dépôt privé sans `secretRef` (un Secret avec `username` et `password`).
+
+⟪à relever [R4-08] : messages exacts de ces trois erreurs sur le cluster d'expérience⟫
+
+**La modification à la main tient « un moment », puis disparaît** : c'est l'intervalle. Ce n'est pas aléatoire, c'est la prochaine exécution, annoncée dans l'événement « next run in ».
+
+## Essaie
+
+Dans le playground ([/playgrounds/kubernetes](/playgrounds/kubernetes)), qui a accès à Internet :
+
+```bash
+$ kubectl apply --server-side -f https://github.com/fluxcd/flux2/releases/download/v2.10.2/install.yaml
+$ kubectl -n flux-system wait --for=condition=Available deployment --all --timeout=180s
+```
+
+Puis crée un `GitRepository` sur `https://github.com/stefanprodan/podinfo` (branche `master`) et une `Kustomization` sur son dossier `./kustomize`, avec `interval: 2m`. Ensuite :
+
+1. Modifie le Deployment `podinfo` à la main et mesure le temps avant correction.
+2. Ajoute l'annotation `kustomize.toolkit.fluxcd.io/reconcile: disabled` sur le Deployment, recommence : la modification tient.
+3. Lis l'inventaire de la Kustomization, puis supprime-la avec `prune: true` : qu'advient-il des objets ?
+
+## À retenir
+
+- Flux est une boîte à outils : `source-controller` transforme Git en **artefact** servi en HTTP, `kustomize-controller` et `helm-controller` le consomment. Par défaut, quatre contrôleurs ; les contrôleurs d'images sont en option.
+- La `Kustomization` de Flux (un objet de l'API) n'est pas le `kustomization.yaml` de Kustomize (un fichier).
+- Flux **réapplique tout à chaque `interval`** par server-side apply : la dérive est corrigée au passage suivant, sans `selfHeal`, mais sans détection immédiate.
+- Le *prune* repose sur l'inventaire `status.inventory` ; les annotations `ssa`, `prune`, `force` et `reconcile` règlent le comportement objet par objet.
+- Un `HelmRelease` crée une vraie release Helm (SDK Helm 4) ; il ne corrige la dérive qu'avec `driftDetection.mode: enabled` et ne réessaie un `upgrade` raté qu'avec `remediation.retries`.
+- Argo CD et Flux appliquent les mêmes principes ; ils diffèrent sur la détection de dérive, Helm, la multi-tenance, le multi-cluster et SOPS.

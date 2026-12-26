@@ -1,0 +1,289 @@
+# Vidéo de l'étape securite-avancee/audit (muette) : une attaque reconstituée.
+# Fabrication : pnpm video:render content/cours/01-kubernetes/videos/attaque-reconstituee
+# Scénario de la leçon 03-audit : le Pod front (vitrine, SA front) sur node01 ; le ClusterRoleBinding
+# debug-temporaire donne le ClusterRole lecture-secrets (get, list sur les Secrets) à vitrine:front ;
+# l'attaquant lit le jeton, liste les Secrets (200), lit paiement/stripe-cle (200), tente de créer un Pod (403).
+# Les sorties sont reconstituées (aucun cluster pendant la panne Docker).
+# ⟪à relever⟫ sur cluster : nom du Pod, adresse du Pod, version de curl dans l'image, horodatages,
+# texte exact de authorization.k8s.io/reason et du message 403, à comparer avec la vidéo.
+# Ce fichier est produit par un script ; on peut l'éditer à la main.
+kicker: <b>kubernetes</b> · sécurité avancée
+
+scenes:
+  - title: Le point de départ
+    beats:
+      - text: Le Pod **front** tourne dans `vitrine`, sur node01, avec un **jeton** de ServiceAccount monté.
+        focus: [front, jeton]
+        set:
+          - {id: t-cmd, text: ""}
+      - text: Dans `paiement`, le Secret **stripe-cle** garde une clé d'API de paiement.
+        focus: [secret]
+      - text: Une liaison « pour déboguer », **debug-temporaire**, permet à front de lire tous les Secrets.
+        focus: [crb]
+        show: [l-crb-api]
+      - text: L'API server tient un **journal d'audit**, au niveau Metadata pour les Secrets.
+        focus: [api, audit]
+        show: [l-api-audit]
+  - title: L'attaque
+    beats:
+      - text: Une faille de l'appli donne un **shell** dans le conteneur. L'attaquant lit le jeton.
+        show: [tag-faille]
+        focus: [front, jeton, t]
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: S=/var/run/secrets/kubernetes.io/serviceaccount; T=$(cat $S/token)
+            at: 0.3
+            cps: 40
+        set:
+          - {id: t-out, text: "", at: 0}
+      - text: "Avec curl et ce jeton, il liste **tous les Secrets** du cluster : 200."
+        hide: [tag-faille]
+        show: [l-front-api, l-api-secret, tag-200]
+        focus: [front, api, secret, t]
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: |-
+              curl -s --cacert $S/ca.crt -H "Authorization: Bearer $T" https://kubernetes.default.svc/api/v1/secrets | grep \
+                '"namespace"' | sort -u
+            at: 0.3
+            cps: 55
+        flow:
+          - {path: l-front-api, at: 2.9, dur: 0.5}
+          - {path: l-api-secret, at: 3.4, dur: 0.5}
+          - {path: l-api-secret, at: 3.9, dur: 0.5, reverse: true}
+          - {path: l-front-api, at: 4.4, dur: 0.5, reverse: true}
+        set:
+          - {id: t-out, text: "", at: 0}
+          - id: t-out
+            text: |2-
+                    "namespace": "kube-system",
+                    "namespace": "paiement",
+                    "namespace": "rh",
+                    "namespace": "vitrine",
+            at: 4.9
+      - text: "Puis il lit la clé, paiement/stripe-cle : encore 200, la valeur en base64."
+        focus: [front, api, secret, crb, t]
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: |-
+              curl -s --cacert $S/ca.crt -H "Authorization: Bearer $T" \
+                https://kubernetes.default.svc/api/v1/namespaces/paiement/secrets/stripe-cle | grep '"cle"'
+            at: 0.3
+            cps: 55
+        flow:
+          - {path: l-front-api, at: 3.2, dur: 0.5}
+          - {path: l-crb-api, at: 3.2, dur: 0.5}
+          - {path: l-api-secret, at: 3.7, dur: 0.5}
+          - {path: l-api-secret, at: 4.2, dur: 0.5, reverse: true}
+          - {path: l-front-api, at: 4.7, dur: 0.5, reverse: true}
+        set:
+          - {id: t-out, text: "", at: 0}
+          - {id: t-out, text: '    "cle": "<span class="ko">c2tfbGl2ZV81MUhxWjJ…</span>"', at: 5.2}
+      - text: "Créer un Pod ? **403** : la liaison ne donne que la lecture. Mais la clé est déjà lue."
+        hide: [tag-200]
+        show: [tag-403]
+        focus: [front, api, t]
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: |-
+              curl -s --cacert $S/ca.crt -H "Authorization: Bearer $T" https://kubernetes.default.svc/api/v1/namespaces/vitrine/pods \
+                -X POST -d @pod.json -H 'Content-Type: application/json'
+            at: 0.3
+            cps: 55
+        flow:
+          - {path: l-front-api, at: 3.7, dur: 0.5}
+          - {path: l-front-api, at: 4.2, dur: 0.5, reverse: true}
+        set:
+          - {id: t-out, text: "", at: 0}
+          - id: t-out
+            text: |-
+              <span class="ko">  "message": "pods is forbidden: User \"system:serviceaccount:vitrine:front\" cannot create resource \"pods\" …",</span>
+              <span class="ko">  "code": 403</span>
+            at: 4.7
+  - title: La trace
+    beats:
+      - text: Chaque requête a laissé un **événement** dans audit.log. Qui ? front. Quoi ? un `get` sur stripe-cle.
+        hide: [tag-403]
+        focus: [api, audit, t]
+        flow:
+          - {path: l-api-audit, at: 0.7, dur: 0.5}
+          - {path: l-api-audit, at: 1.2, dur: 0.5}
+          - {path: l-api-audit, at: 1.7, dur: 0.5}
+        type:
+          - {id: t-cmd, before: "", text: "", at: 0.4}
+        set:
+          - {id: t-file, text: audit.log · la lecture de stripe-cle (extrait), at: 0.4}
+          - id: t-out
+            text: |-
+              <span class="amber">"verb": "get",  "objectRef": {"resource": "secrets", "namespace": "paiement", "name": "stripe-cle"},</span>
+              <span class="amber">"user": {"username": "system:serviceaccount:vitrine:front",</span>
+                       "extra": {"authentication.kubernetes.io/pod-name": ["front-7d9c8b6f5-x2k4q"],
+                                 "authentication.kubernetes.io/node-name": ["node01"], …}},
+              "sourceIPs": ["10.244.1.17"],  "userAgent": "curl/8.14.1",  "responseStatus": {"code": 200},
+              "annotations": {"authorization.k8s.io/decision": "allow", "authorization.k8s.io/reason":
+                "RBAC: allowed by ClusterRoleBinding \"debug-temporaire\" of ClusterRole \"lecture-secrets\" to ServiceAccount \"front/vitrine\""}
+            at: 0.4
+      - text: D'où ? `user.extra` nomme le **Pod** et le **nœud** ; le client est curl.
+        focus: [audit, front, t]
+        set:
+          - id: t-out
+            text: |-
+              "verb": "get",  "objectRef": {"resource": "secrets", "namespace": "paiement", "name": "stripe-cle"},
+              "user": {"username": "system:serviceaccount:vitrine:front",
+              <span class="amber">         "extra": {"authentication.kubernetes.io/pod-name": ["front-7d9c8b6f5-x2k4q"],</span>
+              <span class="amber">                   "authentication.kubernetes.io/node-name": ["node01"], …}},</span>
+              <span class="amber">"sourceIPs": ["10.244.1.17"],  "userAgent": "curl/8.14.1",  "responseStatus": {"code": 200},</span>
+              "annotations": {"authorization.k8s.io/decision": "allow", "authorization.k8s.io/reason":
+                "RBAC: allowed by ClusterRoleBinding \"debug-temporaire\" of ClusterRole \"lecture-secrets\" to ServiceAccount \"front/vitrine\""}
+      - text: Grâce à quoi ? `authorization.k8s.io/reason` cite la **liaison RBAC** exacte.
+        focus: [audit, crb, t]
+        set:
+          - id: t-out
+            text: |-
+              "verb": "get",  "objectRef": {"resource": "secrets", "namespace": "paiement", "name": "stripe-cle"},
+              "user": {"username": "system:serviceaccount:vitrine:front",
+                       "extra": {"authentication.kubernetes.io/pod-name": ["front-7d9c8b6f5-x2k4q"],
+                                 "authentication.kubernetes.io/node-name": ["node01"], …}},
+              "sourceIPs": ["10.244.1.17"],  "userAgent": "curl/8.14.1",  "responseStatus": {"code": 200},
+              <span class="amber">"annotations": {"authorization.k8s.io/decision": "allow", "authorization.k8s.io/reason":</span>
+              <span class="amber">  "RBAC: allowed by ClusterRoleBinding \"debug-temporaire\" of ClusterRole \"lecture-secrets\" to ServiceAccount \"front/vitrine\""}</span>
+      - text: "La valeur de la clé n'y est pas : au niveau **Metadata**, aucun corps n'est écrit."
+        show: [tag-meta]
+        focus: [audit, secret, t]
+        set:
+          - id: t-out
+            text: |-
+              "verb": "get",  "objectRef": {"resource": "secrets", "namespace": "paiement", "name": "stripe-cle"},
+              "user": {"username": "system:serviceaccount:vitrine:front",
+                       "extra": {"authentication.kubernetes.io/pod-name": ["front-7d9c8b6f5-x2k4q"],
+                                 "authentication.kubernetes.io/node-name": ["node01"], …}},
+              "sourceIPs": ["10.244.1.17"],  "userAgent": "curl/8.14.1",  "responseStatus": {"code": 200},
+              "annotations": {"authorization.k8s.io/decision": "allow", "authorization.k8s.io/reason":
+                "RBAC: allowed by ClusterRoleBinding \"debug-temporaire\" of ClusterRole \"lecture-secrets\" to ServiceAccount \"front/vitrine\""}
+  - title: L'enquête avec jq
+    beats:
+      - text: "Sur controlplane, on enquête avec **jq** : quels Secrets front a-t-il touchés ?"
+        hide: [tag-meta]
+        focus: [audit, t]
+        set:
+          - {id: t-file, text: controlplane · /var/log/kubernetes/audit, at: 0}
+          - {id: t-out, text: "", at: 0}
+          - id: t-out
+            text: |-
+              <span class="muted">2026-12-12T09:14:03.118Z</span>	list	*	*	<span class="ok">200</span>
+              <span class="muted">2026-12-12T09:14:21.540Z</span>	get	paiement	stripe-cle	<span class="ok">200</span>
+            at: 2.9
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: |-
+              jq -r 'select(.objectRef.resource=="secrets" and .user.username=="system:serviceaccount:vitrine:front") | [.requestReceivedTimestamp, .verb, \
+                (.objectRef.namespace // "*"), (.objectRef.name // "*"), .responseStatus.code] | @tsv' audit.log
+            at: 0.3
+            cps: 110
+      - text: Depuis quel Pod, quelle adresse, quel client ?
+        focus: [audit, front, t]
+        set:
+          - {id: t-out, text: "", at: 0}
+          - {id: t-out, text: front-7d9c8b6f5-x2k4q	10.244.1.17	<span class="amber">curl/8.14.1</span>, at: 2.4}
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: |-
+              jq -r 'select(.user.username=="system:serviceaccount:vitrine:front") | [.user.extra["authentication.kubernetes.io/pod-name"][0], .sourceIPs[0], \
+                .userAgent] | @tsv' audit.log | sort -u
+            at: 0.3
+            cps: 110
+      - text: Par quelle liaison RBAC ?
+        focus: [audit, crb, t]
+        set:
+          - {id: t-out, text: "", at: 0}
+          - id: t-out
+            text: 'RBAC: allowed by ClusterRoleBinding <span class="amber">"debug-temporaire"</span> of ClusterRole "lecture-secrets" to ServiceAccount "front/vitrine"'
+            at: 2.3
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: |-
+              jq -r 'select(.user.username=="system:serviceaccount:vitrine:front" and .objectRef.resource=="secrets") | \
+                .annotations["authorization.k8s.io/reason"]' audit.log | sort -u
+            at: 0.3
+            cps: 110
+      - text: Qui a créé cette liaison, et quand ? La chronologie est complète.
+        focus: [audit, crb, t]
+        set:
+          - {id: t-out, text: "", at: 0}
+          - {id: t-out, text: '{"quand":"2026-11-28T16:02:11.903Z","qui":"kubernetes-admin"}', at: 2}
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: "jq -c 'select(.objectRef.name==\"debug-temporaire\" and .verb==\"create\") | {quand: .requestReceivedTimestamp, qui: .user.username}' audit.log"
+            at: 0.3
+            cps: 110
+  - title: La parade
+    beats:
+      - text: "Supprimer **debug-temporaire**, puis changer la clé : la lecture est faite, rien ne l'annule."
+        focus: [crb, secret, t]
+        hide: [l-crb-api]
+        set:
+          - {id: t-file, text: controlplane · kubectl, at: 0}
+          - {id: t-out, text: "", at: 0}
+          - {id: secret-role, text: nouvelle clé · l'ancienne est révoquée, at: 2.4}
+          - {id: t-out, text: clusterrolebinding.rbac.authorization.k8s.io "debug-temporaire" deleted, at: 2}
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: kubectl delete clusterrolebinding debug-temporaire
+            at: 0.3
+            cps: 40
+        cls:
+          - {id: crb, add: retire, at: 2}
+          - {id: secret, add: neuf, at: 2.4}
+      - text: "Redéployer front : les anciens Pods partent, leurs jetons liés ne valent plus rien."
+        focus: [front, jeton, t]
+        show: [tag-fix]
+        set:
+          - {id: t-out, text: "", at: 0}
+          - {id: t-out, text: deployment.apps/front restarted, at: 2}
+          - {id: front-name, text: front-5c6f9d7b8-m4t2w, at: 2.6}
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: kubectl -n vitrine rollout restart deployment front
+            at: 0.3
+            cps: 40
+      - text: "Le même curl, avec un jeton neuf : **403**. Reste à corriger la faille de l'appli."
+        hide: [tag-fix]
+        show: [tag-403]
+        focus: [front, api, t]
+        set:
+          - {id: t-file, text: shell dans le conteneur front · vitrine, at: 0}
+          - {id: t-out, text: "", at: 0}
+          - {id: t-out, text: '<span class="ko">  "code": 403</span>', at: 3.5}
+        type:
+          - id: t-cmd
+            before: '<span class="p">$</span> '
+            text: 'curl -s --cacert $S/ca.crt -H "Authorization: Bearer $T" https://kubernetes.default.svc/api/v1/secrets | grep code'
+            at: 0.3
+            cps: 55
+        flow:
+          - {path: l-front-api, at: 2.5, dur: 0.5}
+          - {path: l-front-api, at: 3, dur: 0.5, reverse: true}
+      - text: "Prévenir : `automountServiceAccountToken: false`, des droits au plus juste, et Falco pour alerter."
+        hide: [tag-403]
+        focus: [jeton, crb]
+        set:
+          - {id: jeton-name, text: pas de jeton monté, at: 0.6}
+        cls:
+          - {id: jeton, add: retire, at: 0.6}
+  - title: En résumé
+    beats:
+      - text: "L'audit ne bloque rien : il permet de **reconstituer**, puis de réparer."
+        hold: 7
+        hide: [n1, front, jeton, cp, api, audit, ns-pay, secret, crb, t, l-front-api, l-api-secret, l-api-audit]
+        show: [recap]
+        focus: []

@@ -1,0 +1,503 @@
+---
+title: "Construire une plateforme interne : chemins balisés, Crossplane, Backstage"
+description: "Ce qu'une plateforme interne apporte aux équipes, les chemins balisés, et l'API Kubernetes comme interface. Crossplane 2.5 sans cloud : une XRD, une Composition en pipeline de fonctions, des objets Kubernetes composés directement (une Equipe, une AppWeb), le RBAC qu'il faut lui donner et le piège de la disponibilité. Quand provider-kubernetes et provider-helm servent encore. Backstage en concepts : catalogue, modèles, plugin Kubernetes."
+duration: 18
+---
+
+Une équipe produit qui veut mettre en ligne un service doit aujourd'hui savoir écrire un Deployment correct (requests, limits, probes, securityContext `restricted`), un Service, une NetworkPolicy, des règles d'alerte, une Application Argo CD, et connaître les conventions de labels de l'entreprise. Vingt équipes, vingt façons de le faire, et autant de tickets pour l'équipe plateforme.
+
+L'**ingénierie de plateforme** (*platform engineering*) prend le problème à l'envers : l'équipe plateforme construit un **produit interne** dont les utilisateurs sont les autres équipes. Ce produit, la **plateforme interne de développement** (*Internal Developer Platform*), offre des **chemins balisés** (*golden paths*) : une façon recommandée, outillée et maintenue de faire une chose courante.
+
+## Les chemins balisés
+
+Un chemin balisé, c'est par exemple :
+
+- « **une nouvelle équipe** » : un objet `Equipe`, et la plateforme fournit namespaces, quotas, droits, réseau (les [leçons 1](/parcours/kubernetes/plateforme/multi-tenance) et [2](/parcours/kubernetes/plateforme/garde-fous-par-equipe)) ;
+- « **une appli web** » : une image et un nombre de réplicas, et la plateforme écrit le Deployment conforme, le Service, les probes, la supervision ;
+- « **une base PostgreSQL** » : une taille et une version, et la plateforme s'appuie sur l'opérateur CloudNativePG ([chapitre 20](/parcours/kubernetes/operateurs/utiliser-des-operateurs)).
+
+Trois propriétés le distinguent d'un simple modèle à copier :
+
+| Propriété | Ce qu'elle veut dire |
+| --- | --- |
+| **abstrait** | l'équipe déclare **ce qu'elle veut** (une appli web), pas **comment** (12 objets Kubernetes) |
+| **maintenu** | quand la plateforme change ses règles (une nouvelle probe obligatoire), toutes les applis suivent, sans PR dans vingt dépôts |
+| **optionnel** | une équipe qui a un besoin particulier peut sortir du chemin et écrire ses objets elle-même, dans les limites des garde-fous |
+
+Le dernier point compte : un chemin balisé n'est pas une prison. Les garde-fous (quotas, politiques d'admission) s'appliquent à tous ; le chemin balisé est seulement la voie la plus facile pour les respecter.
+
+## Trois couches
+
+Une plateforme interne se lit en trois couches :
+
+| Couche | Rôle | Outils de ce cours |
+| --- | --- | --- |
+| **Interface** | là où l'équipe demande : un formulaire, un dépôt Git, une CLI | Backstage, Git ([chapitre 28](/parcours/kubernetes/gitops/principes-gitops)) |
+| **API** | le contrat : ce qu'on peut demander, avec quel schéma, et où lire l'état | des CRD : Crossplane (XRD), ou un opérateur maison |
+| **Implémentation** | ce qui fabrique et maintient les vrais objets | Compositions Crossplane, opérateurs, Kyverno, Argo CD |
+
+Pourquoi l'**API Kubernetes** comme contrat ? Parce qu'elle donne gratuitement tout ce qu'une API interne doit avoir : un schéma validé (OpenAPI et CEL, [chapitre 19](/parcours/kubernetes/crd/validation-cel)), le RBAC, l'audit, le `status`, `kubectl`, le GitOps, les watches pour l'automatisation. Une demande d'équipe devient un objet versionné dans Git, appliqué par Argo CD, et dont le statut dit s'il est prêt.
+
+## Crossplane 2.5
+
+**Crossplane** (projet CNCF) est né pour piloter le cloud depuis Kubernetes : une base RDS ou un bucket S3 deviennent des objets Kubernetes (*managed resources*), réconciliés par des *providers*. Sa partie la plus utile pour une plateforme, pourtant, n'a pas besoin de cloud : la **composition**, qui permet de définir ses propres API et de les traduire en d'autres objets.
+
+Version de ce cours : **Crossplane v2.5.0** (24 novembre 2026). Le projet publie une version par trimestre et maintient les trois dernières (neuf mois chacune) ; la v2.5 marque la fin de vie de la branche 1.x (v1.20).
+
+### Ce qui a changé en v2
+
+Beaucoup de tutoriels décrivent Crossplane 1.x. Les différences qui comptent :
+
+| Crossplane 1.x | Crossplane 2.x |
+| --- | --- |
+| les composites (XR) étaient cluster-scoped ; les équipes passaient par des **claims** namespacés | les XR sont **namespacés** par défaut (`scope: Namespaced`) ; les claims n'existent plus dans l'API v2 des XRD (seulement en mode compatibilité `LegacyCluster`, par l'API v1) |
+| on composait surtout des *managed resources* ; un Deployment demandait provider-kubernetes et un objet `Object` | une Composition compose **n'importe quelle ressource Kubernetes** directement |
+| Compositions en mode `Resources` (patch-and-transform intégré) | mode **`Pipeline`** seulement : une suite de **fonctions** |
+| `ControllerConfig`, stockage externe des secrets | retirés (`DeploymentRuntimeConfig` à la place) |
+
+En alpha, derrière des options, la v2 ajoute les **Operations** (`Operation`, `CronOperation`, `WatchOperation`) : des pipelines de fonctions lancés une fois, à heure fixe ou sur un événement, pour des tâches d'exploitation.
+
+### Installer
+
+```bash
+$ helm install crossplane crossplane --repo https://charts.crossplane.io/stable --version 2.5.0 -n crossplane-system --create-namespace
+⟪à relever : sortie de helm install, cluster de lab⟫
+$ kubectl get deploy -n crossplane-system
+⟪à relever : crossplane et crossplane-rbac-manager prêts⟫
+```
+
+Deux Deployments : `crossplane` (le moteur de composition et le gestionnaire de paquets) et `crossplane-rbac-manager` (qui fabrique les ClusterRoles des API que tu crées). Le chart leur réserve 100m de CPU et 256 Mio chacun, avec des limites de 1 Gio et 512 Mio.
+
+```bash
+⟪à relever : mémoire de travail des Pods crossplane et crossplane-rbac-manager (crictl stats), au repos puis avec les deux Compositions de la leçon⟫
+```
+
+### Les quatre objets
+
+| Objet | API | Rôle |
+| --- | --- | --- |
+| **CompositeResourceDefinition** (XRD) | `apiextensions.crossplane.io/v2` | définit ta nouvelle API : groupe, kind, schéma, portée. Crossplane en fait une CRD |
+| **Composition** | `apiextensions.crossplane.io/v1` | dit comment transformer un objet de ton API en d'autres objets : un pipeline de fonctions |
+| **Function** | `pkg.crossplane.io/v1` | un paquet OCI (une image) que Crossplane lance en Pod et appelle en gRPC à chaque réconciliation |
+| **composite resource** (XR) | ton groupe | une demande concrète : `Equipe delta`, `AppWeb vitrine` |
+
+Les fonctions s'installent comme des paquets, avec une référence **complète** (Crossplane v2 n'a plus de registre par défaut) :
+
+```yaml title="functions.yaml"
+apiVersion: pkg.crossplane.io/v1
+kind: Function
+metadata:
+  name: function-go-templating
+spec:
+  package: xpkg.crossplane.io/crossplane-contrib/function-go-templating:v0.13.3
+---
+apiVersion: pkg.crossplane.io/v1
+kind: Function
+metadata:
+  name: function-patch-and-transform
+spec:
+  package: xpkg.crossplane.io/crossplane-contrib/function-patch-and-transform:v0.11.3
+```
+
+```bash
+$ kubectl get functions
+⟪à relever : colonnes INSTALLED, HEALTHY, PACKAGE, et les Pods de fonctions dans crossplane-system⟫
+```
+
+## Exemple 1 : l'API `Equipe`
+
+La [leçon 2](/parcours/kubernetes/plateforme/garde-fous-par-equipe) a fabriqué le socle d'une équipe avec Kyverno. La même chose avec Crossplane, avec en plus un **statut** dans l'objet.
+
+L'XRD : une API **cluster-scoped**, puisqu'elle crée un Namespace. Un XR namespacé ne peut composer que des objets de **son** namespace ; depuis la v2.5, même une fonction qui force `metadata.namespace` ne contourne plus cette règle.
+
+```yaml title="xrd-equipe.yaml"
+apiVersion: apiextensions.crossplane.io/v2
+kind: CompositeResourceDefinition
+metadata:
+  name: equipes.plateforme.cursus.dev
+spec:
+  scope: Cluster
+  group: plateforme.cursus.dev
+  names:
+    kind: Equipe
+    plural: equipes
+  versions:
+    - name: v1alpha1
+      served: true
+      referenceable: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [groupe]
+              properties:
+                groupe:
+                  type: string
+                taille:
+                  type: string
+                  enum: [s, m, l]
+                  default: s
+            status:
+              type: object
+              properties:
+                namespace:
+                  type: string
+```
+
+- `metadata.name` doit valoir `<plural>.<group>` ; `group` et `names` ne se changent plus ensuite ;
+- `spec.crossplane`, `status.crossplane` et `status.conditions` sont réservés à Crossplane (la v2.5 a ajouté `status.crossplane` à la liste) ;
+- le schéma est un vrai schéma OpenAPI : `enum` et `default` sont appliqués par l'API server avant que Crossplane voie l'objet.
+
+La Composition, avec **function-go-templating** : un modèle Go (la syntaxe des charts Helm, fonctions Sprig comprises) qui produit plusieurs documents YAML. Extrait :
+
+```yaml title="composition-equipe.yaml (extrait)"
+apiVersion: apiextensions.crossplane.io/v1
+kind: Composition
+metadata:
+  name: equipe-socle
+spec:
+  compositeTypeRef:
+    apiVersion: plateforme.cursus.dev/v1alpha1
+    kind: Equipe
+  mode: Pipeline
+  pipeline:
+    - step: socle
+      functionRef:
+        name: function-go-templating
+      input:
+        apiVersion: gotemplating.fn.crossplane.io/v1beta1
+        kind: GoTemplate
+        source: Inline
+        inline:
+          options: [missingkey=error]
+          template: |
+            {{- $xr := .observed.composite.resource }}
+            {{- $nom := $xr.metadata.name }}
+            {{- $tailles := dict "s" (dict "cpu" "4" "mem" "8Gi" "pods" "20") "m" (dict "cpu" "8" "mem" "16Gi" "pods" "50") "l" (dict "cpu" "16" "mem" "32Gi" "pods" "100") }}
+            {{- $q := get $tailles $xr.spec.taille }}
+            apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: {{ $nom }}
+              labels:
+                cursus.dev/equipe: {{ $nom }}
+                pod-security.kubernetes.io/enforce: baseline
+                pod-security.kubernetes.io/warn: restricted
+              annotations:
+                gotemplating.fn.crossplane.io/composition-resource-name: namespace
+                gotemplating.fn.crossplane.io/ready: "True"
+            ---
+            apiVersion: v1
+            kind: ResourceQuota
+            metadata:
+              name: quota-equipe
+              namespace: {{ $nom }}
+              annotations:
+                gotemplating.fn.crossplane.io/composition-resource-name: quota
+                gotemplating.fn.crossplane.io/ready: "True"
+            spec:
+              hard:
+                requests.cpu: "{{ get $q "cpu" }}"
+                requests.memory: {{ get $q "mem" }}
+                pods: "{{ get $q "pods" }}"
+                services.nodeports: "0"
+            # … LimitRange, NetworkPolicy et RoleBinding, sur le même modèle
+            ---
+            apiVersion: plateforme.cursus.dev/v1alpha1
+            kind: Equipe
+            status:
+              namespace: {{ $nom }}
+```
+
+- **`.observed.composite.resource`** est l'XR tel qu'il est dans le cluster. La fonction reçoit aussi les objets déjà composés (`.observed.resources`), ce qui permet de recopier un état dans le statut ;
+- **`composition-resource-name`** donne à chaque objet un nom **stable** dans la composition. C'est par lui que Crossplane reconnaît, à la réconciliation suivante, qu'il s'agit du même objet. Sans cette annotation, la fonction ne compose rien ;
+- **`ready: "True"`** : voir le piège plus bas ;
+- **le dernier document**, du kind de l'XR lui-même, ne crée rien : il écrit dans le **statut** de l'XR.
+
+Le rendu de ce modèle a été vérifié avec le moteur de modèles de Helm (même langage, mêmes fonctions Sprig) ; les six documents sont valides. Le fichier complet est dans les sources du chapitre (`manifestes/crossplane/11-composition-equipe.yaml`).
+
+### Le droit de composer
+
+Crossplane v2 sait composer n'importe quel kind, mais son ServiceAccount n'a pas le droit de tout créer. D'office, il gère les ressources de ses providers et de tes XRD, plus quelques types dont il a besoin (Deployments, Services, ConfigMaps, Secrets, ServiceAccounts, événements). Pas les Namespaces, ni les quotas, ni les NetworkPolicies, ni les RoleBindings. On le lui donne par un ClusterRole **agrégé** au sien :
+
+```yaml title="rbac-crossplane.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: equipe:aggregate-to-crossplane
+  labels:
+    rbac.crossplane.io/aggregate-to-crossplane: "true"
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "resourcequotas", "limitranges"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    verbs: ["bind"]
+    resourceNames: ["edit"]
+```
+
+Les sept verbes ne sont pas un excès de zèle : avant de composer un type, le moteur vérifie qu'il a **chacun** de `get, list, watch, create, update, patch, delete`. Et on retrouve le `bind` de la leçon 2 : Crossplane, comme le background controller de Kyverno, ne peut distribuer `edit` que s'il en a le droit. Sans ce ClusterRole, l'XR reste `SYNCED False`, avec deux événements : `cannot compose resources: cannot apply composed resource "namespace"…` et, plus explicite, un événement `RoleBasedAccessControl` qui liste les verbes manquants.
+
+```bash
+$ kubectl apply -f equipe-delta.yaml
+$ kubectl get equipes
+⟪à relever : NAME delta, SYNCED, READY, COMPOSITION equipe-socle, TAILLE m (avant puis après le ClusterRole agrégé)⟫
+$ kubectl describe equipe delta | tail -8
+⟪à relever : événements RoleBasedAccessControl et ComposeResources avant le ClusterRole⟫
+$ kubectl get equipe delta -o jsonpath='{.status.namespace}{"\n"}{.spec.crossplane.resourceRefs}{"\n"}'
+⟪à relever : statut et références des objets composés⟫
+$ kubectl get quota,limitrange,networkpolicy,rolebinding -n delta
+⟪à relever⟫
+```
+
+Chaque objet composé porte une **ownerReference** vers l'XR. Supprimer l'`Equipe` supprime le namespace et tout ce qu'il contient, par le ramasse-miettes ([chapitre 18](/parcours/kubernetes/api-en-profondeur/finalizers-et-gc)). Pour un vrai environnement d'équipe, c'est une raison de protéger les objets `Equipe` (droits de suppression réservés, ou une politique d'admission qui refuse leur suppression tant que le namespace contient des Pods).
+
+### Le piège de la disponibilité
+
+Un XR est `READY` quand **tous** ses objets composés le sont. Pour un Deployment, c'est clair (condition `Available`). Mais un ResourceQuota, une LimitRange, une NetworkPolicy ou un RoleBinding n'ont **aucune** condition `Ready`. Par défaut, function-patch-and-transform attend une condition `Ready=True` : avec ces objets, l'XR reste `READY False` pour toujours, alors que tout fonctionne. function-auto-ready (v0.7.5) connaît les Namespaces, Services, Deployments, mais pas les quotas, LimitRanges, NetworkPolicies ni RoleBindings.
+
+Les solutions : l'annotation `gotemplating.fn.crossplane.io/ready: "True"` dans un modèle Go (ce qu'on a fait), ou `readinessChecks: [{type: None}]` dans patch-and-transform. Pour le Namespace, un contrôle plus honnête : `MatchString` sur `status.phase` égal à `Active`.
+
+## Exemple 2 : l'API `AppWeb`, namespacée
+
+Le chemin balisé « appli web » : l'équipe donne une image et un nombre de réplicas, dans **son** namespace. API namespacée (`scope: Namespaced`, le défaut), et Composition avec **function-patch-and-transform**, la forme la plus proche de l'ancien Crossplane :
+
+```yaml title="composition-appweb.yaml (extrait)"
+    - step: deployment-et-service
+      functionRef:
+        name: function-patch-and-transform
+      input:
+        apiVersion: pt.fn.crossplane.io/v1beta1
+        kind: Resources
+        resources:
+          - name: deployment
+            base:
+              apiVersion: apps/v1
+              kind: Deployment
+              spec:
+                template:
+                  spec:
+                    securityContext:
+                      runAsNonRoot: true
+                      seccompProfile: {type: RuntimeDefault}
+                    containers:
+                      - name: app
+                        ports: [{containerPort: 8080}]
+                        resources:
+                          requests: {cpu: 100m, memory: 128Mi}
+                          limits: {memory: 256Mi}
+                        readinessProbe:
+                          httpGet: {path: /, port: 8080}
+            patches:
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.image
+                toFieldPath: spec.template.spec.containers[0].image
+              - type: FromCompositeFieldPath
+                fromFieldPath: spec.replicas
+                toFieldPath: spec.replicas
+              - type: ToCompositeFieldPath
+                fromFieldPath: status.availableReplicas
+                toFieldPath: status.replicasDisponibles
+            readinessChecks:
+              - type: MatchCondition
+                matchCondition: {type: Available, status: "True"}
+```
+
+Tout ce que l'équipe n'a pas à savoir (securityContext `restricted`, requests, probe) est dans la `base`. Les `patches` recopient dans un sens (`FromCompositeFieldPath` : de l'XR vers l'objet) ou dans l'autre (`ToCompositeFieldPath` : de l'état de l'objet vers le statut de l'XR). Aucune RBAC supplémentaire : Crossplane gère déjà les Deployments et les Services.
+
+```yaml title="vitrine.yaml"
+apiVersion: plateforme.cursus.dev/v1alpha1
+kind: AppWeb
+metadata:
+  name: vitrine
+  namespace: delta
+spec:
+  image: nginxinc/nginx-unprivileged:1.27
+  replicas: 2
+```
+
+```bash
+$ kubectl apply -f vitrine.yaml
+$ kubectl get appweb -n delta
+⟪à relever : SYNCED True, READY False puis True quand le Deployment est Available⟫
+$ kubectl get composite -A
+⟪à relever : la catégorie composite liste Equipe et AppWeb ensemble⟫
+$ kubectl get deploy,svc -n delta -l app.kubernetes.io/name=vitrine
+⟪à relever : noms générés (vitrine-xxxxx) des objets composés⟫
+```
+
+L'objet `AppWeb` n'a que deux champs : la surface d'erreur de l'équipe aussi. Et quand la plateforme décide qu'il faut une `livenessProbe` partout, elle modifie la Composition : tous les `AppWeb` sont réconciliés et suivent.
+
+Pour déboguer, la CLI de Crossplane (dépôt séparé `crossplane/cli`, v2.5.1) affiche l'arbre d'un XR et l'état de chaque objet : `crossplane resource trace appweb vitrine -n delta` (la commande s'appelait `crossplane beta trace` avant la CLI 2.3).
+
+## provider-kubernetes et provider-helm : quand servent-ils encore ?
+
+En v1, composer un objet Kubernetes passait par **provider-kubernetes** (un objet `Object` qui enveloppe un manifeste). En v2, ce n'est plus nécessaire pour le cluster **local**. Les providers restent utiles :
+
+- **un autre cluster** : `Object` (provider-kubernetes v1.4.1, API namespacée `kubernetes.m.crossplane.io/v1alpha1`) ou `Release` (provider-helm v1.5.0, `helm.m.crossplane.io/v1beta1`) avec un `ProviderConfig` qui pointe vers un kubeconfig distant. Une Composition peut ainsi créer un cluster cloud **et** y installer ses composants ;
+- **une release Helm** gérée comme un objet : un chart tiers (Redis, une base) déclaré dans une Composition ;
+- **observer sans gérer** : `managementPolicies: ["Observe"]` importe l'état d'un objet existant pour le recopier dans un statut.
+
+```yaml title="release-redis.yaml (exemple, non testé)"
+apiVersion: helm.m.crossplane.io/v1beta1
+kind: Release
+metadata:
+  name: cache
+  namespace: delta
+spec:
+  forProvider:
+    chart:
+      name: redis
+      repository: oci://registry-1.docker.io/bitnamicharts
+      version: ⟪à relever : version du chart redis choisie et testée⟫
+    values:
+      architecture: standalone
+  providerConfigRef:
+    kind: ClusterProviderConfig
+    name: local
+```
+
+Le provider a besoin de droits dans le cluster cible : la documentation fournit un exemple qui lie son ServiceAccount à `cluster-admin`, par un `DeploymentRuntimeConfig`. Pour une plateforme, restreins-les aux namespaces d'équipes.
+
+## Backstage, en concepts
+
+Crossplane fournit l'API. Il manque l'**interface** : un endroit où une équipe découvre ce qui existe et le demande sans écrire de YAML. C'est le rôle d'un **portail interne**, et **Backstage** (créé par Spotify, projet CNCF en incubation) est le plus répandu. Version courante : **v1.57.4** (27 novembre 2026). Backstage n'est pas un produit qu'on installe tel quel : c'est un **cadre** (*framework*) en TypeScript, avec lequel on construit son portail en ajoutant des plugins. Depuis la 1.31, son nouveau système de backend est stable ; en 1.57, le nouveau système de frontend a atteint sa 1.0.
+
+On ne l'installe pas dans ce cours (une appli Node.js et une base PostgreSQL), mais trois concepts éclairent toute plateforme.
+
+### Le catalogue
+
+Chaque dépôt décrit ce qu'il contient dans un fichier `catalog-info.yaml`, que Backstage lit :
+
+```yaml title="catalog-info.yaml"
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: vitrine
+  description: Le site vitrine de l'équipe delta
+  annotations:
+    backstage.io/kubernetes-label-selector: 'app.kubernetes.io/name=vitrine'
+    backstage.io/kubernetes-namespace: delta
+    github.com/project-slug: cursus/vitrine
+    backstage.io/techdocs-ref: dir:.
+spec:
+  type: website
+  lifecycle: production
+  owner: group:delta
+  system: boutique-en-ligne
+```
+
+Les **kinds** du catalogue : `Component` (un logiciel), `API` (ce qu'il expose), `Resource` (une base, un bucket, un cluster), `System` et `Domain` (des regroupements), `Group` et `User` (l'organisation), `Location` (où trouver d'autres fichiers), `Template` (voir plus bas). Le catalogue répond aux questions qu'aucun outil Kubernetes ne règle : à qui est ce service ? de quoi dépend-il ? où est sa documentation ?
+
+### Le plugin Kubernetes
+
+Avec les annotations `backstage.io/kubernetes-id` (ou `backstage.io/kubernetes-label-selector`, prioritaire), la page d'un composant affiche ses Pods, leurs redémarrages et leurs erreurs, sur tous les clusters configurés. La configuration du portail dit où chercher (`clusterLocatorMethods` : liste statique, clusters GKE, ou entités `Resource` du catalogue) et comment trouver un composant (`serviceLocatorMethod` : `multiTenant` cherche partout, `catalogRelation` seulement sur les clusters dont le composant dépend). Les droits de Backstage sur les clusters se limitent à la lecture.
+
+### Les modèles (*Software Templates*)
+
+Un modèle est un **formulaire** suivi d'une suite d'**actions**. Le chemin balisé « nouvelle équipe », côté portail :
+
+```yaml title="template-nouvelle-equipe.yaml"
+apiVersion: scaffolder.backstage.io/v1beta3
+kind: Template
+metadata:
+  name: nouvelle-equipe
+  title: Nouvelle équipe
+  description: Crée l'environnement Kubernetes d'une équipe (namespaces, quotas, droits, réseau)
+spec:
+  owner: group:plateforme
+  type: environnement
+  parameters:
+    - title: L'équipe
+      required: [nom, groupe]
+      properties:
+        nom:
+          title: Nom
+          type: string
+          pattern: '^[a-z][a-z0-9-]{1,30}$'
+        groupe:
+          title: Groupe d'annuaire des membres
+          type: string
+        taille:
+          title: Taille
+          type: string
+          enum: [s, m, l]
+          default: s
+  steps:
+    - id: modele
+      name: Écrire l'objet Equipe
+      action: fetch:template
+      input:
+        url: ./contenu
+        targetPath: ./equipes
+        values:
+          nom: ${{ parameters.nom }}
+          groupe: ${{ parameters.groupe }}
+          taille: ${{ parameters.taille }}
+    - id: pr
+      name: Proposer la demande
+      action: publish:github:pull-request
+      input:
+        repoUrl: github.com?owner=cursus&repo=plateforme
+        branchName: equipe-${{ parameters.nom }}
+        title: "Nouvelle équipe : ${{ parameters.nom }}"
+        description: Demande créée depuis le portail.
+```
+
+Le chemin complet devient :
+
+1. l'équipe remplit le formulaire dans Backstage ;
+2. le modèle écrit `equipes/<nom>.yaml` (un objet `Equipe`) et ouvre une **pull request** dans le dépôt de la plateforme ;
+3. l'équipe plateforme (ou une règle automatique) relit et fusionne ;
+4. Argo CD synchronise le dépôt ([chapitre 28](/parcours/kubernetes/gitops/argocd)) et crée l'objet `Equipe` ;
+5. Crossplane compose le namespace et le socle ; le statut de l'`Equipe` dit quand c'est prêt.
+
+Personne n'a écrit de YAML Kubernetes à la main, tout est tracé dans Git, et les garde-fous de l'admission (Kyverno, Pod Security) s'appliquent quand même à ce que Crossplane crée. Les actions intégrées les plus courantes : `fetch:template` (remplir un squelette de fichiers), `fetch:plain`, `catalog:register` (inscrire le nouveau composant au catalogue) ; celles de GitHub (`publish:github`, `publish:github:pull-request`) viennent du module `@backstage/plugin-scaffolder-backend-module-github`, à ajouter au backend.
+
+## Ne pas construire une plateforme pour rien
+
+Les échecs de plateformes internes se ressemblent :
+
+- **une abstraction qui fuit** : `AppWeb` n'expose pas les variables d'environnement, et la moitié des équipes contournent le chemin balisé dès la première semaine. Commence par les besoins réels des équipes, pas par le catalogue idéal ;
+- **une abstraction trop fine** : une XRD qui expose les 80 champs d'un Deployment n'abstrait rien, elle ajoute une couche ;
+- **pas de versionnage** : une XRD est une API. Ajouter un champ facultatif, oui ; en retirer un casse les objets existants. Les règles de versions de CRD du [chapitre 19](/parcours/kubernetes/crd/versions-de-crd) s'appliquent ;
+- **une plateforme sans équipe** : un portail Backstage demande du développement continu (plugins, mises à jour mensuelles). Pour dix équipes, un dépôt Git bien rangé et des XRD suffisent souvent.
+
+## Essaie
+
+Sur un cluster de test (un playground suffit) :
+
+1. Installe Crossplane 2.5.0 et les deux fonctions, puis l'XRD `AppWeb` et sa Composition (fichiers dans les sources du chapitre). Crée un `AppWeb` et suis `kubectl get appweb -w` : combien de temps reste-t-il `READY False` ?
+2. Supprime le Deployment composé à la main. Que fait Crossplane ?
+3. Applique l'XRD `Equipe` et sa Composition **sans** le ClusterRole agrégé. Lis les événements de l'`Equipe`. Ajoute le ClusterRole.
+4. Remplace dans la Composition `Equipe` l'annotation `ready: "True"` du ResourceQuota par rien. Que devient la colonne `READY` ?
+
+## Erreurs et modes de défaillance
+
+- **Copier une Composition de Crossplane 1.x** : `mode: Resources` est refusé, les claims n'existent pas en v2. Passe en `mode: Pipeline` avec function-patch-and-transform.
+- **Un XR namespacé qui compose un Namespace** : `cannot apply cluster scoped composed resource … for a namespaced composite resource`. L'XRD doit être en `scope: Cluster`.
+- **`SYNCED False` et un événement `RoleBasedAccessControl`** : Crossplane n'a pas les sept verbes sur le type composé. ClusterRole agrégé avec `rbac.crossplane.io/aggregate-to-crossplane: "true"`.
+- **`READY False` pour toujours** : un objet composé sans condition `Ready`. `ready: "True"` (go-templating), `readinessChecks: [{type: None}]` ou un `MatchString` adapté (patch-and-transform).
+- **Oublier `composition-resource-name`** dans un modèle Go : la fonction ne compose rien, sans erreur.
+- **Une référence de paquet sans registre** (`crossplane-contrib/function-…`) : Crossplane v2 n'a plus de registre par défaut.
+
+## À retenir
+
+- Une plateforme interne offre des **chemins balisés** : abstraits, maintenus, optionnels. Trois couches : interface (Backstage, Git), API (CRD), implémentation (Crossplane, opérateurs, Kyverno, Argo CD).
+- **Crossplane v2.5.0** : XRD (`apiextensions.crossplane.io/v2`, `scope` Namespaced par défaut ou Cluster), Composition en **Pipeline** de fonctions (`function-go-templating` v0.13.3, `function-patch-and-transform` v0.11.3), XR. Plus de claims dans l'API v2.
+- Une Composition v2 compose **n'importe quel objet Kubernetes**, si Crossplane en a les sept verbes (ClusterRole agrégé), et `bind` pour distribuer un rôle.
+- Un XR namespacé ne compose que dans son namespace ; un XR cluster-scoped peut créer des Namespaces.
+- L'XR n'est `READY` que si chaque objet composé l'est : les objets sans condition `Ready` demandent un contrôle explicite.
+- provider-kubernetes et provider-helm servent encore pour les **autres clusters**, les releases Helm et l'observation.
+- **Backstage** v1.57.4 : un cadre pour construire un portail ; catalogue (`catalog-info.yaml`), plugin Kubernetes, modèles qui écrivent dans Git. Avec GitOps et Crossplane, il ferme la boucle du formulaire au namespace.
+
+<Schema src="/schemas/kubernetes/plateforme-interne.png" alt="Le chemin balisé « nouvelle équipe » : un formulaire Backstage ouvre une pull request dans le dépôt de la plateforme, Argo CD applique l'objet Equipe, Crossplane le compose en Namespace, ResourceQuota, LimitRange, NetworkPolicy et RoleBinding, et l'admission (Kyverno, Pod Security) contrôle le tout." />

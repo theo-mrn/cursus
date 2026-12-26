@@ -1,0 +1,559 @@
+---
+title: "Les garde-fous d'une équipe, automatisés : quotas, LimitRange, NetworkPolicy, Pod Security, RBAC"
+description: "Le socle d'un namespace d'équipe (labels Pod Security, ResourceQuota, LimitRange, NetworkPolicy, RoleBinding) produit automatiquement par Kyverno 1.20 à partir d'un namespace étiqueté ou d'un objet Equipe : la génération et sa synchronisation, le piège de l'anti-escalade RBAC, ce que l'équipe peut encore défaire, et des nœuds dédiés par taints et tolérances injectées en JSONPatch."
+duration: 20
+---
+
+La [leçon précédente](/parcours/kubernetes/plateforme/multi-tenance) a listé ce qu'un namespace n'isole pas. La réponse tient en cinq ou six objets par namespace d'équipe. Le problème n'est pas de les écrire : c'est de les avoir **partout, tout le temps, identiques**.
+
+Le scénario classique sans automatisme :
+
+1. une équipe ouvre un ticket « il nous faut un namespace » ;
+2. un administrateur crée le namespace, puis copie le quota, la LimitRange et la NetworkPolicy d'un namespace voisin, en changeant le nom ;
+3. six mois plus tard, la moitié des namespaces ont un quota de l'ancienne taille, trois n'ont pas de NetworkPolicy (le copier-coller a raté), et personne ne sait lesquels.
+
+L'objectif de la leçon : **une seule action** (créer un namespace étiqueté, ou un objet `Equipe`) produit tout l'environnement, et le maintient.
+
+## Le socle d'une équipe
+
+| Pièce | Ce qu'elle ferme (leçon 1) | Rappel |
+| --- | --- | --- |
+| labels **Pod Security** sur le namespace | Pods privilégiés, `hostNetwork`, `hostPID`, `hostPort` (profil `baseline`) | [Pod Security](/parcours/kubernetes/securite/pod-security) |
+| **ResourceQuota** | une équipe qui prend tout le cluster, les ports de nœud (`services.nodeports: "0"`), l'inflation d'objets (`count/…`) | [quotas](/parcours/kubernetes/scheduling/quotas-et-limitranges) |
+| **LimitRange** | les Pods sans `requests` ni `limits` (que le quota refuserait de toute façon) | [LimitRange](/parcours/kubernetes/scheduling/quotas-et-limitranges) |
+| **NetworkPolicy** par défaut | le trafic entre équipes | [NetworkPolicy](/parcours/kubernetes/securite/network-policies) |
+| **RoleBinding** | l'accès de l'équipe, et seulement à ses namespaces | [RBAC](/parcours/kubernetes/securite/rbac) |
+| (option) **tolérance et nodeSelector** injectés | les voisins bruyants au niveau du noyau, pour une équipe qui a ses nœuds | [taints](/parcours/kubernetes/scheduling/taints-tolerations) |
+
+Un détail décide de la conception : ce que l'équipe peut **défaire** avec ses propres droits. Avec le ClusterRole `edit` (lu dans la politique de démarrage de Kubernetes 1.36) :
+
+- ResourceQuota et LimitRange : **lecture seule**. Le code le dit en commentaire : `edit` ne donne pas les ressources « privilégiées » qui servent à contrôler les namespaces, `quota` et `limits` ;
+- Role et RoleBinding : **ni lecture ni écriture**. C'est `admin` qui les gère ;
+- le Namespace lui-même et ses labels : non ;
+- NetworkPolicy : **lecture et écriture**. Une équipe peut supprimer la NetworkPolicy qu'on lui a posée.
+
+Retiens ce dernier point : il justifie, plus bas, la synchronisation.
+
+## Qui fabrique le socle ?
+
+| Approche | Pour | Contre |
+| --- | --- | --- |
+| script ou chart Helm lancé à la main | simple | rien ne répare la dérive, rien ne couvre un namespace créé autrement |
+| **GitOps** : un dossier par équipe, un ApplicationSet ([chapitre 28](/parcours/kubernetes/gitops/argocd-a-l-echelle)) | revue de code, historique | il faut toujours un modèle par équipe, et rien n'empêche un namespace créé hors Git |
+| **Kyverno**, GeneratingPolicy | réagit à tout namespace, quelle que soit son origine ; synchronise | une règle de plus dans l'admission, un contrôleur à faire tourner |
+| un **contrôleur maison** ([chapitre 20](/parcours/kubernetes/operateurs/controleur-a-la-main)) | sur mesure | du code à maintenir |
+| **Crossplane**, une API `Equipe` | une vraie API versionnée, avec un statut | un composant lourd pour ce seul besoin ([leçon 4](/parcours/kubernetes/plateforme/plateforme-interne)) |
+| **Capsule** (CNCF Sandbox, v0.15.2) | un objet `Tenant` qui regroupe plusieurs namespaces, quotas partagés | un modèle à adopter en entier |
+
+Les outils historiques sont à éviter : **HNC** (namespaces hiérarchiques) est archivé dans `kubernetes-retired`, **kiosk** aussi. En pratique, les deux combinaisons les plus courantes sont « GitOps crée les namespaces, Kyverno garantit le socle » et « Crossplane fournit l'API, GitOps l'alimente ». On montre ici Kyverno, installé au [chapitre 21](/parcours/kubernetes/admission/kyverno) : **Kyverno 1.20.0**, chart **3.10.0**.
+
+## Le déclencheur : un label, et qui a le droit de le poser
+
+Convention de ce chapitre : un namespace d'équipe porte le label `cursus.dev/equipe=<nom>`, et facultativement `cursus.dev/taille=s|m|l`.
+
+```yaml title="equipe-paiement.yaml"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: paiement
+  labels:
+    cursus.dev/equipe: paiement
+    cursus.dev/taille: m
+```
+
+Ce label va servir à trois choses : déclencher la génération, choisir le quota, et **autoriser le trafic** entre les namespaces d'une même équipe (dans la NetworkPolicy). Il devient donc une donnée de sécurité. La règle : seule la plateforme peut créer des namespaces et poser ces labels. Les équipes n'ont jamais le droit de modifier un objet `Namespace` (`edit` et `admin` ne le donnent pas, c'est déjà le cas par défaut) ; si elles peuvent créer des namespaces par un autre chemin (un ServiceAccount de CI trop large), une ValidatingPolicy doit refuser `cursus.dev/equipe` à tout autre que la plateforme.
+
+## Étape 1 : les labels Pod Security, par mutation
+
+Le profil Pod Security est un label **du namespace lui-même**. Une GeneratingPolicy crée des objets à côté du déclencheur, elle ne le modifie pas. On mute donc le namespace à son admission :
+
+```yaml title="equipe-pod-security.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: equipe-pod-security
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  matchConditions:
+    - name: namespace-d-equipe
+      expression: "'cursus.dev/equipe' in object.metadata.?labels.orValue({})"
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >
+          Object{
+            metadata: Object.metadata{
+              labels: {
+                "pod-security.kubernetes.io/enforce": "baseline",
+                "pod-security.kubernetes.io/enforce-version": "latest",
+                "pod-security.kubernetes.io/warn": "restricted",
+                "pod-security.kubernetes.io/warn-version": "latest"
+              }
+            }
+          }
+```
+
+`baseline` en `enforce` bloque ce qui menace le nœud et les voisins (privilégié, `host*`, `hostPort`) ; `restricted` en `warn` signale le reste sans casser les images qui tournent en root. `metadata.labels` est une map **granulaire** : ApplyConfiguration fusionne nos quatre labels avec ceux du namespace, sans rien effacer.
+
+La CLI de Kyverno applique une politique hors cluster. Relevé avec `kyverno` v1.20.0 sur le namespace `alpha` (label `cursus.dev/equipe: alpha`) :
+
+```bash
+$ kyverno apply equipe-pod-security.yaml --resource ns-alpha.yaml
+Applying 1 policy rule(s) to 1 resource(s)...
+
+policy equipe-pod-security applied to /Namespace/alpha:
+apiVersion: v1
+kind: Namespace
+metadata:
+    labels:
+        cursus.dev/equipe: alpha
+        pod-security.kubernetes.io/enforce: baseline
+        pod-security.kubernetes.io/enforce-version: latest
+        pod-security.kubernetes.io/warn: restricted
+        pod-security.kubernetes.io/warn-version: latest
+    name: alpha
+…
+pass: 1, fail: 0, warn: 0, error: 0, skip: 0
+```
+
+## Étape 2 : le socle, par génération
+
+Une seule GeneratingPolicy, quatre objets. La forme **template** (YAML, en bêta depuis Kyverno 1.19) accepte plusieurs documents séparés par `---`, chacun dans son namespace ; `(( … ))` est une expression CEL.
+
+```yaml title="equipe-socle.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: GeneratingPolicy
+metadata:
+  name: equipe-socle
+spec:
+  evaluation:
+    synchronize:
+      enabled: true
+    generateExisting:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  matchConditions:
+    - name: namespace-d-equipe
+      expression: "'cursus.dev/equipe' in object.metadata.?labels.orValue({})"
+  variables:
+    - name: ns
+      expression: "object.metadata.name"
+    - name: equipe
+      expression: "object.metadata.labels['cursus.dev/equipe']"
+    - name: taille
+      expression: "object.metadata.?labels['cursus.dev/taille'].orValue('s')"
+    - name: q
+      expression: >
+        {
+          "s": {"cpu": "4",  "memory": "8Gi",  "pods": "20"},
+          "m": {"cpu": "8",  "memory": "16Gi", "pods": "50"},
+          "l": {"cpu": "16", "memory": "32Gi", "pods": "100"}
+        }[variables.taille]
+  generate:
+    - template:
+        interpolate: cel
+        value: |
+          apiVersion: v1
+          kind: ResourceQuota
+          metadata:
+            name: quota-equipe
+            namespace: (( variables.ns ))
+          spec:
+            hard:
+              requests.cpu: (( variables.q.cpu ))
+              requests.memory: (( variables.q.memory ))
+              limits.memory: (( variables.q.memory ))
+              pods: (( variables.q.pods ))
+              services.nodeports: "0"
+              services.loadbalancers: "0"
+              count/secrets: "100"
+              count/configmaps: "100"
+          ---
+          apiVersion: v1
+          kind: LimitRange
+          metadata:
+            name: limites-par-defaut
+            namespace: (( variables.ns ))
+          spec:
+            limits:
+              - type: Container
+                defaultRequest: {cpu: 100m, memory: 128Mi}
+                default: {cpu: 500m, memory: 256Mi}
+                max: {cpu: "2", memory: 2Gi}
+          ---
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: isolation-equipe
+            namespace: (( variables.ns ))
+          spec:
+            podSelector: {}
+            policyTypes: [Ingress]
+            ingress:
+              - from:
+                  - namespaceSelector:
+                      matchLabels:
+                        cursus.dev/equipe: (( variables.equipe ))
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: equipe-edit
+            namespace: (( variables.ns ))
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: edit
+          subjects:
+            - apiGroup: rbac.authorization.k8s.io
+              kind: Group
+              name: (( 'equipe-' + variables.equipe ))
+```
+
+Champ par champ, les choix qui comptent :
+
+- **`operations: [CREATE, UPDATE]`** et la `matchCondition` : un namespace créé sans label puis étiqueté plus tard reçoit aussi son socle ;
+- **la taille** : une variable CEL choisit une ligne d'une table. Changer `cursus.dev/taille` de `s` à `m` met à jour le quota **en place** (Kyverno 1.20 a un test de conformité pour ça : même UID, pas de suppression puis recréation) ;
+- **la NetworkPolicy** n'autorise que les namespaces qui portent **le même** `cursus.dev/equipe`. Une équipe avec trois namespaces (`paiement`, `paiement-batch`, `paiement-staging`) communique avec elle-même, pas avec les autres. La documentation de Kubernetes recommande de ne jamais mettre de `namespaceSelector: {}` (tous les namespaces) dans ce genre de règle. Il faudra ajouter une règle pour le contrôleur d'Ingress, ou pour la supervision, selon le cluster ;
+- **le RoleBinding** vise un groupe (`equipe-paiement`) venu de l'identité de l'entreprise (OIDC, [chapitre 18](/parcours/kubernetes/api-en-profondeur/authentification-avancee)), jamais des utilisateurs nommés ;
+- **les valeurs du quota** sont des chaînes : `"0"` entre guillemets. Un nombre YAML (`0`) serait aussi accepté par l'API, mais les deux ne se comparent pas pareil dans un `check` ou un `jq`.
+
+La CLI montre ce que la politique produirait pour `alpha` (extrait, les quatre objets sortent l'un après l'autre) :
+
+```bash
+$ kyverno apply equipe-socle.yaml --resource ns-alpha.yaml
+Applying 1 policy rule(s) to 1 resource(s)...
+
+policy equipe-socle applied to /Namespace/alpha:
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+    name: quota-equipe
+    namespace: alpha
+spec:
+    hard:
+        count/configmaps: "100"
+        count/secrets: "100"
+        limits.memory: 8Gi
+        pods: "20"
+        requests.cpu: "4"
+        requests.memory: 8Gi
+        services.loadbalancers: "0"
+        services.nodeports: "0"
+…
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+    name: equipe-edit
+    namespace: alpha
+roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: edit
+subjects:
+    - apiGroup: rbac.authorization.k8s.io
+      kind: Group
+      name: equipe-alpha
+…
+pass: 1, fail: 0, warn: 0, error: 0, skip: 0
+```
+
+La CLI ne prouve que le rendu. Dans le cluster, c'est le **background controller** de Kyverno qui crée les objets, avec **son** ServiceAccount, à partir d'une *UpdateRequest* posée par le webhook. Et c'est là que ça coince.
+
+## Le piège : l'anti-escalade de RBAC
+
+Le chart 3.10.0 donne au background controller le droit de créer des RoleBindings (valeur `backgroundController.rbac.coreClusterRole.extraResources`), avec les NetworkPolicies, ResourceQuotas, LimitRanges et ConfigMaps. Pourtant, en cluster :
+
+```bash
+$ kubectl create namespace alpha && kubectl label namespace alpha cursus.dev/equipe=alpha
+$ kubectl get quota,limitrange,networkpolicy,rolebinding -n alpha
+⟪à relever : objets présents quelques secondes après le label, chart 3.10.0 sans ClusterRole supplémentaire (RoleBinding attendu absent)⟫
+$ kubectl get updaterequests -n kyverno
+⟪à relever : UpdateRequest de equipe-socle en échec⟫
+$ kubectl logs -n kyverno deploy/kyverno-background-controller | grep -i rolebinding | tail -3
+⟪à relever : message d'erreur attendu « … is attempting to grant RBAC permissions not currently held … »⟫
+```
+
+Kubernetes refuse qu'on crée un RoleBinding vers un rôle dont on n'a pas soi-même **tous** les droits, sauf si on a le verbe **`bind`** sur ce rôle. C'est ce qui empêche un utilisateur de se donner plus de droits qu'il n'en a. Le background controller lit tout (il a `view`) mais ne peut ni créer de Pods, ni lire les Secrets, ni faire `pods/exec` : il ne détient pas `edit`, donc il ne peut pas le distribuer.
+
+Deux sorties possibles : lui donner tous les droits de `edit` (il deviendrait un super-utilisateur de fait), ou lui donner `bind` sur **ce seul rôle**. On choisit la seconde, avec un ClusterRole que Kyverno agrège au sien grâce à un label :
+
+```yaml title="kyverno-bind-edit.yaml"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kyverno:bind-edit
+  labels:
+    rbac.kyverno.io/aggregate-to-background-controller: "true"
+rules:
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    verbs: ["bind"]
+    resourceNames: ["edit"]
+```
+
+- `resourceNames: ["edit"]` : `bind` ne vaut que pour `edit`. Si une politique malveillante tentait de lier `cluster-admin`, le refus tiendrait ;
+- `get, list, watch` sur les RoleBindings : le contrôleur lit la cible avant de l'écrire, et le rôle `view` ne couvre pas les objets RBAC.
+
+Le chart 3.10.0 a d'ailleurs corrigé un problème voisin (son journal : les règles de génération qui créent un RoleBinding vers `admin` marchent « à nouveau »), en donnant au contrôleur les droits sur les ressources **de Kyverno** agrégées dans `admin`. Pour `edit` et pour tes propres rôles, c'est à toi.
+
+```bash
+$ kubectl apply -f kyverno-bind-edit.yaml
+$ kubectl label namespace alpha cursus.dev/taille=s --overwrite
+$ kubectl get rolebinding equipe-edit -n alpha -o yaml | grep -A9 '^  labels:'
+⟪à relever : labels posés par Kyverno sur le RoleBinding généré (app.kubernetes.io/managed-by: kyverno, generate.kyverno.io/policy-name, trigger-name, trigger-uid, trigger-kind…)⟫
+```
+
+Les labels `generate.kyverno.io/*` relient chaque objet généré à sa politique et à son déclencheur (nom, UID, kind). Un objet qui existait **avant** et ne porte pas ces labels n'est **pas** adopté : Kyverno ne l'écrase pas.
+
+## La synchronisation : ce que l'équipe ne peut pas défaire
+
+`synchronize.enabled: true` lie le cycle de vie des objets générés à la politique et au déclencheur. Le tableau de la documentation, précisé par les tests de Kyverno 1.20 :
+
+| Événement | Avec synchronisation |
+| --- | --- |
+| un objet généré est supprimé ou modifié | il est **recréé** ou **remis** à l'identique |
+| la politique change | les objets sont mis à jour |
+| le déclencheur change et correspond toujours | mise à jour **en place** |
+| le déclencheur ne correspond plus (label retiré) | les objets générés sont **supprimés** |
+| le namespace est supprimé | ils disparaissent avec lui |
+| la politique est supprimée | supprimés, sauf `orphanDownstreamOnPolicyDelete.enabled: true` |
+
+La ligne « label retiré » est à double tranchant : retirer `cursus.dev/equipe` d'un namespace en production **supprime son quota, sa NetworkPolicy et son RoleBinding**. L'équipe perd ses droits, et ses Pods deviennent joignables par tout le monde. Encore une raison pour que ces labels ne soient modifiables que par la plateforme, de préférence par Git.
+
+L'équipe, elle, peut supprimer la NetworkPolicy (son rôle `edit` le lui permet) :
+
+```bash
+$ kubectl delete networkpolicy isolation-equipe -n alpha --as=jean --as-group=equipe-alpha
+⟪à relever : suppression acceptée⟫
+$ kubectl get networkpolicy isolation-equipe -n alpha -o jsonpath='{.metadata.creationTimestamp}{"\n"}'
+⟪à relever : nouvelle date de création, et délai de recréation mesuré (boucle de 1 s)⟫
+```
+
+Entre la suppression et la recréation, il y a une fenêtre (de l'ordre de la seconde, à mesurer). Pour la fermer tout à fait, on retire aux équipes le droit de supprimer cette NetworkPolicy précise : par une ValidatingPolicy qui refuse `DELETE` sur les NetworkPolicies portant `app.kubernetes.io/managed-by: kyverno` à qui n'est pas la plateforme.
+
+`generateExisting.enabled: true` traite, à la création de la politique, les namespaces **déjà** étiquetés. Sans lui, seuls les namespaces créés ou modifiés ensuite reçoivent leur socle.
+
+## Expérience : une commande, tout l'environnement
+
+```bash
+$ kubectl apply -f equipe-paiement.yaml
+$ kubectl get ns paiement --show-labels
+⟪à relever : labels du namespace paiement après mutation (pod-security…)⟫
+$ kubectl get quota,limitrange,networkpolicy,rolebinding -n paiement
+⟪à relever : les quatre objets, quelques secondes après le apply⟫
+```
+
+Puis on vérifie le **comportement**, pas l'existence des objets :
+
+```bash
+$ kubectl run sans-limites -n paiement --image=nginx:1.27 --dry-run=server -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+⟪à relever : resources complétées par la LimitRange (requests 100m/128Mi, limits 500m/256Mi)⟫
+$ kubectl create service nodeport web -n paiement --tcp=80:80 --dry-run=server
+⟪à relever : refus du quota, services.nodeports=0 (le quota est vérifié même en dry-run, sans compter l'usage)⟫
+$ kubectl run root -n paiement --image=nginx:1.27 --dry-run=server --overrides='{"spec":{"containers":[{"name":"root","image":"nginx:1.27","securityContext":{"privileged":true}}]}}'
+⟪à relever : refus Pod Security baseline, et avertissements restricted⟫
+$ kubectl auth can-i create deployments -n paiement --as=jean --as-group=equipe-paiement
+⟪à relever : yes⟫
+$ kubectl auth can-i create deployments -n alpha --as=jean --as-group=equipe-paiement
+⟪à relever : no⟫
+```
+
+Et le trafic, avec deux équipes et un serveur de test :
+
+```bash
+$ kubectl run web -n alpha --image=busybox:1.37 --labels=app=web -- httpd -f -p 8080
+$ kubectl run client -n paiement --image=busybox:1.37 --restart=Never --rm -i -- wget -qO- -T 3 http://$(kubectl get pod web -n alpha -o jsonpath='{.status.podIP}'):8080
+⟪à relever : délai dépassé (paiement → alpha bloqué)⟫
+$ kubectl run client -n alpha --image=busybox:1.37 --restart=Never --rm -i -- wget -qO- -T 3 http://$(kubectl get pod web -n alpha -o jsonpath='{.status.podIP}'):8080
+⟪à relever : réponse 404 de httpd busybox (même équipe : passe)⟫
+```
+
+Le script complet (installation de Kyverno, chronométrage de la génération, recréation de la NetworkPolicy) est dans les sources du chapitre : `exp/02-garde-fous.sh`.
+
+## Des nœuds dédiés : taints, et tolérances injectées
+
+Pour l'équipe `calcul`, dont les jobs saturent le disque et les tables du noyau, la plateforme réserve des nœuds. Il faut deux mécanismes, parce qu'aucun ne suffit seul ([taints et tolerations](/parcours/kubernetes/scheduling/taints-tolerations)) :
+
+- une **taint** `cursus.dev/equipe=calcul:NoSchedule` sur ces nœuds **repousse** les Pods des autres équipes ;
+- un **nodeSelector** `cursus.dev/equipe: calcul` (avec le label du même nom sur les nœuds) **attire** les Pods de `calcul`. Une tolérance seule n'attire pas : sans nodeSelector, les Pods de `calcul` iraient aussi sur les nœuds partagés.
+
+```bash
+$ kubectl taint node node02 cursus.dev/equipe=calcul:NoSchedule
+$ kubectl label node node02 cursus.dev/equipe=calcul
+```
+
+Les équipes n'ont pas à écrire tolérance et nodeSelector : la plateforme les injecte dans chaque Pod des namespaces marqués `cursus.dev/noeuds=dedies`. Le réflexe serait une ApplyConfiguration, comme pour les labels. Elle échoue :
+
+```bash
+$ kyverno apply noeuds-dedies-applyconfig.yaml --resource pod-calcul.yaml --values-file valeurs.yaml
+…
+error while applying mutate policy noeuds-dedies-ko -> resource calcul/Pod/calcul-1
+error:  failed to evaluate policy: error applying patch: invalid ApplyConfiguration: may not mutate atomic arrays, maps or structs: .spec.tolerations, .spec.nodeSelector
+
+pass: 0, fail: 0, warn: 0, error: 1, skip: 0
+```
+
+Dans l'API du Pod, `tolerations` est une liste **atomique** (`+listType=atomic`) et `nodeSelector` une map atomique (`+mapType=atomic`) : on les remplace en bloc ou pas du tout. Une ApplyConfiguration les écraserait, et perdrait les tolérances déjà présentes, comme les deux tolérances de 300 s posées par DefaultTolerationSeconds. Kyverno, comme l'API server pour une MutatingAdmissionPolicy, refuse. (Kyverno offre `evaluation.useServerSideApply: true` pour forcer le remplacement en bloc : c'est exactement ce qu'on ne veut pas.)
+
+La bonne forme est un **JSONPatch**, qui **ajoute** un élément :
+
+```yaml title="noeuds-dedies.yaml"
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: noeuds-dedies
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchLabels:
+        cursus.dev/noeuds: dedies
+  variables:
+    - name: equipe
+      expression: "namespaceObject.metadata.labels['cursus.dev/equipe']"
+    - name: tol
+      expression: >
+        dyn({"key": "cursus.dev/equipe", "operator": "Equal", "value": variables.equipe, "effect": "NoSchedule"})
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >
+          (has(object.spec.tolerations) && object.spec.tolerations != null ?
+            [JSONPatch{op: "add", path: "/spec/tolerations/-", value: variables.tol}] :
+            [JSONPatch{op: "add", path: "/spec/tolerations", value: [variables.tol]}])
+          +
+          (has(object.spec.nodeSelector) && object.spec.nodeSelector != null ?
+            [JSONPatch{op: "add", path: "/spec/nodeSelector/" + jsonpatch.escapeKey("cursus.dev/equipe"), value: variables.equipe}] :
+            [JSONPatch{op: "add", path: "/spec/nodeSelector", value: dyn({"cursus.dev/equipe": variables.equipe})}])
+```
+
+- `/spec/tolerations/-` ajoute en fin de liste, mais seulement si la liste existe ; sinon on la crée. D'où les deux branches ;
+- `jsonpatch.escapeKey` transforme le `/` de `cursus.dev/equipe` en `~1`, sinon le chemin serait coupé en deux ;
+- `namespaceObject` est le namespace du Pod, disponible à l'admission.
+
+Relevé avec la CLI, sur un Pod qui avait déjà une tolérance :
+
+```bash
+$ kyverno apply noeuds-dedies.yaml --resource pod-calcul.yaml --values-file valeurs.yaml
+Applying 1 policy rule(s) to 1 resource(s)...
+
+policy noeuds-dedies applied to calcul/Pod/calcul-1:
+apiVersion: v1
+kind: Pod
+metadata:
+    name: calcul-1
+    namespace: calcul
+spec:
+    containers:
+        - image: busybox:1.37
+          name: c
+    nodeSelector:
+        cursus.dev/equipe: calcul
+    tolerations:
+        - effect: NoExecute
+          key: node.kubernetes.io/not-ready
+          operator: Exists
+          tolerationSeconds: 300
+        - effect: NoSchedule
+          key: cursus.dev/equipe
+          operator: Equal
+          value: calcul
+…
+pass: 1, fail: 0, warn: 0, error: 0, skip: 0
+```
+
+Trois pièges de production :
+
+1. **Les DaemonSets de la plateforme** (agents de logs, de supervision, CNI). Ils ne tolèrent pas `cursus.dev/equipe` : sur les nœuds dédiés, ils ne démarrent plus. Les DaemonSets de la plateforme portent une tolérance `operator: Exists` sans clé, ou au moins une sur `cursus.dev/equipe`.
+2. **Une autre équipe qui écrit la tolérance elle-même.** La taint ne l'arrête pas : une tolérance suffit à passer. Si les nœuds sont réservés pour des raisons d'isolation (et pas seulement de performance), une ValidatingPolicy refuse toute tolérance `cursus.dev/equipe` qui ne correspond pas au label du namespace.
+3. **Le Pod pour lequel il n'y a pas de place.** Avec un nodeSelector, les Pods de `calcul` attendent en `Pending` quand leurs nœuds sont pleins, même si le reste du cluster est vide. C'est voulu ; l'autoscaling des nœuds doit savoir créer des nœuds de ce groupe ([chapitre 23](/parcours/kubernetes/autoscaling/autoscaling-des-noeuds)).
+
+L'API server a deux plugins d'admission pour ce besoin, **PodNodeSelector** (annotation `scheduler.alpha.kubernetes.io/node-selector` sur le namespace) et **PodTolerationRestriction** (annotations `scheduler.alpha.kubernetes.io/defaultTolerations` et `tolerationsWhitelist`). Ils existent toujours en 1.36, toujours en alpha, **désactivés par défaut** : il faut les ajouter à `--enable-admission-plugins` dans le manifeste statique de l'API server. Ils font le travail sans webhook, mais ne sont pas disponibles sur la plupart des clusters managés.
+
+## Variante : un objet `Equipe`
+
+Un namespace étiqueté est un déclencheur pratique, mais pauvre : pas de schéma, pas de validation, pas de statut. La version « plateforme » définit une API : une CRD `Equipe` (cluster-scoped) dont chaque objet produit son namespace et son socle.
+
+```yaml title="equipe-gamma.yaml"
+apiVersion: plateforme.cursus.dev/v1alpha1
+kind: Equipe
+metadata:
+  name: gamma
+spec:
+  groupe: oidc:equipe-gamma
+  taille: m
+  noeudsDedies: true
+```
+
+La GeneratingPolicy correspondante génère cette fois un `Namespace` (sans `metadata.namespace` : Kyverno le traite comme un objet de cluster), avec ses labels Pod Security posés directement, puis le reste. Rendu par la CLI (extrait) :
+
+```bash
+$ kyverno apply equipe-depuis-crd.yaml --resource equipe-gamma.yaml
+Applying 1 policy rule(s) to 1 resource(s)...
+
+policy equipe-depuis-crd applied to default/Equipe/gamma:
+apiVersion: v1
+kind: Namespace
+metadata:
+    labels:
+        cursus.dev/equipe: gamma
+        cursus.dev/noeuds: dedies
+        pod-security.kubernetes.io/enforce: baseline
+        pod-security.kubernetes.io/warn: restricted
+    name: gamma
+…
+pass: 1, fail: 0, warn: 0, error: 0, skip: 0
+```
+
+En cluster, il faut en plus au background controller le droit de lire les `equipes` et de créer des `namespaces` (même ClusterRole agrégé que plus haut). Les fichiers complets sont dans les sources du chapitre (`manifestes/equipe-crd.yaml`, `manifestes/equipe-depuis-crd.yaml`).
+
+Ce que cette variante n'a toujours pas : un **statut** (« l'équipe est prête », « le quota est plein »). Kyverno génère, il ne rend pas compte dans l'objet déclencheur. C'est ce que fait Crossplane, à la [leçon 4](/parcours/kubernetes/plateforme/plateforme-interne), avec la même API `Equipe`.
+
+## Essaie
+
+Dans le [lab nouvelle équipe](/parcours/kubernetes/plateforme/lab-nouvelle-equipe), où Kyverno 1.20 est installé :
+
+1. Applique `equipe-socle` sans le ClusterRole `kyverno:bind-edit`. Étiquette un namespace. Quels objets apparaissent ? Lis `kubectl get updaterequests -n kyverno` et les logs du background controller. Ajoute le ClusterRole et relabellise.
+2. Supprime la NetworkPolicy générée avec `--as=jean --as-group=equipe-<nom>`. Combien de temps avant qu'elle revienne ?
+3. Passe le namespace de `cursus.dev/taille=s` à `m`. L'UID du ResourceQuota change-t-il ?
+4. Retire le label `cursus.dev/equipe`. Que reste-t-il dans le namespace ?
+
+## Erreurs et modes de défaillance
+
+- **Le RoleBinding n'apparaît jamais, les autres objets si.** Anti-escalade : le background controller n'a ni les droits de `edit`, ni `bind` dessus. Le message est dans l'UpdateRequest et dans les logs du background controller, pas dans le namespace.
+- **ApplyConfiguration sur `tolerations` ou `nodeSelector`** : `may not mutate atomic arrays, maps or structs`. Passe en JSONPatch, avec un `add` en fin de liste.
+- **`/spec/tolerations/-` sur un Pod sans tolérances** : le patch échoue (le chemin parent n'existe pas). Il faut la branche qui crée la liste.
+- **Un namespace créé avant la politique** n'a rien : il manque `generateExisting.enabled: true`.
+- **Le label d'équipe retiré par erreur** : avec la synchronisation, tout le socle disparaît. Protège ces labels.
+- **Les DaemonSets de la plateforme absents des nœuds dédiés** : il leur manque la tolérance.
+- **Des valeurs de quota mal typées dans un template** : `pods: (( variables.q.pods ))` doit produire une chaîne ou un nombre valide pour une quantité. Teste toujours le rendu avec `kyverno apply` avant le cluster.
+
+## À retenir
+
+- Le socle d'une équipe : labels Pod Security, ResourceQuota (dont `services.nodeports: "0"`), LimitRange, NetworkPolicy « même équipe seulement », RoleBinding vers un groupe ; plus, si besoin, des nœuds dédiés.
+- Avec `edit`, une équipe ne peut toucher ni au quota, ni à la LimitRange, ni aux RoleBindings, ni au namespace ; elle peut supprimer la NetworkPolicy. La **synchronisation** la recrée.
+- Kyverno 1.20 : MutatingPolicy pour les labels du namespace, GeneratingPolicy en **template** multi-documents pour le reste, `synchronize` et `generateExisting` activés.
+- Générer un RoleBinding vers `edit` demande au background controller le verbe **`bind`** sur ce rôle (ClusterRole agrégé, `resourceNames: [edit]`) : c'est l'anti-escalade de RBAC.
+- Retirer le label déclencheur supprime tout le socle : seuls la plateforme et Git posent ces labels.
+- Nœuds dédiés = taint (repousser) + nodeSelector (attirer), injectés par **JSONPatch** : `tolerations` et `nodeSelector` sont atomiques.
+- Pour une vraie API avec statut, un objet `Equipe` : Kyverno sait le déclencher, Crossplane sait en plus en rendre compte.
+
+<Schema src="/schemas/kubernetes/garde-fous-par-equipe.png" alt="Un namespace étiqueté cursus.dev/equipe=paiement entre dans l'API server : une MutatingPolicy de Kyverno lui ajoute ses labels Pod Security, puis le background controller génère dans le namespace un ResourceQuota, une LimitRange, une NetworkPolicy et un RoleBinding, et les recrée s'ils disparaissent." />

@@ -1,0 +1,350 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   nombre de requêtes par fenêtre de mesure (≈ 8 à 9 par seconde attendues), taux d'échec réel de la vitrine
+#   fragile et de la vitrine corrigée (seuil des checks : 1 %), durée de chaque check (limite : 30 s, runScript),
+#   délai d'éviction par la taint NoExecute, délai de replanification en zone-b.
+#
+# Zones simulées : node01 porte topology.kubernetes.io/zone=zone-a, node02 zone=zone-b (une zone = un nœud ici ;
+# le service de labs n'offre que 2 workers). Le control plane n'a pas de zone : il n'est jamais mis en panne,
+# et c'est par son NodePort (controlplane:30080) que la mesure interroge la vitrine.
+# Pannes provoquées par les checks (/usr/local/lib/cursus/chaos.sh, installé par le setup sur le poste) :
+#   - mort d'un Pod : suppression (SIGTERM, délai de grâce) ;
+#   - panne de zone : taint chaos=panne:NoExecute sur les nœuds de la zone (éviction immédiate, rien n'y revient) ;
+#   - maintenance : kubectl drain (API d'éviction, PodDisruptionBudget).
+# Une vraie panne de machine est plus brutale (pas de SIGTERM, Endpoints pas mis à jour avant ~50 s) : expliqué
+# dans index.mdx et dans la leçon fiabilite-des-applis, pas joué ici (il faudrait arrêter le conteneur du nœud).
+# Chaque check commence et finit par « retablir » (retrait des taints chaos, uncordon) et tient en moins de 30 s.
+# Manifestes : content/brouillons/_sauvegarde-scratchpad/ch31/manifestes/ (vitrine.yaml, vitrine-solide.yaml).
+
+cluster:
+  workers: 2
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/chaos.sh <<'EOF'
+  NS=boutique
+  URL=http://controlplane:30080/
+  # mesure <secondes> : « réussies échouées » ; une requête réussit si elle reçoit un 200 en moins d'1 s
+  mesure() {
+    local fin=$(( $(date +%s) + $1 )) ok=0 ko=0 c
+    while [ "$(date +%s)" -lt "$fin" ]; do
+      c=$(curl -s -o /dev/null -m 1 -w '%{http_code}' "$URL" || true)
+      if [ "$c" = 200 ]; then ok=$((ok + 1)); else ko=$((ko + 1)); fi
+      sleep 0.1
+    done
+    echo "$ok $ko"
+  }
+  # disponible <fichier> : au moins 50 réponses, au plus 1 % d'échecs
+  disponible() {
+    local ok ko
+    read -r ok ko < "$1"
+    echo "réussies : $ok, échouées : $ko"
+    [ "$ok" -ge 50 ] && [ $((ko * 100)) -le $((ok + ko)) ]
+  }
+  retablir() {
+    kubectl taint nodes --all chaos- >/dev/null 2>&1 || true
+    for n in $(kubectl get nodes -o name); do kubectl uncordon "$n" >/dev/null 2>&1 || true; done
+  }
+  panne_zone() {
+    for n in $(kubectl get nodes -l topology.kubernetes.io/zone="$1" -o name); do kubectl taint node "${n#node/}" chaos=panne:NoExecute --overwrite >/dev/null; done
+  }
+  # prets_par_zone : une ligne « zone nombre » par zone, Pods prêts et non en cours d'arrêt
+  prets_par_zone() {
+    local zones
+    zones=$(kubectl get nodes -o json | jq -c '[.items[] | {(.metadata.name): (.metadata.labels["topology.kubernetes.io/zone"] // "aucune")}] | add')
+    kubectl -n $NS get pods -l app=vitrine -o json | jq -r --argjson z "$zones" '.items[]
+      | select(.metadata.deletionTimestamp == null)
+      | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+      | $z[.spec.nodeName]' | sort | uniq -c | awk '{print $2, $1}'
+  }
+  # reequilibrer : après un drain, rien ne ramène les Pods sur le nœud rouvert. S'ils sont tous dans une seule zone,
+  # on en supprime la moitié : la contrainte de répartition place les remplaçants dans l'autre.
+  reequilibrer() {
+    local n
+    if [ "$(kubectl -n $NS get pods -l app=vitrine -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u | wc -l)" -ge 2 ]; then return 0; fi
+    n=$(kubectl -n $NS get pods -l app=vitrine -o name | wc -l)
+    if [ "$n" -lt 2 ]; then return 0; fi
+    kubectl -n $NS get pods -l app=vitrine -o name | sed -n "1,$((n / 2))p" | xargs -r kubectl -n $NS delete --wait=false >/dev/null
+  }
+  # attendre_repartition : jusqu'à 12 s pour que tous les réplicas soient prêts, dans deux zones
+  # (juste après une panne, les Pods remplacés démarrent encore)
+  attendre_repartition() {
+    local voulu fin=$(( $(date +%s) + 12 ))
+    voulu=$(kubectl -n $NS get deploy vitrine -o jsonpath='{.spec.replicas}')
+    reequilibrer
+    while [ "$(date +%s)" -lt "$fin" ]; do
+      if [ "$(prets_par_zone | awk '/^zone-/{z++; p+=$2} END{print (z >= 2 ? p : 0)}')" -ge "$voulu" ]; then return 0; fi
+      sleep 1
+    done
+  }
+  EOF
+  chmod +x /root/*.sh 2>/dev/null || true
+  kubectl label node node01 topology.kubernetes.io/zone=zone-a --overwrite >/dev/null
+  kubectl label node node02 topology.kubernetes.io/zone=zone-b --overwrite >/dev/null
+  kubectl create namespace boutique >/dev/null
+  until kubectl -n boutique get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: vitrine
+    namespace: boutique
+  spec:
+    replicas: 1
+    selector:
+      matchLabels:
+        app: vitrine
+    template:
+      metadata:
+        labels:
+          app: vitrine
+      spec:
+        nodeSelector:
+          topology.kubernetes.io/zone: zone-a
+        containers:
+          - name: nginx
+            image: nginx:1.27
+            command: ["sh", "-c", "sleep 5; exec nginx -g 'daemon off;'"]
+            ports:
+              - containerPort: 80
+            resources:
+              requests:
+                cpu: 20m
+                memory: 32Mi
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: vitrine
+    namespace: boutique
+  spec:
+    type: NodePort
+    selector:
+      app: vitrine
+    ports:
+      - port: 80
+        targetPort: 80
+        nodePort: 30080
+  EOF
+  kubectl -n boutique rollout status deployment/vitrine --timeout=120s >/dev/null
+  for i in $(seq 1 30); do [ "$(curl -s -o /dev/null -m 1 -w '%{http_code}' http://controlplane:30080/ || true)" = 200 ] && break; sleep 1; done
+
+tasks:
+  - type: choice
+    title: "Mesure la vitrine pendant qu'un de ses Pods meurt : bash mesure.sh 20 dans un terminal, bash chaos.sh pod dans un autre. Pourquoi y a-t-il des échecs pendant plusieurs secondes ?"
+    hint: "Regarde le Deployment (kubectl -n boutique get deploy vitrine -o yaml) : combien de réplicas ? Y a-t-il une readinessProbe ? Que fait la commande du conteneur pendant ses 5 premières secondes ? Pendant la mesure, observe kubectl -n boutique get endpointslices -w."
+    options:
+      - "kube-proxy met plusieurs secondes à voir la suppression du Pod"
+      - "Il n'y a qu'un Pod, et son remplaçant, sans readinessProbe, est déclaré prêt avant que nginx n'écoute"
+      - "Le NodePort 30080 est bloqué pendant les suppressions de Pods"
+      - "nginx:1.27 met 20 secondes à démarrer"
+      - "Le scheduler attend la fin du délai de grâce avant de placer le remplaçant"
+    answer: "Il n'y a qu'un Pod, et son remplaçant, sans readinessProbe, est déclaré prêt avant que nginx n'écoute"
+    solve: "true"
+    solution: |
+      bash mesure.sh 20          # dans un terminal
+      bash chaos.sh pod          # dans un autre
+      kubectl -n boutique get deploy vitrine -o jsonpath='{.spec.replicas}{"\n"}'          # 1
+      kubectl -n boutique get deploy vitrine -o jsonpath='{.spec.template.spec.containers[0].readinessProbe}{"\n"}'   # (vide)
+
+  - title: "Rends la vitrine insensible à la mort d'un Pod : pendant qu'on supprime l'un d'eux, au plus 1 % des requêtes peuvent échouer."
+    hint: "Trois défauts à corriger dans /root/vitrine.yaml (puis kubectl apply -f) : 1) un seul réplica ; 2) pas de readinessProbe : un nouveau Pod reçoit du trafic avant d'écouter ; 3) à la suppression, nginx s'arrête au SIGTERM alors que kube-proxy n'a peut-être pas encore retiré le Pod : un preStop qui attend quelques secondes (lifecycle.preStop.sleep.seconds) laisse le temps au retrait. Le check supprime un Pod et mesure 14 s."
+    solution: |
+      # Dans /root/vitrine.yaml (Deployment) :
+      #   replicas: 2                         (au moins)
+      #   containers[0].readinessProbe:       httpGet / port 80, periodSeconds: 2
+      #   containers[0].lifecycle.preStop:    sleep: {seconds: 5}
+      kubectl apply -f /root/vitrine.yaml
+      kubectl -n boutique rollout status deployment vitrine
+      bash mesure.sh 20 & sleep 2; bash chaos.sh pod; wait
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: vitrine
+        namespace: boutique
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: vitrine
+        template:
+          metadata:
+            labels:
+              app: vitrine
+          spec:
+            nodeSelector:
+              topology.kubernetes.io/zone: zone-a
+            containers:
+              - name: nginx
+                image: nginx:1.27
+                command: ["sh", "-c", "sleep 5; exec nginx -g 'daemon off;'"]
+                ports:
+                  - containerPort: 80
+                readinessProbe:
+                  httpGet:
+                    path: /
+                    port: 80
+                  periodSeconds: 2
+                lifecycle:
+                  preStop:
+                    sleep:
+                      seconds: 5
+                resources:
+                  requests:
+                    cpu: 20m
+                    memory: 32Mi
+      EOF
+      kubectl -n boutique rollout status deployment vitrine --timeout=90s
+    check: |
+      . /usr/local/lib/cursus/chaos.sh
+      retablir
+      test "$(kubectl -n boutique get deploy vitrine -o jsonpath='{.status.readyReplicas}')" -ge 2
+      mesure 14 > /tmp/m2 &
+      pid=$!
+      sleep 2
+      kubectl -n boutique delete "$(kubectl -n boutique get pods -l app=vitrine -o name | shuf -n 1)" --wait=false >/dev/null
+      wait $pid
+      disponible /tmp/m2
+
+  - title: "Panne de zone : la vitrine doit rester disponible (au plus 1 % d'échecs) quand toute la zone-a tombe."
+    hint: "Tant que la vitrine est épinglée en zone-a (nodeSelector), la perte de la zone la coupe entièrement : essaie bash chaos.sh zone zone-a pendant une mesure, puis bash chaos.sh retablir. Il faut des Pods dans les deux zones, et que le scheduler les y répartisse à coup sûr : topologySpreadConstraints sur la clé topology.kubernetes.io/zone. Pense à matchLabelKeys: [pod-template-hash], sinon les Pods de l'ancienne version faussent le décompte pendant le déploiement. Le check vérifie que des Pods prêts tournent dans les deux zones, puis met la zone-a en panne pendant la mesure."
+    solution: |
+      # Dans /root/vitrine.yaml : supprime nodeSelector, puis dans template.spec :
+      #   topologySpreadConstraints:
+      #     - maxSkew: 1
+      #       topologyKey: topology.kubernetes.io/zone
+      #       whenUnsatisfiable: DoNotSchedule
+      #       labelSelector: {matchLabels: {app: vitrine}}
+      #       matchLabelKeys: ["pod-template-hash"]
+      # et replicas: 4 (deux par zone)
+      kubectl apply -f /root/vitrine.yaml
+      kubectl -n boutique get pods -o wide        # deux sur node01, deux sur node02
+    solve: |
+      kubectl apply -f - <<'EOF'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: vitrine
+        namespace: boutique
+      spec:
+        replicas: 4
+        selector:
+          matchLabels:
+            app: vitrine
+        template:
+          metadata:
+            labels:
+              app: vitrine
+          spec:
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: topology.kubernetes.io/zone
+                whenUnsatisfiable: DoNotSchedule
+                labelSelector:
+                  matchLabels:
+                    app: vitrine
+                matchLabelKeys: ["pod-template-hash"]
+            containers:
+              - name: nginx
+                image: nginx:1.27
+                command: ["sh", "-c", "sleep 5; exec nginx -g 'daemon off;'"]
+                ports:
+                  - containerPort: 80
+                readinessProbe:
+                  httpGet:
+                    path: /
+                    port: 80
+                  periodSeconds: 2
+                lifecycle:
+                  preStop:
+                    sleep:
+                      seconds: 5
+                resources:
+                  requests:
+                    cpu: 20m
+                    memory: 32Mi
+      EOF
+      kubectl -n boutique rollout status deployment vitrine --timeout=90s
+    check: |
+      . /usr/local/lib/cursus/chaos.sh
+      retablir
+      trap retablir EXIT
+      attendre_repartition
+      test "$(prets_par_zone | grep -c '^zone-')" -ge 2
+      mesure 11 > /tmp/m3 &
+      pid=$!
+      sleep 2
+      panne_zone zone-a
+      wait $pid
+      disponible /tmp/m3
+
+  - title: "Pendant une panne de zone, la vitrine doit retrouver tous ses réplicas (prêts) dans la zone qui reste, en moins de 20 secondes."
+    hint: "Lance bash chaos.sh zone zone-a, puis regarde les Pods : les remplaçants restent Pending. kubectl describe sur l'un d'eux : le scheduler compte toujours la zone-a comme un domaine (vide), et refuse d'aggraver l'écart. Il faut lui dire d'ignorer les nœuds dont il ne tolère pas les taints : un champ de topologySpreadConstraints, nodeTaintsPolicy. N'oublie pas bash chaos.sh retablir."
+    solution: |
+      # Dans la contrainte de répartition :
+      #       nodeTaintsPolicy: Honor     # un nœud avec une taint non tolérée ne compte plus comme domaine
+      kubectl apply -f /root/vitrine.yaml
+      bash chaos.sh zone zone-a; kubectl -n boutique get pods -o wide -w     # 4 Pods en zone-b
+      bash chaos.sh retablir
+    solve: |
+      kubectl -n boutique patch deployment vitrine --type=json -p='[{"op":"add","path":"/spec/template/spec/topologySpreadConstraints/0/nodeTaintsPolicy","value":"Honor"}]'
+      kubectl -n boutique rollout status deployment vitrine --timeout=90s
+    check: |
+      . /usr/local/lib/cursus/chaos.sh
+      retablir
+      trap 'retablir; kubectl -n boutique rollout restart deployment vitrine >/dev/null 2>&1 || true' EXIT
+      voulu=$(kubectl -n boutique get deploy vitrine -o jsonpath='{.spec.replicas}')
+      panne_zone zone-a
+      for i in $(seq 1 20); do
+        b=$(prets_par_zone | awk '$1 == "zone-b" {print $2}')
+        if [ "${b:-0}" -ge "$voulu" ]; then exit 0; fi
+        sleep 1
+      done
+      exit 1
+
+  - title: "Maintenance : vider node02 (kubectl drain) ne doit jamais faire descendre la vitrine sous 2 Pods prêts, sans pour autant bloquer le drain. Et toujours au plus 1 % d'échecs."
+    hint: "Un PodDisruptionBudget (chapitre 15) borne les évictions volontaires. Choisis une valeur qui protège la vitrine sans empêcher le drain de finir. Le check exige un budget qui couvre bien les Pods de la vitrine (status.expectedPods), en garantit au moins 2, puis vide node02 pendant la mesure. Si tous les Pods sont dans la même zone (après une panne), rééquilibre d'abord : kubectl -n boutique rollout restart deployment vitrine."
+    solution: |
+      kubectl -n boutique create poddisruptionbudget vitrine --selector=app=vitrine --min-available=2
+      kubectl -n boutique get pdb vitrine         # ALLOWED DISRUPTIONS : 2 (4 prêts, 2 exigés)
+      bash mesure.sh 20 & sleep 1; kubectl drain node02 --ignore-daemonsets --delete-emptydir-data; wait
+      kubectl uncordon node02
+      # uncordon rouvre le nœud, mais ne ramène aucun Pod : ils sont tous restés en zone-a. On les répartit de nouveau :
+      kubectl -n boutique rollout restart deployment vitrine
+    solve: |
+      kubectl -n boutique create poddisruptionbudget vitrine --selector=app=vitrine --min-available=2
+      kubectl -n boutique rollout status deployment vitrine --timeout=90s
+      sleep 3
+    check: |
+      . /usr/local/lib/cursus/chaos.sh
+      retablir
+      trap 'retablir; reequilibrer || true' EXIT
+      voulu=$(kubectl -n boutique get deploy vitrine -o jsonpath='{.spec.replicas}')
+      attendre_repartition
+      kubectl -n boutique get pdb -o json | jq -e --argjson v "$voulu" '[.items[]
+        | select(.spec.selector.matchLabels.app == "vitrine")
+        | select(.status.expectedPods == $v and .status.desiredHealthy >= 2 and .status.disruptionsAllowed >= 1)] | length >= 1' >/dev/null
+      test "$(prets_par_zone | grep -c '^zone-')" -ge 2
+      mesure 11 > /tmp/m5 &
+      pid=$!
+      sleep 1
+      kubectl drain node02 --ignore-daemonsets --delete-emptydir-data --timeout=15s >/tmp/drain.log 2>&1
+      wait $pid
+      disponible /tmp/m5
+
+  - type: choice
+    title: "La zone-b vient d'être vidée puis rouverte (uncordon). Où sont les Pods de la vitrine, une minute plus tard ?"
+    hint: "kubectl -n boutique get pods -o wide. Le scheduler place les nouveaux Pods ; déplace-t-il ceux qui tournent déjà ?"
+    options:
+      - "Toujours tous en zone-a : le scheduler ne déplace jamais un Pod qui tourne ; il faut un rollout restart ou le descheduler"
+      - "Deux par zone : topologySpreadConstraints rééquilibre en continu"
+      - "Deux par zone : le PodDisruptionBudget rappelle les Pods dans leur zone d'origine"
+      - "Toujours en zone-a, mais ils reviendront tout seuls en zone-b au bout de 5 minutes"
+    answer: "Toujours tous en zone-a : le scheduler ne déplace jamais un Pod qui tourne ; il faut un rollout restart ou le descheduler"
+    solve: "true"
+    solution: |
+      kubectl -n boutique get pods -o wide                       # tous sur node01
+      kubectl -n boutique rollout restart deployment vitrine      # la répartition se refait à la création des Pods

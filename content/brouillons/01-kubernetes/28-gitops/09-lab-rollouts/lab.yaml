@@ -1,0 +1,319 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   durée du setup et mémoire (contrôleur Argo Rollouts + 5 à 7 Pods podinfo de 16 Mi), durée d'un AnalysisRun à Job
+#   (création du Job, Pod, 200 requêtes) : le check de la question 4 en lance deux en parallèle et leur laisse 24 s ;
+#   délai entre le déploiement de la v3 et l'annulation (question 5), et passage à Healthy sans étapes après le retour
+#   à la spec v2 (question 6, fast rollback) ; status.abort après ce retour.
+#
+# Pile (versions figées le 12/12/2026) : Argo Rollouts v1.11.0 (install.yaml de la publication, appliqué côté serveur :
+# il fait 3 Mo), podinfo 7.0.0 (--random-error : une requête sur trois en erreur parmi 500, 400 et 409, sondes exemptées),
+# curlimages/curl:8.24.0 (Pod client et Jobs d'analyse).
+# Pas de plugin kubectl-argo-rollouts (138 Mo) : promotion et annulation par patch de la sous-ressource status.
+# « panne » : une copie de la vitrine avec --random-error, cible du test d'échec de l'AnalysisTemplate (question 4).
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/rollouts.sh <<'EOF'
+  # Fonctions du lab.
+  ro() { kubectl -n boutique get rollout vitrine -o json; }
+  # versions <service> <n> : les champs « message » de n réponses de /api/info, une par ligne (vide si erreur).
+  versions() {
+    kubectl -n boutique exec client -- sh -c 'for i in $(seq 1 '"$2"'); do curl -s --max-time 2 http://'"$1"'/api/info | tr -d "\n"; echo; done' \
+      | sed -nE 's/.*"message": *"([^"]*)".*/\1/p'
+  }
+  # attendre_phase <phase> [secondes] : jusqu'à ce que le Rollout atteigne cette phase.
+  attendre_phase() {
+    for i in $(seq 1 $(( ${2:-120} / 3 ))); do
+      [ "$(kubectl -n boutique get rollout vitrine -o jsonpath='{.status.phase}')" = "$1" ] && return 0
+      sleep 3
+    done
+    return 1
+  }
+  # essai_analyse <service> : lance un AnalysisRun tiré de l'AnalysisTemplate taux-erreurs contre ce service, affiche son nom.
+  essai_analyse() {
+    kubectl -n boutique get analysistemplate taux-erreurs -o json \
+      | jq --arg s "$1" '{apiVersion: "argoproj.io/v1alpha1", kind: "AnalysisRun",
+          metadata: {generateName: "essai-", namespace: "boutique", labels: {cursus: "essai"}},
+          spec: {metrics: .spec.metrics,
+                 args: [(.spec.args[] | {name, value: (if .name == "service" then $s else (.value // "5") end)})]}}' \
+      | kubectl create -f - -o jsonpath='{.metadata.name}'
+  }
+  EOF
+  kubectl create namespace argo-rollouts >/dev/null
+  kubectl apply -n argo-rollouts --server-side -f https://github.com/argoproj/argo-rollouts/releases/download/v1.11.0/install.yaml >/dev/null
+  # En boucle : kubectl wait échoue aussitôt si la CRD, à peine créée, n'a pas encore de statut.
+  timeout 60 bash -c 'until kubectl wait --for=condition=Established crd/rollouts.argoproj.io crd/analysistemplates.argoproj.io crd/analysisruns.argoproj.io --timeout=20s >/dev/null 2>&1; do sleep 1; done'
+  kubectl create namespace boutique >/dev/null
+  kubectl apply -f /root/vitrine/services.yaml -f /root/vitrine/outils.yaml >/dev/null
+  kubectl -n argo-rollouts rollout status deployment/argo-rollouts --timeout=150s >/dev/null
+  kubectl apply -f /root/vitrine/rollout.yaml >/dev/null
+  for i in $(seq 1 50); do
+    [ "$(kubectl -n boutique get rollout vitrine -o jsonpath='{.status.phase}' 2>/dev/null || true)" = Healthy ] && break
+    sleep 3
+  done
+  kubectl -n boutique wait --for=condition=Ready pod/client --timeout=120s >/dev/null
+  kubectl -n boutique rollout status deployment/panne --timeout=120s >/dev/null
+
+tasks:
+  - title: "La vitrine tourne en v1 (5 réplicas, Rollout « vitrine » dans boutique, fichier /root/vitrine/rollout.yaml). Déploie la v2 (--ui-message=v2) et laisse le canary s'arrêter à son premier palier. Valide quand 1 Pod v2 et 4 Pods v1 tournent, que vitrine-canary ne sert que la v2 et vitrine-stable que la v1."
+    hint: |
+      Piste : on fait évoluer un Rollout comme un Deployment, en changeant spec.template ; les étapes de spec.strategy.canary.steps font le reste.
+      Méthode : remplace v1 par v2 dans la commande du conteneur, kubectl apply, puis suis status.phase et status.currentStepIndex. Regarde les sélecteurs des Services vitrine-canary et vitrine-stable.
+      Commande : kubectl -n boutique exec client -- curl -s vitrine-canary/api/info, et la même chose sur vitrine-stable.
+    solution: |
+      sed -i 's/--ui-message=v1/--ui-message=v2/' /root/vitrine/rollout.yaml
+      kubectl apply -f /root/vitrine/rollout.yaml
+      kubectl -n boutique get rollout vitrine -o jsonpath='{.status.phase} étape={.status.currentStepIndex} {.status.message}{"\n"}'   # Paused étape=1 CanaryPauseStep
+      kubectl -n boutique get rs -l app=vitrine
+      kubectl -n boutique get svc vitrine-canary vitrine-stable -o custom-columns=NOM:.metadata.name,SELECTEUR:.spec.selector
+      kubectl -n boutique exec client -- curl -s vitrine-canary/api/info
+    solve: |
+      sed -i 's/--ui-message=v1/--ui-message=v2/' /root/vitrine/rollout.yaml
+      kubectl apply -f /root/vitrine/rollout.yaml
+      . /usr/local/lib/cursus/rollouts.sh
+      attendre_phase Paused 120
+    check: |
+      . /usr/local/lib/cursus/rollouts.sh
+      r=$(ro)
+      echo "$r" | jq -e '.status.phase == "Paused" and .status.currentStepIndex == 1 and .status.stableRS != .status.currentPodHash' >/dev/null
+      echo "$r" | jq -e '.spec.template.spec.containers[0].command | index("--ui-message=v2") != null' >/dev/null
+      cur=$(echo "$r" | jq -r .status.currentPodHash); stable=$(echo "$r" | jq -r .status.stableRS)
+      test "$(kubectl -n boutique get rs vitrine-$cur -o jsonpath='{.status.readyReplicas}')" = 1
+      test "$(kubectl -n boutique get rs vitrine-$stable -o jsonpath='{.status.readyReplicas}')" = 4
+      test "$(versions vitrine-canary.boutique 6 | sort -u)" = v2
+      test "$(versions vitrine-stable.boutique 6 | sort -u)" = v1
+
+  - type: choice
+    title: "Un collègue propose, pour la prochaine version, un premier palier plus prudent : setWeight: 5, toujours avec 5 réplicas et sans routage de trafic. Que se passe-t-il pendant ce palier ?"
+    options:
+      - "Aucun Pod canary ne tourne : 5 % de 5 Pods s'arrondit à 0, et le palier ne teste rien"
+      - "Un Pod canary tourne et reçoit exactement 5 % du trafic, réglé par le contrôleur"
+      - "Un Pod canary tourne, car le contrôleur en garantit toujours au moins un"
+      - "Le Rollout est refusé à la création : un poids doit être un multiple de 100 / réplicas"
+    answer: "Aucun Pod canary ne tourne : 5 % de 5 Pods s'arrondit à 0, et le palier ne teste rien"
+    hint: |
+      Piste : sans trafficRouting, le poids n'est pas un réglage de trafic mais un nombre de réplicas.
+      Méthode : le contrôleur cherche le nombre entier de Pods canary dont la part est la plus proche du poids (à égalité, il arrondit au-dessus).
+      Commande : calcule 5 × 5 % et compare les parts possibles : 0/5 = 0 %, 1/5 = 20 %.
+    solution: |
+      Sans routage de trafic, setWeight règle le nombre de réplicas : la part la plus proche de 5 % avec 5 Pods est 0/5 (écart 5 points)
+      plutôt que 1/5 (écart 15 points). Aucun Pod canary : le palier passe sans rien exposer ni mesurer. Pour des poids fins, il faut un
+      trafficRouting (Ingress, mesh, Gateway API) ; sinon, raisonne en Pods : avec 5 réplicas, le plus petit palier utile est 20 %.
+
+  - title: "La v2 a l'air saine : promeus-la jusqu'au bout, sans plugin (le binaire kubectl-argo-rollouts n'est pas installé). Valide quand la v2 est devenue la version stable et que la vitrine ne sert plus que la v2."
+    hint: |
+      Piste : le plugin ne fait qu'écrire dans le Rollout ; une pause sans durée est une entrée de status.pauseConditions.
+      Méthode : vider status.pauseConditions par un patch de la sous-ressource status. Le Rollout passe ensuite à 60 %, attend 30 s, puis termine.
+      Commande : kubectl -n boutique patch rollout vitrine --subresource=status --type=merge -p '{"status":{"pauseConditions":null}}'
+    solution: |
+      kubectl -n boutique patch rollout vitrine --subresource=status --type=merge -p '{"status":{"pauseConditions":null}}'
+      kubectl -n boutique get rollout vitrine -w -o custom-columns=PHASE:.status.phase,ETAPE:.status.currentStepIndex,STABLE:.status.stableRS,COURANT:.status.currentPodHash
+      # Progressing (étape 2, 60 %), puis étape 3 (pause de 30 s), puis Healthy : STABLE = COURANT.
+    solve: |
+      kubectl -n boutique patch rollout vitrine --subresource=status --type=merge -p '{"status":{"pauseConditions":null}}'
+      . /usr/local/lib/cursus/rollouts.sh
+      sleep 5
+      attendre_phase Healthy 150
+    check: |
+      . /usr/local/lib/cursus/rollouts.sh
+      r=$(ro)
+      echo "$r" | jq -e '.status.phase == "Healthy" and .status.stableRS == .status.currentPodHash and ((.status.pauseConditions // []) | length == 0)' >/dev/null
+      echo "$r" | jq -e '.spec.template.spec.containers[0].command | index("--ui-message=v2") != null' >/dev/null
+      test "$(versions vitrine.boutique 10 | sort -u)" = v2
+
+  - title: "Pour ne plus promouvoir à l'œil, écris une AnalysisTemplate « taux-erreurs » (namespace boutique) : un Job lance 200 requêtes sur http://<service>/api/info et réussit seulement si au plus <seuil> % des réponses sont des 5xx ou des absences de réponse. Deux arguments : service, et seuil (5 par défaut). Le check l'éprouvera : un AnalysisRun contre vitrine-stable.boutique doit réussir, un autre contre panne.boutique (qui renvoie des erreurs) doit échouer."
+    hint: |
+      Piste : le fournisseur job juge sur le code de sortie du Job : 0 = mesure réussie, autre chose = mesure échouée.
+      Méthode : spec.args (service sans valeur, seuil avec value: "5"), une métrique avec provider.job.spec (backoffLimit: 0, restartPolicy: Never), et un script sh qui compte les codes avec curl -w '%{http_code}' puis termine par un test arithmétique. Les arguments s'écrivent {{args.service}} et {{args.seuil}}.
+      Commande : écris /root/analyse/taux-erreurs.yaml, applique-le, puis éprouve-le toi-même : . /usr/local/lib/cursus/rollouts.sh; essai_analyse panne.boutique, et kubectl -n boutique get analysisrun.
+    solution: |
+      cat > /root/analyse/taux-erreurs.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: AnalysisTemplate
+      metadata:
+        name: taux-erreurs
+        namespace: boutique
+      spec:
+        args:
+          - name: service
+          - name: seuil
+            value: "5"
+        metrics:
+          - name: taux-erreurs
+            provider:
+              job:
+                spec:
+                  backoffLimit: 0
+                  template:
+                    spec:
+                      restartPolicy: Never
+                      containers:
+                        - name: mesure
+                          image: curlimages/curl:8.24.0
+                          command:
+                            - sh
+                            - -c
+                            - |
+                              n=0; e=0
+                              for i in $(seq 1 200); do
+                                c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://{{args.service}}/api/info || echo 000)
+                                n=$((n+1)); case $c in 5*|000) e=$((e+1));; esac
+                              done
+                              echo "réponses 5xx ou sans réponse : $e sur $n"
+                              [ $((e*100)) -le $((n*{{args.seuil}})) ]
+      EOF
+      kubectl apply -f /root/analyse/taux-erreurs.yaml
+      . /usr/local/lib/cursus/rollouts.sh
+      essai_analyse panne.boutique; echo
+      kubectl -n boutique get analysisrun -l cursus=essai        # Failed au bout de quelques secondes
+    solve: |
+      mkdir -p /root/analyse
+      cat > /root/analyse/taux-erreurs.yaml <<'EOF'
+      apiVersion: argoproj.io/v1alpha1
+      kind: AnalysisTemplate
+      metadata:
+        name: taux-erreurs
+        namespace: boutique
+      spec:
+        args:
+          - name: service
+          - name: seuil
+            value: "5"
+        metrics:
+          - name: taux-erreurs
+            provider:
+              job:
+                spec:
+                  backoffLimit: 0
+                  template:
+                    spec:
+                      restartPolicy: Never
+                      containers:
+                        - name: mesure
+                          image: curlimages/curl:8.24.0
+                          command:
+                            - sh
+                            - -c
+                            - |
+                              n=0; e=0
+                              for i in $(seq 1 200); do
+                                c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://{{args.service}}/api/info || echo 000)
+                                n=$((n+1)); case $c in 5*|000) e=$((e+1));; esac
+                              done
+                              echo "réponses 5xx ou sans réponse : $e sur $n"
+                              [ $((e*100)) -le $((n*{{args.seuil}})) ]
+      EOF
+      kubectl apply -f /root/analyse/taux-erreurs.yaml
+    check: |
+      . /usr/local/lib/cursus/rollouts.sh
+      kubectl -n boutique get analysistemplate taux-erreurs -o json | jq -e '
+        ([.spec.args[].name] | index("service") != null and index("seuil") != null)
+        and ([.spec.args[] | select(.name == "seuil")][0].value == "5")
+        and (.spec.metrics | length > 0) and all(.spec.metrics[]; .provider.job != null)' >/dev/null
+      kubectl -n boutique delete analysisrun -l cursus=essai --ignore-not-found >/dev/null
+      bon=$(essai_analyse vitrine-stable.boutique)
+      mauvais=$(essai_analyse panne.boutique)
+      for i in $(seq 1 20); do
+        etat=$(kubectl -n boutique get analysisrun -l cursus=essai -o json \
+          | jq -r --arg b "$bon" --arg m "$mauvais" '[(.items[] | select(.metadata.name == $b) | .status.phase // "-"), (.items[] | select(.metadata.name == $m) | .status.phase // "-")] | join(" ")')
+        pb=${etat% *}; pm=${etat#* }
+        [ "$etat" = "Successful Failed" ] && break
+        sleep 1
+      done
+      kubectl -n boutique delete analysisrun "$bon" "$mauvais" --wait=false >/dev/null
+      test "$pb $pm" = "Successful Failed"
+
+  - title: "Branche l'analyse sur le canary : juste après le palier de 20 %, à la place de la pause manuelle, une étape d'analyse taux-erreurs qui vise vitrine-canary.boutique. Puis déploie la v3, qui ajoute --random-error à la commande (et --ui-message=v3). Valide quand le Rollout s'est annulé tout seul et que la vitrine ne sert que la v2."
+    hint: |
+      Piste : une analyse en étape (steps[].analysis) bloque la progression jusqu'à son verdict ; un AnalysisRun Failed annule le Rollout.
+      Méthode : dans steps, remplace « - pause: {} » par une étape analysis avec templates: [{templateName: taux-erreurs}] et args: [{name: service, value: vitrine-canary.boutique}] ; change aussi la commande, puis kubectl apply. Le seuil garde sa valeur par défaut.
+      Commande : kubectl -n boutique get rollout vitrine -w -o custom-columns=PHASE:.status.phase,ETAPE:.status.currentStepIndex,MESSAGE:.status.message, puis kubectl -n boutique get analysisrun.
+    solution: |
+      # Dans /root/vitrine/rollout.yaml :
+      #   command: [./podinfo, --port=9898, --ui-message=v3, --random-error]
+      #   steps:
+      #     - setWeight: 20
+      #     - analysis:
+      #         templates:
+      #           - templateName: taux-erreurs
+      #         args:
+      #           - name: service
+      #             value: vitrine-canary.boutique
+      #     - setWeight: 60
+      #     - pause: {duration: 30s}
+      kubectl apply -f /root/vitrine/rollout.yaml
+      kubectl -n boutique get rollout vitrine -w -o custom-columns=PHASE:.status.phase,ETAPE:.status.currentStepIndex,MESSAGE:.status.message
+      # Degraded  RolloutAborted: Rollout aborted update to revision 3: Step-based analysis phase error/failed: Metric "taux-erreurs" assessed Failed due to failed (1) > failureLimit (0)
+      kubectl -n boutique get analysisrun
+      kubectl -n boutique logs job/$(kubectl -n boutique get job -l analysisrun.argoproj.io/uid -o jsonpath='{.items[-1:].metadata.name}')
+    solve: |
+      sed -i -e 's/--ui-message=v2\]/--ui-message=v3, --random-error]/' \
+        -e 's/^        - pause: {}$/        - analysis:\n            templates:\n              - templateName: taux-erreurs\n            args:\n              - name: service\n                value: vitrine-canary.boutique/' /root/vitrine/rollout.yaml
+      kubectl apply -f /root/vitrine/rollout.yaml
+      . /usr/local/lib/cursus/rollouts.sh
+      attendre_phase Degraded 150
+      sleep 15
+    check: |
+      . /usr/local/lib/cursus/rollouts.sh
+      r=$(ro)
+      echo "$r" | jq -e 'any(.spec.strategy.canary.steps[]; .analysis != null
+          and any(.analysis.templates[]; .templateName == "taux-erreurs")
+          and any(.analysis.args[]?; .name == "service" and (.value | test("^vitrine-canary(\\.boutique)?"))))' >/dev/null
+      echo "$r" | jq -e '.spec.template.spec.containers[0].command | index("--random-error") != null' >/dev/null
+      echo "$r" | jq -e '.status.abort == true and .status.phase == "Degraded" and (.status.message | test("RolloutAborted"))' >/dev/null
+      cur=$(echo "$r" | jq -r .status.currentPodHash)
+      kubectl -n boutique get analysisrun -o json | jq -e --arg h "$cur" '[.items[] | select((.metadata.labels["rollouts-pod-template-hash"] == $h or (.metadata.name | startswith("vitrine-" + $h + "-"))) and .status.phase == "Failed")] | length > 0' >/dev/null
+      test "$(versions vitrine.boutique 10 | sort -u)" = v2
+
+  - title: "Le cluster sert la v2, mais le Rollout décrit toujours la v3 et reste Degraded. Ramène-le à Healthy sans redéployer la v3 et sans dérouler de nouveau canary."
+    hint: |
+      Piste : l'annulation ne touche pas à la spec. Un retry ({"status":{"abort":false}}) relancerait la v3.
+      Méthode : remets dans spec.template exactement la v2 (la commande d'avant, sans --random-error). Le contrôleur reconnaît le hash du ReplicaSet stable : c'est un fast rollback.
+      Commande : corrige /root/vitrine/rollout.yaml (garde l'étape d'analyse), kubectl apply, puis kubectl -n boutique get rollout vitrine -o jsonpath='{.status.phase} {.status.stableRS} {.status.currentPodHash}{"\n"}'.
+    solution: |
+      sed -i 's/--ui-message=v3, --random-error\]/--ui-message=v2]/' /root/vitrine/rollout.yaml
+      kubectl apply -f /root/vitrine/rollout.yaml
+      kubectl -n boutique get rollout vitrine -o jsonpath='{.status.phase} {.status.stableRS} {.status.currentPodHash}{"\n"}'   # Healthy, stable = courant
+      kubectl -n boutique get analysisrun       # aucun nouvel AnalysisRun : pas d'étape déroulée
+      # Avec GitOps, ce retour à la spec stable s'appelle git revert.
+    solve: |
+      sed -i 's/--ui-message=v3, --random-error\]/--ui-message=v2]/' /root/vitrine/rollout.yaml
+      kubectl apply -f /root/vitrine/rollout.yaml
+      . /usr/local/lib/cursus/rollouts.sh
+      attendre_phase Healthy 90
+    check: |
+      . /usr/local/lib/cursus/rollouts.sh
+      r=$(ro)
+      echo "$r" | jq -e '.status.phase == "Healthy" and .status.stableRS == .status.currentPodHash' >/dev/null
+      echo "$r" | jq -e '(.spec.template.spec.containers[0].command | index("--random-error") == null) and (.spec.template.spec.containers[0].command | index("--ui-message=v2") != null)' >/dev/null
+      echo "$r" | jq -e 'any(.spec.strategy.canary.steps[]; .analysis != null)' >/dev/null
+      test "$(versions vitrine.boutique 10 | sort -u)" = v2
+
+  - title: "Dernière preuve : une bonne version passe l'analyse. Déploie la v4 (--ui-message=v4, sans --random-error) avec la même stratégie, et laisse-la aller au bout seule."
+    hint: |
+      Piste : rien à promouvoir à la main : l'étape d'analyse remplace la pause manuelle, et la dernière pause a une durée.
+      Méthode : change la commande, kubectl apply, puis suis l'AnalysisRun de la nouvelle révision jusqu'à Successful et le Rollout jusqu'à Healthy (un peu plus d'une minute).
+      Commande : kubectl -n boutique get analysisrun -w, puis kubectl -n boutique get rollout vitrine.
+    solution: |
+      sed -i 's/--ui-message=v2\]/--ui-message=v4]/' /root/vitrine/rollout.yaml
+      kubectl apply -f /root/vitrine/rollout.yaml
+      kubectl -n boutique get analysisrun -w        # le dernier passe Successful
+      kubectl -n boutique get rollout vitrine -o jsonpath='{.status.phase}{"\n"}'    # Healthy, et la vitrine sert la v4
+    solve: |
+      sed -i 's/--ui-message=v2\]/--ui-message=v4]/' /root/vitrine/rollout.yaml
+      kubectl apply -f /root/vitrine/rollout.yaml
+      . /usr/local/lib/cursus/rollouts.sh
+      sleep 5
+      attendre_phase Healthy 180
+    check: |
+      . /usr/local/lib/cursus/rollouts.sh
+      r=$(ro)
+      echo "$r" | jq -e '.status.phase == "Healthy" and .status.stableRS == .status.currentPodHash and (.status.abort // false) == false' >/dev/null
+      echo "$r" | jq -e '.spec.template.spec.containers[0].command | (index("--ui-message=v4") != null and index("--random-error") == null)' >/dev/null
+      cur=$(echo "$r" | jq -r .status.currentPodHash)
+      kubectl -n boutique get analysisrun -o json | jq -e --arg h "$cur" '[.items[] | select((.metadata.labels["rollouts-pod-template-hash"] == $h or (.metadata.name | startswith("vitrine-" + $h + "-"))) and .status.phase == "Successful")] | length > 0' >/dev/null
+      test "$(versions vitrine.boutique 10 | sort -u)" = v4

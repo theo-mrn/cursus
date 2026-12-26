@@ -1,0 +1,289 @@
+---
+title: "Les logs d'audit : politique, niveaux, reconstituer une attaque"
+description: "Le pipeline d'audit de l'API server : les étapes d'une requête (RequestReceived, ResponseStarted, ResponseComplete, Panic), les quatre niveaux, une politique écrite règle par règle, l'activation dans le manifeste statique, l'anatomie d'un événement, le coût en volume, puis une attaque reconstituée avec jq : qui a lu les Secrets, avec quel ServiceAccount, depuis quel Pod et quelle adresse, et grâce à quelle liaison RBAC."
+duration: 20
+video: /videos/kubernetes/attaque-reconstituee.mp4
+---
+
+Lundi matin, la clé d'API de paiement de l'entreprise circule sur un forum. Elle n'existait qu'à un seul endroit : le Secret `stripe-cle` du namespace `paiement`. Les questions tombent : qui l'a lu ? Quand ? Avec quelle identité ? Depuis où ? Quels autres Secrets ont été lus en même temps ? Et par quelle erreur de droits ?
+
+Sans journal d'audit, la réponse est « on ne sait pas ». Les journaux de l'API server (`kubectl logs kube-apiserver-…`) parlent de son fonctionnement, pas des requêtes de ses clients. etcd ne garde pas l'historique des lectures. Et kubeadm **n'active pas l'audit** : c'est le `FAIL` 1.2.16 de kube-bench (leçon 1). Cette leçon l'active, l'explique, et répond à toutes les questions ci-dessus à partir de ses traces.
+
+## Le pipeline d'audit
+
+Chaque requête qui arrive à l'API server produit des **événements d'audit**, à plusieurs moments de sa vie, appelés **étapes** (*stages*) :
+
+| Étape | Quand |
+| --- | --- |
+| `RequestReceived` | dès que la requête est reçue, avant même l'autorisation |
+| `ResponseStarted` | les en-têtes de la réponse sont partis, mais pas encore le corps : **seulement** pour les requêtes longues (`watch`, `exec`, `logs -f`, `port-forward`) |
+| `ResponseComplete` | la réponse est terminée |
+| `Panic` | l'API server a paniqué en traitant la requête |
+
+Pour chaque requête, l'API server parcourt une **politique** (`Policy`), une liste de règles, et **la première règle qui correspond** décide du **niveau** de détail :
+
+| Niveau | Ce qui est enregistré |
+| --- | --- |
+| `None` | rien |
+| `Metadata` | qui, quoi, quand, d'où, le résultat : utilisateur, groupes, verbe, ressource, namespace, nom, adresse IP, user-agent, code de réponse. **Pas** le contenu |
+| `Request` | `Metadata` + le corps de la **requête** (l'objet envoyé) |
+| `RequestResponse` | `Request` + le corps de la **réponse** (l'objet renvoyé) |
+
+Les événements partent ensuite vers un ou deux **backends** :
+
+- **log** : un fichier JSON, un événement par ligne (`--audit-log-path`), avec rotation intégrée ;
+- **webhook** : un service HTTP externe (`--audit-webhook-config-file`, au format kubeconfig), par lots, typiquement un collecteur qui pousse vers un SIEM.
+
+Le backend log écrit par défaut en mode `blocking` : la requête attend que son événement soit écrit. Le webhook travaille en mode `batch` : un tampon en mémoire, envoyé par lots. Si le tampon déborde parce que le collecteur ne suit pas, des événements sont **perdus** (métrique `apiserver_audit_error_total`), mais l'API server continue de servir. Un choix délibéré : l'audit ne doit pas faire tomber le cluster.
+
+## Une politique, règle par règle
+
+Une politique utile n'enregistre pas tout au même niveau. Elle coupe le bruit, protège les données sensibles, et garde le détail là où il sert.
+
+```yaml title="/etc/kubernetes/audit/policy.yaml"
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]       # une seule ligne par requête (sauf les requêtes longues)
+rules:
+  # 1. Le bruit : rien
+  - level: None
+    users: ["system:kube-proxy"]
+    verbs: ["watch"]
+  - level: None
+    resources:
+      - group: ""
+        resources: ["events"]
+  - level: None
+    resources:
+      - group: "coordination.k8s.io"
+        resources: ["leases"]          # les renouvellements de bail des leaders et des nœuds, toutes les 10 s
+  - level: None
+    nonResourceURLs: ["/healthz*", "/livez*", "/readyz*", "/version"]
+  # 2. Les objets sensibles : jamais le contenu
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets", "configmaps", "serviceaccounts/token"]
+      - group: "authentication.k8s.io"
+        resources: ["tokenreviews"]
+  # 3. Les changements de droits : la requête complète
+  - level: Request
+    verbs: ["create", "update", "patch", "delete"]
+    resources:
+      - group: "rbac.authorization.k8s.io"
+  # 4. Les lectures en masse des nœuds : rien
+  - level: None
+    userGroups: ["system:nodes"]
+    verbs: ["get", "list", "watch"]
+  # 5. Tout le reste : les métadonnées
+  - level: Metadata
+```
+
+L'**ordre** est la clé :
+
+- La règle 2 est placée **avant** la règle 5, mais surtout **avant** toute règle `Request` ou `RequestResponse` qui pourrait attraper les Secrets. Un Secret audité en `Request` ou `RequestResponse` écrit sa valeur **en clair** (en base64) dans le journal. Le journal devient alors aussi précieux que etcd, et il est rarement aussi bien protégé.
+- La règle 4 vient **après** la règle 2 : un kubelet qui lit un Secret pour le monter dans un Pod est donc tout de même tracé en `Metadata`. Inverse les deux règles, et ces lectures disparaissent du journal.
+- La règle 3 garde le contenu des RoleBindings créés : en cas d'enquête, tu sauras **quels** droits ont été donnés, pas seulement qu'un objet a été créé.
+
+`omitStages` peut aussi se mettre sur une règle. Et `omitManagedFields: true` (au niveau de la politique ou d'une règle) retire les `managedFields` des corps enregistrés, qui en gonflent la taille sans rien apprendre (chapitre 18, [Server-side apply](/parcours/kubernetes/api-en-profondeur/server-side-apply-avance)).
+
+## L'activer sur un cluster kubeadm
+
+Comme pour le chiffrement (leçon suivante), deux choses à faire dans `/etc/kubernetes/manifests/kube-apiserver.yaml` : les options, et les **volumes**, car l'API server tourne dans un conteneur qui ne voit pas le disque du nœud.
+
+```yaml title="/etc/kubernetes/manifests/kube-apiserver.yaml (ajouts)"
+spec:
+  containers:
+    - command:
+        - kube-apiserver
+        - --audit-policy-file=/etc/kubernetes/audit/policy.yaml
+        - --audit-log-path=/var/log/kubernetes/audit/audit.log
+        - --audit-log-maxage=30        # jours de rétention des fichiers tournés
+        - --audit-log-maxbackup=10     # nombre de fichiers tournés gardés
+        - --audit-log-maxsize=100      # taille d'un fichier, en Mo, avant rotation
+        # … les autres options, inchangées
+      volumeMounts:
+        - mountPath: /etc/kubernetes/audit
+          name: audit-policy
+          readOnly: true
+        - mountPath: /var/log/kubernetes/audit
+          name: audit-log
+        # …
+  volumes:
+    - hostPath:
+        path: /etc/kubernetes/audit
+        type: DirectoryOrCreate
+      name: audit-policy
+    - hostPath:
+        path: /var/log/kubernetes/audit
+        type: DirectoryOrCreate
+      name: audit-log
+    # …
+```
+
+Les quatre options de rotation correspondent aux recommandations 1.2.16 à 1.2.19 du CIS. Le kubelet recrée le Pod de l'API server : une trentaine de secondes sans API. Puis :
+
+```bash
+$ ls -la /var/log/kubernetes/audit/
+⟪à relever : audit.log créé, sa taille après une minute⟫
+```
+
+<Encadre type="danger" title="Sauvegarde le manifeste avant de le modifier">
+Une politique invalide, un chemin non monté, et l'API server ne démarre plus : `kubectl` répond `connection refused`. `cp /etc/kubernetes/manifests/kube-apiserver.yaml /root/` d'abord ; ne laisse **jamais** la copie dans `manifests/`, le kubelet lancerait les deux. Les messages d'erreur se lisent avec `crictl ps -a` et `crictl logs` sur le nœud (leçon [Dépanner le control plane](/parcours/kubernetes/depannage/depanner-le-control-plane)).
+</Encadre>
+
+## L'anatomie d'un événement
+
+Un événement `Metadata`, celui d'une lecture de Secret par un ServiceAccount :
+
+```json
+⟪à relever : l'événement complet (jq .) de la lecture de paiement/stripe-cle par system:serviceaccount:vitrine:front, avec kind, apiVersion, level, auditID, stage, requestURI, verb, user (username, uid, groups, extra), sourceIPs, userAgent, objectRef, responseStatus, requestReceivedTimestamp, stageTimestamp, annotations⟫
+```
+
+Les champs à connaître :
+
+| Champ | Ce qu'il dit |
+| --- | --- |
+| `auditID` | un identifiant par requête, commun à toutes ses étapes (et renvoyé au client dans l'en-tête `Audit-ID`) |
+| `user.username`, `user.groups` | l'identité **authentifiée** |
+| `user.extra` | pour un jeton de Pod : `authentication.kubernetes.io/pod-name`, `pod-uid`, `node-name`, `node-uid`, `credential-id` (le `jti` du jeton) |
+| `impersonatedUser` | l'identité empruntée, si `--as` a servi (chapitre 18) |
+| `sourceIPs` | l'adresse du client, puis celles des proxys traversés (`X-Forwarded-For`) |
+| `userAgent` | le client déclaré : `kubectl/v1.36.4 (linux/arm64)…`, `curl/8.x`… Il se falsifie, il ne prouve rien, mais il trahit souvent un outil inattendu |
+| `objectRef` | ressource, namespace, nom, groupe, version, sous-ressource |
+| `responseStatus.code` | 200, 201, 403… |
+| `annotations` | `authorization.k8s.io/decision` (`allow`, `forbid`) et `authorization.k8s.io/reason` (**quelle liaison RBAC** a autorisé), plus celles des plugins d'admission (`pod-security.kubernetes.io/…`) |
+
+L'annotation `authorization.k8s.io/reason` est le trésor de l'enquêteur : elle cite le ClusterRoleBinding exact qui a laissé passer la requête. Et les `extra` du jeton de Pod relient une requête à **un Pod précis** sur **un nœud précis**, même si l'attaquant a copié le jeton ailleurs. L'adresse IP (`sourceIPs`) dira alors d'où il l'utilise.
+
+## Expérience : reconstituer l'attaque
+
+La mise en scène, sur un cluster de test avec la politique ci-dessus :
+
+- le namespace `paiement` contient le Secret `stripe-cle` ;
+- dans `vitrine`, le Deployment `front` tourne avec le ServiceAccount `front` ;
+- quelqu'un a créé, « pour un débogage rapide », un ClusterRoleBinding `debug-temporaire` qui donne à `vitrine:front` le ClusterRole `lecture-secrets` (`get` et `list` sur les Secrets de **tous** les namespaces) ;
+- l'attaquant obtient un shell dans un Pod de `front` (une faille dans l'appli), lit le jeton monté, et appelle l'API avec curl : la liste de tous les Secrets du cluster, puis `paiement/stripe-cle`, puis une tentative de créer un Pod.
+
+```bash
+$ kubectl -n vitrine exec front-7d9c8b6f5-x2k4q -- sh -c 'S=/var/run/secrets/kubernetes.io/serviceaccount; curl -s --cacert $S/ca.crt -H "Authorization: Bearer $(cat $S/token)" https://kubernetes.default.svc/api/v1/namespaces/paiement/secrets/stripe-cle'
+⟪à relever : le Secret renvoyé (data.cle en base64)⟫
+```
+
+Côté défense, on part du journal. Le fichier se lit sur le nœud du control plane, ou se copie ailleurs pour l'analyse. **Première question : qui a lu des Secrets, à part les composants du cluster ?**
+
+```bash
+$ jq -r 'select(.objectRef.resource=="secrets" and (.verb=="get" or .verb=="list") and (.user.username|startswith("system:serviceaccount:"))) | [.requestReceivedTimestamp, .user.username, .verb, (.objectRef.namespace // "*"), (.objectRef.name // "*"), .responseStatus.code] | @tsv' audit.log
+⟪à relever : les lignes de front (list sur tous les namespaces, puis get paiement/stripe-cle, code 200), mêlées éventuellement à des contrôleurs système à filtrer⟫
+```
+
+Le `list` sans namespace (`*`) est le premier signal d'alarme : aucune appli normale ne liste les Secrets de tout le cluster. **Deuxième question : depuis quel Pod, quel nœud, quelle adresse, avec quel outil ?**
+
+```bash
+$ jq -r 'select(.user.username=="system:serviceaccount:vitrine:front" and .objectRef.resource=="secrets") | [.user.extra["authentication.kubernetes.io/pod-name"][0], .user.extra["authentication.kubernetes.io/node-name"][0], .sourceIPs[0], .userAgent, .user.extra["authentication.kubernetes.io/credential-id"][0]] | @tsv' audit.log | sort -u
+⟪à relever : nom du Pod front-…, node01, l'adresse IP du Pod, curl/…, JTI=…⟫
+```
+
+Le Pod, son nœud, l'adresse du Pod lui-même (l'attaquant n'a pas sorti le jeton), et un user-agent `curl` là où l'appli n'utilise jamais curl. **Troisième question : par quelle erreur de droits ?**
+
+```bash
+$ jq -r 'select(.user.username=="system:serviceaccount:vitrine:front" and .objectRef.resource=="secrets") | .annotations["authorization.k8s.io/reason"]' audit.log | sort -u
+⟪à relever : RBAC: allowed by ClusterRoleBinding "debug-temporaire" of ClusterRole "lecture-secrets" to ServiceAccount "front/vitrine"⟫
+```
+
+Le coupable est nommé. **Quatrième question : qu'a-t-il essayé d'autre ?** Les refus d'une identité sont aussi parlants que ses succès :
+
+```bash
+$ jq -r 'select(.user.username=="system:serviceaccount:vitrine:front" and .responseStatus.code>=400) | [.stageTimestamp, .verb, .objectRef.resource, (.objectRef.namespace // "*"), .responseStatus.code, .annotations["authorization.k8s.io/decision"]] | @tsv' audit.log
+⟪à relever : la tentative de create pods, code 403, decision forbid⟫
+```
+
+**Cinquième question : qui a créé la liaison, et quand ?** La règle 3 de la politique a gardé le corps des créations RBAC :
+
+```bash
+$ jq 'select(.objectRef.resource=="clusterrolebindings" and .objectRef.name=="debug-temporaire" and .verb=="create") | {quand: .requestReceivedTimestamp, qui: .user.username, sujets: .requestObject.subjects, role: .requestObject.roleRef.name}' audit.log
+⟪à relever : quand, kubernetes-admin (ou l'identité OIDC d'un humain), sujets, rôle⟫
+```
+
+La chronologie est complète : la liaison trop large, sa date et son auteur ; l'exploitation, depuis quel Pod ; ce qui a été lu ; ce qui a été tenté. La réponse à l'incident en découle : supprimer `debug-temporaire`, **changer** la clé de paiement (la lecture est faite, rien ne l'annule), redéployer `front` pour obtenir des jetons neufs, corriger la faille de l'appli, et chercher les autres liaisons trop larges.
+
+<Encadre type="info" title="Révoquer un jeton de Pod">
+Un jeton projeté est lié à son Pod : supprimer le Pod le rend invalide immédiatement, même avant son expiration, car l'API server vérifie que le Pod (et son `uid`) existe encore. Un jeton créé par `kubectl create token` sans lien avec un objet, lui, vit jusqu'à son `exp` : il faut alors supprimer le ServiceAccount (ou le recréer), ce qui invalide tous ses jetons.
+</Encadre>
+
+## Les requêtes longues et les étapes
+
+Un `kubectl get pods -w` de quelques secondes laisse deux événements avec le **même** `auditID` :
+
+```bash
+$ jq -c 'select(.verb=="watch" and .user.username=="kubernetes-admin") | {stage, auditID, requestReceivedTimestamp, stageTimestamp}' audit.log
+⟪à relever : deux lignes, ResponseStarted puis ResponseComplete, même auditID, stageTimestamp séparés de la durée du watch⟫
+```
+
+`ResponseStarted` arrive dès l'ouverture du flux, `ResponseComplete` à sa fermeture. Pour un `kubectl exec`, c'est pareil : l'audit dit **qui** a ouvert une session dans **quel** conteneur, et combien de temps elle a duré, mais **pas** les commandes tapées dedans. Pour celles-là, il faut un outil qui observe le conteneur lui-même (Falco, leçon 7).
+
+## Le coût : du volume, beaucoup
+
+L'audit est l'un des plus gros producteurs de données d'un cluster. Mesuré sur un cluster de test **au repos** (deux nœuds, aucune appli active), pendant 60 secondes, avec trois politiques :
+
+| Politique | Événements par minute | Volume par minute | Par jour |
+| --- | --- | --- | --- |
+| celle de cette leçon | ⟪à relever⟫ | ⟪à relever⟫ | ⟪à calculer⟫ |
+| `Metadata` pour tout, sans `omitStages` | ⟪à relever⟫ | ⟪à relever⟫ | ⟪à calculer⟫ |
+| `RequestResponse` pour tout | ⟪à relever⟫ | ⟪à relever⟫ | ⟪à calculer⟫ |
+
+Un cluster au repos fait déjà un bruit de fond constant : renouvellements de baux, contrôleurs qui relisent, kubelets qui rapportent leur état. En production, avec des centaines de nœuds et des opérateurs bavards, on parle de dizaines de gigaoctets par jour. Le niveau `RequestResponse` pour tout est à proscrire : il double ou triple le volume, ralentit l'API server (chaque réponse est sérialisée une fois de plus), et copie le contenu des Secrets dans le journal.
+
+Ce que font les équipes en production :
+
+- une politique comme celle-ci, revue quand un nouvel opérateur arrive (son ServiceAccount est souvent le premier bruit à couper) ;
+- le **webhook** vers un collecteur (Fluent Bit, Vector) puis un SIEM, ou le fichier ramassé par un agent ; le journal ne reste pas sur le disque du control plane, qu'un attaquant devenu administrateur pourrait effacer ;
+- des **alertes** sur les signaux de la section précédente : `list` de Secrets à l'échelle du cluster, `exec` dans `kube-system`, création de ClusterRoleBinding vers `cluster-admin`, requêtes `403` en rafale d'un même ServiceAccount, jeton utilisé depuis une adresse qui n'est pas celle de son Pod. Le plugin `k8saudit` de Falco (leçon 7) sait lire ce flux et appliquer des règles toutes faites.
+
+Sur les clusters managés, l'audit du control plane s'active dans la console du fournisseur (journaux du control plane sur EKS, Cloud Audit Logs sur GKE, paramètres de diagnostic sur AKS), avec leur propre politique.
+
+## Essaie
+
+Dans le [lab audit et chiffrement](/parcours/kubernetes/securite-avancee/lab-audit-et-chiffrement), ou sur un cluster de test :
+
+<Etapes>
+<Etape title="Activer">
+Écris la politique, ajoute les options et les deux volumes au manifeste de l'API server, attends son retour, et vérifie que `audit.log` grossit.
+</Etape>
+<Etape title="Provoquer">
+Crée un ServiceAccount, donne-lui `get` sur un Secret, et lis ce Secret avec curl et son jeton, depuis un Pod.
+</Etape>
+<Etape title="Enquêter">
+Avec jq, retrouve ta lecture : l'identité, le Pod d'origine (`user.extra`), l'adresse, le user-agent, la liaison RBAC (`authorization.k8s.io/reason`).
+</Etape>
+<Etape title="Le piège">
+Ajoute en tête de politique une règle `RequestResponse` sur les Secrets, relis le Secret, et cherche sa valeur dans le journal. Puis retire cette règle.
+</Etape>
+</Etapes>
+
+## Erreurs et modes de défaillance
+
+<Encadre type="attention" title="L'API server ne redémarre pas après l'activation">
+`crictl logs` du conteneur `kube-apiserver` : `open /etc/kubernetes/audit/policy.yaml: no such file or directory` (le volume n'est pas monté, ou le chemin diffère entre `hostPath` et `mountPath`), ou une erreur de décodage de la politique (un `level` mal écrit, une indentation).
+</Encadre>
+
+<Encadre type="attention" title="Le fichier d'audit existe mais reste vide de ce que je cherche">
+Une règle `None` plus haut dans la politique attrape ta requête. Les règles sont évaluées dans l'ordre, et la première qui correspond gagne : déplace la règle `Metadata` des Secrets au-dessus des règles qui coupent le bruit par utilisateur ou par groupe.
+</Encadre>
+
+<Encadre type="attention" title="Le disque du control plane se remplit">
+Sans `--audit-log-maxsize` et `--audit-log-maxbackup`, le fichier grossit sans fin. Sur un control plane, un disque plein arrête etcd : le cluster entier s'arrête.
+</Encadre>
+
+<Encadre type="info" title="Ce que l'audit de l'API server ne voit pas">
+Les requêtes envoyées **directement** au kubelet (10250), ou à etcd, ne passent pas par l'API server. Un attaquant qui a les identifiants d'etcd lit tout sans laisser de trace d'audit : d'où l'importance du chiffrement au repos (leçon suivante).
+</Encadre>
+
+## À retenir
+
+- kubeadm n'active **pas** l'audit. Il faut une **politique** (`audit.k8s.io/v1`), `--audit-policy-file`, `--audit-log-path` et la rotation (`maxage`, `maxbackup`, `maxsize`), plus les deux **volumes** dans le manifeste statique.
+- Quatre niveaux : `None`, `Metadata`, `Request`, `RequestResponse`. La **première** règle qui correspond gagne. Les Secrets ne vont **jamais** au-delà de `Metadata`.
+- Étapes : `RequestReceived`, `ResponseStarted` (requêtes longues), `ResponseComplete`, `Panic`. `omitStages: ["RequestReceived"]` divise presque le volume par deux.
+- Pour l'enquête : `user.username`, `user.extra` (Pod, nœud et identifiant du jeton), `sourceIPs`, `userAgent`, `objectRef`, `responseStatus.code`, et l'annotation **`authorization.k8s.io/reason`** qui nomme la liaison RBAC.
+- L'audit dit qui a ouvert un `exec`, pas ce qui a été tapé dedans. Il ne voit pas les accès directs au kubelet ni à etcd.
+- Le volume est réel : coupe le bruit, envoie le flux hors du control plane, et alerte sur les comportements anormaux plutôt que de tout relire.

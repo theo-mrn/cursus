@@ -1,0 +1,244 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ÉTAT : écrit pendant la panne de Docker du 12/12/2026, PAS ENCORE PASSÉ PAR lab:test.
+# À vérifier en priorité (TODO-LABTEST) :
+# - containerd des nœuds : config_path des certs.d présent dans /etc/containerd/config.toml de l'image
+#   kindest/node:v1.36.4 ? (sinon, la préparation doit l'ajouter sans dupliquer de table TOML) ;
+# - l'étiquette exacte de l'image du registre (registry:3, distribution v3.1.4 publiée le 8/12/2026) ;
+# - cosign v3.1.6 : options d'une signature par clé sans Rekor et d'un registre HTTP
+#   (--tlog-upload=false, --use-signing-config=false, --allow-http-registry), format de signature lu par Kyverno 1.20 ;
+# - ImageValidatingPolicy : nom de l'attestor dans le CEL, mutateDigest, message de refus ;
+# - durée de la préparation (cosign fait 138 Mo) et mémoire (Kyverno réduit au contrôleur d'admission).
+#
+# Préparation :
+# - poste : cosign v3.1.6 et crane v0.22.1 dans /usr/local/bin (binaires officiels, architecture du poste) ;
+# - registre : Pod registre (image registry:3) en hostNetwork sur controlplane, port 5000, HTTP ;
+#   containerd de chaque nœud configuré pour joindre controlplane:5000 en HTTP (certs.d/hosts.toml) ;
+# - controlplane:5000/outil-inconnu:2.3 : une image non signée (copie de busybox:1.36) ;
+# - Kyverno 1.20.0 (chart 3.10.0) : contrôleur d'admission seul, registre HTTP autorisé ;
+# - namespace boutique (sans label).
+
+cluster:
+  workers: 1
+
+setup: |
+  A=$(dpkg --print-architecture)
+  curl -sfLo /usr/local/bin/cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-$A &
+  curl -sfL https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_$(case $A in arm64) echo arm64 ;; *) echo x86_64 ;; esac).tar.gz | tar -xz -C /usr/local/bin crane &
+  kubectl create namespace cursus-lab >/dev/null
+  kubectl create namespace boutique >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: registre
+    namespace: cursus-lab
+    labels:
+      app: registre
+  spec:
+    nodeName: controlplane
+    hostNetwork: true
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: registry
+        image: registry:3
+        env:
+          - name: REGISTRY_HTTP_ADDR
+            value: "0.0.0.0:5000"
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: prep-containerd
+    namespace: cursus-lab
+  spec:
+    selector:
+      matchLabels:
+        app: prep-containerd
+    template:
+      metadata:
+        labels:
+          app: prep-containerd
+      spec:
+        hostPID: true
+        tolerations:
+          - operator: Exists
+        containers:
+          - name: prep
+            image: busybox:1.37
+            securityContext:
+              privileged: true
+            command:
+              - nsenter
+              - -t
+              - "1"
+              - -m
+              - --
+              - sh
+              - -c
+              - |
+                D=/etc/containerd/certs.d/controlplane:5000
+                mkdir -p $D
+                printf 'server = "http://controlplane:5000"\n\n[host."http://controlplane:5000"]\n  capabilities = ["pull", "resolve"]\n' > $D/hosts.toml
+                touch /tmp/cursus-prep-ok
+                sleep infinity
+  EOF
+  helm install kyverno kyverno --repo https://kyverno.github.io/kyverno/ --version 3.10.0 -n kyverno --create-namespace --set backgroundController.enabled=false --set cleanupController.enabled=false --set reportsController.enabled=false --set features.registryClient.allowInsecure=true >/dev/null
+  wait
+  chmod +x /usr/local/bin/cosign /usr/local/bin/crane
+  kubectl -n cursus-lab wait --for=condition=Ready pod/registre --timeout=120s >/dev/null
+  for i in $(seq 1 30); do curl -s -m 2 http://controlplane:5000/v2/ >/dev/null && break; sleep 2; done
+  crane copy --insecure --platform linux/$A busybox:1.36 controlplane:5000/outil-inconnu:2.3 >/dev/null
+  kubectl -n cursus-lab rollout status daemonset/prep-containerd --timeout=120s >/dev/null
+  kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=240s >/dev/null
+
+tasks:
+  - title: "Sans Docker, copie l'image publique busybox:1.37 (seulement l'architecture des nœuds) dans le registre du cluster, sous le nom controlplane:5000/vitrine:1.0. Prouve que les nœuds peuvent la lancer : un Pod essai (namespace boutique) qui dort indéfiniment, avec cette image."
+    hint: "crane copy, avec --platform linux/<architecture> (dpkg --print-architecture) et --insecure (le registre du lab parle HTTP). Puis kubectl run … --image=controlplane:5000/vitrine:1.0 -- sleep infinity."
+    solution: |
+      crane copy --insecure --platform linux/$(dpkg --print-architecture) busybox:1.37 controlplane:5000/vitrine:1.0
+      crane ls --insecure controlplane:5000/vitrine
+      crane digest --insecure controlplane:5000/vitrine:1.0
+      kubectl -n boutique run essai --image=controlplane:5000/vitrine:1.0 -- sleep infinity
+      kubectl -n boutique wait --for=condition=Ready pod/essai
+    solve: |
+      crane copy --insecure --platform linux/$(dpkg --print-architecture) busybox:1.37 controlplane:5000/vitrine:1.0
+      kubectl -n boutique run essai --image=controlplane:5000/vitrine:1.0 -- sleep infinity
+      kubectl -n boutique wait --for=condition=Ready pod/essai --timeout=60s
+    check: |
+      grep -q '^sha256:' <<<"$(crane digest --insecure controlplane:5000/vitrine:1.0)"
+      test "$(kubectl -n boutique get pod essai -o jsonpath='{.status.containerStatuses[0].ready}')" = true
+      grep -q '^controlplane:5000/vitrine' <<<"$(kubectl -n boutique get pod essai -o jsonpath='{.spec.containers[0].image}')"
+
+  - title: "Crée une paire de clés cosign dans ~/cles (cosign.key et cosign.pub, sans mot de passe), et signe vitrine:1.0 par son digest. Le registre est en HTTP, le cluster n'a pas de journal de transparence, et Kyverno lit ici les signatures à l'ancien format de cosign (tag sha256-….sig), pas les nouveaux bundles."
+    hint: "COSIGN_PASSWORD='' cosign generate-key-pair, dans ~/cles. On signe un digest : crane digest donne sha256:…, l'image se désigne alors controlplane:5000/vitrine@sha256:…. Pour un lab hors ligne, la signature ne part pas vers Rekor ; et cosign doit accepter un registre HTTP. Le format se choisit avec --new-bundle-format=false. cosign sign --help liste les options."
+    solution: |
+      mkdir -p ~/cles && cd ~/cles
+      COSIGN_PASSWORD='' cosign generate-key-pair
+      D=$(crane digest --insecure controlplane:5000/vitrine:1.0)
+      COSIGN_PASSWORD='' cosign sign --key ~/cles/cosign.key --tlog-upload=false --use-signing-config=false --new-bundle-format=false --allow-http-registry --yes controlplane:5000/vitrine@$D
+      cosign verify --key ~/cles/cosign.pub --insecure-ignore-tlog --allow-http-registry controlplane:5000/vitrine:1.0
+      crane ls --insecure controlplane:5000/vitrine      # 1.0 et sha256-….sig : la signature, à l'ancien format
+    solve: |
+      mkdir -p /root/cles && cd /root/cles
+      [ -f cosign.key ] || COSIGN_PASSWORD='' cosign generate-key-pair >/dev/null
+      D=$(crane digest --insecure controlplane:5000/vitrine:1.0)
+      COSIGN_PASSWORD='' cosign sign --key /root/cles/cosign.key --tlog-upload=false --use-signing-config=false --new-bundle-format=false --allow-http-registry --yes controlplane:5000/vitrine@$D
+    check: |
+      test -f /root/cles/cosign.key
+      test -f /root/cles/cosign.pub
+      cosign verify --key /root/cles/cosign.pub --insecure-ignore-tlog --allow-http-registry controlplane:5000/vitrine:1.0 >/dev/null 2>&1
+      # le format que Kyverno sait lire : un tag sha256-<digest>.sig
+      grep -q '\.sig$' <<<"$(crane ls --insecure controlplane:5000/vitrine)"
+
+  - type: choice
+    title: "Compare crane ls et crane digest sur controlplane:5000/vitrine avant et après la signature. Où cosign a-t-il rangé la signature ?"
+    hint: "crane ls --insecure controlplane:5000/vitrine, crane digest --insecure controlplane:5000/vitrine:1.0, et cosign tree … si ta version le propose."
+    options:
+      - "Dans le registre, dans le même dépôt, comme un objet à part attaché au digest : l'image et son digest n'ont pas changé"
+      - "Dans l'image elle-même, dont le digest a changé"
+      - "Dans le journal de transparence Rekor uniquement"
+      - "Dans un Secret du namespace kyverno"
+    answer: "Dans le registre, dans le même dépôt, comme un objet à part attaché au digest : l'image et son digest n'ont pas changé"
+    solution: |
+      crane ls --insecure controlplane:5000/vitrine          # un tag de plus (sha256-….sig ou sha256-…), selon le format
+      crane digest --insecure controlplane:5000/vitrine:1.0  # le même digest qu'avant la signature
+
+  - title: "Ferme la porte : dans les namespaces étiquetés images=signees, plus aucun Pod ne doit pouvoir démarrer avec une image de controlplane:5000 qui n'est pas signée par ta clé. Étiquette boutique. Les images signées doivent toujours passer."
+    hint: "Une ImageValidatingPolicy (policies.kyverno.io/v1) : matchConstraints sur les Pods (CREATE, UPDATE) avec un namespaceSelector, matchImageReferences avec un glob, un attestor cosign avec la clé publique (et ctlog.insecureIgnoreTlog: true), une validation CEL avec verifyImageSignatures, et validationActions [Deny]. Teste avec --dry-run=server : la requête traverse les webhooks sans rien créer."
+    solution: |
+      kubectl label namespace boutique images=signees
+      # ~/images-signees.yaml : la politique de la leçon « La chaîne d'approvisionnement », avec le contenu de ~/cles/cosign.pub
+      kubectl apply -f ~/images-signees.yaml
+      kubectl get imagevalidatingpolicy                     # READY True
+      kubectl -n boutique run t1 --image=controlplane:5000/outil-inconnu:2.3 --dry-run=server   # refusé
+      kubectl -n boutique run t2 --image=controlplane:5000/vitrine:1.0 --dry-run=server         # accepté
+    solve: |
+      kubectl label namespace boutique images=signees --overwrite
+      PUB=$(sed 's/^/            /' /root/cles/cosign.pub)
+      kubectl apply -f - <<EOF
+      apiVersion: policies.kyverno.io/v1
+      kind: ImageValidatingPolicy
+      metadata:
+        name: images-signees
+      spec:
+        validationActions: [Deny]
+        webhookConfiguration:
+          timeoutSeconds: 15
+        matchConstraints:
+          resourceRules:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              operations: ["CREATE", "UPDATE"]
+              resources: ["pods"]
+          namespaceSelector:
+            matchLabels:
+              images: signees
+        matchImageReferences:
+          - glob: "controlplane:5000/*"
+        attestors:
+          - name: cleci
+            cosign:
+              key:
+                data: |
+      $PUB
+              ctlog:
+                insecureIgnoreTlog: true
+        validationConfigurations:
+          required: true
+          mutateDigest: true
+          verifyDigest: true
+        validations:
+          - expression: >-
+              images.containers.map(image, verifyImageSignatures(image, [attestors.cleci])).all(e, e > 0)
+            message: "image non signée par la clé de la CI"
+      EOF
+      for i in $(seq 1 30); do
+        kubectl -n boutique run t1 --image=controlplane:5000/outil-inconnu:2.3 --dry-run=server >/dev/null 2>&1 || break
+        sleep 2
+      done
+    check: |
+      test "$(kubectl get namespace boutique -o jsonpath='{.metadata.labels.images}')" = signees
+      if kubectl -n boutique run t1 --image=controlplane:5000/outil-inconnu:2.3 --dry-run=server >/dev/null 2>&1; then exit 1; fi
+      kubectl -n boutique run t2 --image=controlplane:5000/vitrine:1.0 --dry-run=server >/dev/null
+      kubectl -n default run t3 --image=controlplane:5000/outil-inconnu:2.3 --dry-run=server >/dev/null
+
+  - title: "Lance dans boutique un Pod vitrine (image controlplane:5000/vitrine:1.0, qui dort indéfiniment). Le nœud doit exécuter exactement le digest vérifié, même si quelqu'un déplace le tag 1.0 juste après."
+    hint: "Si ta politique réécrit les images vérifiées (validationConfigurations.mutateDigest), l'image du Pod enregistré n'est plus un simple tag. Compare kubectl get pod vitrine -o jsonpath='{.spec.containers[0].image}' et crane digest."
+    solution: |
+      kubectl -n boutique run vitrine --image=controlplane:5000/vitrine:1.0 -- sleep infinity
+      kubectl -n boutique get pod vitrine -o jsonpath='{.spec.containers[0].image}'
+      # controlplane:5000/vitrine:1.0@sha256:…   (le digest de crane digest)
+    solve: |
+      kubectl -n boutique run vitrine --image=controlplane:5000/vitrine:1.0 -- sleep infinity
+      kubectl -n boutique wait --for=condition=Ready pod/vitrine --timeout=60s
+    check: |
+      D=$(crane digest --insecure controlplane:5000/vitrine:1.0)
+      grep -q "@$D" <<<"$(kubectl -n boutique get pod vitrine -o jsonpath='{.spec.containers[0].image}')"
+      test "$(kubectl -n boutique get pod vitrine -o jsonpath='{.status.containerStatuses[0].ready}')" = true
+
+  - title: "L'équipe publie la version 1.1 (une copie de busybox:1.37-musl, architecture des nœuds) sous controlplane:5000/vitrine:1.1. Déploie-la dans boutique : un Deployment vitrine-v2 de deux réplicas prêts, qui dorment indéfiniment."
+    hint: "Ta politique vise les Pods, mais Kyverno l'étend aux Deployments : tant que l'image n'est pas signée, kubectl create deployment est refusé et rien n'est créé. Lis la fin du message, elle donne la cause. Dans l'ordre : copier, signer le digest, puis déployer."
+    solution: |
+      crane copy --insecure --platform linux/$(dpkg --print-architecture) busybox:1.37-musl controlplane:5000/vitrine:1.1
+      kubectl -n boutique create deployment vitrine-v2 --image=controlplane:5000/vitrine:1.1 --replicas=2 -- sleep infinity
+      # error: failed to create deployment: … denied the request: … no signatures found : le Deployment n'est même pas créé
+      D=$(crane digest --insecure controlplane:5000/vitrine:1.1)
+      COSIGN_PASSWORD='' cosign sign --key ~/cles/cosign.key --tlog-upload=false --use-signing-config=false --new-bundle-format=false --allow-http-registry --yes controlplane:5000/vitrine@$D
+      # l'image est signée : la même commande passe maintenant
+      kubectl -n boutique create deployment vitrine-v2 --image=controlplane:5000/vitrine:1.1 --replicas=2 -- sleep infinity
+      kubectl -n boutique rollout status deployment/vitrine-v2
+    solve: |
+      crane copy --insecure --platform linux/$(dpkg --print-architecture) busybox:1.37-musl controlplane:5000/vitrine:1.1
+      D=$(crane digest --insecure controlplane:5000/vitrine:1.1)
+      COSIGN_PASSWORD='' cosign sign --key /root/cles/cosign.key --tlog-upload=false --use-signing-config=false --new-bundle-format=false --allow-http-registry --yes controlplane:5000/vitrine@$D
+      kubectl -n boutique create deployment vitrine-v2 --image=controlplane:5000/vitrine:1.1 --replicas=2 -- sleep infinity
+      kubectl -n boutique rollout status deployment/vitrine-v2 --timeout=60s
+    check: |
+      test "$(kubectl -n boutique get deployment vitrine-v2 -o jsonpath='{.status.readyReplicas}')" = 2
+      D=$(crane digest --insecure controlplane:5000/vitrine:1.1)
+      for img in $(kubectl -n boutique get pods -l app=vitrine-v2 --field-selector=status.phase=Running -o jsonpath='{.items[*].spec.containers[0].image}'); do
+        grep -q "@$D" <<<"$img"
+      done

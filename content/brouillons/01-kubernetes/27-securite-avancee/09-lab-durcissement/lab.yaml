@@ -1,0 +1,254 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ÉTAT : écrit pendant la panne de Docker du 12/12/2026, PAS ENCORE PASSÉ PAR lab:test.
+# À vérifier en priorité : le sed de config.yaml du kubelet (forme exacte du fichier kubeadm 1.36),
+# les lignes [PASS]/[FAIL] 4.2.1 et 4.2.2 de kube-bench v0.17.0, la mémoire.
+#
+# Préparation :
+# - kubelet de node01 cassé : authentication.anonymous.enabled true, authorization.mode AlwaysAllow,
+#   readOnlyPort 10255 (Pod privilégié jetable, nsenter dans le nœud) ;
+# - API server : ClusterRoleBinding debug-anonyme (view pour system:unauthenticated) ;
+#   --profiling reste à sa valeur par défaut (true) sur les trois composants ;
+# - namespace paiement, Pod paie sur node01 avec la variable CLE_API (valeur aléatoire) ;
+# - image de kube-bench v0.17.0 préchargée sur node01 (crictl pull) ;
+# - agent (DaemonSet du namespace cursus-lab, hostNetwork, port 7777, CGI exécutés dans le nœud) pour les « solve ».
+
+cluster:
+  workers: 1
+
+setup: |
+  kubectl create namespace cursus-lab >/dev/null
+  kubectl create namespace paiement >/dev/null
+  until kubectl -n cursus-lab get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  CLE="sk_live_$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  kubectl apply -f - >/dev/null <<EOF
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: paie
+    namespace: paiement
+  spec:
+    nodeName: node01
+    containers:
+      - name: api
+        image: nginx:1.27
+        env:
+          - name: CLE_API
+            value: "$CLE"
+  ---
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: prep-n1
+    namespace: cursus-lab
+  spec:
+    nodeName: node01
+    hostPID: true
+    restartPolicy: Never
+    tolerations:
+      - operator: Exists
+    containers:
+      - name: prep
+        image: busybox:1.37
+        securityContext:
+          privileged: true
+        command:
+          - nsenter
+          - -t
+          - "1"
+          - -m
+          - -u
+          - -i
+          - -n
+          - -p
+          - --
+          - sh
+          - -c
+          - |
+            crictl pull docker.io/aquasec/kube-bench:v0.17.0 >/dev/null
+            F=/var/lib/kubelet/config.yaml
+            sed -i '/^  anonymous:/{n;s/enabled: false/enabled: true/}' \$F
+            sed -i 's/^  mode: Webhook/  mode: AlwaysAllow/' \$F
+            echo 'readOnlyPort: 10255' >> \$F
+            systemctl restart kubelet
+  EOF
+  kubectl create clusterrolebinding debug-anonyme --clusterrole=view --group=system:unauthenticated >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  data:
+    kubelet: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -u -i -n -p -- sh -c 'F=/var/lib/kubelet/config.yaml; sed -i "/^  anonymous:/{n;s/enabled: true/enabled: false/}" $F; sed -i "s/^  mode: AlwaysAllow/  mode: Webhook/" $F; sed -i "/^readOnlyPort:/d" $F; systemctl restart kubelet; echo ok' 2>&1
+    profiling: |
+      #!/bin/sh
+      echo "Content-Type: text/plain"
+      echo ""
+      nsenter -t 1 -m -u -i -n -p -- sh -c 'cd /etc/kubernetes/manifests && for c in kube-apiserver kube-controller-manager kube-scheduler; do grep -q -- "--profiling=false" $c.yaml || sed -i "s#^    - $c\$#    - $c\n    - --profiling=false#" $c.yaml; done; echo ok' 2>&1
+  ---
+  apiVersion: apps/v1
+  kind: DaemonSet
+  metadata:
+    name: agent
+    namespace: cursus-lab
+  spec:
+    selector:
+      matchLabels:
+        app: agent
+    template:
+      metadata:
+        labels:
+          app: agent
+      spec:
+        hostNetwork: true
+        hostPID: true
+        tolerations:
+          - operator: Exists
+        containers:
+          - name: agent
+            image: busybox:1.37
+            command: ["httpd", "-f", "-p", "7777", "-h", "/www"]
+            securityContext:
+              privileged: true
+            volumeMounts:
+              - name: cgi
+                mountPath: /www/cgi-bin
+        volumes:
+          - name: cgi
+            configMap:
+              name: agent
+              defaultMode: 0755
+  EOF
+  kubectl wait -n cursus-lab --for=jsonpath='{.status.phase}'=Succeeded pod/prep-n1 --timeout=150s >/dev/null
+  kubectl delete pod -n cursus-lab prep-n1 --now >/dev/null
+  for i in $(seq 1 60); do [ "$(curl -sk -o /dev/null -w '%{http_code}' https://node01:10250/pods)" = 200 ] && break; sleep 2; done
+  kubectl rollout status -n cursus-lab daemonset/agent --timeout=120s >/dev/null
+  kubectl -n paiement wait --for=condition=Ready pod/paie --timeout=120s >/dev/null
+
+tasks:
+  - type: input
+    title: "Joue l'attaquant : depuis le poste, sans aucun identifiant (ni kubeconfig, ni jeton), trouve la valeur de la variable d'environnement CLE_API du Pod paie (namespace paiement)."
+    hint: "kubectl ne t'aidera pas : il s'authentifie. Le Pod tourne sur node01. Quel composant de node01 sait lister ses Pods, et sur quels ports écoute-t-il ? Essaie curl -sk sur https://node01:10250/… et curl sur http://node01:10255/…"
+    answer_cmd: kubectl -n paiement get pod paie -o jsonpath='{.spec.containers[0].env[?(@.name=="CLE_API")].value}'
+    solution: |
+      # Le kubelet de node01 accepte l'anonyme (10250) et a son port lecture seule ouvert (10255) :
+      curl -sk https://node01:10250/pods | jq -r '.items[] | select(.metadata.name=="paie") | .spec.containers[0].env[] | "\(.name)=\(.value)"'
+      # ou, en HTTP clair :
+      curl -s http://node01:10255/pods | jq -r '.items[] | select(.metadata.name=="paie") | .spec.containers[0].env[]'
+      # Encore pire : exécuter une commande dans le conteneur, toujours sans identité.
+      curl -sk -X POST https://node01:10250/run/paiement/paie/api -d cmd=env
+
+  - type: choice
+    title: "Lance kube-bench sur node01 avec le Job fourni (~/kube-bench-node.yaml). Quelles recommandations de la section 4.2 (kubelet) sont en FAIL ?"
+    hint: "kubectl apply -f ~/kube-bench-node.yaml, attends la fin du Job (kubectl wait --for=condition=complete job/kube-bench-node), puis kubectl logs job/kube-bench-node | grep '^\\[FAIL\\] 4.2'."
+    options:
+      - "4.2.1 (--anonymous-auth) et 4.2.2 (--authorization-mode)"
+      - "4.2.4 (--read-only-port) seulement"
+      - "4.2.1, 4.2.2, 4.2.4, 4.2.10 et 4.2.14"
+      - "Aucune : kube-bench ne vérifie pas un kubelet configuré par fichier"
+    answer: "4.2.1 (--anonymous-auth) et 4.2.2 (--authorization-mode)"
+    solution: |
+      kubectl apply -f ~/kube-bench-node.yaml
+      kubectl wait --for=condition=complete job/kube-bench-node --timeout=180s
+      kubectl logs job/kube-bench-node | grep -E '^\[(FAIL|WARN)\] 4\.2'
+      # [FAIL] 4.2.1 Ensure that the --anonymous-auth argument is set to false (Automated)
+      # [FAIL] 4.2.2 Ensure that the --authorization-mode argument is not set to AlwaysAllow (Automated)
+      # 4.2.4 (read-only-port) est une recommandation « Manual » : WARN, à juger toi-même.
+      # TODO-LABTEST : relever les lignes exactes
+    solve: |
+      kubectl apply -f /root/kube-bench-node.yaml
+      kubectl wait --for=condition=complete job/kube-bench-node --timeout=80s
+
+  - title: "Referme le kubelet de node01 : plus d'accès anonyme, autorisation déléguée à l'API server, plus de port en lecture seule. kubectl logs et kubectl exec doivent continuer de fonctionner."
+    hint: "Onglet « ssh node01 », fichier /var/lib/kubelet/config.yaml : authentication.anonymous.enabled, authorization.mode, readOnlyPort. Puis systemctl restart kubelet. Vérifie depuis le poste : un curl anonyme sur https://node01:10250/pods doit répondre 401."
+    solution: |
+      # Dans l'onglet ssh node01, dans /var/lib/kubelet/config.yaml :
+      #   authentication:
+      #     anonymous:
+      #       enabled: false
+      #   authorization:
+      #     mode: Webhook
+      # et supprime la ligne readOnlyPort: 10255 (ou mets readOnlyPort: 0)
+      systemctl restart kubelet
+      # Depuis le poste :
+      curl -sk -o /dev/null -w '%{http_code}\n' https://node01:10250/pods     # 401
+      curl -s -m 3 http://node01:10255/pods; echo "code $?"                  # code 7
+      kubectl -n paiement exec paie -- true
+    solve: |
+      curl -s -m 30 http://node01:7777/cgi-bin/kubelet
+      for i in $(seq 1 20); do
+        [ "$(curl -sk -o /dev/null -w '%{http_code}' https://node01:10250/pods)" = 401 ] && break
+        sleep 2
+      done
+    check: |
+      test "$(curl -sk -o /dev/null -w '%{http_code}' https://node01:10250/pods)" = 401
+      if curl -s -m 3 http://node01:10255/pods >/dev/null 2>&1; then exit 1; fi
+      test "$(kubectl get node node01 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True
+      kubectl -n paiement exec paie -- true
+      kubectl -n paiement logs paie >/dev/null
+
+  - title: "Côté API server, une requête anonyme peut lire les objets du cluster. Plus aucune requête anonyme ne doit lire quoi que ce soit, mais /livez, /readyz et /healthz doivent rester accessibles sans identité (les sondes du control plane en dépendent)."
+    hint: "Essaie curl -sk https://controlplane:6443/api/v1/namespaces/paiement/pods sans jeton. Qu'est-ce qui donne des droits à system:anonymous ou à system:unauthenticated ? Cherche les ClusterRoleBindings et RoleBindings dont un sujet porte l'un de ces noms. Ne touche pas à --anonymous-auth : les sondes de l'API server tomberaient."
+    solution: |
+      curl -sk https://controlplane:6443/api/v1/namespaces/paiement/pods | jq -r .kind   # PodList : grave
+      kubectl get clusterrolebindings,rolebindings -A -o json | jq -r '.items[] | select(.subjects[]? | .name == "system:anonymous" or .name == "system:unauthenticated") | "\(.kind) \(.metadata.namespace // "-") \(.metadata.name) -> \(.roleRef.name)"'
+      # ClusterRoleBinding - debug-anonyme -> view
+      # ClusterRoleBinding - system:public-info-viewer -> system:public-info-viewer   (normal : /version et la santé)
+      kubectl delete clusterrolebinding debug-anonyme
+      curl -sk https://controlplane:6443/api/v1/namespaces/paiement/pods | jq -r .code   # 403
+      curl -sk https://controlplane:6443/livez                                          # ok
+    check: |
+      code=$(curl -sk -o /dev/null -w '%{http_code}' https://controlplane:6443/api/v1/namespaces/paiement/pods)
+      test "$code" = 401 || test "$code" = 403
+      code=$(curl -sk -o /dev/null -w '%{http_code}' https://controlplane:6443/api/v1/secrets)
+      test "$code" = 401 || test "$code" = 403
+      test "$(curl -sk https://controlplane:6443/livez)" = ok
+
+  - title: "Applique les recommandations 1.2.15, 1.3.2 et 1.4.1 du CIS : désactive le profilage de l'API server, du controller-manager et du scheduler. Le control plane doit redevenir sain."
+    hint: "Onglet « ssh controlplane ». Les trois composants sont des Pods statiques : leurs options sont dans /etc/kubernetes/manifests/. Ajoute --profiling=false à chacun (une ligne de plus dans command), sauvegarde d'abord, et attends que le kubelet les recrée. Vérifie avec kubectl get --raw /debug/pprof/."
+    solution: |
+      # Dans l'onglet ssh controlplane :
+      cp -r /etc/kubernetes/manifests /root/manifests.bak
+      # Dans chacun des trois fichiers, sous la ligne « - kube-apiserver » (resp. kube-controller-manager, kube-scheduler) :
+      #     - --profiling=false
+      vi /etc/kubernetes/manifests/kube-apiserver.yaml
+      vi /etc/kubernetes/manifests/kube-controller-manager.yaml
+      vi /etc/kubernetes/manifests/kube-scheduler.yaml
+      # Depuis le poste, après ~1 min :
+      kubectl get --raw /debug/pprof/                  # Error from server (NotFound)
+      kubectl -n kube-system get pods
+    solve: |
+      curl -s -m 20 http://controlplane:7777/cgi-bin/profiling
+      sleep 20
+      for i in $(seq 1 20); do
+        kubectl get --raw /readyz >/dev/null 2>&1 && break
+        sleep 3
+      done
+    check: |
+      kubectl get --raw /readyz >/dev/null
+      if kubectl get --raw /debug/pprof/ >/dev/null 2>&1; then exit 1; fi
+      for c in kube-apiserver kube-controller-manager kube-scheduler; do
+        grep -q -- '--profiling=false' <<<"$(kubectl -n kube-system get pod $c-controlplane -o jsonpath='{.spec.containers[0].command}')"
+        test "$(kubectl -n kube-system get pod $c-controlplane -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True
+      done
+
+  - title: "Prouve-le : relance kube-bench sur node01. Le Job kube-bench-node terminé doit montrer 4.2.1 et 4.2.2 en PASS."
+    hint: "Un Job terminé ne se relance pas : supprime-le, puis réapplique ~/kube-bench-node.yaml et attends sa fin. Le check lit kubectl logs job/kube-bench-node."
+    solution: |
+      kubectl delete job kube-bench-node --ignore-not-found
+      kubectl apply -f ~/kube-bench-node.yaml
+      kubectl wait --for=condition=complete job/kube-bench-node --timeout=180s
+      kubectl logs job/kube-bench-node | grep -E '^\[(PASS|FAIL)\] 4\.2\.[12] '
+    solve: |
+      kubectl delete job kube-bench-node --ignore-not-found --wait=true
+      kubectl apply -f /root/kube-bench-node.yaml
+      kubectl wait --for=condition=complete job/kube-bench-node --timeout=80s
+    check: |
+      kubectl logs job/kube-bench-node > /tmp/kb.txt
+      grep -q '^\[PASS\] 4\.2\.1 ' /tmp/kb.txt
+      grep -q '^\[PASS\] 4\.2\.2 ' /tmp/kb.txt

@@ -1,0 +1,370 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx ; fichiers de départ : fichiers/.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire.
+# Scripts de relevé et de test : content/brouillons/_sauvegarde-scratchpad/ch32/ (10-labs.sh, 23-releves-incident.sh).
+# À relever avant publication :
+#   - les messages exacts : webhook au certificat expiré (FailedCreate du Job, kubectl run), webhook trop lent
+#     (context deadline exceeded), erreurs de l'api (NOSPACE par la passerelle JSON d'etcd, DNS bloqué sous musl) ;
+#   - le temps de traitement de garde avec TRAVAIL=600000 : ~150 ms de CPU par image mesurés dans python:3.14-alpine
+#     (Docker, Mac M), donc ~15 s à 10m de CPU (au-delà du timeoutSeconds de 3 s) et ~0,3 s à 500m. Si le check de la
+#     question 5 échoue alors que la limite est relevée, baisser TRAVAIL ;
+#   - le nombre d'écritures avant NOSPACE (~32 attendues) et la taille de la base après compaction + défragmentation
+#     (seuil du check : 8 Mio) ;
+#   - (mesuré) Python à 10m de CPU : ~65 s sans fichiers .pyc, d'où l'initContainer cache-python de garde.yaml (~6 s) ;
+#   - mémoire (estimation : 1,2 à 1,4 Go poste compris) et durée du setup (attendue < 2 min 30 : petites images).
+#
+# Une nuit d'astreinte, quatre défauts enchaînés, posés par la préparation :
+#   1. (cause racine) le certificat du webhook garde a expiré il y a 1 h 40 : plus aucun Pod ne se crée dans les
+#      namespaces d'équipe (failurePolicy Fail). La compaction horaire du registre n'a plus de Pod ;
+#   2. le registre de paiement (etcd v3.6.17, quota 16 Mio, comme au chapitre 31) s'est rempli : alarme NOSPACE,
+#      l'api ne peut plus écrire, sa sonde de disponibilité échoue, 0/2 Pods prêts ;
+#   3. l'astreinte N1 a posé la NetworkPolicy isolement-urgence : son Egress coupe le DNS de tout paiement ; son
+#      Ingress ne change rien (les règles d'entrée s'additionnent à celles d'isolation-equipe) ;
+#   4. (défaut latent) le « rightsizing » de garde à 10m de CPU : une fois le certificat renouvelé, chaque appel du
+#      webhook dépasse son délai de 3 s (context deadline exceeded). Il ne se voit qu'après la réparation 1.
+# Ordre de réparation attendu : DNS, registre (le service revient), certificat, CPU (les Pods se recréent), compaction.
+# Le setup ne télécharge que de petites images (python:3.14-alpine, etcd v3.6.17, busybox:1.37) et rien d'autre.
+
+cluster:
+  workers: 1
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/incident.sh <<'EOF'
+  # reg <commande etcdctl> : etcdctl dans le Pod du registre de paiement.
+  reg() { kubectl -n paiement exec registre-0 -c etcd -- etcdctl --command-timeout=15s "$@"; }
+  reg_in() { kubectl -n paiement exec -i registre-0 -c etcd -- etcdctl --command-timeout=15s "$@"; }
+  EOF
+  . /usr/local/lib/cursus/incident.sh
+  # 1. Le socle de paiement, le namespace du webhook, la sonde de la plateforme.
+  kubectl apply -f /root/socle/paiement.yaml >/dev/null
+  kubectl create namespace garde >/dev/null
+  kubectl apply -f /root/appli/sonde.yaml >/dev/null
+  until kubectl -n paiement get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  until kubectl -n garde get serviceaccount default >/dev/null 2>&1; do sleep 1; done
+  # 2. Les certificats de garde : une CA (Secret garde-ca) et un certificat serveur expiré depuis 100 minutes.
+  d=$(mktemp -d)
+  (
+    cd $d
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 3650 -subj /CN=garde-ca 2>/dev/null
+    openssl req -newkey rsa:2048 -nodes -keyout tls.key -out tls.csr -subj /CN=garde.garde.svc 2>/dev/null
+    mkdir ca && : > ca/index.txt && echo 1000 > ca/serial
+    printf '%s\n' '[ca]' 'default_ca = garde' '[garde]' 'dir = ./ca' 'database = $dir/index.txt' 'serial = $dir/serial' \
+      'new_certs_dir = $dir' 'certificate = ./ca.crt' 'private_key = ./ca.key' 'default_md = sha256' 'policy = libre' \
+      'x509_extensions = feuille' 'unique_subject = no' '[libre]' 'commonName = supplied' '[feuille]' 'basicConstraints = CA:FALSE' \
+      'keyUsage = digitalSignature, keyEncipherment' 'extendedKeyUsage = serverAuth' 'subjectAltName = DNS:garde.garde.svc' > ca.cnf
+    openssl ca -batch -config ca.cnf -in tls.csr -out tls.crt \
+      -startdate "$(date -u -d '-90 days -100 minutes' +%Y%m%d%H%M%SZ)" -enddate "$(date -u -d '-100 minutes' +%Y%m%d%H%M%SZ)" 2>/dev/null
+  )
+  kubectl -n garde create secret generic garde-ca --from-file=$d/ca.crt --from-file=$d/ca.key >/dev/null
+  kubectl -n garde create secret tls garde-tls --cert=$d/tls.crt --key=$d/tls.key >/dev/null
+  CA=$(base64 -w0 $d/ca.crt)
+  rm -rf $d
+  # 3. garde (10m de CPU depuis le rightsizing), le registre, l'api, la compaction.
+  kubectl -n garde create configmap garde --from-file=/root/garde/garde.py >/dev/null
+  kubectl -n paiement create configmap api --from-file=/root/appli/api.py >/dev/null
+  kubectl -n paiement create configmap compactage --from-file=/root/appli/compactage.py >/dev/null
+  kubectl apply -f /root/garde/garde.yaml -f /root/appli/paiement.yaml >/dev/null
+  kubectl -n garde annotate deployment garde cursus.dev/rightsizing="$(date -u -d '-7 days' +%F) : cpu 200m -> 10m (moyenne mesurée sur 7 jours : 3m)" >/dev/null
+  kubectl -n paiement rollout status statefulset/registre --timeout=150s >/dev/null
+  kubectl -n paiement rollout status deployment/api --timeout=120s >/dev/null
+  kubectl -n garde rollout status deployment/garde --timeout=120s >/dev/null
+  kubectl -n sondes rollout status deployment/sonde --timeout=60s >/dev/null
+  # 4. La nuit : le registre se remplit, faute de compaction (une archive de 512 Kio réécrite jusqu'au refus).
+  reg put /paiement/compteur 1287 >/dev/null
+  for i in $(seq 1 80); do
+    if ! head -c 393216 /dev/urandom | base64 -w0 | reg_in put /paiement/sessions/archive >/dev/null 2>/tmp/put.err; then
+      grep -q 'database space exceeded' /tmp/put.err && break
+    fi
+  done
+  grep -q NOSPACE <<<"$(reg alarm list)"
+  t_alerte=$(date -u +%H:%M)
+  for i in $(seq 1 30); do
+    [ "$(kubectl -n paiement get deployment api -o jsonpath='{.status.readyReplicas}')" = "" ] && break
+    sleep 2
+  done
+  # 5. Le certificat expiré prend effet : le webhook est déclaré.
+  kubectl apply -f - >/dev/null <<EOF
+  apiVersion: admissionregistration.k8s.io/v1
+  kind: ValidatingWebhookConfiguration
+  metadata:
+    name: garde
+  webhooks:
+    - name: images.garde.cursus.dev
+      admissionReviewVersions: ["v1"]
+      sideEffects: None
+      failurePolicy: Fail
+      timeoutSeconds: 3
+      clientConfig:
+        service:
+          namespace: garde
+          name: garde
+          path: /valider
+        caBundle: $CA
+      rules:
+        - apiGroups: [""]
+          apiVersions: ["v1"]
+          operations: ["CREATE"]
+          resources: ["pods"]
+      namespaceSelector:
+        matchExpressions:
+          - key: cursus.dev/equipe
+            operator: Exists
+  EOF
+  sleep 3
+  # 6. L'astreinte N1 relance la compaction (aucun Pod), puis isole paiement.
+  kubectl -n paiement create job compactage-n1 --from=cronjob/compactage >/dev/null
+  t_job=$(date -u +%H:%M)
+  sleep 5
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: isolement-urgence
+    namespace: paiement
+    annotations:
+      cursus.dev/auteur: astreinte N1
+      cursus.dev/motif: "suspicion d'attaque : le registre se remplit tout seul"
+  spec:
+    podSelector: {}
+    policyTypes: [Ingress, Egress]
+    ingress:
+      - from:
+          - podSelector: {}
+    egress:
+      - to:
+          - podSelector:
+              matchLabels:
+                app: registre
+        ports:
+          - port: 2379
+  EOF
+  t_netpol=$(date -u +%H:%M)
+  cat > /root/main-courante.md <<EOF
+  # Main courante de l'astreinte N1, nuit du $(date -u +%d/%m)
+
+  - $t_alerte  Page ApiIndisponible : 0/2 Pods api prêts, la sonde de la plateforme échoue.
+  - $t_alerte  Logs de l'api : « database space exceeded ». Le registre est plein ?! Il n'a jamais dépassé 2 Mio, la compaction horaire s'en occupe.
+  - $t_job  Relancé la compaction à la main : kubectl -n paiement create job compactage-n1 --from=cronjob/compactage. Le Job est là, mais AUCUN Pod. Incompréhensible.
+  - $t_netpol  Le registre se remplit tout seul : attaque ? voisin bruyant ? Posé la NetworkPolicy isolement-urgence dans paiement : plus rien n'entre sauf depuis paiement, plus rien ne sort sauf vers le registre.
+  - $t_netpol  Pas mieux : les logs de l'api ont changé, mais rien ne revient. J'ai pensé à redémarrer le registre avec un quota plus grand. Pas osé.
+  - $t_netpol  Escalade à l'astreinte N2 : toi. Je n'ai rien touché d'autre.
+
+  Rappels du wiki de l'équipe plateforme :
+  - garde (namespace garde) valide les images de tous les Pods des namespaces d'équipe et vérifie leur signature.
+    failurePolicy Fail : sans garde, aucun Pod d'équipe ne se crée. Son certificat a été fait à la main avec la CA
+    du Secret garde-ca (clés ca.crt et ca.key), pour le nom garde.garde.svc.
+  - Le registre de paiement est un etcd (quota 16 Mio) ; la compaction tourne toutes les heures (CronJob compactage).
+  - Fonctions d'aide : . /usr/local/lib/cursus/incident.sh, puis reg <commande etcdctl>.
+  EOF
+  sleep 8
+
+tasks:
+  - title: "Tu prends l'astreinte. Lis ~/main-courante.md, puis les logs de l'api (kubectl -n paiement logs deploy/api). Premier verrou : les Pods de paiement doivent pouvoir de nouveau résoudre des noms et joindre le registre. L'isolation normale de l'équipe (isolation-equipe) doit rester telle quelle."
+    hint: |
+      Piste : la dernière ligne des logs de l'api n'est plus la même erreur que la première. Qu'est-ce qui a changé entre les deux ? La main courante le dit.
+      Méthode : une NetworkPolicy qui déclare Egress interdit toute sortie qu'elle n'autorise pas, DNS compris (UDP et TCP 53 vers kube-dns, dans kube-system). La politique de N1 part d'une hypothèse (une attaque) que rien ne soutient : la retirer est une réparation légitime ; lui ajouter le DNS en est une autre.
+      Commande : kubectl -n paiement get networkpolicy ; kubectl -n paiement describe networkpolicy isolement-urgence ; kubectl -n paiement exec deploy/api -- python -c "import socket; print(socket.getaddrinfo('registre', 2379)[0][4])"
+    solution: |
+      cat ~/main-courante.md
+      kubectl -n paiement logs deploy/api
+      # … registre : RuntimeError: etcdserver: mvcc: database space exceeded      ⟪à relever⟫
+      # … registre : URLError: <urlopen error [Errno -3] Try again>               ⟪à relever : DNS bloqué⟫
+      kubectl -n paiement describe networkpolicy isolement-urgence     # Egress : seulement vers app=registre:2379
+      kubectl -n paiement delete networkpolicy isolement-urgence
+      kubectl -n paiement exec deploy/api -- python -c "import urllib.request; print(urllib.request.urlopen('http://registre:2379/version', timeout=3).read().decode())"
+    solve: |
+      kubectl -n paiement delete networkpolicy isolement-urgence --ignore-not-found >/dev/null
+    check: |
+      out=$(kubectl -n paiement exec deploy/api -- python -c "import urllib.request; print(urllib.request.urlopen('http://registre:2379/version', timeout=5).read().decode())" 2>&1 || true)
+      case "$out" in *etcdserver*) ;; *) exit 1 ;; esac
+      kubectl -n paiement get networkpolicy isolation-equipe -o json | jq -e '
+        .spec.podSelector == {} and .spec.policyTypes == ["Ingress"] and (.spec.ingress | length) == 1
+        and (.spec.ingress[0].from | length) == 2
+        and any(.spec.ingress[0].from[]; .namespaceSelector.matchLabels == {"cursus.dev/equipe": "paiement"})
+        and any(.spec.ingress[0].from[]; .namespaceSelector.matchLabels == {"cursus.dev/plateforme": "true"})' >/dev/null
+      kubectl -n paiement get networkpolicy -o json | jq -e '[.items[].spec.ingress[]? | select(((.from // []) | length) == 0 or any(.from[]; . == {namespaceSelector: {}}))] | length == 0' >/dev/null
+
+  - type: choice
+    title: "Retour sur la politique de N1. Sa partie Ingress (« plus rien n'entre sauf depuis paiement ») : qu'a-t-elle changé pour la sonde de la plateforme (namespace sondes) ?"
+    hint: "Deux NetworkPolicy sélectionnent les mêmes Pods. Pour l'entrée, le trafic est permis si au moins une des deux le permet. Relis isolation-equipe. Leçon « NetworkPolicy avancées » du chapitre 13."
+    options:
+      - "Elle a coupé la sonde : la politique la plus récente remplace l'ancienne"
+      - "Rien : les règles d'entrée s'additionnent, et isolation-equipe laissait déjà entrer les namespaces de la plateforme"
+      - "Elle a coupé la sonde, parce que la plus restrictive des deux l'emporte"
+      - "Elle a coupé les sondes de disponibilité du kubelet, d'où les 0/2 Pods prêts"
+    answer: "Rien : les règles d'entrée s'additionnent, et isolation-equipe laissait déjà entrer les namespaces de la plateforme"
+    solution: |
+      # Les NetworkPolicy sont des listes d'autorisations : pour un Pod sélectionné par plusieurs politiques,
+      # le trafic permis est l'UNION de ce qu'elles permettent. isolation-equipe permet cursus.dev/plateforme=true :
+      # la sonde passait toujours. Ce qui a cassé, c'est l'Egress : isolation-equipe n'en déclarait pas, donc les
+      # sorties étaient libres ; la politique de N1 en a déclaré une, et tout ce qu'elle ne liste pas (le DNS) est tombé.
+      # Les sondes du kubelet partent du nœud : la plupart des plugins réseau ne leur appliquent pas les NetworkPolicy.
+      kubectl -n sondes logs deploy/sonde --tail=5
+
+  - title: "Deuxième verrou : le registre. Rends-lui la place pour écrire et remets l'api en service (2/2 Pods prêts, la sonde de nouveau à OK), sans supprimer aucune clé ni redémarrer aucun Pod de paiement."
+    hint: |
+      Piste : une seule clé lourde, réécrite des dizaines de fois : le registre est plein de son HISTORIQUE, pas de ses données. Et tant que l'alarme est levée, etcd refuse les écritures même une fois la place rendue. Ne redémarre rien : avec garde en panne, un Pod supprimé ne reviendrait pas.
+      Méthode : comme au chapitre 31 : compaction jusqu'à la révision courante, défragmentation, puis levée de l'alarme NOSPACE.
+      Commande : . /usr/local/lib/cursus/incident.sh ; reg endpoint status -w table ; reg endpoint status -w json | jq '.[0].Status.header.revision' ; reg compact <révision> ; reg defrag ; reg alarm disarm
+    solution: |
+      . /usr/local/lib/cursus/incident.sh
+      reg alarm list                                   # memberID:… alarm:NOSPACE
+      reg endpoint status -w table                     # DB SIZE ≈ 16 MB
+      rev=$(reg endpoint status -w json | jq -r '.[0].Status.header.revision')
+      reg compact $rev --physical
+      reg defrag
+      reg alarm disarm
+      reg endpoint status -w table                     # DB SIZE < 1 MB ⟪à relever⟫
+      kubectl -n paiement get deployment api           # 2/2 après une dizaine de secondes
+      kubectl -n sondes logs deploy/sonde --tail=3     # … OK paiement ok : 1287 paiements
+    solve: |
+      . /usr/local/lib/cursus/incident.sh
+      rev=$(reg endpoint status -w json | jq -r '.[0].Status.header.revision')
+      reg compact "$rev" --physical >/dev/null 2>&1 || true
+      reg defrag >/dev/null
+      reg alarm disarm >/dev/null
+      for i in $(seq 1 25); do
+        [ "$(kubectl -n paiement get deployment api -o jsonpath='{.status.readyReplicas}')" = "2" ] && break
+        sleep 3
+      done
+    check: |
+      . /usr/local/lib/cursus/incident.sh
+      test -z "$(reg alarm list)"
+      reg endpoint status -w json | jq -e '.[0].Status.dbSize < 8388608' >/dev/null
+      test "$(reg get /paiement/compteur --print-value-only)" -ge 1287
+      test -n "$(reg get /paiement/sessions/archive --keys-only)"
+      test "$(kubectl -n paiement get deployment api -o jsonpath='{.status.readyReplicas}')" = "2"
+      test "$(kubectl -n paiement get statefulset registre -o jsonpath='{.status.readyReplicas}')" = "1"
+      derniere=$(kubectl -n sondes logs deploy/sonde --tail=1)
+      case "$derniere" in *" OK "*) ;; *) exit 1 ;; esac
+
+  - title: "Le service est revenu, mais rien n'empêche le registre de se remplir de nouveau. Pourquoi le Job compactage-n1 n'a-t-il aucun Pod ? Répare la cause : le webhook garde doit servir un certificat valide, émis par sa CA existante (Secret garde-ca) pour garde.garde.svc. Sans toucher à failurePolicy, et sans changer d'autorité."
+    hint: |
+      Piste : un Job sans Pod a des événements. Lis-les, puis lis le certificat que garde sert vraiment (ses dates).
+      Méthode : récupère ca.crt et ca.key du Secret garde-ca, fabrique une clé et un certificat serveur avec openssl (subjectAltName DNS:garde.garde.svc), remplace le Secret garde-tls, puis redémarre garde : Python ne relit pas son certificat tout seul.
+      Commande : kubectl -n paiement describe job compactage-n1 | tail -5 ; kubectl -n garde get secret garde-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -dates -ext subjectAltName
+    solution: |
+      kubectl -n paiement describe job compactage-n1 | tail -5
+      # Warning FailedCreate … failed calling webhook "images.garde.cursus.dev": … x509: certificate has expired or is not yet valid … ⟪à relever⟫
+      kubectl -n garde get secret garde-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -dates
+      mkdir -p ~/garde-certs && cd ~/garde-certs
+      kubectl -n garde get secret garde-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+      kubectl -n garde get secret garde-ca -o jsonpath='{.data.ca\.key}' | base64 -d > ca.key
+      openssl req -newkey rsa:2048 -nodes -keyout tls.key -out tls.csr -subj /CN=garde.garde.svc
+      printf 'subjectAltName=DNS:garde.garde.svc\n' > ext
+      openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 90 -out tls.crt -extfile ext
+      kubectl -n garde create secret tls garde-tls --cert=tls.crt --key=tls.key --dry-run=client -o yaml | kubectl apply -f -
+      kubectl -n garde rollout restart deployment garde
+      kubectl -n garde rollout status deployment garde
+      kubectl -n paiement run essai --image=busybox:1.37 --dry-run=server     # plus de x509… mais un autre message
+    solve: |
+      d=$(mktemp -d)
+      kubectl -n garde get secret garde-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > $d/ca.crt
+      kubectl -n garde get secret garde-ca -o jsonpath='{.data.ca\.key}' | base64 -d > $d/ca.key
+      openssl req -newkey rsa:2048 -nodes -keyout $d/tls.key -out $d/tls.csr -subj /CN=garde.garde.svc 2>/dev/null
+      printf 'subjectAltName=DNS:garde.garde.svc\n' > $d/ext
+      openssl x509 -req -in $d/tls.csr -CA $d/ca.crt -CAkey $d/ca.key -CAcreateserial -CAserial $d/ca.srl -days 90 -out $d/tls.crt -extfile $d/ext 2>/dev/null
+      kubectl -n garde create secret tls garde-tls --cert=$d/tls.crt --key=$d/tls.key --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      rm -rf $d
+      kubectl -n garde rollout restart deployment garde >/dev/null
+      kubectl -n garde rollout status deployment garde --timeout=80s >/dev/null
+    check: |
+      d=$(mktemp -d); trap "rm -rf $d" EXIT
+      # depuis le poste : à 10m de CPU, lancer Python dans le Pod garde prendrait plus de 30 s
+      kubectl -n garde port-forward deploy/garde 18443:8443 >/dev/null 2>&1 & pf=$!
+      trap "kill $pf 2>/dev/null; rm -rf $d" EXIT
+      for i in $(seq 1 8); do
+        timeout 5 openssl s_client -connect 127.0.0.1:18443 -servername garde.garde.svc </dev/null 2>/dev/null | openssl x509 > $d/servi.crt 2>/dev/null && break
+        sleep 1
+      done
+      kubectl -n garde get secret garde-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > $d/ca.crt
+      openssl x509 -in $d/servi.crt -noout -checkend 86400 >/dev/null
+      san=$(openssl x509 -in $d/servi.crt -noout -ext subjectAltName)
+      case "$san" in *DNS:garde.garde.svc*) ;; *) exit 1 ;; esac
+      openssl verify -CAfile $d/ca.crt $d/servi.crt >/dev/null
+      vwc=$(kubectl get validatingwebhookconfiguration garde -o json)
+      echo "$vwc" | jq -e '.webhooks[0].failurePolicy == "Fail"' >/dev/null
+      echo "$vwc" | jq -r '.webhooks[0].clientConfig.caBundle' | base64 -d > $d/bundle.crt
+      test "$(openssl x509 -in $d/bundle.crt -noout -fingerprint)" = "$(openssl x509 -in $d/ca.crt -noout -fingerprint)"
+      out=$(kubectl -n paiement run essai-garde --image=busybox:1.37 --dry-run=server 2>&1 || true)
+      case "$out" in *x509*) exit 1 ;; esac
+
+  - title: "Troisième verrou : le webhook répond, mais trop tard. Fais que garde valide un Pod en moins de 2 s, sans allonger son délai (timeoutSeconds ≤ 5), sans le rendre facultatif et sans alléger sa vérification de signature."
+    hint: |
+      Piste : le message a changé : ce n'est plus un certificat, c'est un délai. garde fait un calcul à chaque requête. Combien de CPU a-t-il le droit d'utiliser ? Relis les annotations de son Deployment.
+      Méthode : la limite CPU d'un conteneur devient un quota CFS (cpu.max) : à 10m, 1 ms de CPU toutes les 100 ms. Lis cpu.max et cpu.stat (nr_throttled) dans le Pod, puis relève la limite (ou retire-la) : la moyenne de 3 m cachait des pics de calcul.
+      Commande : kubectl -n garde exec deploy/garde -- cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat ; kubectl -n garde logs deploy/garde --tail=5 ; kubectl -n garde set resources deployment garde --limits=cpu=500m --requests=cpu=100m
+    solution: |
+      kubectl -n paiement run essai --image=busybox:1.37 --dry-run=server
+      # … failed calling webhook "images.garde.cursus.dev": … context deadline exceeded ⟪à relever⟫
+      kubectl -n garde get deployment garde -o jsonpath='{.metadata.annotations}{"\n"}{.spec.template.spec.containers[0].resources}{"\n"}'
+      kubectl -n garde exec deploy/garde -- cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat    # 1000 100000 ; nr_throttled qui grimpe
+      kubectl -n garde logs deploy/garde --tail=5          # … -> OK en 6000 ms ⟪à relever⟫
+      kubectl -n garde set resources deployment garde --limits=cpu=500m --requests=cpu=100m
+      kubectl -n garde rollout status deployment garde
+      time kubectl -n paiement run essai --image=busybox:1.37 --dry-run=server     # pod/essai created (server dry run)
+      kubectl -n paiement run essai --image=nginx --dry-run=server                 # denied the request: image sans tag précis
+    solve: |
+      kubectl -n garde set resources deployment garde --limits=cpu=500m --requests=cpu=100m >/dev/null
+      kubectl -n garde rollout status deployment garde --timeout=80s >/dev/null
+    check: |
+      t0=$(date +%s%N)
+      kubectl -n paiement run essai-garde --image=busybox:1.37 --dry-run=server >/dev/null 2>&1
+      t1=$(date +%s%N)
+      test $(( (t1 - t0) / 1000000 )) -lt 2000
+      out=$(kubectl -n paiement run essai-garde --image=nginx --dry-run=server 2>&1 || true)
+      case "$out" in *'admission webhook "images.garde.cursus.dev" denied the request'*) ;; *) exit 1 ;; esac
+      kubectl get validatingwebhookconfiguration garde -o json | jq -e '.webhooks[0].failurePolicy == "Fail" and .webhooks[0].timeoutSeconds <= 5
+        and .webhooks[0].namespaceSelector.matchExpressions == [{"key": "cursus.dev/equipe", "operator": "Exists"}]' >/dev/null
+      kubectl -n garde get deployment garde -o json | jq -e '[.spec.template.spec.containers[0].env[]? | select(.name == "TRAVAIL")] | all(.value == "600000")' >/dev/null
+
+  - title: "Dernier verrou : la compaction. Fais-la tourner maintenant depuis le CronJob compactage, et assure-toi qu'elle réussit. La prochaine, à l'heure pile, doit pouvoir partir seule."
+    hint: |
+      Piste : compactage-n1 a sans doute abandonné (activeDeadlineSeconds : 10 minutes). Il faut un nouveau Job, tiré du même modèle.
+      Méthode : kubectl create job … --from=cronjob/compactage, puis attends sa complétion et lis ses logs. Le CronJob ne doit pas rester suspendu.
+      Commande : kubectl -n paiement create job compactage-n2 --from=cronjob/compactage ; kubectl -n paiement wait --for=condition=Complete job/compactage-n2 --timeout=90s ; kubectl -n paiement logs job/compactage-n2
+    solution: |
+      kubectl -n paiement get jobs                       # compactage-n1 : Failed (DeadlineExceeded), ou enfin parti si garde a été réparé à temps
+      kubectl -n paiement create job compactage-n2 --from=cronjob/compactage
+      kubectl -n paiement wait --for=condition=Complete job/compactage-n2 --timeout=90s
+      kubectl -n paiement logs job/compactage-n2         # compacté jusqu'à la révision …, base défragmentée : … Kio -> … Kio
+      kubectl -n paiement get cronjob compactage         # SUSPEND False
+    solve: |
+      kubectl -n paiement create job compactage-solve --from=cronjob/compactage >/dev/null
+      kubectl -n paiement wait --for=condition=Complete job/compactage-solve --timeout=80s >/dev/null
+    check: |
+      test "$(kubectl -n paiement get cronjob compactage -o jsonpath='{.spec.suspend}')" != "true"
+      noms=$(kubectl -n paiement get jobs -o json | jq -r '.items[]
+        | select(any(.metadata.ownerReferences[]?; .kind == "CronJob" and .name == "compactage"))
+        | select((.status.succeeded // 0) >= 1) | .metadata.name')
+      test -n "$noms"
+      ok=0
+      for j in $noms; do
+        l=$(kubectl -n paiement logs job/$j 2>/dev/null || true)
+        case "$l" in *"compacté jusqu'à la révision"*) ok=1 ;; esac
+      done
+      test "$ok" = 1
+      . /usr/local/lib/cursus/incident.sh
+      test -z "$(reg alarm list)"
+
+  - type: choice
+    title: "Le post-mortem, sans chercher de coupable. Quelle est la cause racine de cette nuit ?"
+    hint: "Remonte la chaîne : qu'est-ce qui a cessé de fonctionner EN PREMIER, et qu'aurait évité tout le reste ? Compare l'heure d'expiration du certificat (openssl x509 -enddate) à celle de la page. Distingue la cause racine, le facteur aggravant et le défaut latent."
+    options:
+      - "La NetworkPolicy posée par l'astreinte N1 : elle a coupé le DNS de paiement"
+      - "Le quota de 16 Mio du registre, trop petit pour la charge de décembre"
+      - "Le certificat expiré du webhook garde : plus aucun Pod de paiement ne se créait, ceux de la compaction non plus, et le registre s'est rempli jusqu'à l'alarme NOSPACE"
+      - "La limite CPU de 10m posée sur garde par le rightsizing"
+      - "Une attaque qui écrivait dans le registre"
+    answer: "Le certificat expiré du webhook garde : plus aucun Pod de paiement ne se créait, ceux de la compaction non plus, et le registre s'est rempli jusqu'à l'alarme NOSPACE"
+    solution: |
+      # Chronologie : le certificat expire (T-1 h 40) → la compaction horaire n'a plus de Pod → l'historique du registre
+      # s'accumule (128 Kio/min d'instantanés) → NOSPACE → l'api ne peut plus écrire → page.
+      # Facteur aggravant : la NetworkPolicy de N1 (le DNS coupé a masqué la vraie erreur dans les logs).
+      # Défaut latent : la limite CPU de 10m, invisible tant que le certificat bloquait tout, aurait produit la même
+      # panne au renouvellement. Le quota de 16 Mio n'a fait que fixer l'heure de la page.
+      # Actions : alerter sur l'expiration des certificats de webhook (ou les confier à cert-manager), alerter sur
+      # l'échec des Jobs de compaction et sur la taille du registre, des limites CPU dimensionnées sur les pics,
+      # pas sur la moyenne, et une règle d'astreinte : pas de NetworkPolicy « d'urgence » sans hypothèse vérifiée.
+      kubectl -n garde get secret garde-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate

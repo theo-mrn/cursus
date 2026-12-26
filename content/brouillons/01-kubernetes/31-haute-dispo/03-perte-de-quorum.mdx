@@ -1,0 +1,243 @@
+---
+title: "Perdre le quorum : scénarios et reprise"
+description: "Ce qui s'arrête et ce qui continue quand etcd perd sa majorité (API, contrôleurs, kubelets, Pods), comment le reconnaître, puis les quatre scénarios de reprise et leurs commandes : attendre le retour des membres, --force-new-cluster sur le survivant le plus à jour, restaurer un instantané, reconstruire les control planes, et ce qu'on perd dans chaque cas."
+duration: 20
+---
+
+{/* ⟪NON RELEVÉ⟫ Écrit pendant la panne Docker du 12/12/2026. Sorties à relever avec
+    content/brouillons/_sauvegarde-scratchpad/ch31/04-perte-quorum.sh (kind, 3 control planes). */}
+
+Un vendredi soir, une équipe met à jour le système de ses control planes. Le script prend les machines « une par une »… sauf qu'il n'attend pas que la première soit revenue avant d'arrêter la deuxième. Pendant quatre minutes, deux control planes sur trois sont éteints. Personne ne peut plus déployer, `kubectl` renvoie des erreurs étranges, et l'astreinte se demande s'il faut restaurer la sauvegarde de la nuit.
+
+Il ne fallait surtout pas. Cette leçon montre ce qui se passe exactement quand etcd perd son quorum, comment le reconnaître en trente secondes, et quelle reprise choisir selon ce qui a été perdu : la plus douce est presque toujours la bonne.
+
+Les sorties viennent du cluster kind à trois control planes de la leçon précédente (`controlplane-1` à `-3`, `node01`), avec un Deployment `temoin` de deux Pods nginx. Tu vivras la même chose sur un etcd à trois membres dans le [lab etcd-quorum](/parcours/kubernetes/haute-dispo/lab-etcd-quorum).
+
+## Ce qui s'arrête
+
+On éteint `controlplane-2` et `controlplane-3` d'un coup. Il reste un membre etcd sur trois.
+
+### etcd
+
+Le membre survivant n'entend plus personne. S'il était leader, il **abdique** au bout d'un election timeout (CheckQuorum, leçon [etcd en profondeur](/parcours/kubernetes/haute-dispo/etcd-en-profondeur)) ; s'il était follower, il tente des élections qu'il ne peut pas gagner (le pré-vote échoue, son terme ne s'emballe pas). Résultat : **plus de leader**, donc :
+
+- aucune écriture ne peut être validée : elles attendent, puis expirent ;
+- aucune lecture **linéarisable** : elle a besoin du leader ;
+- les lectures **sérialisables** marchent encore, sur les données locales.
+
+```bash
+$ etcdctl endpoint status -w table
+⟪à relever : script 04 partie a, sur controlplane-1 (une ligne, IS LEADER false, RAFT TERM figé ou en légère hausse, colonne ERRORS)⟫
+$ etcdctl endpoint health
+⟪à relever : script 04 partie a (« … is unhealthy: failed to commit proposal: context deadline exceeded », puis « Error: unhealthy cluster »)⟫
+$ etcdctl put /essai x
+⟪à relever : script 04 partie a (warn « retrying of unary invoker failed », puis « Error: context deadline exceeded » au bout de 5 s, le --command-timeout par défaut)⟫
+$ etcdctl get /essai/couleur --consistency=s
+⟪à relever : script 04 partie a (la clé et sa valeur, immédiatement)⟫
+```
+
+Les logs du membre survivant le disent en continu :
+
+```bash
+$ crictl logs --since 1m $(crictl ps --name etcd -q) 2>&1 | tail
+⟪à relever : script 04 partie a (« … is starting a new election at term N », « … became pre-candidate … », « … received MsgPreVoteResp rejection / … has received 1 MsgPreVoteResp votes and 0 vote rejections », « … no leader … », warnings prober « … peer … is unreachable / connection refused »)⟫
+```
+
+### L'API server
+
+Il tourne, mais toute requête qui touche etcd échoue ou attend :
+
+```bash
+$ kubectl create configmap essai --from-literal=a=b
+⟪à relever : script 04 partie a (attendu : « Error from server: etcdserver: request timed out » ou un dépassement de délai, après plusieurs secondes)⟫
+$ kubectl get pods --request-timeout=5s
+⟪à relever : script 04 partie a⟫
+$ kubectl get --raw '/readyz?verbose'
+⟪à relever : script 04 partie a (les lignes [-]etcd failed et, si présente, [-]etcd-readiness failed ; « readyz check failed »)⟫
+```
+
+Deux conséquences en chaîne :
+
+1. **`/readyz` échoue sur les trois API servers** (les deux éteints, et le survivant dont l'etcd n'a plus de leader). Un répartiteur qui teste la santé n'a plus aucun serveur sain. Selon le répartiteur, `kubectl` reçoit alors une connexion fermée, un `503`, ou, avec Envoy (celui de kind) dont le *mode panique* renvoie vers tous les serveurs quand moins de la moitié sont sains, l'erreur de l'API server survivant.
+2. Une lecture servie **par le cache de l'API server** peut encore répondre, avec des données figées : c'est le cas d'une liste demandée avec `resourceVersion=0` (« n'importe quelle version, même ancienne »). Une liste normale, elle, doit vérifier la révision courante auprès d'etcd et échoue.
+
+```bash
+$ kubectl get --raw '/api/v1/namespaces/default/pods?resourceVersion=0&limit=1'
+⟪à relever : script 04 partie a (la liste, depuis le cache)⟫
+$ kubectl get --raw '/api/v1/namespaces/default/pods?limit=1'
+⟪à relever : script 04 partie a (erreur ou délai dépassé)⟫
+```
+
+Le kubelet relance-t-il l'API server en boucle ? Sa sonde de vie est `/livez`, qui teste aussi etcd. ⟪à relever : script 04 (out/04-redemarrages.txt, 3 minutes d'observation) : nombre de redémarrages de kube-apiserver sur controlplane-1 pendant la perte du quorum, et ligne etcd de /livez?verbose⟫. Même s'il redémarre, c'est sans conséquence : un API server neuf ne fera pas mieux sans etcd.
+
+### Le scheduler et le controller-manager
+
+Ils ne peuvent plus renouveler leurs Leases. Au bout de 10 s (renew deadline), le leader abandonne et le processus s'arrête ; le kubelet le relance, il redevient candidat, et attend. Plus personne ne **réconcilie** quoi que ce soit : un Pod supprimé n'est pas remplacé, un nœud qui meurt n'est pas déclaré `NotReady`, un Job ne démarre pas.
+
+### Ce qui continue
+
+Le **plan de données** ne dépend pas d'etcd :
+
+| Composant | Pendant la perte du quorum |
+| --- | --- |
+| les conteneurs | continuent de tourner ; le kubelet relance un conteneur qui plante (il n'a pas besoin de l'API pour ça) |
+| kube-proxy | garde ses dernières règles : les Services marchent, mais ne suivent plus les changements |
+| CoreDNS | répond depuis ce qu'il a en mémoire |
+| les Pods statiques | le kubelet les gère à partir des fichiers, sans l'API |
+| le statut des Pods, les Leases des nœuds | ne sont plus mis à jour |
+
+```bash
+$ crictl ps --name nginx
+⟪à relever : script 04 partie a, sur node01 (les deux conteneurs nginx de temoin, Running, uptime inchangé)⟫
+```
+
+C'est la bonne nouvelle de cette panne : **les applis servent toujours**. Ce qu'on a perdu, c'est la capacité de **changer** le cluster et de **réparer** ce qui casse. Une perte de quorum courte est invisible pour les utilisateurs ; une perte longue devient grave à la première panne de Pod qui n'est pas réparée.
+
+### Au retour du quorum : pas d'évictions en masse
+
+Quand le controller-manager reprend la main, tous les Leases de nœuds sont vieux de plusieurs minutes. Va-t-il déclarer tous les nœuds morts et évincer tous les Pods ? Non, pour deux raisons :
+
+- le contrôleur des nœuds juge la fraîcheur d'un Lease à partir du moment où **lui** l'a vu changer, pas de l'horodatage écrit dedans : à son démarrage, il laisse à chaque nœud le délai de grâce complet (50 s) pour se manifester ;
+- s'il voit beaucoup de nœuds `NotReady` dans une même zone (plus de 55 %, `--unhealthy-zone-threshold`), il considère la zone en **panne partielle** et ralentit, voire suspend, les évictions (`--secondary-node-eviction-rate`, et zéro éviction si toutes les zones sont touchées).
+
+## Reconnaître une perte de quorum
+
+Trente secondes, trois commandes, depuis n'importe quel control plane :
+
+| Question | Commande | Réponse en cas de perte de quorum |
+| --- | --- | --- |
+| etcd a-t-il un leader ? | `curl -s http://127.0.0.1:2381/metrics \| grep ^etcd_server_has_leader` | `etcd_server_has_leader 0` |
+| combien de membres répondent ? | `etcdctl endpoint status --endpoints=<les 3 adresses> -w table` | moins de la majorité, et `IS LEADER` à false partout |
+| qui est membre ? | `etcdctl member list -w table` | échoue sans quorum (lecture linéarisable) ; la liste est dans `etcd.yaml` (`--initial-cluster`) ou dans les sorties précédentes |
+
+Attention au piège de `--cluster` : il commence par `member list`, qui échoue sans quorum. Il faut donner les adresses à la main.
+
+## Les scénarios de reprise
+
+La règle d'or : **on choisit la reprise qui perd le moins de données**, et on ne fait **rien d'irréversible** tant qu'on n'a pas compris ce qui a été perdu.
+
+### Scénario 1 : les membres reviendront
+
+Les machines sont éteintes, en redémarrage, isolées par le réseau, ou leur etcd plante au démarrage pour une raison réparable (disque plein, certificat expiré). Leurs **données sont intactes**.
+
+**Reprise : les faire revenir.** Dès qu'une majorité de membres se parle, ils élisent un leader, le retardataire rattrape le journal, et tout reprend sans intervention : l'API repasse prête, le scheduler et le controller-manager reprennent leurs Leases.
+
+```bash
+$ docker start controlplane-2
+$ time until kubectl get --raw /readyz >/dev/null 2>&1; do sleep 1; done
+⟪à relever : script 04 partie b (durée jusqu'à /readyz ok, démarrage du nœud compris), puis endpoint status --cluster : trois membres, un leader, un terme plus grand⟫
+```
+
+**Perte de données : aucune.** Toute écriture validée était sur une majorité ; aucune n'a été validée pendant la panne. C'est le cas du vendredi soir : il suffisait d'attendre le retour de la deuxième machine. Restaurer la sauvegarde de la nuit aurait effacé toute la journée.
+
+### Scénario 2 : une minorité survit, la majorité est perdue pour de bon
+
+Deux disques sur trois ont brûlé ; un control plane reste, avec son répertoire de données. Les membres perdus ne reviendront jamais, donc le quorum ne reviendra jamais tout seul : il faut **changer la configuration** du cluster etcd, ce que Raft interdit sans majorité. On force.
+
+**Reprise : `--force-new-cluster` sur le survivant.** Cette option fait redémarrer le membre en **cluster d'un seul membre**, avec **ses** données : il réécrit la configuration en retirant tous les autres membres.
+
+<Etapes>
+<Etape title="Choisir le survivant le plus à jour">
+S'il en reste plusieurs (deux sur cinq, par exemple), compare leur `RAFT INDEX` avec `etcdctl endpoint status --endpoints=<adresse>` (la commande `Status` répond sans leader) et garde le plus grand : c'est celui qui a le plus d'écritures. Arrête les autres.
+</Etape>
+<Etape title="Sauvegarder ce qu'on a">
+`etcdctl snapshot save` ne marche pas sans quorum… mais le répertoire de données est un fichier : copie `/var/lib/etcd` ailleurs avant toute manipulation.
+</Etape>
+<Etape title="Forcer">
+Ajoute `- --force-new-cluster` aux options d'etcd dans `/etc/kubernetes/manifests/etcd.yaml` (garde une copie du fichier). Le kubelet redémarre etcd, qui devient leader d'un cluster d'un membre.
+</Etape>
+<Etape title="Retirer l'option tout de suite">
+Une fois etcd reparti, remets le manifeste d'origine. Laissée en place, l'option referait la même chose à chaque redémarrage, et effacerait les membres ajoutés entre-temps.
+</Etape>
+<Etape title="Nettoyer et reconstruire">
+`kubectl delete node controlplane-2 controlplane-3` ; sur les nouvelles machines, `kubeadm reset -f` puis `kubeadm join --control-plane` (leçon précédente) : chacune rejoint etcd comme learner, est promue, et le cluster retrouve trois membres. Une à la fois.
+</Etape>
+</Etapes>
+
+```bash
+$ etcdctl member list -w table
+⟪à relever : script 04 partie c1, après --force-new-cluster (un seul membre, controlplane-1)⟫
+$ crictl logs --since 2m $(crictl ps --name etcd -q) 2>&1 | grep -iE 'force|discard|new cluster'
+⟪à relever : script 04 partie c1 (lignes de log d'etcd sur la reconstruction forcée)⟫
+$ kubectl get deploy temoin
+⟪à relever : script 04 partie c1 (temoin, 2/2 : les objets sont là)⟫
+```
+
+**Perte de données : possible, mais faible.** Une écriture validée l'était sur une majorité, pas forcément sur le survivant : s'il était un follower un peu en retard, les toutes dernières écritures (quelques millisecondes à quelques secondes avant la panne) peuvent manquer. Les contrôleurs et les kubelets réconcilieront ce qui a changé dans le monde réel, comme après une restauration (chapitre 15).
+
+<Encadre type="danger" title="--force-new-cluster n'est pas une réparation de routine">
+Lancée alors que d'autres membres sont vivants et forment une majorité, l'option crée **deux clusters divergents** : le forcé, et l'ancien qui continue d'accepter des écritures. On ne l'utilise que lorsqu'on est sûr que la majorité est perdue **définitivement**, et qu'aucun ancien membre ne redémarrera avec ses données (efface ou reformate leurs `/var/lib/etcd`).
+</Encadre>
+
+### Scénario 3 : les données du survivant sont inutilisables
+
+Le survivant a un répertoire corrompu (etcd lève l'alarme `CORRUPT`, ou refuse de démarrer sur une erreur de base), ou la panne est une **erreur logique** répliquée partout : un `kubectl delete namespace` sur le mauvais namespace est une écriture validée comme une autre, présente sur tous les membres.
+
+**Reprise : restaurer un instantané**, exactement comme au chapitre 15 ([Restaurer etcd](/parcours/kubernetes/administration/restauration-etcd)), sur **un** control plane, avec `--bump-revision 1000000000 --mark-compacted`, puis reconstruire les autres par `kubeadm join --control-plane`. (L'autre méthode du chapitre 15, restaurer le même instantané sur chaque membre avec la même description du cluster, marche aussi : elle évite de reconstruire les machines.)
+
+**Perte de données : tout ce qui a été écrit depuis l'instantané.** D'où l'intérêt d'instantanés fréquents, et d'un plan de reprise qui sait reconstruire ce qui manque (leçon [Le plan de reprise](/parcours/kubernetes/haute-dispo/plan-de-reprise)).
+
+### Scénario 4 : tout est perdu
+
+Plus aucun control plane. Il faut un instantané **et** la PKI (`/etc/kubernetes/pki`, au minimum les trois CA et `sa.key`/`sa.pub`), rangés hors du cluster. On réinstalle un control plane avec les mêmes CA (kubeadm réutilise les certificats qu'il trouve dans `/etc/kubernetes/pki`), on restaure l'instantané avant de démarrer etcd, puis on ajoute les autres control planes. Sans la PKI, les workers ne font plus confiance au nouveau control plane, et les jetons de comptes de service ne sont plus valides : on reconstruit alors **un nouveau cluster**, et on y redéploie tout depuis Git.
+
+### Le résumé
+
+| Situation | Reprise | Ce qu'on perd |
+| --- | --- | --- |
+| les membres reviendront | attendre, réparer, redémarrer | rien |
+| majorité perdue pour de bon, un survivant sain | `--force-new-cluster` sur le plus à jour, puis rejoindre les autres | au pire les dernières secondes |
+| données inutilisables ou erreur répliquée | restaurer un instantané, reconstruire | tout depuis l'instantané |
+| plus rien | instantané + PKI sur un nouveau control plane, ou nouveau cluster + GitOps | tout depuis l'instantané, ou tout l'état non versionné |
+
+## Ne pas en arriver là
+
+La plupart des pertes de quorum sont **provoquées** :
+
+- **une maintenance à la fois**, et vérifier `etcdctl endpoint health --cluster` entre deux machines. Les PodDisruptionBudgets ne protègent pas les Pods statiques du control plane : c'est à toi de séquencer ;
+- **jamais `etcdctl member remove`** sur un membre simplement éteint : il reviendra, et on aura réduit le cluster pour rien (de 3 à 2 membres : plus aucune tolérance) ;
+- **trois zones** pour trois membres, pas deux ;
+- une **alerte** sur `etcd_server_has_leader == 0` et sur `up{job="etcd"}` pour chaque membre : un cluster à 2 membres sur 3 marche parfaitement, et c'est justement pour ça qu'on ne voit pas qu'il n'a plus de marge.
+
+## Essaie
+
+Dans le [lab etcd-quorum](/parcours/kubernetes/haute-dispo/lab-etcd-quorum), qui monte un etcd à trois membres dans des Pods :
+
+<Etapes>
+<Etape title="Deux sur trois">
+`kubectl -n etcd-lab scale statefulset etcd --replicas=2`, puis `kubectl -n etcd-lab exec etcd-0 -- etcdctl put /essai deux`.
+
+**À observer :** `OK` : deux voix sur trois suffisent. `endpoint status --cluster` montre une erreur pour `etcd-2`.
+</Etape>
+<Etape title="Un sur trois">
+`--replicas=1`, puis le même `put`, puis `get /essai`, puis `get /essai --consistency=s`, puis `kubectl -n etcd-lab get pods`.
+
+**À observer :** le `put` attend 5 s et échoue, le `get` normal aussi, le `get` sérialisable répond ; `etcd-0` passe `0/1` (sa readiness `/readyz` contient une lecture linéarisable), mais n'est pas redémarré (sa liveness `/livez` ne demande qu'une lecture locale).
+</Etape>
+<Etape title="Le retour">
+`--replicas=3`, puis `kubectl -n etcd-lab exec etcd-2 -- etcdctl get /essai --consistency=s`.
+
+**À observer :** `etcd-2`, absent pendant l'écriture de `/essai`, l'a reçue en rattrapant le journal. Aucune donnée perdue : c'est le scénario 1.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `etcd_server_has_leader 0`, `… is starting a new election at term …` en boucle | perte de quorum (ou membre isolé du reste) |
+| `Error: context deadline exceeded` sur un `put`, alors que `get --consistency=s` répond | pas de leader : les écritures et lectures linéarisables attendent |
+| `Error from server: etcdserver: request timed out` dans kubectl | l'API server n'obtient pas de validation d'etcd |
+| `readyz check failed` avec `[-]etcd failed` | l'API server est vivant, son etcd ne répond pas ; le répartiteur le retire |
+| `endpoint status --cluster` échoue | il passe par `member list`, linéarisable : donner les adresses avec `--endpoints` |
+| `leaderelection lost` en boucle (scheduler, controller-manager) | pas d'écriture possible des Leases : conséquence, pas cause |
+| deux clusters etcd qui divergent après une reprise | `--force-new-cluster` utilisé alors qu'une majorité vivait encore, ou laissé dans le manifeste |
+| les objets récents ont disparu après la reprise | restauration d'un instantané, ou `--force-new-cluster` sur un survivant en retard : prévenir les équipes, laisser les contrôleurs réconcilier |
+
+## À retenir
+
+- Sans quorum, etcd n'a **plus de leader** : ni écriture, ni lecture linéarisable ; les lectures **sérialisables** marchent. L'API server devient **non prêt** partout, les contrôleurs perdent leurs Leases, **plus rien n'est réconcilié**.
+- Les **applis continuent** : conteneurs, kube-proxy, CoreDNS, Pods statiques ne dépendent pas d'etcd. On a perdu la capacité de changer et de réparer, pas le service.
+- Reprise, de la plus douce à la plus brutale : **faire revenir les membres** (rien de perdu) ; **`--force-new-cluster`** sur le survivant le plus à jour, à retirer aussitôt (au pire quelques secondes perdues) ; **restaurer un instantané** (tout depuis l'instantané) ; **reconstruire** avec instantané + PKI, ou depuis Git.
+- Ne jamais forcer ni restaurer tant qu'une majorité peut revenir. Ne jamais `member remove` un membre simplement éteint.
+- Prévenir : une maintenance à la fois, trois zones, une alerte sur `etcd_server_has_leader` et sur chaque membre.
