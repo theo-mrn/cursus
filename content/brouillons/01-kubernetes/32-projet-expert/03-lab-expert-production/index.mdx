@@ -1,0 +1,55 @@
+---
+title: "Lab 2 : la production (observabilité, alertes, autoscaling, sauvegardes)"
+description: "Mettre l'équipe paiement en production sur la plateforme : faire collecter ses métriques malgré l'isolation réseau, écrire son SLO et l'alerte de burn rate qui réveille l'astreinte, prouver la chaîne sur une vraie panne, faire grossir l'api sur son trafic avec KEDA, puis sauvegarder le namespace avec Velero, le perdre et le restaurer."
+duration: 45
+---
+
+Le socle du lab 1 tourne. L'équipe **paiement** veut passer en production avant les fêtes, et la plateforme a promis trois choses dans le [cahier des charges](/parcours/kubernetes/projet-expert/cahier-des-charges-expert) : *on sait quand ça casse*, *ça tient la charge*, *on sait revenir en arrière*. Ce lab tient ces trois promesses, de bout en bout, sur une vraie panne et une vraie perte.
+
+Les questions donnent l'objectif, pas les commandes. Les indices montent en trois temps : une piste, une méthode, une commande.
+
+## Ce qui t'attend
+
+Le cluster démarre avec le socle de `paiement` déjà rendu (le chart du lab 1, appliqué sans Argo CD pour alléger le cluster) : namespace de taille `m`, quota, LimitRange, NetworkPolicy `isolation-equipe`, RoleBinding, et les deux ValidatingAdmissionPolicy de la plateforme.
+
+| Namespace | Ce qui tourne | Fichiers |
+| --- | --- | --- |
+| `paiement` | `api` (podinfo 7.0.0, 2 Pods, métriques sur le port `http-metrics`), `trafic` (un générateur, ~8 requêtes/s), `factures` (nginx et un volume de 64 factures) | `~/appli/paiement.yaml`, `~/socle/paiement.yaml` |
+| `monitoring` | Prometheus Operator v0.95.2, Prometheus v3.17.0 (`prometheus-main-0`), Alertmanager v0.35.1 (`alertmanager-main-0`), `recepteur` (un faux service de notification qui écrit dans ses logs ce qu'il reçoit) | `~/pile/prometheus.yaml`, `~/pile/alertmanager.yaml` |
+| `keda` | KEDA 2.21.1 | |
+| `velero`, `stockage-objet` | Velero v1.19.0 et son node-agent, un stockage S3 (versitygw v1.12.0) ; la CLI `velero` est installée | `~/pile/stockage-objet.yaml` |
+
+Deux scripts : `bash ~/panne.sh on|off|etat` injecte ou retire une panne (toute l'API de chaque Pod `api` répond 500, les sondes restent vertes), `bash ~/charge.sh <n>` règle le nombre de générateurs de trafic.
+
+Le trafic normal n'est pas parfait, comme en vrai : **10 % de 404** (des clients qui demandent n'importe quoi) et **1 % de 503**.
+
+<Encadre type="info" title="Une pile allégée, et pourquoi">
+Pas de kube-state-metrics, de node-exporter ni de Grafana : seule l'appli est mesurée, et le cluster reste sous les 3 Go. Pas d'Argo CD non plus : les objets que tu crées ici, tu les appliques avec `kubectl`. Sur la vraie plateforme, chacun irait dans le dépôt de l'équipe, et Argo CD les poserait. Le lab 1 a montré ce chemin ; celui-ci se concentre sur ce qui se passe une fois en production.
+</Encadre>
+
+## Commandes utiles
+
+Charge d'abord les fonctions d'aide : `. /usr/local/lib/cursus/prod.sh`.
+
+| Pour… | Commande |
+| --- | --- |
+| les cibles de Prometheus et leur erreur | `prom_get targets \| jq '.data.activeTargets[] \| {pool: .scrapePool, health, lastError}'` |
+| une requête PromQL | `prom_query 'up{namespace="paiement"}' \| jq '.data.result'` ou `valeur '<PromQL>'` |
+| les règles chargées | `prom_get rules \| jq '.data.groups[].rules[] \| {name, health, lastError}'` |
+| les alertes vues par Prometheus | `prom_get alerts \| jq '.data.alerts[] \| {alertname: .labels.alertname, state}'` |
+| les alertes vues par Alertmanager | `alertes_am 'alertname="ApiBudgetRapide"' \| jq '.[] \| {state: .status.state, receivers: [.receivers[].name]}'` |
+| où partirait une alerte | `route severity=page namespace=paiement` |
+| ce que le recepteur a reçu | `kubectl -n monitoring logs deploy/recepteur \| cut -c1-120` |
+| l'autoscaling | `kubectl -n paiement get scaledobject,hpa` |
+| une sauvegarde, une restauration | `velero backup describe <nom> --details`, `velero restore describe <nom> --details` |
+
+<Encadre type="attention" title="Compte les délais">
+Rien n'est instantané dans ce lab, et c'est le sujet. Prometheus collecte toutes les 15 s et évalue ses règles toutes les 15 s ; une règle `rate(…[5m])` a besoin de quelques échantillons avant de répondre ; Alertmanager attend 10 s (`group_wait`) avant d'envoyer ; KEDA interroge Prometheus toutes les 15 s et le HPA décide ensuite. Avant de conclure qu'une chose ne marche pas, attends deux minutes en regardant la bonne étape.
+</Encadre>
+
+## Rappels
+
+- [Prometheus](/parcours/kubernetes/observabilite/prometheus), [PromQL](/parcours/kubernetes/observabilite/promql) et [Alertes et SLO](/parcours/kubernetes/observabilite/alertes-et-slo) : PodMonitor, `ruleSelector`, règles d'enregistrement, burn rate sur deux fenêtres, routage d'Alertmanager.
+- [NetworkPolicy avancées](/parcours/kubernetes/securite/network-policies-avance) et [Les garde-fous d'une équipe](/parcours/kubernetes/plateforme/garde-fous-par-equipe) : qui a le droit d'entrer dans le namespace d'une équipe.
+- [KEDA](/parcours/kubernetes/autoscaling/keda) et [Métriques personnalisées](/parcours/kubernetes/autoscaling/metriques-personnalisees) : `AverageValue` et métrique External.
+- [Velero](/parcours/kubernetes/stockage-avance/velero) : sauvegarde des fichiers par le node-agent, exclusions, ordre de restauration.

@@ -1,0 +1,194 @@
+---
+title: "Le projet : une plateforme pour trois équipes"
+description: "Le cahier des charges du projet expert : une plateforme interne pour trois équipes, livrée par GitOps, gardée par l'admission, mesurée par des SLO, qui grossit avec la charge et sait revenir en arrière. L'architecture, les choix de conception et leurs compromis, le budget mémoire du cluster de lab, les noms imposés, les critères de réussite des trois labs."
+duration: 15
+video: /videos/kubernetes/plateforme-expert.mp4
+---
+
+{/* ⟪NON RELEVÉ⟫ Écrit pendant la panne Docker du 12/12/2026. Les chiffres de mémoire sont des estimations ;
+    les mesures viendront des scripts content/brouillons/_sauvegarde-scratchpad/ch32/2x-releves-*.sh. */}
+
+Quatorze chapitres plus tôt, tu ouvrais l'API de Kubernetes à la main, avec `curl`. Depuis, tu as écrit des CRD et un contrôleur, posé des règles d'admission, réglé des cgroups, fait grossir des applis sur des métriques, tracé des paquets, sauvegardé des volumes, mesuré des SLO, livré par Git, chiffré entre Pods, découpé un cluster entre équipes et cassé etcd exprès. Chaque chapitre isolait une brique, sur un cluster fait pour elle.
+
+En production, les briques ne vivent jamais seules. L'alerte qui réveille l'astreinte dépend d'une NetworkPolicy qui laisse passer Prometheus. La sauvegarde dépend de ce qu'un contrôleur régénère ou non. Un webhook d'admission en panne empêche un Job de maintenance de démarrer, et c'est une base de données qui tombe trois heures plus tard. Le vrai métier de l'équipe plateforme est là : **les interactions**.
+
+Ce chapitre ne t'apprend presque rien de nouveau. Il te fait **monter et opérer** une plateforme complète, avec les outils de la partie 2, dans les mêmes versions. Cette leçon est le **cahier des charges** : ce qu'on construit, pourquoi chaque choix, ce que coûte chaque brique, et comment savoir que c'est réussi. Ensuite, trois labs de 45 minutes et un QCM de 20 scénarios.
+
+## Le client : trois équipes
+
+L'entreprise a trois équipes produit, et une équipe plateforme : toi. Les trois équipes partagent **un seul cluster** (le [chapitre 30](/parcours/kubernetes/plateforme/multi-tenance) a pesé ce choix contre un cluster par équipe).
+
+| Équipe | Taille | Ce qu'elle fait tourner | Ce qu'elle exige |
+| --- | --- | --- | --- |
+| `paiement` | `m` | une api, son registre d'état (etcd), un service de factures avec un volume | disponibilité mesurée, alerte la nuit, sauvegarde |
+| `catalogue` | `s` | la vitrine du site | déployer seule, sans ticket |
+| `recherche` | `s` | arrive pendant le projet | être opérationnelle le jour même |
+
+Les tailles viennent du chapitre 30 : `s` donne 4 CPU, 8 Gio de mémoire et 20 Pods de quota ; `m`, 8 CPU, 16 Gio et 50 Pods ; `l`, le double de `m`.
+
+De son côté, la direction a trois exigences, qui structurent tout le projet :
+
+1. **Rien ne se fait à la main.** Une équipe arrive par un commit, part par un commit ; une règle s'ajoute par un commit. Ce qui est modifié à la main dans le cluster revient tout seul.
+2. **On sait quand ça casse, avant les clients.** Chaque service exposé a un SLO, et une alerte qui ne sonne que quand le budget d'erreurs fond vraiment.
+3. **On sait revenir en arrière.** Une perte de namespace se répare en minutes, données comprises, et une panne se raconte dans un post-mortem sans coupable.
+
+## L'architecture en trois étages
+
+La plateforme se lit de haut en bas, comme le schéma en fin de leçon.
+
+**L'étage du haut décide de ce qui existe et de ce qui entre.** Un dépôt Git, `cursus/plateforme`, hébergé par Gitea dans le cluster, est la seule source de vérité. **Argo CD** le lit : une Application racine déclare les autres (le motif *app of apps* du [chapitre 28](/parcours/kubernetes/gitops/argocd-a-l-echelle)), dont un **ApplicationSet** qui fabrique une Application par équipe à partir des fichiers `equipes/<nom>/equipe.yaml`. Chaque Application rend le même chart Helm, `socle`, avec le nom et la taille de l'équipe. À côté, l'**admission** contrôle chaque objet qui entre : des ValidatingAdmissionPolicy livrées par le même dépôt, et un webhook maison, `garde`, qui valide les images.
+
+**L'étage du milieu, ce sont les équipes.** Un namespace chacune, avec le même socle : `ResourceQuota` selon la taille, `LimitRange` pour les valeurs par défaut, labels Pod Security (`baseline` imposé, `restricted` en avertissement), une NetworkPolicy qui n'accepte que la même équipe et les namespaces de la plateforme, et un RoleBinding vers le rôle `edit` pour le groupe `equipe-<nom>`. C'est exactement le socle du [lab nouvelle-équipe](/parcours/kubernetes/plateforme/lab-nouvelle-equipe), produit autrement.
+
+**L'étage du bas tient la production.** Prometheus et Alertmanager (par le Prometheus Operator) mesurent les applis et réveillent l'astreinte ; KEDA fait grossir les applis sur une métrique de Prometheus ; Velero sauvegarde des namespaces entiers, fichiers des volumes compris, vers un stockage S3.
+
+Ces trois étages ne sont pas indépendants, et c'est tout l'intérêt du projet. La NetworkPolicy du socle bloque Prometheus tant que son namespace n'est pas déclaré « plateforme ». Le webhook `garde` bloque *tous* les Pods des équipes s'il tombe, Jobs de maintenance compris. Une sauvegarde Velero qui embarque un HPA géré par KEDA restaure un objet dont le propriétaire n'existe plus.
+
+## Les choix de conception, et leurs compromis
+
+Chaque brique a une alternative que tu connais. Voici ce qui a été retenu, et ce qu'on y perd.
+
+| Besoin | Retenu | Alternative | Pourquoi ce choix |
+| --- | --- | --- | --- |
+| socle par équipe | ApplicationSet + chart Helm | Kyverno `generate` (chapitre 30) | tout est dans Git, rien n'est créé « en douce » par un contrôleur ; prix : l'équipe n'existe qu'après le prochain cycle du générateur |
+| règles d'admission | ValidatingAdmissionPolicy (CEL) | Kyverno, webhook | dans l'API server : ni Pod, ni certificat, ni latence réseau ; prix : pas de mutation ni de génération |
+| contrôle des images | webhook `garde` | VAP seule | il fait un vrai travail (vérifier une signature) ; prix : un service à opérer, avec un certificat et une limite CPU |
+| livraison | Argo CD **core** | Argo CD complet, Flux | ni serveur d'API, ni interface, ni Dex : moins de mémoire ; prix : tout passe par `kubectl` |
+| métriques | Prometheus Operator, une instance | kube-prometheus-stack | pas de Grafana, de node-exporter ni de kube-state-metrics : l'appli seule est mesurée |
+| autoscaling | KEDA, déclencheur `prometheus` | prometheus-adapter | KEDA est maintenu et fait aussi le passage à zéro ; prometheus-adapter n'évolue plus |
+| sauvegarde | Velero, `fs-backup` (Kopia) | snapshots CSI | `local-path` ne sait pas faire de snapshot ; la copie de fichiers s'en passe ; prix : Velero ignore les volumes `hostPath`, le PVC doit donc demander un volume `local` (annotation `volumeType: local`) |
+
+Deux choix méritent un mot de plus.
+
+**Pourquoi pas Kyverno, puisqu'il sait tout faire ?** Il a été le cœur des chapitres 21 et 30, en version 1.20.0. Mais il ajoute quatre contrôleurs (admission, arrière-plan, nettoyage, rapports) et pèse plusieurs centaines de Mio dans un cluster de lab partagé ; et surtout, il crée un second chemin pour faire exister des objets, à côté de Git. Sur cette plateforme, la règle est simple : **Git décide de ce qui existe, l'admission décide de ce qui entre.** Une ValidatingAdmissionPolicy ne crée rien, elle refuse ; c'est exactement son rôle ici. Kyverno reste le bon outil quand il faut **muter** ou **générer** des objets que Git ne peut pas connaître d'avance.
+
+**Pourquoi un webhook, si les VAP suffisent ?** Parce que tu en rencontreras partout : vérification de signatures (le [chapitre 27](/parcours/kubernetes/securite-avancee/chaine-d-approvisionnement)), injection de sidecars, règles maison. Un webhook est un **service** : il a un certificat qui expire, une limite CPU qui l'étrangle, un `failurePolicy` qui décide si sa panne bloque tout. Le lab 3 tourne autour de ces trois réglages.
+
+## Le budget : 8 Go pour tout le monde
+
+Le cluster de chaque lab a un control plane, un worker et un poste de travail. Il partage 8 Go de mémoire avec les autres labs en cours. Chaque brique a donc un prix, et le projet ne monte jamais tout en même temps : chaque lab part d'un cluster neuf et n'installe que ce dont il a besoin.
+
+| Ce qui tourne | Mémoire (working set, estimation) | Mesure |
+| --- | --- | --- |
+| cluster vide : control plane, worker, poste | 1,0 à 1,2 Go | ⟪à relever : docker stats, cluster vide⟫ |
+| Gitea (rootless, SQLite) | 100 à 150 Mio | ⟪à relever⟫ |
+| Argo CD core (contrôleur, repo-server, ApplicationSet, Redis) | 300 à 400 Mio | ⟪à relever⟫ |
+| Prometheus Operator + Prometheus + Alertmanager | 300 à 450 Mio | ⟪à relever⟫ |
+| KEDA (opérateur, serveur de métriques, webhooks) | 150 à 200 Mio | ⟪à relever⟫ |
+| Velero + node-agent + versitygw | 150 à 250 Mio, plus pendant une copie Kopia | ⟪à relever⟫ |
+| **Lab 1** (socle) | **1,6 à 1,9 Go** | ⟪à relever⟫ |
+| **Lab 2** (production) | **2,1 à 2,6 Go**, jusqu'à ~2,8 Go pendant la sauvegarde | ⟪à relever⟫ |
+| **Lab 3** (incident) | **1,2 à 1,4 Go** | ⟪à relever⟫ |
+
+Ce budget explique deux simplifications. Le lab 2 part du socle de `paiement` déjà rendu, appliqué sans Argo CD : Argo CD et la pile de production ensemble dépasseraient 3 Go. Et la pile de supervision n'a ni Grafana ni exporteurs de nœuds : tu interroges Prometheus par son API, à travers le proxy de l'API server, comme au [chapitre 26](/parcours/kubernetes/observabilite/prometheus).
+
+Garde ce réflexe pour la vraie vie : **chaque brique de plateforme a un coût, que paient les équipes.** Un Prometheus de 2 Gio, c'est un quart de quota de taille `s`.
+
+## Les noms imposés
+
+Les vérifications des labs cherchent ces noms exacts.
+
+| Objet | Nom | Où |
+| --- | --- | --- |
+| dépôt Git | `cursus/plateforme` | Gitea, `http://gitea-http.gitea.svc:3000` |
+| Application racine | `plateforme` | `argocd` |
+| AppProject | `plateforme` | `argocd` |
+| ApplicationSet | `equipes` (Applications `socle-<équipe>`) | `argocd` |
+| chart du socle | `socle/` (valeurs `nom`, `taille`) | dans le dépôt |
+| règles d'admission | `images-taguees`, `deploiements-conformes` | ValidatingAdmissionPolicy et binding du même nom |
+| quota, limites, réseau, droits | `quota-equipe`, `limites-par-defaut`, `isolation-equipe`, `equipe-edit` | dans chaque namespace d'équipe |
+| labels de namespace | `cursus.dev/equipe`, `cursus.dev/taille`, `cursus.dev/plateforme: "true"` | |
+| SLO de l'api | PrometheusRule `slo-api`, alerte `ApiBudgetRapide` (`severity: page`) | `paiement` |
+| récepteurs d'Alertmanager | `equipe` (par défaut), `astreinte` (les pages) | `monitoring` |
+| autoscaling | ScaledObject `api` (HPA `keda-hpa-api`) | `paiement` |
+| sauvegarde | `paiement-avant-noel` | `velero` |
+
+## Les critères de réussite
+
+Chaque lab vérifie des **comportements**, pas des fichiers. Un objet bien écrit qui ne fait pas ce qu'on attend ne passe pas.
+
+**Lab 1, le socle.** La racine et les politiques sont synchronisées et saines. Chaque équipe du dépôt a son namespace, avec un quota conforme à sa taille, et une taille inconnue est corrigée dans Git, pas contournée. Un Deployment sans `limits.memory` est refusé, avec un message qui dit quoi corriger. Un Pod d'une autre équipe ne joint pas les Pods de `recherche` ; un Pod d'un namespace de la plateforme, si. Une NetworkPolicy supprimée, un quota gonflé, un binding effacé à la main reviennent en quelques secondes. Une équipe ajoutée par un commit existe ; retirée par un commit, elle disparaît, namespace compris.
+
+**Lab 2, la production.** Prometheus collecte l'api de `paiement` *sans* que son namespace soit ouvert à tout le cluster. Le trafic normal (10 % de 404, 1 % de 503) ne déclenche aucune alerte ; une vraie panne fait sonner `ApiBudgetRapide` chez l'astreinte, preuve à l'appui dans les logs du récepteur. Sous la charge d'une campagne, l'api passe d'elle-même à quatre Pods ou plus. Le namespace sauvegardé, supprimé puis restauré revient entier : 64 factures, api prête et de nouveau mesurée, autoscaling actif, isolation en place.
+
+**Lab 3, l'incident.** Le DNS de `paiement` refonctionne sans que son isolation ait bougé. Le registre écrit de nouveau, sans qu'aucune clé ait été supprimée. Le webhook sert un certificat valide, émis par sa CA d'origine, et répond en moins de 2 secondes sans être devenu facultatif ni moins exigeant. La compaction tourne. Et le post-mortem nomme la bonne cause racine, parmi des suspects tous plausibles.
+
+## Essaie : combien coûte une brique ?
+
+Avant de monter quoi que ce soit, apprends à lire la facture. Ni `kubectl top` ni metrics-server ne sont nécessaires : le kubelet publie la mémoire de chaque conteneur dans son API *summary*, que l'API server te relaie.
+
+<Etapes>
+<Etape title="La mémoire par namespace, vue par le kubelet">
+Dans le [playground Kubernetes](/playgrounds/kubernetes), lance une requête *summary* sur `node01` et additionne le *working set* par namespace :
+
+```bash
+$ kubectl get --raw /api/v1/nodes/node01/proxy/stats/summary | jq -r '[.pods[] | {ns: .podRef.namespace, mio: ([.containers[].memory.workingSetBytes // 0] | add / 1048576)}] | group_by(.ns) | map("\(.[0].ns)\t\(map(.mio) | add | floor) Mio") | .[]'
+```
+
+```
+⟪à relever : sortie sur le playground (kube-system, default…)⟫
+```
+
+**À observer :** `workingSetBytes`, c'est la mémoire que le noyau compte pour décider d'un OOM : la mémoire du cgroup, moins le cache de fichiers qu'il peut reprendre ([chapitre 22](/parcours/kubernetes/performance/memoire-et-oom)).
+</Etape>
+<Etape title="Le même chiffre, vu par le cgroup">
+Démarre un Pod et compare ce que dit le kubelet à ce que dit son cgroup :
+
+```bash
+$ kubectl run mesure --image=python:3.14-alpine -- python -c "import time; b = bytearray(80 * 1024 * 1024); time.sleep(3600)"
+$ kubectl exec mesure -- sh -c 'cat /sys/fs/cgroup/memory.current; grep -E "^(anon|file|inactive_file) " /sys/fs/cgroup/memory.stat'
+```
+
+```
+⟪à relever : memory.current ≈ 90 Mio, anon ≈ 85 Mio, file, inactive_file⟫
+```
+
+**À observer :** working set = `memory.current` − `inactive_file`. Les 80 Mio du tableau Python sont là, presque à l'octet près.
+</Etape>
+<Etape title="Ton propre budget">
+Reprends le tableau du budget. Pour le lab 2, additionne les briques : est-ce que la somme tient sous 3 Go ? Que retirerais-tu en premier si le cluster n'avait que 2 Go ? Garde ta réponse : le lab 2 a fait ce choix pour toi, et tu pourras comparer.
+</Etape>
+</Etapes>
+
+## Les modes de défaillance que tu vas croiser
+
+La moitié du projet consiste à lire des messages d'erreur. Voici ceux qui reviennent, et ce qu'ils veulent dire sur cette plateforme.
+
+| Message ou symptôme | Ce qu'il veut dire ici |
+| --- | --- |
+| `resource admissionregistration.k8s.io:ValidatingAdmissionPolicy is not permitted in project plateforme` | l'AppProject n'autorise pas ce type d'objet cluster : `clusterResourceWhitelist` |
+| `taille inconnue « petite » pour l'équipe catalogue : s, m ou l` | le `fail` du chart : la donnée d'équipe est fausse, on corrige le fichier dans Git |
+| `ValidatingAdmissionPolicy 'deploiements-conformes' with binding 'deploiements-conformes' denied request: …` | une règle refuse, avec le message écrit par la plateforme : il dit quoi corriger |
+| `exceeded quota: quota-equipe, requested: services.nodeports=1, used: …, limited: services.nodeports=0` | le socle interdit l'exposition directe : il faut passer par l'entrée commune |
+| cible Prometheus `down`, `context deadline exceeded` | Prometheus n'entre pas : la NetworkPolicy de l'équipe n'accepte que la plateforme |
+| `failed calling webhook "images.garde.cursus.dev": … x509: certificate has expired or is not yet valid` | le certificat du webhook a expiré ; avec `failurePolicy: Fail`, plus aucun Pod d'équipe |
+| `failed calling webhook "images.garde.cursus.dev": … context deadline exceeded` | le webhook répond trop tard : souvent, une limite CPU qui l'étrangle |
+| `etcdserver: mvcc: database space exceeded` | quota d'etcd atteint, alarme NOSPACE : compacter, défragmenter, `alarm disarm` |
+
+⟪à relever : les messages exacts de ce tableau, produits par les scripts 21 à 23 de content/brouillons/_sauvegarde-scratchpad/ch32/⟫
+
+## Comment se déroule le projet
+
+Chaque lab démarre d'un **cluster neuf**. Tu n'as donc pas à réussir le lab 1 pour faire le 2 : l'état de départ du lab suivant est préparé pour toi.
+
+1. **[Lab 1 : le socle](/parcours/kubernetes/projet-expert/lab-expert-socle).** Un dépôt écrit à moitié par un collègue, avec deux erreurs dedans. Tu branches Argo CD, tu écris l'ApplicationSet, une règle d'admission, l'isolation et les droits des équipes, puis tu fais entrer et sortir une équipe par un commit.
+2. **[Lab 2 : la production](/parcours/kubernetes/projet-expert/lab-expert-production).** L'équipe `paiement` part en production : métriques, SLO, alerte de burn rate prouvée sur une vraie panne, autoscaling sur le trafic, sauvegarde, perte du namespace, restauration.
+3. **[Lab 3 : la nuit d'astreinte](/parcours/kubernetes/projet-expert/lab-expert-incident).** Quatre défauts enchaînés, une fausse piste posée par l'astreinte de niveau 1, et un post-mortem.
+4. **[QCM expert](/parcours/kubernetes/projet-expert/qcm-expert).** Vingt scénarios de production qui traversent toute la partie 2.
+
+Les labs donnent des **objectifs**, pas des commandes. Les indices montent en trois temps : une piste, une méthode, puis une commande. Utilise-les sans honte : en production aussi, on relit la doc, et on demande.
+
+<Encadre type="astuce" title="Avant chaque lab">
+Relis les leçons que le lab cite dans ses rappels, et garde un fichier de notes ouvert. Note les commandes qui marchent, l'heure de chaque constat, les messages d'erreur exacts. C'est ce qu'on fait pendant un vrai incident ; c'est aussi ce qui te servira au QCM.
+</Encadre>
+
+## À retenir
+
+- Une plateforme, ce sont des **briques qui interagissent** : réseau et supervision, admission et maintenance, sauvegarde et contrôleurs. Le projet expert porte sur ces interactions.
+- **Git décide de ce qui existe** (Argo CD, app of apps, ApplicationSet, chart Helm par équipe) ; **l'admission décide de ce qui entre** (ValidatingAdmissionPolicy, webhook). Une seule source de vérité, et la dérive est corrigée par `selfHeal`.
+- Chaque choix a un **compromis** : VAP sans mutation ni génération, Argo CD core sans interface, pile de supervision minimale, KEDA plutôt que prometheus-adapter, copie de fichiers faute de snapshots.
+- Un **webhook est un service de production** : un certificat qui expire, une limite CPU, un `failurePolicy`. Avec `Fail`, sa panne arrête tous les Pods qu'il couvre.
+- Chaque brique a un **coût en mémoire**, payé sur le budget du cluster et donc sur celui des équipes. Le kubelet le publie dans l'API *summary* (`workingSetBytes`), sans metrics-server.
+- Les labs vérifient des **comportements** : un refus avec le bon message, une alerte qui sonne au bon moment et pas avant, une restauration qui rend les données, une cause racine bien nommée.
+
+<Schema src="/schemas/kubernetes/cahier-des-charges-expert.png" alt="L'architecture de la plateforme : en haut, Git (Gitea) relié à Argo CD core, et l'admission (ValidatingAdmissionPolicy, webhook garde) ; au milieu, les namespaces paiement (taille m), catalogue et recherche (taille s), chacun avec quota, LimitRange, Pod Security, NetworkPolicy et RoleBinding ; en bas, Prometheus et Alertmanager, KEDA, Velero vers S3." />

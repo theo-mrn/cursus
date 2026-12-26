@@ -1,0 +1,146 @@
+# Le socle de l'équipe paiement, tel que le lab 1 le produit (chart socle/ rendu pour paiement, taille m),
+# et les deux règles d'admission de la plateforme. Appliqué directement par le setup : pas d'Argo CD dans ce lab.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: paiement
+  labels:
+    cursus.dev/equipe: paiement
+    cursus.dev/taille: "m"
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+# Entrées : seulement depuis les namespaces de la même équipe et ceux de la plateforme.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: isolation-equipe
+  namespace: paiement
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              cursus.dev/equipe: paiement
+        - namespaceSelector:
+            matchLabels:
+              cursus.dev/plateforme: "true"
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: quota-equipe
+  namespace: paiement
+spec:
+  hard:
+    requests.cpu: "8"
+    requests.memory: 16Gi
+    limits.memory: 16Gi
+    pods: "50"
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: limites-par-defaut
+  namespace: paiement
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 100m, memory: 128Mi}
+      default: {cpu: 500m, memory: 256Mi}
+      max: {cpu: "2", memory: 2Gi}
+---
+# Les membres de l'équipe (groupe OIDC equipe-<nom>) : le rôle edit, dans leur namespace seulement.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: equipe-edit
+  namespace: paiement
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: edit
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: equipe-paiement
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: images-taguees
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchExpressions:
+        - key: cursus.dev/equipe
+          operator: Exists
+  variables:
+    - name: images
+      expression: "(object.spec.containers + object.spec.?initContainers.orValue([])).map(c, c.image)"
+  validations:
+    - expression: "variables.images.all(i, i.contains('@') || (i.split('/')[i.split('/').size() - 1].contains(':') && !i.endsWith(':latest')))"
+      messageExpression: "'image sans tag précis dans ' + object.metadata.name + ' : ' + variables.images.filter(i, !i.contains('@') && (!i.split('/')[i.split('/').size() - 1].contains(':') || i.endsWith(':latest'))).join(', ')"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: images-taguees
+spec:
+  policyName: images-taguees
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: deploiements-conformes
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+    namespaceSelector:
+      matchExpressions:
+        - key: cursus.dev/equipe
+          operator: Exists
+  variables:
+    - name: conteneurs
+      expression: "object.spec.template.spec.containers + object.spec.template.spec.?initContainers.orValue([])"
+    - name: equipe
+      expression: "namespaceObject.metadata.labels['cursus.dev/equipe']"
+  validations:
+    - expression: >-
+        variables.conteneurs.all(c,
+          'cpu' in c.?resources.?requests.orValue({}) &&
+          'memory' in c.?resources.?requests.orValue({}) &&
+          'memory' in c.?resources.?limits.orValue({}))
+      messageExpression: "'le Deployment ' + object.metadata.name + ' doit déclarer requests.cpu, requests.memory et limits.memory pour chaque conteneur'"
+      reason: Invalid
+    - expression: "object.metadata.?labels['cursus.dev/equipe'].orValue('') == variables.equipe"
+      messageExpression: "'le Deployment ' + object.metadata.name + ' doit porter le label cursus.dev/equipe=' + variables.equipe"
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: deploiements-conformes
+spec:
+  policyName: deploiements-conformes
+  validationActions: [Deny]

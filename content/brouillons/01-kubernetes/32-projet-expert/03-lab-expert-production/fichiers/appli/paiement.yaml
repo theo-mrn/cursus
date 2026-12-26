@@ -1,0 +1,123 @@
+# L'appli de l'équipe paiement, conforme aux règles de la plateforme (label d'équipe, requests et limits) :
+# - api : podinfo 7.0.0, 2 réplicas ; métriques HTTP (http_requests_total) sur le port http-metrics (9797) ;
+# - trafic : un générateur, ~8 requêtes/s par réplica, dont 10 % de 404 (erreurs du client) et 1 % de 503 ;
+# - factures : nginx 1.29, qui sert les factures stockées sur le PVC factures (local-path).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: paiement
+  labels: {app: api, cursus.dev/equipe: paiement}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api, cursus.dev/equipe: paiement}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:7.0.0
+          command: [./podinfo, --port=9898, --port-metrics=9797, --level=info]
+          ports:
+            - {name: http, containerPort: 9898}
+            - {name: http-metrics, containerPort: 9797}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 9898}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: paiement
+spec:
+  selector: {app: api}
+  ports: [{name: http, port: 9898}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trafic
+  namespace: paiement
+  labels: {app: trafic, cursus.dev/equipe: paiement}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: trafic}
+  template:
+    metadata:
+      labels: {app: trafic, cursus.dev/equipe: paiement}
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: trafic
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              i=0
+              while true; do
+                i=$((i+1))
+                if [ $((i % 100)) -eq 0 ]; then p=/status/503
+                elif [ $((i % 10)) -eq 5 ]; then p=/status/404
+                else p=/api/info
+                fi
+                wget -q -O /dev/null -T 5 http://api:9898$p 2>/dev/null
+                sleep 0.1
+              done
+          resources:
+            requests: {cpu: 10m, memory: 8Mi}
+            limits: {memory: 32Mi}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: factures
+  namespace: paiement
+  annotations:
+    # local-path crée un volume hostPath par défaut, que Velero refuse de copier (fs-backup) : on demande un volume local.
+    volumeType: local
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: factures
+  namespace: paiement
+  labels: {app: factures, cursus.dev/equipe: paiement}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: factures}
+  template:
+    metadata:
+      labels: {app: factures, cursus.dev/equipe: paiement}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: nginx
+          image: nginx:1.29
+          ports: [{name: http, containerPort: 80}]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - name: donnees
+              mountPath: /usr/share/nginx/html
+      volumes:
+        - name: donnees
+          persistentVolumeClaim:
+            claimName: factures

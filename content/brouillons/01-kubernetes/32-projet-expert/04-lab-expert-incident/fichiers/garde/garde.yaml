@@ -1,0 +1,65 @@
+# Le webhook garde : un Deployment, son Service. La ValidatingWebhookConfiguration garde est posée par la
+# préparation du lab (son caBundle est la CA du Secret garde-ca). Le code : ConfigMap garde (garde.py).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: garde
+  namespace: garde
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: garde}
+  template:
+    metadata:
+      labels: {app: garde}
+    spec:
+      terminationGracePeriodSeconds: 2
+      # L'image officielle de Python est livrée sans fichiers .pyc : à 10m de CPU, compiler la bibliothèque standard
+      # prendrait plus d'une minute à chaque démarrage. Cet initContainer, sans limite, prépare le cache.
+      initContainers:
+        - name: cache-python
+          image: python:3.14-alpine
+          command: ["python", "-c", "import hashlib, json, ssl, http.server"]
+          env:
+            - {name: PYTHONPYCACHEPREFIX, value: /pyc}
+          volumeMounts:
+            - {name: pyc, mountPath: /pyc}
+      containers:
+        - name: garde
+          image: python:3.14-alpine
+          command: ["python", "-u", "/app/garde.py"]
+          env:
+            - name: TRAVAIL          # itérations de la vérification de signature, par image
+              value: "600000"
+            - {name: PYTHONPYCACHEPREFIX, value: /pyc}
+          ports:
+            - containerPort: 8443
+          readinessProbe:
+            httpGet: {scheme: HTTPS, path: /healthz, port: 8443}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 10m, memory: 96Mi}
+          volumeMounts:
+            - {name: app, mountPath: /app}
+            - {name: tls, mountPath: /tls}
+            - {name: pyc, mountPath: /pyc}
+      volumes:
+        - name: pyc
+          emptyDir: {}
+        - name: app
+          configMap: {name: garde}
+        - name: tls
+          secret: {secretName: garde-tls}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garde
+  namespace: garde
+spec:
+  selector: {app: garde}
+  ports:
+    - port: 443
+      targetPort: 8443

@@ -1,0 +1,50 @@
+---
+title: "Lab 3 : la nuit d'astreinte (pannes en cascade, enquête, post-mortem)"
+description: "Prendre l'astreinte en pleine panne : l'api de paiement est tombée, l'astreinte N1 a aggravé les choses. Lire la main courante et les signaux, défaire la fausse piste, rendre la main au service, puis remonter la chaîne jusqu'à la cause racine et la réparer : registre plein, webhook au certificat expiré, webhook étranglé par sa limite CPU, compaction arrêtée. Pour finir, le post-mortem."
+duration: 45
+---
+
+Il est tard. La page est partie : l'api de **paiement** ne répond plus. L'astreinte N1 a cherché, a tenté deux choses, puis t'a passé la main. Tout ce qu'elle a vu et fait est dans `~/main-courante.md`. Lis-la en premier, sans la croire sur parole : une main courante raconte ce que quelqu'un a *pensé*, pas ce qui s'est passé.
+
+Les pannes de ce lab sont **liées**. En réparer une en révèle souvent une autre, qui était là avant mais cachée derrière. C'est le cas le plus courant en production, et c'est ce qui rend un incident long : chaque symptôme a l'air d'être *le* problème. La méthode est celle du [chapitre 14](/parcours/kubernetes/depannage/methode-de-depannage), à l'échelle d'une plateforme : partir du symptôme, rendre le service d'abord, chercher la cause ensuite, et ne jamais toucher deux choses à la fois.
+
+Les questions donnent l'objectif, pas les commandes. Les indices montent en trois temps : une piste, une méthode, une commande.
+
+## Ce qui t'attend
+
+| Namespace | Ce qui tourne |
+| --- | --- |
+| `paiement` | le socle du lab 1 (quota, LimitRange, `isolation-equipe`, RoleBinding) ; `registre` (un etcd v3.6.17 qui garde l'état de l'api, quota de 16 Mio) ; `api` (2 Pods Python ; elle n'est prête que si elle peut **écrire** dans le registre) ; le CronJob `compactage` (toutes les heures) |
+| `garde` | le webhook de validation des images de la plateforme (Python), ses Secrets `garde-tls` et `garde-ca` |
+| `sondes` | `sonde` : un GET sur l'api toutes les 5 s, vu depuis la plateforme. Ses logs sont ta chronologie |
+
+Dans `~` : `main-courante.md`, et les manifestes de départ (`socle/`, `appli/`, `garde/`). Les fonctions d'aide : `. /usr/local/lib/cursus/incident.sh`, puis `reg <commande etcdctl>` dans le Pod du registre.
+
+<Encadre type="danger" title="Ne supprime aucun Pod de paiement">
+Tant que le webhook `garde` ne fonctionne pas, **aucun Pod ne peut être créé** dans `paiement`. Un Pod supprimé ne reviendrait pas : ni le registre, ni l'api. C'est la règle d'or d'un incident sur l'admission : avant de redémarrer quoi que ce soit, vérifie qu'il *pourra* redémarrer. `kubectl exec` et `kubectl logs`, eux, ne créent rien : sers-t'en sans crainte.
+</Encadre>
+
+## Commandes utiles
+
+| Pour… | Commande |
+| --- | --- |
+| la chronologie vue de l'extérieur | `kubectl -n sondes logs deploy/sonde --tail=20` |
+| ce que l'api pense de son registre | `kubectl -n paiement logs deploy/api` |
+| les événements récents, tous types | `kubectl -n paiement get events --sort-by=.lastTimestamp \| tail -15` |
+| les NetworkPolicy, et qui les a posées | `kubectl -n paiement get networkpolicy -o yaml \| grep -A3 annotations` |
+| l'état du registre | `reg endpoint status -w table`, `reg alarm list` |
+| tester l'admission sans rien créer | `kubectl -n paiement run essai --image=busybox:1.37 --dry-run=server` |
+| lire un certificat | `openssl x509 -noout -dates -subject -ext subjectAltName` |
+| le CPU d'un conteneur, vu par son cgroup | `kubectl -n garde exec deploy/garde -- cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat` |
+
+<Encadre type="astuce" title="Tiens ta propre main courante">
+Note l'heure de chaque constat et de chaque action, comme N1. La dernière question est le post-mortem : il te faudra la chronologie. L'heure d'expiration d'un certificat, la première ligne d'erreur d'un log, le premier `ÉCHEC` de la sonde sont des faits. « Ça a l'air d'une attaque » n'en est pas un.
+</Encadre>
+
+## Rappels
+
+- [Méthode de dépannage](/parcours/kubernetes/depannage/methode-de-depannage) : du symptôme à la cause, une hypothèse à la fois.
+- [NetworkPolicy avancées](/parcours/kubernetes/securite/network-policies-avance) : les politiques s'additionnent ; déclarer `Egress` ferme tout ce qui n'est pas listé, DNS compris.
+- [etcd en profondeur](/parcours/kubernetes/haute-dispo/etcd-en-profondeur) : MVCC, quota, alarme NOSPACE, compaction et défragmentation.
+- [Webhooks d'admission](/parcours/kubernetes/admission/webhooks) : `failurePolicy`, `timeoutSeconds`, `caBundle`, et ce qu'un webhook en panne bloque.
+- [Le throttling CPU](/parcours/kubernetes/performance/cpu-throttling) : `cpu.max`, `nr_throttled`, et pourquoi une moyenne basse ne dit rien des pics.
