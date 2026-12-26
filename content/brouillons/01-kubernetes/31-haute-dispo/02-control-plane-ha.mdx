@@ -1,0 +1,263 @@
+---
+title: "Un control plane hautement disponible : etcd empilé ou externe, répartiteur de charge, kubeadm"
+description: "Ce que « haute disponibilité » veut dire pour chaque composant du control plane (actif-actif, actif-passif, quorum), etcd empilé ou externe, le répartiteur de charge devant les API servers (kube-vip, haproxy), la procédure kubeadm complète (--control-plane-endpoint, --upload-certs, join --control-plane), l'élection des leaders par Leases, et la chronologie exacte de la perte d'un control plane."
+duration: 20
+---
+
+{/* ⟪NON RELEVÉ⟫ Écrit pendant la panne Docker du 12/12/2026. Sorties à relever avec
+    content/brouillons/_sauvegarde-scratchpad/ch31/01-ha-3cp-etat.sh et 03-perte-control-plane.sh (kind, 3 control planes). */}
+
+Au chapitre 15, tu as installé un cluster avec **un** control plane, et la leçon [Installer un cluster](/parcours/kubernetes/administration/installer-un-cluster) a esquissé la haute disponibilité en un paragraphe : trois control planes, un répartiteur de charge, `--control-plane-endpoint`. Ici, on la construit pour de vrai, et surtout on regarde ce qui se passe, seconde par seconde, quand un des trois tombe.
+
+Un mot sur le terrain. Les labs de Cursus n'offrent qu'**un** control plane par cluster. Les sorties de cette leçon viennent donc d'un cluster **kind à trois control planes et un worker**, kubeadm 1.36.4, dont on a renommé les nœuds `controlplane-1`, `controlplane-2`, `controlplane-3` et `node01`. Les commandes sont exactement celles d'un cluster kubeadm sur des machines ; seul le répartiteur de charge est celui que kind fournit (un conteneur Envoy). Tu pourras manipuler un etcd à trois membres dans le [lab etcd-quorum](/parcours/kubernetes/haute-dispo/lab-etcd-quorum).
+
+## Haute disponibilité, composant par composant
+
+« Trois control planes » ne veut pas dire « trois fois la même chose qui tourne en parallèle ». Chaque composant a son propre modèle :
+
+| Composant | Modèle | Pourquoi |
+| --- | --- | --- |
+| **kube-apiserver** | actif-actif, derrière un répartiteur | il est **sans état** : tout est dans etcd ; n'importe lequel peut servir n'importe quelle requête |
+| **etcd** | un leader élu, réplication par **quorum** | il **est** l'état : les membres doivent être d'accord (leçon [etcd en profondeur](/parcours/kubernetes/haute-dispo/etcd-en-profondeur)) |
+| **kube-scheduler** | actif-passif, **un leader** élu par un Lease | deux schedulers actifs placeraient le même Pod deux fois, ou se marcheraient dessus |
+| **kube-controller-manager** | actif-passif, **un leader** élu par un Lease | deux contrôleurs de ReplicaSet créeraient chacun les Pods manquants |
+| **cloud-controller-manager** | actif-passif, un leader | idem |
+| **kubelet**, **kube-proxy** | un par nœud, pas concernés | ils parlent à l'API par l'adresse commune |
+
+Le cluster survit donc à la perte d'un control plane à **trois conditions** : etcd garde son quorum, le répartiteur cesse d'envoyer du trafic vers l'API server mort, et un autre scheduler et un autre controller-manager prennent la main.
+
+## etcd empilé ou externe
+
+Deux topologies, toutes deux supportées par kubeadm :
+
+| | **etcd empilé** (*stacked*) | **etcd externe** |
+| --- | --- | --- |
+| Où tourne etcd | sur chaque control plane, en Pod statique, à côté de l'API server | sur ses propres machines (3 ou 5), hors du cluster |
+| Machines minimales | 3 | 3 control planes + 3 etcd = 6 |
+| À qui parle l'API server | à **son** etcd local (`--etcd-servers=https://127.0.0.1:2379`) | à **tous** les membres (`--etcd-servers=https://e1:2379,https://e2:2379,https://e3:2379`) |
+| Perte d'un control plane | perte d'un API server **et** d'un membre etcd | perte d'un API server seulement |
+| Mise en place | `kubeadm init` / `join --control-plane` font tout | etcd s'installe à part (souvent avec kubeadm aussi, en mode « etcd seul »), certificats à distribuer, `etcd.external` dans la configuration |
+| Isolation des ressources | etcd partage CPU, mémoire et **disque** avec l'API server | etcd a ses disques à lui |
+
+L'empilé est le choix par défaut, et celui de la plupart des clusters jusqu'à quelques centaines de nœuds. L'externe se justifie quand etcd devient le goulot (grands clusters, beaucoup d'objets ou d'écritures), quand on veut un disque dédié sans compromis, ou quand on veut pouvoir mettre à jour et redémarrer les control planes sans toucher au quorum.
+
+Un détail de l'empilé, qui compte en cas de panne : chaque API server ne parle qu'à **son** etcd local. Si un etcd est malade mais que son API server tourne, cet API server répond mal, alors que deux autres vont bien. D'où l'importance d'un répartiteur qui teste la **santé** de l'API server (`/readyz` inclut un test d'etcd), pas seulement son port.
+
+```bash
+$ grep -E -- '--etcd-servers|--advertise-address' /etc/kubernetes/manifests/kube-apiserver.yaml
+⟪à relever : script 01, sur controlplane-1 (--advertise-address=<IP du nœud>, --etcd-servers=https://127.0.0.1:2379)⟫
+```
+
+## L'adresse commune : controlPlaneEndpoint et le répartiteur
+
+### Qui parle à quoi
+
+Tout client de l'API doit avoir **une seule adresse** qui marche même quand un control plane est mort. C'est `controlPlaneEndpoint`, un nom DNS ou une IP virtuelle (VIP) devant les API servers. kubeadm l'écrit dans les kubeconfig qu'il fabrique, mais pas dans tous :
+
+| Fichier (sur `controlplane-2`) | `server:` | Pourquoi |
+| --- | --- | --- |
+| `admin.conf`, `super-admin.conf` | l'adresse commune | l'administrateur doit joindre l'API quoi qu'il arrive |
+| `kubelet.conf` d'un **worker** | l'adresse commune | |
+| `kubelet.conf` d'un **control plane** | l'API server **local** | en 1.36, kubeadm fait parler le kubelet d'un control plane à son API server local (fonction `ControlPlaneKubeletLocalMode`, passée GA et retirée des options) |
+| `controller-manager.conf`, `scheduler.conf` | l'API server **local** (`https://<IP du nœud>:6443`) | ils n'ont pas besoin du répartiteur : s'il n'y a plus d'API server local, il n'y a plus de raison qu'ils soient leaders sur ce nœud |
+| la ConfigMap `kube-proxy` | l'adresse commune | |
+
+```bash
+$ for f in admin.conf kubelet.conf controller-manager.conf scheduler.conf; do echo "$f: $(grep server: /etc/kubernetes/$f)"; done
+⟪à relever : script 01, sur controlplane-2 (admin.conf → adresse du répartiteur ; les trois autres → https://<IP de controlplane-2>:6443)⟫
+```
+
+C'est aussi pour ça que `controlPlaneEndpoint` **se choisit dès le premier `kubeadm init`** : il est inscrit dans les certificats de l'API server (SAN) et dans tous les kubeconfig. Le changer après coup oblige à régénérer certificats et fichiers sur chaque nœud. Et sans lui, kubeadm refuse tout nouveau control plane :
+
+```text
+unable to add a new control plane instance to a cluster that doesn't have a stable controlPlaneEndpoint address
+```
+
+C'est pourquoi les clusters des labs ont `controlPlaneEndpoint: controlplane:6443` dès leur création, même avec un seul control plane : le nom pourrait un jour désigner un répartiteur.
+
+### Les options de répartiteur
+
+| Option | Principe | À savoir |
+| --- | --- | --- |
+| **Répartiteur du cloud** (NLB, ILB…) | géré par le fournisseur, VIP stable | le plus simple ; vérifier qu'il teste `/readyz` en HTTPS et pas seulement le port TCP |
+| **keepalived + haproxy** | keepalived fait flotter une VIP entre les machines (VRRP), haproxy répartit en TCP vers les 3 API servers | le classique « sur machines » ; deux services à configurer, souvent en Pods statiques sur les control planes |
+| **kube-vip** | un seul Pod statique par control plane : il porte la VIP (ARP en couche 2, ou BGP) et peut répartir ; le porteur de la VIP est élu par un Lease | version courante **v1.3.2** (20 novembre 2026) ; voir le piège plus bas |
+| **DNS round-robin** | un nom avec trois adresses | pas de test de santé : les clients gardent l'adresse morte jusqu'à l'expiration du cache. À éviter |
+
+La configuration haproxy que propose la documentation de kubeadm teste chaque API server en HTTPS (`http-check send meth GET uri /healthz`, `http-check expect status 200`, `check verify none`) et répartit en TCP, sans déchiffrer : TLS reste de bout en bout entre le client et l'API server. Le point d'accès moderne est `/readyz` plutôt que `/healthz` (déprécié). Avec `--shutdown-delay-duration` (0 par défaut, non réglé par kubeadm), un API server qui s'arrête répond `/readyz` en échec pendant ce délai tout en continuant à servir : le répartiteur a le temps de le retirer avant que les connexions ne soient coupées. Sans ce réglage, un redémarrage d'API server (mise à jour, renouvellement de certificat) coupe quelques requêtes.
+
+Le répartiteur de kind fait la même chose avec Envoy : sonde `GET /healthz` en TLS toutes les **2 s**, un serveur est retiré après **2** échecs, avec un délai de réponse de **3 s** (code de kind, `pkg/cluster/internal/loadbalancer/config.go`).
+
+<Encadre type="attention" title="Le piège de kube-vip et de kubeadm 1.29+">
+kube-vip doit parler à l'API pour son élection… pendant le `kubeadm init` qui la crée. Depuis Kubernetes 1.29, `admin.conf` n'a plus les droits suffisants à ce moment-là (kubeadm crée un `super-admin.conf` séparé et ne lie `admin.conf` à `cluster-admin` qu'après le démarrage de l'API). La documentation de kubeadm conseille donc, sur le **premier** control plane, de faire monter `super-admin.conf` à kube-vip pendant l'init, puis de revenir à `admin.conf`. Sans ça, la VIP n'apparaît jamais et l'init attend en vain son propre API server.
+</Encadre>
+
+## La procédure kubeadm
+
+### Le premier control plane
+
+```bash
+$ kubeadm init --control-plane-endpoint "k8s-api.exemple.fr:6443" --upload-certs --pod-network-cidr 10.244.0.0/16
+```
+
+(Ou, dans un fichier de configuration `ClusterConfiguration`, `controlPlaneEndpoint: k8s-api.exemple.fr:6443`, et `kubeadm init --config … --upload-certs`.) La fin de la sortie donne **deux** commandes `join` :
+
+```text
+⟪à relever : fin de la sortie de kubeadm init --upload-certs (sur une VM ou dans kind avec un init manuel) : le bloc « You can now join any number of control-plane nodes running the following command on each as root: kubeadm join … --token … --discovery-token-ca-cert-hash sha256:… --control-plane --certificate-key … », l'avertissement sur la clé et son effacement au bout de deux heures, puis le join des workers⟫
+```
+
+`--upload-certs` (phase `upload-certs`) fait une chose précise : il **chiffre** les certificats et clés qui doivent être **identiques** sur tous les control planes (les trois CA, `ca`, `front-proxy-ca`, `etcd/ca`, plus la paire `sa.key`/`sa.pub` qui signe les jetons de comptes de service), avec une clé AES de 32 octets (`CertificateKeySize = 32`), et les range dans le Secret **`kubeadm-certs`** du namespace `kube-system`. La clé n'est pas stockée dans le cluster : c'est la `--certificate-key` affichée. Le Secret est lié à un jeton d'amorçage qui expire au bout de **2 heures** (`DefaultCertTokenDuration`) ; à son expiration, le ramasse-miettes le supprime.
+
+Pour ajouter un control plane plus tard, on republie les certificats et on fabrique la commande :
+
+```bash
+$ kubeadm init phase upload-certs --upload-certs
+⟪à relever : script 01 (« [upload-certs] Storing the certificates in Secret "kubeadm-certs" in the "kube-system" Namespace », « [upload-certs] Using certificate key: », puis la clé)⟫
+$ kubeadm token create --print-join-command --certificate-key <la clé>
+⟪à relever : script 01 (la commande join complète, avec --control-plane --certificate-key)⟫
+```
+
+### Les control planes suivants
+
+```bash
+$ kubeadm join k8s-api.exemple.fr:6443 --token <jeton> --discovery-token-ca-cert-hash sha256:<empreinte> --control-plane --certificate-key <clé>
+```
+
+Ce que fait `--control-plane`, en plus d'un join de worker (chapitre 15, [Ajouter et retirer un nœud](/parcours/kubernetes/administration/ajouter-et-retirer-un-noeud)) :
+
+<Etapes>
+<Etape title="Vérifications">
+Le cluster a bien un `controlPlaneEndpoint` ; la clé est fournie (sinon les certificats doivent déjà être sur la machine, copiés à la main).
+</Etape>
+<Etape title="download-certs">
+Il lit le Secret `kubeadm-certs` et le déchiffre avec la clé : le nouveau nœud a désormais les mêmes CA et la même `sa.key`.
+</Etape>
+<Etape title="Ses propres certificats">
+Il signe localement, avec ces CA, les certificats propres au nœud : celui de l'API server (avec son IP et le `controlPlaneEndpoint` dans les SAN), ceux d'etcd (serveur et pair), les kubeconfig.
+</Etape>
+<Etape title="etcd, en learner">
+Il déclare le nouveau membre d'etcd **comme learner** (`AddMemberAsLearner`), écrit `etcd.yaml` avec `--initial-cluster-state=existing` et la liste des membres, attend que le Pod démarre, puis le **promeut** (`MemberPromote`) et attend que le cluster etcd soit sain.
+</Etape>
+<Etape title="Le reste du control plane">
+Pods statiques de l'API server, du scheduler et du controller-manager ; puis le nœud reçoit le label `node-role.kubernetes.io/control-plane` et la taint `NoSchedule` correspondante.
+</Etape>
+</Etapes>
+
+Une règle d'exploitation en découle : **un control plane à la fois**. Avec un seul learner autorisé par etcd, deux `join` simultanés se gênent (`etcdserver: too many learner members in cluster`), et surtout on veut vérifier qu'etcd a retrouvé tous ses membres en bonne santé avant d'en ajouter un autre.
+
+```bash
+$ kubectl get nodes
+⟪à relever : script 01 (controlplane-1, -2, -3 en control-plane, node01, tous Ready, v1.36.4)⟫
+$ kubectl -n kube-system get pods -l tier=control-plane -o wide
+⟪à relever : script 01 (etcd, kube-apiserver, kube-controller-manager, kube-scheduler sur chacun des trois)⟫
+```
+
+## Un seul scheduler actif : les Leases
+
+Le scheduler et le controller-manager tournent sur les trois control planes, mais **un seul de chaque travaille**. Les deux autres attendent, en surveillant un objet **Lease** du namespace `kube-system`. Le mécanisme est celui que tu as programmé toi-même au chapitre 20 ([L'élection d'un leader](/parcours/kubernetes/operateurs/leader-election)) : le leader renouvele le bail, les candidats attendent qu'il expire.
+
+```bash
+$ kubectl -n kube-system get leases
+⟪à relever : script 01 (apiserver-xxxxx ×3, kube-controller-manager, kube-scheduler, les Leases des nœuds sont dans kube-node-lease)⟫
+$ kubectl -n kube-system get lease kube-scheduler -o yaml
+⟪à relever : script 01 (spec.holderIdentity: controlplane-N_<uuid>, leaseDurationSeconds: 15, acquireTime, renewTime, leaseTransitions)⟫
+```
+
+Les réglages par défaut, identiques pour les deux composants (`--leader-elect-lease-duration`, `--leader-elect-renew-deadline`, `--leader-elect-retry-period`) :
+
+| Réglage | Défaut | Sens |
+| --- | --- | --- |
+| lease duration | **15 s** | un candidat attend 15 s sans renouvellement avant de prendre le bail |
+| renew deadline | **10 s** | un leader qui n'a pas réussi à renouveler pendant 10 s **abandonne** et s'arrête |
+| retry period | **2 s** | fréquence des tentatives, du leader comme des candidats |
+
+La règle du renew deadline est essentielle en haute disponibilité : un controller-manager coupé de l'API (son API server local est tombé, ou l'etcd local a perdu le quorum) ne continue pas à agir en se croyant leader. Il **se termine** (le kubelet le relance, en candidat). Dans les logs, on voit `failed to renew lease kube-system/kube-controller-manager: timed out waiting for the condition` puis `leaderelection lost`.
+
+Kubernetes 1.33 a introduit en bêta l'**élection coordonnée** (`CoordinatedLeaderElection`, désactivée par défaut en 1.36) : l'API server choisit lui-même le leader parmi les candidats, en préférant la version la plus ancienne pendant une mise à jour. Par défaut, c'est toujours le premier arrivé qui gagne.
+
+Les API servers ont aussi chacun un Lease (`apiserver-<hash>`, label `apiserver.kubernetes.io/identity=kube-apiserver`) : il ne sert pas à élire, mais à **savoir qui est vivant**. C'est par un mécanisme voisin (le réconciliateur `lease`, TTL de **15 s**) que les API servers maintiennent les adresses du Service `kubernetes` du namespace `default` : chacun y inscrit son IP et la rafraîchit toutes les 10 s.
+
+```bash
+$ kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o wide
+⟪à relever : script 01 (trois adresses, une par control plane, port 6443)⟫
+```
+
+Les Pods qui parlent à l'API par `kubernetes.default.svc` (les opérateurs, CoreDNS…) passent ainsi par kube-proxy, qui répartit entre les API servers vivants : ils n'ont pas besoin du répartiteur externe.
+
+## Quand un control plane tombe
+
+On éteint brutalement la machine qui détient le bail du scheduler (`docker stop` sur le nœud kind, l'équivalent d'une coupure de courant), pendant qu'une sonde interroge `/readyz` par le répartiteur deux fois par seconde, et qu'on relit les Leases toutes les 3 secondes (script 03).
+
+| Moment | Ce qui se passe | Durée attendue (réglages par défaut) |
+| --- | --- | --- |
+| t = 0 | la machine s'éteint : un API server, un membre etcd, un scheduler (leader), un controller-manager disparaissent | |
+| t + 0 à 2 s | **etcd** : si le membre perdu était leader, élection parmi les deux restants ; quorum 2 sur 3, les écritures reprennent | 1 à 2 s (election timeout) |
+| t + 2 à 7 s | **répartiteur** : la sonde échoue deux fois, le serveur est retiré ; jusque-là, environ une connexion nouvelle sur trois échoue | 2 × 2 s + délai de réponse |
+| t + 15 à 17 s | **scheduler** (et controller-manager s'il était leader là) : le bail expire, un candidat le prend | 15 s + au plus 2 s |
+| t + 15 à 25 s | **Service `kubernetes`** : l'adresse de l'API server mort sort des Endpoints | TTL 15 s + 10 s de réconciliation |
+| t + 50 s | **nœud** `NotReady` : son kubelet ne renouvelle plus son Lease de nœud | `--node-monitor-grace-period` = **50 s** en 1.36 |
+| t + 50 s + 300 s | les Pods non système qui tournaient sur ce nœud sont **évincés** (taint `node.kubernetes.io/unreachable`, tolérance par défaut de 300 s) | 5 min |
+
+```bash
+$ cat out/03-panne-cp.txt
+⟪à relever : script 03 (Leases à t+3, t+6… s : le détenteur kube-scheduler change entre t+15 et t+18 s ; le nœud passe NotReady vers t+50 s)⟫
+$ grep -v ' ok$' out/03-sonde-api.txt
+⟪à relever : script 03 (les échecs de /readyz par le répartiteur, et leur durée totale)⟫
+```
+
+Deux effets de bord à connaître :
+
+- **Les clients déjà connectés** à l'API server mort ne le savent pas tout de suite : une connexion TCP vers une machine éteinte ne reçoit pas de RST. client-go envoie un ping HTTP/2 après **30 s** sans rien lire (`HTTP2_READ_IDLE_TIMEOUT_SECONDS`, défaut 30) et ferme la connexion si la réponse n'arrive pas en **15 s** (`HTTP2_PING_TIMEOUT_SECONDS`). Un kubelet ou un contrôleur peut donc rester jusqu'à 45 s sur une connexion morte avant de se reconnecter, par le répartiteur, à un API server vivant.
+- **Les Pods des applis** ne sont pas touchés tant qu'ils ne sont pas sur la machine éteinte : le plan de données ne dépend pas du control plane. Ceux qui y étaient ne seront remplacés qu'au bout de ~6 minutes, ce qu'on apprendra à raccourcir côté appli dans [Des applis qui survivent aux pannes](/parcours/kubernetes/haute-dispo/fiabilite-des-applis).
+
+Au retour de la machine, son etcd rattrape le journal (ou reçoit un instantané s'il a plus de 5 000 entrées de retard), son API server repasse prêt et rentre dans le répartiteur, son scheduler redevient candidat. Rien à faire à la main.
+
+## Essaie
+
+Les labs n'ayant qu'un control plane, l'essai se fait sur ce qui est commun à tous les clusters kubeadm, dans le [playground Kubernetes](/playgrounds/kubernetes) :
+
+<Etapes>
+<Etape title="Les Leases">
+`kubectl -n kube-system get lease kube-scheduler kube-controller-manager -o custom-columns=NOM:.metadata.name,DETENTEUR:.spec.holderIdentity,RENOUVELE:.spec.renewTime`, plusieurs fois de suite.
+
+**À observer :** `renewTime` avance toutes les 2 s environ ; le détenteur est `controlplane_<uuid>`.
+</Etape>
+<Etape title="Forcer une relève">
+Onglet ssh `controlplane` : `mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/`, attends 20 s, remets-le, puis relis le Lease.
+
+**À observer :** un nouvel `<uuid>` dans `holderIdentity` et `leaseTransitions` + 1 : c'est un nouveau processus qui a gagné. Avec un seul candidat, la relève a attendu l'expiration du bail ; avec trois control planes, un autre aurait pris la main pendant ces 20 s.
+</Etape>
+<Etape title="Les kubeconfig">
+Toujours sur `controlplane` : `grep server: /etc/kubernetes/*.conf`.
+
+**À observer :** `admin.conf` et `kubelet.conf` visent `controlplane:6443` (le `controlPlaneEndpoint`), `scheduler.conf` et `controller-manager.conf` l'adresse IP du nœud.
+</Etape>
+<Etape title="upload-certs">
+`kubeadm init phase upload-certs --upload-certs`, puis `kubectl -n kube-system get secret kubeadm-certs -o jsonpath='{.metadata.ownerReferences}'`.
+
+**À observer :** le Secret appartient à un Secret de jeton d'amorçage (`bootstrap-token-…`) : c'est ce lien qui le fait disparaître au bout de deux heures.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `unable to add a new control plane instance to a cluster that doesn't have a stable controlPlaneEndpoint address` | le cluster a été créé sans `--control-plane-endpoint` : il faut le définir (certificats et kubeconfig à refaire) avant d'ajouter un control plane |
+| `error downloading certs: error downloading the secret: Secret "kubeadm-certs" was not found` ⟪message à confirmer⟫ | plus de deux heures depuis l'upload : `kubeadm init phase upload-certs --upload-certs` |
+| `error decoding certificate key` ou échec de déchiffrement | mauvaise `--certificate-key` (ou clé d'un upload précédent) |
+| `etcdserver: too many learner members in cluster` | deux `join --control-plane` en même temps, ou un join précédent resté en learner : un à la fois, et nettoyer le membre orphelin (`etcdctl member remove`) |
+| `etcdserver: re-configuration failed due to not enough started members`, ou `etcdserver: unhealthy cluster`, pendant un join | etcd refuse de changer de configuration si ses membres démarrés ne garderaient pas le quorum, ou si le membre interrogé n'est pas relié à une majorité (`--strict-reconfig-check`, actif par défaut) : réparer d'abord le membre malade |
+| l'API répond une fois sur trois en erreur après la perte d'un control plane | le répartiteur ne teste que le port TCP, ou pas du tout : tester `/readyz` en HTTPS |
+| la VIP de kube-vip n'apparaît pas pendant `kubeadm init` | `admin.conf` sans droits à ce moment-là depuis la 1.29 : utiliser `super-admin.conf` pendant l'init |
+| `leaderelection lost` dans les logs du controller-manager | il n'a pas pu renouveler son bail pendant 10 s (API locale ou etcd en difficulté) : il redémarre en candidat, c'est voulu |
+
+## À retenir
+
+- Haute disponibilité = **API servers actifs-actifs** derrière un répartiteur, **etcd au quorum**, **scheduler et controller-manager actifs-passifs** élus par des **Leases** (15 s, 10 s, 2 s).
+- **etcd empilé** (3 machines, kubeadm fait tout, un control plane perdu = un membre perdu) ou **externe** (6 machines, isolation, etcd indépendant du cycle de vie des control planes).
+- **`controlPlaneEndpoint`** se décide au premier `kubeadm init` : il est dans les certificats et les kubeconfig. Le répartiteur doit **tester `/readyz`** (kube-vip, keepalived + haproxy, ou celui du cloud).
+- `kubeadm init --upload-certs` chiffre les CA et `sa.key` dans le Secret **`kubeadm-certs`** pour **2 heures** ; `kubeadm join --control-plane --certificate-key` les récupère, ajoute etcd **en learner** puis le promeut. Un control plane à la fois.
+- Perte d'un control plane : etcd réélit en 1 à 2 s, le répartiteur retire l'API server en quelques secondes, le scheduler change de leader en ~17 s, le nœud est `NotReady` à 50 s, ses Pods évincés 5 min plus tard. Les Pods des autres nœuds ne voient rien.
+
+<Schema src="/schemas/kubernetes/control-plane-ha.png" alt="Trois control planes empilés derrière un répartiteur (VIP :6443, controlPlaneEndpoint, test /readyz) que joignent kubectl et les workers. Chaque control plane a un kube-apiserver actif relié à son etcd local ; les trois etcd sont reliés par Raft, celui de controlplane-3 est leader. Le scheduler est leader sur controlplane-1, le controller-manager sur controlplane-2, les autres attendent." />

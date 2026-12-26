@@ -1,0 +1,189 @@
+---
+title: "Le plan de reprise : RPO, RTO, sauvegardes, exercices"
+description: "Passer de « on a des sauvegardes » à un plan de reprise qui tient : RPO et RTO par couche, ce que chaque source de reconstruction rend (instantané etcd, Velero, GitOps, sauvegardes des bases, PKI), le choix selon l'ampleur du sinistre, l'automatisation des instantanés, et les exercices qui chronomètrent la reprise pour de vrai."
+duration: 15
+---
+
+{/* ⟪NON RELEVÉ⟫ Écrit pendant la panne Docker du 12/12/2026. Chronométrages à relever avec
+    content/brouillons/_sauvegarde-scratchpad/ch31/13-chrono-reprise.sh (cluster comme celui du lab sauvegarde du chapitre 15). */}
+
+Une entreprise a des sauvegardes etcd toutes les heures, copiées dans un bucket. Un jour, le stockage du control plane est perdu. L'équipe récupère l'instantané… et découvre que la PKI n'a jamais été sauvegardée : l'instantané ne peut pas être remonté dans un cluster que les workers reconnaissent. Il faut reconstruire un cluster neuf. Les manifestes sont dans Git, sauf ceux de trois équipes qui déployaient « à la main ». Les données des bases étaient sur des volumes que personne n'avait sauvegardés, parce que « etcd est sauvegardé ». La reprise prend deux jours.
+
+Aucune de ces sauvegardes n'était fausse. Ce qui manquait, c'est un **plan** : savoir, pour chaque morceau du système, ce qu'on accepte de perdre, en combien de temps on doit repartir, d'où vient la copie, et l'avoir **essayé**. Cette leçon assemble ce que tu as vu au chapitre 15 (instantanés etcd), au chapitre 25 ([Velero](/parcours/kubernetes/stockage-avance/velero), [Bases de données](/parcours/kubernetes/stockage-avance/bases-de-donnees)) et dans ce chapitre.
+
+## Deux chiffres : RPO et RTO
+
+| | Question | Exemple |
+| --- | --- | --- |
+| **RPO** (*Recovery Point Objective*) | combien de données accepte-t-on de **perdre** ? L'écart maximal entre l'incident et la dernière copie utilisable | « au plus 1 heure de commandes » |
+| **RTO** (*Recovery Time Objective*) | en combien de temps doit-on **repartir** ? De la détection au service rétabli | « en moins de 4 heures » |
+
+Le RPO se règle par la **fréquence** des copies (et leur mode : continu, horaire, quotidien). Le RTO se règle par la **préparation** : outillage, procédures écrites, gens entraînés, capacité disponible pour reconstruire. Les deux se décident **avec le métier**, appli par appli : le site vitrine et la base des paiements n'ont pas les mêmes exigences, ni le même budget.
+
+Un RTO n'est pas une estimation : c'est une **mesure** faite pendant un exercice. Tant qu'on ne l'a pas chronométré, on ne le connaît pas.
+
+## Ce qu'il faut savoir reconstruire
+
+Un cluster Kubernetes en production, c'est plusieurs couches, et chacune a sa source de reconstruction :
+
+| Couche | Exemples | Source de reconstruction | RPO typique |
+| --- | --- | --- | --- |
+| **déclarations des applis** | Deployments, Services, ConfigMaps, Ingress, CRD et leurs objets | **Git** (GitOps, chapitre 28) | ~0 (le dernier commit) |
+| **état du cluster** | tout ce qui est dans etcd, y compris ce qui n'est pas dans Git | **instantané etcd** (chapitre 15) | la fréquence des instantanés |
+| **objets d'un namespace**, transportables | un namespace, une appli, vers ce cluster ou un autre | **Velero** (chapitre 25) | la fréquence des sauvegardes planifiées |
+| **données des volumes** | fichiers, bases | Velero (Kopia, snapshots CSI déplacés), et surtout les **sauvegardes propres à la base** (WAL archivés, PITR) | de quelques secondes (WAL) à 24 h |
+| **secrets** | mots de passe, clés d'API | un coffre externe (Vault, gestionnaire du cloud) relu par External Secrets, ou Git chiffré (Sealed Secrets, SOPS) | celui du coffre |
+| **identité du cluster** | `/etc/kubernetes/pki` (CA, `sa.key`), configuration kubeadm | copie chiffrée hors du cluster, à chaque changement | ~0 si copiée au bon moment |
+| **dépendances** | registre d'images, DNS, répartiteur, IAM du cloud, stockage objet des sauvegardes | Terraform/IaC, registre répliqué | variable |
+
+La dernière ligne est celle qu'on oublie : restaurer un cluster dont les images viennent d'un registre lui aussi perdu ne mène nulle part. Et la sauvegarde elle-même doit survivre au sinistre : **un autre compte, une autre région**, avec verrouillage contre la suppression (Object Lock), sinon un attaquant ou un script qui détruit le cluster détruit aussi ses sauvegardes.
+
+## Trois sources, trois usages
+
+Les trois grandes sources de reconstruction ne se remplacent pas : elles se complètent.
+
+| | **Instantané etcd** | **Velero** | **GitOps** |
+| --- | --- | --- | --- |
+| Contenu | **tout** etcd : objets, Secrets, Events, Leases, état | les objets choisis (par l'API), + les volumes si demandé | ce qui est **déclaré** dans Git |
+| Granularité | tout ou rien | namespace, label, type de ressource | appli, dépôt, répertoire |
+| Restaurer sur | **le même** cluster (mêmes CA, mêmes nœuds) | ce cluster ou **un autre**, même d'une autre version | n'importe quel cluster |
+| Données des volumes | non | oui (Kopia, snapshots CSI) | non |
+| Vitesse | très rapide (secondes à minutes) | minutes à heures (volumes) | minutes (une synchronisation) |
+| Faiblesse | ramène aussi les erreurs, et **tout** recule (chapitre 15) | dépend de l'API, objets générés à nettoyer | ne contient ni l'état, ni les données, ni ce qui a été créé à la main |
+
+La stratégie qui découle de ce tableau, selon l'ampleur du sinistre :
+
+| Sinistre | Reprise | Source |
+| --- | --- | --- |
+| un objet supprimé ou cassé | réappliquer | Git (ou Velero pour un objet hors Git) |
+| un namespace perdu (erreur humaine) | restauration ciblée | **Velero** (un instantané etcd ferait reculer tout le cluster) |
+| la base d'une appli corrompue | restauration à un instant précis (PITR) | **sauvegardes de la base** |
+| control plane perdu, nœuds et volumes intacts | même cluster, même PKI | **instantané etcd** + PKI (leçon [Perdre le quorum](/parcours/kubernetes/haute-dispo/perte-de-quorum)) |
+| cluster entier perdu, ou région perdue | **cluster neuf** | IaC pour le cluster, **GitOps** pour les applis, **Velero** pour l'état non déclaré et les volumes, coffre pour les secrets |
+
+### GitOps comme source de reconstruction
+
+Avec Argo CD ou Flux (chapitre 28), un cluster neuf se remplit tout seul : on installe l'agent, on lui donne le dépôt, il applique tout. C'est la reprise la plus rapide et la plus fiable **pour ce qui est dans Git**. Les trous à connaître :
+
+- les objets créés **à la main** ou par un script (le « juste ce soir, en urgence ») : un instantané etcd les a, Git non. Le meilleur remède est organisationnel : en production, rien ne s'applique hors de Git, et la détection de dérive le signale ;
+- les **Secrets** : jamais en clair dans Git ; il faut que le coffre, lui, survive ;
+- l'**état** produit par les contrôleurs : certificats émis par cert-manager (ils seront réémis, avec des limites de débit chez Let's Encrypt), identifiants générés par un opérateur, adresses IP de LoadBalancer (les DNS doivent suivre) ;
+- les **données**, évidemment.
+
+## Automatiser les instantanés etcd
+
+Au chapitre 15, l'instantané était fait à la main. En production, il est planifié, copié hors du cluster, et vérifié. Un CronJob qui tourne sur le control plane, avec les certificats d'etcd montés depuis le nœud :
+
+```yaml title="sauvegarde-etcd.yaml (non testé)"
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sauvegarde-etcd
+  namespace: kube-system
+spec:
+  schedule: "17 * * * *"                 # toutes les heures : RPO d'une heure pour l'état du cluster
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          nodeSelector:
+            node-role.kubernetes.io/control-plane: ""
+          tolerations:
+            - key: node-role.kubernetes.io/control-plane
+              effect: NoSchedule
+          hostNetwork: true              # etcd écoute sur 127.0.0.1:2379 du nœud
+          restartPolicy: Never
+          initContainers:
+            - name: instantane
+              image: registry.k8s.io/etcd:3.6.8-0   # même version que le serveur
+              command: ["etcdctl", "--endpoints=https://127.0.0.1:2379", "--cacert=/pki/ca.crt", "--cert=/pki/healthcheck-client.crt", "--key=/pki/healthcheck-client.key", "snapshot", "save", "/travail/etcd.db"]
+              volumeMounts:
+                - { name: pki, mountPath: /pki, readOnly: true }
+                - { name: travail, mountPath: /travail }
+          containers:
+            - name: envoi
+              image: amazon/aws-cli:2.43.7    # (dernière version au 12/12/2026) ; ou rclone, ou l'outil du stockage choisi
+              command: ["sh", "-c", "aws s3 cp /travail/etcd.db s3://sauvegardes-etcd/$(date -u +%Y%m%dT%H%MZ).db"]
+              volumeMounts:
+                - { name: travail, mountPath: /travail }
+          volumes:
+            - name: pki
+              hostPath: { path: /etc/kubernetes/pki/etcd, type: Directory }
+            - name: travail
+              emptyDir: {}
+```
+
+Les choix : un **init container** fait l'instantané avec l'image officielle (sans shell, d'où une commande sans variable) ; le conteneur principal l'envoie, horodaté. Le certificat `healthcheck-client` suffit (un certificat client signé par la CA d'etcd). Les identifiants du bucket viennent d'une identité du cloud ou d'un Secret, **en écriture seule** : celui qui sauvegarde ne doit pas pouvoir effacer. Avec trois control planes, un seul instantané suffit (tous les membres ont les mêmes données) ; le `nodeSelector` laisse le scheduler choisir un control plane vivant.
+
+Et on surveille la **fraîcheur** de la dernière sauvegarde, pas seulement le succès du Job : une alerte « pas de nouvel objet dans le bucket depuis 2 heures » attrape aussi le CronJob suspendu, le bucket plein, le jeton expiré.
+
+## Les exercices
+
+Un plan de reprise qu'on n'a jamais joué est une hypothèse. Trois niveaux d'exercice, du moins cher au plus réaliste :
+
+<Etapes>
+<Etape title="La lecture à la table (table-top)">
+L'équipe déroule un scénario sur papier : « la région eu-west-1 est perdue, il est 3 h du matin ». Qui est prévenu ? Quel runbook ? Où sont les sauvegardes, qui a les accès, dans quel ordre restaure-t-on ? On trouve en une heure les trous les plus grossiers : un accès qu'une seule personne possède, une étape que personne ne sait faire.
+</Etape>
+<Etape title="La restauration automatique">
+Chaque semaine, un pipeline restaure la dernière sauvegarde dans un cluster jetable : instantané etcd sur un control plane de test, ou `velero restore` avec `--namespace-mappings` vers un namespace de test. Puis des tests vérifient que les applis démarrent et que les données sont là. Une sauvegarde qui ne se restaure pas est détectée en une semaine, pas le jour du sinistre.
+</Etape>
+<Etape title="Le game day">
+Une vraie panne, provoquée, en conditions réelles (préproduction, puis production) : perte d'un control plane, perte du quorum, perte d'une zone, restauration complète. On **chronomètre** chaque étape : détection, décision, reconstruction, vérification. Le RTO réel, c'est la somme.
+</Etape>
+</Etapes>
+
+Chaque exercice produit deux choses : un **runbook** corrigé (les commandes exactes, dans l'ordre, avec les vérifications entre deux étapes, écrit pour quelqu'un réveillé à 3 h du matin) et une liste d'actions. La leçon [Perdre le quorum](/parcours/kubernetes/haute-dispo/perte-de-quorum) est un bon squelette de runbook : symptômes, diagnostic, arbre de décision, commandes, vérifications.
+
+### L'expérience : chronométrer une restauration
+
+Le temps d'une restauration etcd se décompose, et chaque morceau se mesure. Sur un cluster de lab (1 control plane, 1 worker, quelques centaines d'objets), avec `time` devant chaque étape de la procédure du chapitre 15 :
+
+| Étape | Durée mesurée |
+| --- | --- |
+| `etcdctl snapshot save` | ⟪à relever : script 13⟫ |
+| copie de l'instantané vers un autre emplacement | ⟪à relever : script 13⟫ |
+| `etcdutl snapshot restore … --bump-revision 1000000000 --mark-compacted` | ⟪à relever : script 13⟫ |
+| changement du manifeste jusqu'à `kubectl get --raw /readyz` = `ok` | ⟪à relever : script 13⟫ |
+| jusqu'à ce que tous les Pods soient `Running` et prêts | ⟪à relever : script 13⟫ |
+
+Sur un vrai cluster, les durées grossissent avec la taille de la base (quelques Go : des minutes pour copier et restaurer), mais surtout, les étapes qui ne sont pas dans ce tableau dominent : **détecter** (l'alerte, le temps que quelqu'un regarde), **décider** (faut-il vraiment restaurer ? leçon précédente), **retrouver** l'instantané et les accès. C'est sur elles qu'un exercice fait gagner le plus.
+
+## Essaie
+
+<Etapes>
+<Etape title="Ton propre RTO">
+Dans le [playground Kubernetes](/playgrounds/kubernetes), rejoue la procédure de [Restaurer etcd](/parcours/kubernetes/administration/restauration-etcd) en mettant `time` devant chaque commande, et un chronomètre de la décision « on restaure » jusqu'au dernier Pod prêt.
+
+**À observer :** quelle étape domine, et combien de temps tu as passé à chercher une commande ou un chemin. C'est ce temps-là qu'un runbook supprime.
+</Etape>
+<Etape title="Ce qu'il te manquerait">
+Toujours dans le playground : `ls /etc/kubernetes/pki`, `kubectl -n kube-system get cm kubeadm-config -o yaml`. Fais la liste de ce qu'il faudrait copier hors du cluster pour reconstruire ce même cluster sur une machine neuve.
+
+**À observer :** les trois CA (`ca`, `front-proxy-ca`, `etcd/ca`) et `sa.key`/`sa.pub` ; tout le reste se régénère.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Symptôme | Cause |
+| --- | --- |
+| l'instantané est là, mais les workers refusent le nouveau control plane (`x509: certificate signed by unknown authority`) | la PKI n'a pas été sauvegardée : nouveau cluster obligatoire |
+| tous les jetons de comptes de service sont refusés après reconstruction | `sa.key` différente : les jetons signés par l'ancienne clé ne valent plus rien |
+| la restauration Velero recrée les objets mais les Pods n'ont pas de données | volumes non inclus (pas d'annotation Kopia, pas de `--snapshot-move-data`) |
+| des applis manquent après la resynchronisation GitOps | objets créés hors de Git |
+| les sauvegardes ont disparu avec le cluster | bucket dans le même compte, avec des droits de suppression |
+| le CronJob de sauvegarde « réussit », mais le bucket est vide depuis des semaines | on surveille le Job, pas la fraîcheur des copies |
+| la restauration prend 6 h au lieu des 30 min prévues | RTO jamais mesuré : volumes énormes, accès manquants, étapes non écrites |
+
+## À retenir
+
+- **RPO** = ce qu'on accepte de perdre (fréquence des copies) ; **RTO** = le temps pour repartir (préparation). Ils se décident par appli, et le RTO se **mesure**.
+- Chaque couche a sa source : **Git** pour les déclarations, **instantanés etcd** pour l'état du même cluster, **Velero** pour des namespaces transportables et des volumes, **sauvegardes de la base** pour les données, un **coffre** pour les secrets, une copie de la **PKI** pour l'identité du cluster.
+- Choisir la reprise selon l'ampleur : un objet → Git ; un namespace → Velero ; le control plane → instantané etcd + PKI ; le cluster ou la région → cluster neuf, GitOps, Velero.
+- Les sauvegardes vivent **ailleurs** (autre compte, autre région, verrouillées), sont **automatisées**, et on surveille leur **fraîcheur**.
+- Exercices : à la table, restauration automatique chaque semaine, game days chronométrés. Chaque exercice corrige un runbook.

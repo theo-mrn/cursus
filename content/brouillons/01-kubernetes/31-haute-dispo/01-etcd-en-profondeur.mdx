@@ -1,0 +1,381 @@
+---
+title: "etcd en profondeur : Raft, quorum, leader, performances disque, compaction, défragmentation"
+description: "Ce qui se passe vraiment quand l'API server écrit dans etcd : élection d'un leader, terme, journal répliqué, commit à la majorité. Pourquoi 3 ou 5 membres et jamais 4, à quoi servent les learners, pourquoi la latence du disque fait tomber des leaders, puis MVCC, révisions, compaction, défragmentation, quota et alarme NOSPACE, avec etcdctl 3.6."
+duration: 22
+video: /videos/kubernetes/etcd-raft-quorum.mp4
+---
+
+{/* ⟪NON RELEVÉ⟫ Écrit pendant la panne Docker du 12/12/2026. Les sorties marquées ⟪à relever⟫ viennent des scripts
+    content/brouillons/_sauvegarde-scratchpad/ch31/01-ha-3cp-etat.sh et 02-election.sh (cluster kind à 3 control planes). */}
+
+Lundi matin, un cluster de production devient lent par vagues. `kubectl get pods` met trois secondes, puis répond normalement, puis rame de nouveau. Les logs de l'API server parlent de `etcdserver: request timed out` ; ceux d'etcd, de `leader failed to send out heartbeat on time`, puis d'un nouveau leader élu, puis d'un autre. Rien n'est en panne : le CPU est bas, la mémoire aussi. Le coupable est une sauvegarde de nuit qui a débordé sur le matin, sur le **même disque** que `/var/lib/etcd`.
+
+Pour comprendre pourquoi un disque un peu lent suffit à faire tomber le leader d'etcd, il faut ouvrir la boîte. Au chapitre 15, tu as vu etcd comme une base clé-valeur à sauvegarder ([etcd : ce qu'il contient](/parcours/kubernetes/administration/sauvegarde-etcd)). Cette leçon montre comment plusieurs membres d'etcd restent d'accord entre eux (l'algorithme **Raft**), ce qu'un membre doit faire avant de répondre « OK », et comment il range son historique (**MVCC**), avec les réglages et les métriques qui comptent en production.
+
+Les sorties de cette leçon viennent d'un cluster kubeadm à **trois control planes** (`controlplane-1`, `controlplane-2`, `controlplane-3`), donc d'un etcd à trois membres, en Kubernetes 1.36. kubeadm 1.36 y installe etcd **3.6.8** (`DefaultEtcdVersion = "3.6.8-0"` dans le code de kubeadm). La dernière version de la branche 3.6 est la 3.6.17 (18 novembre 2026), celle des labs de ce chapitre ; la branche 3.7 existe depuis juillet 2026, mais Kubernetes 1.36 ne l'utilise pas encore.
+
+## Raft : se mettre d'accord à plusieurs
+
+### Le problème
+
+Trois machines gardent chacune une copie de la base. Un client écrit `couleur=bleu` sur l'une, un autre `couleur=vert` sur une autre, au même moment. Laquelle gagne ? Et si le réseau coupe la machine 1 des deux autres, chacune des deux moitiés peut-elle continuer à accepter des écritures ? Si oui, elles divergent, et au retour du réseau il faut jeter le travail de l'une : c'est le **split brain**.
+
+Raft répond par deux règles simples :
+
+1. **Un seul membre écrit** : le **leader**. Tous les autres sont **followers** et recopient ce qu'il leur envoie.
+2. **Rien n'est acquis tant qu'une majorité ne l'a pas.** Une écriture est validée (*committed*) quand plus de la moitié des membres l'ont enregistrée sur disque. Deux moitiés coupées l'une de l'autre ne peuvent pas avoir chacune une majorité : au plus une des deux continue.
+
+### Le terme et l'élection
+
+Le temps de Raft est découpé en **termes** (*term*) : un nombre entier qui ne fait que croître. Chaque terme commence par une élection et a au plus un leader.
+
+<Etapes>
+<Etape title="Le leader envoie des battements de cœur">
+Toutes les **100 ms** (`--heartbeat-interval`, défaut d'etcd, non modifié par kubeadm), le leader envoie un message à chaque follower, même quand il n'a rien à écrire.
+</Etape>
+<Etape title="Un follower n'entend plus rien">
+S'il ne reçoit rien pendant l'**election timeout** (`--election-timeout`, **1 000 ms** par défaut, tiré au hasard entre 1 et 2 fois cette valeur pour que tous ne se présentent pas en même temps), il devient **candidat**.
+</Etape>
+<Etape title="Pré-vote">
+Avant de déranger tout le monde, le candidat demande « voteriez-vous pour moi ? » sans changer de terme (*pre-vote*, actif par défaut dans etcd). Si le leader est en fait vivant pour les autres, ils refusent : un membre isolé qui revient ne provoque pas d'élection inutile.
+</Etape>
+<Etape title="L'élection">
+Le candidat incrémente le terme, vote pour lui-même et demande leur voix aux autres. Chacun ne vote qu'une fois par terme, et seulement pour un candidat dont le journal est **au moins aussi à jour** que le sien. Avec la majorité des voix, il devient leader et envoie aussitôt un battement de cœur.
+</Etape>
+</Etapes>
+
+La condition « journal au moins aussi à jour » est la clé de la sûreté : une écriture validée est présente sur une majorité, et tout leader élu a reçu une voix d'au moins un membre de cette majorité, donc la possède aussi. Un leader ne perd jamais une écriture validée.
+
+Un dernier mécanisme, **CheckQuorum**, joue dans l'autre sens : un leader qui n'entend plus la majorité de ses followers pendant un election timeout **abdique** de lui-même. Un ancien leader isolé ne continue donc pas à se croire chef.
+
+### Le journal et le commit
+
+Chaque écriture devient une **entrée** du journal Raft, repérée par son **index** (sa position, qui ne fait que croître) et le terme où elle a été créée. Voici le trajet d'un `kubectl create configmap`, du point de vue d'etcd :
+
+<Etapes>
+<Etape title="La proposition">
+L'API server envoie une transaction à **son** etcd (dans un control plane kubeadm empilé, `--etcd-servers=https://127.0.0.1:2379`). Si ce membre n'est pas le leader, il transmet la proposition au leader.
+</Etape>
+<Etape title="Écriture locale du leader">
+Le leader ajoute l'entrée à son journal sur disque, le **WAL** (*write-ahead log*, dans `/var/lib/etcd/member/wal`), et attend la confirmation du disque : un **`fsync`**.
+</Etape>
+<Etape title="Réplication">
+En parallèle, il envoie l'entrée aux followers (message *AppendEntries*). Chacun l'écrit dans son WAL, fait son propre `fsync`, et répond.
+</Etape>
+<Etape title="Commit">
+Dès qu'une **majorité** (leader compris) a l'entrée sur disque, elle est validée. Le leader le signale aux followers dans les messages suivants.
+</Etape>
+<Etape title="Application">
+Chaque membre **applique** l'entrée validée à sa base (le magasin MVCC, plus bas), puis le membre qui a reçu la requête répond au client.
+</Etape>
+</Etapes>
+
+Le coût d'une écriture est donc au minimum : un aller-retour réseau vers le follower le plus rapide, plus **deux `fsync`** (celui du leader et celui de ce follower, en partie en parallèle), plus l'écriture dans la base. Sur un SSD local, un `fsync` coûte de l'ordre d'une milliseconde ; sur un disque réseau partagé, il peut monter à des dizaines.
+
+### L'expérience : regarder Raft travailler
+
+`endpoint status` interroge chaque membre et affiche son point de vue. En etcd 3.6, le tableau a 16 colonnes ; celles qui nous intéressent ici sont `IS LEADER`, `RAFT TERM`, `RAFT INDEX` (la dernière entrée connue) et `RAFT APPLIED INDEX` (la dernière appliquée).
+
+```bash
+$ export ETCDCTL_ENDPOINTS=https://127.0.0.1:2379 ETCDCTL_CACERT=/etc/kubernetes/pki/etcd/ca.crt ETCDCTL_CERT=/etc/kubernetes/pki/etcd/server.crt ETCDCTL_KEY=/etc/kubernetes/pki/etcd/server.key
+$ etcdctl endpoint status --cluster -w table
+⟪à relever : etcdctl endpoint status --cluster -w table, sur controlplane-1 du cluster kind à 3 control planes, cluster au repos (script 01)⟫
+```
+
+⟪à commenter une fois relevé : un seul `true` dans IS LEADER, le même RAFT TERM sur les trois lignes, des RAFT INDEX très proches (à quelques unités près : ils bougent en permanence, l'API server écrit des Leases toutes les 2 à 10 secondes).⟫
+
+`--cluster` demande d'abord la liste des membres au point d'accès donné, puis interroge chacun. La même question, en plus court :
+
+```bash
+$ etcdctl endpoint health --cluster -w table
+⟪à relever : etcdctl endpoint health --cluster -w table, même contexte⟫
+$ etcdctl member list -w table
+⟪à relever : etcdctl member list -w table, même contexte (colonnes ID, STATUS, NAME, PEER ADDRS, CLIENT ADDRS, IS LEARNER)⟫
+```
+
+`endpoint health` fait une vraie lecture, qui doit passer par le quorum : la colonne `TOOK` donne sa durée. `member list` montre la **configuration** du cluster, qui est elle-même une donnée répliquée par Raft : ajouter ou retirer un membre est une entrée du journal comme une autre.
+
+Provoquons maintenant une élection en tuant brutalement le conteneur etcd du leader (`crictl stop -t 0`, sans délai de grâce), et voyons la relève depuis un autre membre :
+
+```bash
+$ crictl stop -t 0 $(crictl ps --name etcd -q)
+⟪à relever : script 02, partie a : sortie de crictl stop sur le nœud du leader⟫
+$ etcdctl endpoint status --cluster -w table
+⟪à relever : script 02, partie a : endpoint status depuis un autre control plane, quelques secondes après (un membre en erreur, un nouveau leader, RAFT TERM +1 ou plus)⟫
+```
+
+Le script 02 mesure aussi le délai jusqu'au nouveau leader : ⟪à relever : délai mesuré, attendu entre 1 et 2 s : election timeout tiré entre 1 000 et 2 000 ms, plus le pré-vote et le vote⟫. Les logs du nouveau leader racontent l'élection :
+
+```bash
+$ crictl logs --since 2m $(crictl ps --name etcd -q) 2>&1 | grep -E 'lost leader|became|elected leader'
+⟪à relever : script 02, partie a : lignes de log raft (« … lost leader … », « … became pre-candidate at term N », « … became candidate at term N+1 », « … became leader at term N+1 », « raft.node: … elected leader … at term N+1 »)⟫
+```
+
+Deuxième essai, cette fois **poliment** : on retire le manifeste du Pod statique, le kubelet envoie SIGTERM. Un leader etcd qui reçoit l'ordre de s'arrêter **transfère sa direction** à un follower à jour avant de partir (`TryTransferLeadershipOnShutdown` dans le code d'etcd) : la relève ne coûte presque rien, pas d'election timeout à attendre.
+
+```bash
+$ mv /etc/kubernetes/manifests/etcd.yaml /root/
+⟪à relever : script 02, partie b : logs du membre arrêté (« leadership transfer starting », « leadership transfer finished »), puis endpoint status depuis un autre membre⟫
+```
+
+C'est la même opération que `etcdctl move-leader <ID>`, qu'on utilise avant une maintenance pour ne pas subir une élection.
+
+## Le quorum : combien de membres ?
+
+Le **quorum** d'un cluster de *n* membres votants est la majorité : ⌊*n*/2⌋ + 1. La **tolérance** est le nombre de membres qu'on peut perdre en gardant le quorum : *n* − quorum.
+
+| Membres | Quorum | Pannes tolérées |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 2 | 2 | **0** |
+| 3 | 2 | 1 |
+| 4 | 3 | **1** |
+| 5 | 3 | 2 |
+| 6 | 4 | 2 |
+| 7 | 4 | 3 |
+
+Deux lignes surprennent :
+
+- **2 membres tolèrent 0 panne**, comme 1 seul. Pire : il y a maintenant deux machines dont la panne arrête tout. Un etcd à deux membres est moins disponible qu'un etcd à un membre.
+- **4 membres tolèrent 1 panne**, comme 3. Le quatrième n'apporte rien à la tolérance, mais il ajoute une machine qui peut tomber, un `fsync` de plus parmi ceux qu'on attend (le quorum passe de 2 à 3), et une coupure réseau en **2 + 2** ne laisse aucune moitié majoritaire : tout s'arrête, alors qu'à 3 membres une coupure laisse toujours un côté à 2.
+
+D'où la règle : **3 ou 5** membres. 3 pour survivre à une panne (et donc à une maintenance à la fois), 5 pour survivre à deux (une maintenance pendant une panne, ou deux zones…). La FAQ d'etcd recommande de ne pas dépasser **7** : chaque écriture doit attendre plus d'accusés de réception. Au-delà, on n'ajoute pas de membres votants, on ajoute… des clients.
+
+<Encadre type="info" title="Et un cluster à deux zones ?">
+Trois membres sur deux zones, c'est 2 + 1 : perdre la zone qui en a deux arrête etcd. Il n'y a pas de bonne répartition d'un nombre impair sur deux zones. La haute disponibilité de zone demande **trois zones** (1 + 1 + 1, ou 2 + 2 + 1 avec cinq membres). C'est la raison pour laquelle les fournisseurs de cloud répartissent leurs control planes managés sur trois zones.
+</Encadre>
+
+### Lire : linéarisable ou sérialisable
+
+Une lecture normale (`etcdctl get`) est **linéarisable** : elle renvoie forcément la dernière valeur validée. Le membre qui la reçoit demande au leader son index de commit (*ReadIndex*), le leader vérifie auprès d'une majorité qu'il est toujours leader, puis le membre attend d'avoir appliqué jusque-là. Une lecture linéarisable a donc **besoin du quorum**.
+
+Une lecture **sérialisable** (`etcdctl get --consistency=s`) est servie par le membre local, sans rien demander à personne : plus rapide, toujours possible, mais **peut-être périmée**. C'est ce qui permettra, à la leçon [Perdre le quorum](/parcours/kubernetes/haute-dispo/perte-de-quorum), de lire encore un membre isolé.
+
+L'API server fait des lectures linéarisables pour les `get` et `list` « cohérents » ; depuis Kubernetes 1.34, il les sert le plus souvent depuis son cache de watch après avoir vérifié la révision courante auprès d'etcd (`ConsistentListFromCache`, GA en 1.34). Les détails sont au chapitre 18, [watch et informers](/parcours/kubernetes/api-en-profondeur/watch-et-informers).
+
+### Les sondes de kubeadm
+
+kubeadm règle les sondes du Pod statique d'etcd sur son port de métriques, en HTTP sur `127.0.0.1:2381` (`--listen-metrics-urls`) :
+
+| Sonde | Chemin | Ce qu'elle teste (etcd 3.6) |
+| --- | --- | --- |
+| liveness | `/livez` | une lecture **sérialisable** locale |
+| readiness | `/readyz` | pas d'alarme de corruption, lecture sérialisable, lecture **linéarisable**, membre **non learner** |
+| startup | `/readyz` | idem, toutes les 10 s pendant 4 minutes au plus |
+
+Le choix est délibéré : un membre qui a perdu le quorum devient **non prêt**, mais il n'est **pas tué**. Si la liveness exigeait le quorum, une coupure réseau ferait redémarrer en boucle tous les membres du côté minoritaire, puis ceux du côté majoritaire dès la moindre élection : la panne s'aggraverait d'elle-même.
+
+```bash
+$ curl -s 'http://127.0.0.1:2381/readyz?verbose'
+⟪à relever : script 01, sur controlplane-1 (une ligne [+] par test : data_corruption, serializable_read, linearizable_read, non_learner, puis « ok »)⟫
+```
+
+## Les learners : ajouter un membre sans risque
+
+Ajouter un membre à un cluster de trois, c'est passer à quatre votants, donc à un quorum de **3**. Or le nouveau membre arrive **vide** : il doit d'abord recevoir un instantané de la base et tout le journal récent. Pendant ce rattrapage, il compte dans le quorum sans pouvoir voter utilement. Si un des trois anciens tombe à ce moment-là, il ne reste que deux membres à jour sur quatre : **le quorum est perdu**. Et si l'adresse du nouveau membre est fausse, il ne rejoindra jamais : le cluster vient de passer de « tolère une panne » à « tolère zéro panne ».
+
+Le **learner** (etcd 3.4 et plus) règle ce problème : c'est un membre qui **reçoit le journal mais ne vote pas** et ne compte pas dans le quorum.
+
+<Etapes>
+<Etape title="Déclarer le learner">
+`etcdctl member add etcd-4 --learner --peer-urls=https://10.0.0.4:2380`. La commande affiche les valeurs `ETCD_INITIAL_CLUSTER` et `ETCD_INITIAL_CLUSTER_STATE="existing"` à donner au nouveau membre.
+</Etape>
+<Etape title="Le démarrer">
+Avec `--initial-cluster-state=existing` : il rejoint un cluster qui existe, il n'en crée pas un.
+</Etape>
+<Etape title="Le promouvoir">
+`etcdctl member promote <ID>`. etcd refuse tant que le learner n'a pas rattrapé **90 %** du journal du leader (`readyPercentThreshold = 0.9`) : `etcdserver: can only promote a learner member which is in sync with leader`. On réessaie un peu plus tard.
+</Etape>
+</Etapes>
+
+Par défaut, un cluster n'accepte qu'**un** learner à la fois (`--max-learners`, défaut 1) : `etcdserver: too many learner members in cluster`. Un learner refuse aussi la plupart des requêtes des clients (`etcdserver: rpc not supported for learner`), sauf les lectures sérialisables et `endpoint status`.
+
+C'est exactement ce que fait `kubeadm join --control-plane` en 1.36 : son code appelle `AddMemberAsLearner`, écrit le manifeste d'etcd avec `--initial-cluster-state=existing`, puis `MemberPromote`, et attend que le cluster soit sain. Tu le referas à la main dans le [lab etcd-quorum](/parcours/kubernetes/haute-dispo/lab-etcd-quorum).
+
+## Le disque : pourquoi un fsync lent fait tomber le leader
+
+Revenons au scénario du début. Le leader doit faire un `fsync` de son WAL avant de considérer une entrée comme écrite chez lui, et dans etcd, l'envoi des battements de cœur partage la même boucle que l'écriture du journal. Si un `fsync` prend 1,5 seconde, le leader n'envoie rien pendant ce temps ; les followers, eux, n'ont pas de nouvelles depuis plus d'un election timeout, et lancent une élection. Le leader n'a pas planté : il attendait son disque. La FAQ d'etcd le dit sans détour : la latence disque fait partie de la vivacité du leader.
+
+Les symptômes dans les logs d'etcd :
+
+| Message | Ce qu'il veut dire |
+| --- | --- |
+| `leader failed to send out heartbeat on time; took too long, leader is overloaded likely from slow disk` | le leader a raté un battement : disque lent (cas le plus fréquent) ou CPU saturé |
+| `apply request took too long` | appliquer une entrée a dépassé 100 ms (`DefaultWarningApplyDuration`) |
+| `slow fdatasync` | un `fsync` du WAL a dépassé 1 s |
+| `etcdserver: request timed out` (côté API server) | la proposition n'a pas été validée à temps, souvent pendant une élection |
+
+### Les métriques qui comptent
+
+Chaque membre publie ses métriques Prometheus sur `http://127.0.0.1:2381/metrics` (kubeadm). Trois histogrammes et trois compteurs suffisent à diagnostiquer 90 % des problèmes :
+
+| Métrique | Seuil (documentation d'etcd) |
+| --- | --- |
+| `etcd_disk_wal_fsync_duration_seconds` | p99 **sous 10 ms** |
+| `etcd_disk_backend_commit_duration_seconds` | p99 **sous 25 ms** |
+| `etcd_network_peer_round_trip_time_seconds` | bien en dessous de l'election timeout ; l'election timeout doit valoir au moins 10 fois le RTT |
+| `etcd_server_leader_changes_seen_total` | quelques-uns par jour au plus ; une hausse continue est une alerte |
+| `etcd_server_has_leader` | doit valoir 1 sur chaque membre |
+| `etcd_server_proposals_failed_total` | propositions perdues, typiquement pendant les élections |
+
+```bash
+$ curl -s http://127.0.0.1:2381/metrics | grep -E '^etcd_disk_wal_fsync_duration_seconds_(bucket|sum|count)'
+⟪à relever : script 01, partie métriques, sur controlplane-1 (les buckets de 0.001 à 8 s, sum, count)⟫
+```
+
+Les seuils se lisent en percentile avec PromQL (chapitre 26, [PromQL](/parcours/kubernetes/observabilite/promql)) :
+
+```text
+histogram_quantile(0.99, sum by (instance, le) (rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m])))
+```
+
+### Mesurer son disque avant d'y mettre etcd
+
+`etcdctl check perf` envoie une charge d'écriture pendant une minute et dit si le cluster la tient (`--load=s` : petite charge ; `m`, `l`, `xl` pour plus) :
+
+```bash
+$ etcdctl check perf --load=s
+⟪à relever : script 01, sur controlplane-1 (barre de progression, puis lignes PASS/FAIL : Throughput, Slowest request, Stddev, puis « PASS » ou « FAIL »)⟫
+```
+
+En production, on mesure plutôt le disque **avant** l'installation, avec `fio` en écriture séquentielle avec `fdatasync` à chaque bloc, comme le recommande la documentation d'etcd. Et on applique les règles qui en découlent : un **SSD local dédié** pour `/var/lib/etcd` (ou au moins pour son WAL, avec `--wal-dir`), pas de disque réseau partagé, pas de sauvegarde ni de journalisation intensive sur le même volume. Les paramètres `--heartbeat-interval` et `--election-timeout` se règlent si le réseau entre membres est lent (membres dans des régions différentes), mais allonger l'election timeout allonge aussi le temps de détection d'une vraie panne : ce n'est pas un remède à un disque lent.
+
+## MVCC : etcd garde l'historique
+
+### Révisions
+
+etcd ne remplace pas une valeur : il **ajoute une version**. Chaque modification validée incrémente un compteur global, la **révision** du magasin, et chaque clé garde :
+
+| Champ | Sens |
+| --- | --- |
+| `create_revision` | la révision où la clé a été créée |
+| `mod_revision` | la révision de sa dernière modification |
+| `version` | le nombre de modifications depuis sa création (repart à 1 si la clé est supprimée puis recréée) |
+
+```bash
+$ etcdctl put /essai/couleur bleu
+OK
+$ etcdctl put /essai/couleur vert
+OK
+$ etcdctl put /essai/couleur rouge
+OK
+$ etcdctl get /essai/couleur -w json
+⟪à relever : script 01, partie MVCC (header.revision, puis kvs[0] avec key et value en base64, create_revision, mod_revision, version 3)⟫
+$ etcdctl get /essai/couleur --rev=<create_revision>
+⟪à relever : même script (la clé, puis « bleu »)⟫
+```
+
+On peut lire une clé **telle qu'elle était** à une révision passée, et surtout **regarder les changements depuis** une révision : `etcdctl watch /essai/couleur --rev=<n>` rejoue tout l'historique depuis *n*. C'est ce qui rend possibles les *watch* de Kubernetes : le `resourceVersion` d'un objet est le `mod_revision` de sa clé, et un informer qui se reconnecte demande « tout depuis la révision 18342 » (chapitre 18, [resourceVersion et concurrence](/parcours/kubernetes/api-en-profondeur/versions-et-concurrence)).
+
+### Compaction
+
+Garder tout l'historique pour toujours remplirait le disque. La **compaction** supprime toutes les versions **antérieures** à une révision donnée, sauf la dernière version de chaque clé :
+
+```bash
+$ etcdctl compact <révision>
+compacted revision <révision>
+$ etcdctl get /essai/couleur --rev=<create_revision>
+Error: etcdserver: mvcc: required revision has been compacted
+```
+
+(Messages tirés du code d'etcd 3.6 : `fmt.Println("compacted revision", rev)` et `ErrGRPCCompacted` ; ⟪à confirmer sur le cluster, script 01⟫.) Côté Kubernetes, c'est la cause des `410 Gone` (`too old resource version`) qu'un watch reçoit quand il demande une révision déjà compactée : l'informer refait alors un `list` complet.
+
+Qui compacte ? Par défaut, **etcd ne compacte jamais seul** (`--auto-compaction-retention=0`). Dans un cluster Kubernetes, c'est **l'API server** : toutes les **5 minutes** (`--etcd-compaction-interval`, `DefaultCompactInterval = 5 * time.Minute`), il compacte jusqu'à la révision qu'il avait notée 5 minutes plus tôt. Avec plusieurs API servers, ils se coordonnent par une clé spéciale, `compact_rev_key`, mise à jour par transaction : un seul compacte à chaque intervalle.
+
+```bash
+$ etcdctl get compact_rev_key -w json
+⟪à relever : script 01 (la valeur est la révision de la dernière compaction demandée par un API server)⟫
+```
+
+Un etcd utilisé **hors** de Kubernetes (comme ceux des labs) doit donc avoir sa propre compaction : `--auto-compaction-mode=periodic --auto-compaction-retention=1h` (garder une heure d'historique ; une rétention sans unité compte en **heures**), ou `--auto-compaction-mode=revision --auto-compaction-retention=10000` (garder 10 000 révisions, vérifié toutes les 5 minutes).
+
+### Défragmentation
+
+etcd range ses données dans **bbolt**, une base en un seul fichier (`/var/lib/etcd/member/snap/db`) faite de pages. La compaction **libère des pages**, que bbolt réutilise pour les écritures suivantes, mais le **fichier ne rétrécit pas**. `endpoint status` montre les deux tailles : `DB SIZE` (le fichier) et `IN USE` (les pages occupées), et, en 3.6, la colonne `PERCENTAGE NOT IN USE`.
+
+La **défragmentation** réécrit le fichier sans les pages libres :
+
+```bash
+$ etcdctl defrag --cluster
+⟪à relever : script 01 ou lab etcd-maintenance (« Finished defragmenting etcd member[https://…:2379]. took … », une ligne par membre)⟫
+```
+
+Trois précautions :
+
+- elle **bloque le membre** (lectures comme écritures) le temps de la réécriture : quelques millisecondes pour quelques Mo, plusieurs secondes pour quelques Go ;
+- elle **ne se réplique pas** : elle s'applique au membre interrogé. `--cluster` les enchaîne un par un ; en production, on fait les followers d'abord, le leader en dernier (ou après un `move-leader`), en surveillant les métriques entre deux ;
+- l'API server ne défragmente **jamais** : c'est une tâche d'exploitation, à planifier (par exemple quand `PERCENTAGE NOT IN USE` dépasse 50 %).
+
+### Le quota et l'alarme NOSPACE
+
+Pour ne pas grossir sans limite (et ne pas dégrader ses performances), etcd a un **quota** : `--quota-backend-bytes`, **2 Gio** par défaut (`DefaultQuotaBytes`), 8 Gio au maximum recommandé (au-delà, etcd démarre mais l'écrit dans ses logs). kubeadm ne le change pas.
+
+Quand une écriture ferait dépasser le quota :
+
+1. elle est refusée : `etcdserver: mvcc: database space exceeded` ;
+2. etcd lève l'**alarme `NOSPACE`**, pour **tout le cluster** ;
+3. le cluster passe en **mode maintenance** : il n'accepte plus que les lectures, les suppressions et la compaction.
+
+Pour Kubernetes, c'est un arrêt complet : plus aucun objet ne peut être créé ni modifié, plus aucun Lease renouvelé, donc plus de leader pour le scheduler et le controller-manager. La sortie se fait toujours dans le même ordre : **compacter, défragmenter (chaque membre), puis `etcdctl alarm disarm`**. L'alarme est enregistrée dans la base : redémarrer etcd ne l'efface pas. Tu le feras dans le [lab etcd-maintenance](/parcours/kubernetes/haute-dispo/lab-etcd-maintenance).
+
+Pour ne jamais en arriver là, deux métriques et une alerte :
+
+```text
+etcd_mvcc_db_total_size_in_bytes / etcd_server_quota_backend_bytes > 0.8
+```
+
+et `etcd_mvcc_db_total_size_in_use_in_bytes` pour savoir si une défragmentation suffirait (beaucoup d'écart entre les deux) ou si les données vivantes elles-mêmes grossissent (Events en masse, objets énormes, CRD bavardes).
+
+### Deux « instantanés » à ne pas confondre
+
+| | Instantané Raft | Instantané de sauvegarde |
+| --- | --- | --- |
+| Qui le fait | chaque membre, tout seul | toi : `etcdctl snapshot save` |
+| Quand | toutes les `--snapshot-count` entrées (**10 000**, défaut d'etcd 3.6, fixé aussi par kubeadm) | quand tu veux |
+| Pour | tronquer le journal, et envoyer l'état complet à un follower trop en retard (plus de 5 000 entrées de retard, `SnapshotCatchUpEntries`) | restaurer après un incident (chapitre 15) |
+
+## Essaie
+
+Deux terrains, selon ce que tu veux voir.
+
+<Etapes>
+<Etape title="L'etcd du cluster, dans le playground">
+Dans le [playground Kubernetes](/playgrounds/kubernetes), onglet ssh de `controlplane`, installe `etcdctl` comme au chapitre 15, puis `etcdctl endpoint status -w table`, `curl -s 'http://127.0.0.1:2381/readyz?verbose'`, et `curl -s http://127.0.0.1:2381/metrics | grep -E '^etcd_disk_wal_fsync_duration_seconds_(sum|count)'`.
+
+**À observer :** un seul membre, toujours leader, toujours au même terme ; le fsync moyen (sum ÷ count) de ce disque.
+</Etape>
+<Etape title="Les révisions et la compaction de l'API server">
+Toujours sur `controlplane` : `etcdctl get compact_rev_key -w json`, attends 5 minutes, recommence.
+
+**À observer :** la révision compactée avance d'elle-même, sans que tu aies rien fait.
+</Etape>
+<Etape title="Un etcd à trois membres">
+Le [lab etcd-quorum](/parcours/kubernetes/haute-dispo/lab-etcd-quorum) monte un etcd à trois membres dans des Pods. Avant de répondre aux questions : `kubectl -n etcd-lab exec etcd-0 -- etcdctl endpoint status --cluster -w table`, puis `kubectl -n etcd-lab delete pod <le leader>` et recommence.
+
+**À observer :** le terme qui augmente, un autre leader, et dans `kubectl -n etcd-lab logs <ancien leader>` la ligne de transfert de direction.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `leader failed to send out heartbeat on time; took too long, leader is overloaded likely from slow disk` | fsync trop lent : regarder `etcd_disk_wal_fsync_duration_seconds` et ce qui partage le disque |
+| `etcd_server_leader_changes_seen_total` qui augmente sans arrêt | élections à répétition : disque, réseau entre membres, ou CPU saturé |
+| `etcdserver: request timed out` dans les logs de l'API server | proposition non validée à temps (élection en cours, quorum perdu, disque lent) |
+| `etcdserver: mvcc: database space exceeded` | quota atteint, alarme NOSPACE : compacter, défragmenter, `alarm disarm` |
+| `etcdserver: mvcc: required revision has been compacted` | lecture ou watch d'une révision effacée par la compaction ; côté Kubernetes, `410 Gone` |
+| `etcdserver: can only promote a learner member which is in sync with leader` | le learner n'a pas encore rattrapé 90 % du journal : réessayer |
+| `etcdserver: too many learner members in cluster` | un learner existe déjà (`--max-learners` vaut 1) |
+| `DB SIZE` très au-dessus de `IN USE` | fragmentation après compaction : défragmenter, membre par membre |
+| un etcd à 2 ou 4 membres | aucune tolérance de plus que 1 ou 3 : viser 3 ou 5 |
+
+## À retenir
+
+- Raft : un **leader** par **terme**, des followers qui recopient son **journal** ; une écriture est **validée quand une majorité** l'a sur disque. Battement toutes les **100 ms**, élection après **1 000 à 2 000 ms** de silence, pré-vote et CheckQuorum évitent les élections inutiles et les anciens leaders têtus.
+- Quorum = ⌊*n*/2⌋ + 1. **3 ou 5 membres**, jamais 2 ni 4 (pas de tolérance en plus, plus de risques), 7 au plus. Trois zones pour survivre à la perte d'une zone.
+- Une lecture normale est **linéarisable** (besoin du quorum) ; `--consistency=s` lit le membre local, peut-être périmé.
+- Un nouveau membre entre comme **learner** (`member add --learner`, puis `member promote` une fois à 90 % du journal) : c'est ce que fait `kubeadm join --control-plane`.
+- Chaque écriture coûte des **`fsync`** : SSD local dédié, `etcd_disk_wal_fsync_duration_seconds` p99 < 10 ms, `etcd_disk_backend_commit_duration_seconds` p99 < 25 ms, `etcdctl check perf`.
+- **MVCC** : etcd garde toutes les versions ; le `resourceVersion` de Kubernetes est une révision etcd. L'**API server compacte** toutes les 5 minutes ; la **défragmentation** reste à ta charge, membre par membre.
+- Quota **2 Gio** par défaut ; au-delà, alarme **NOSPACE** et cluster en lecture seule : compacter, défragmenter, `alarm disarm`. Alerter à 80 %.

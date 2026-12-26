@@ -1,0 +1,271 @@
+# Cluster, préparation et questions du lab. Titre et consignes : index.mdx.
+#
+# ⟪NON TESTÉ⟫ Écrit pendant la panne Docker du 12/12/2026 : ni lab:test ni mesure mémoire. À relever avant publication :
+#   durée du setup (tirage de l'image etcd + amorçage à trois), mémoire (docker stats), format exact du JSON
+#   d'etcdctl 3.6.17 (endpoint status, member list) lu par jq, message exact d'un put sans quorum,
+#   délai de rattrapage du learner, comportement de « member list » sans quorum.
+#
+# Le service de labs n'offre qu'un control plane : on ne peut pas faire perdre le quorum à l'etcd du cluster
+# sans perdre le lab. On monte donc un SECOND etcd, à trois membres, dans des Pods (StatefulSet etcd-lab/etcd),
+# à côté de celui du cluster. Image officielle figée : gcr.io/etcd-development/etcd:v3.6.17 (distroless, sans shell :
+# on lance etcdctl par kubectl exec). Pas de TLS : le lab porte sur Raft et le quorum.
+# Manifestes et scripts d'essai : content/brouillons/_sauvegarde-scratchpad/ch31/ (manifestes/etcd-3.yaml, 10-lab-etcd-quorum.sh).
+#
+# Vérifications : /usr/local/lib/cursus/etcd-lab.sh (installé par le setup sur le poste) lance etcdctl dans un
+# membre fondateur en marche (point d'accès par défaut : 127.0.0.1:2379, le membre local). L'état des membres se lit
+# avec une liste explicite (--endpoints), pas avec --cluster : --cluster passe par un member list linéarisable,
+# qui échoue sans quorum. Les membres injoignables partent en erreur sur stderr et sont ignorés.
+# Piège évité : pas de variable ETCDCTL_ENDPOINTS dans les Pods. etcdctl s'arrête (Fatal « conflicting environment
+# variable is shadowed by corresponding command-line flag ») si la variable ET l'option --endpoints sont données.
+
+cluster:
+  workers: 2
+
+setup: |
+  mkdir -p /usr/local/lib/cursus
+  cat > /usr/local/lib/cursus/etcd-lab.sh <<'EOF'
+  NS=etcd-lab
+  # un membre fondateur qui tourne, pour y lancer etcdctl
+  membre() { kubectl -n $NS get pods -l membre=fondateur --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | head -1; }
+  ectl() { kubectl -n $NS exec "$(membre)" -c etcd -- etcdctl --command-timeout=4s "$@"; }
+  # état des membres joignables (JSON) ; les autres sont ignorés
+  FONDATEURS=http://etcd-0.etcd:2379,http://etcd-1.etcd:2379,http://etcd-2.etcd:2379
+  statut() { ectl --endpoints=$FONDATEURS endpoint status -w json 2>/dev/null || true; }
+  leader() { statut | jq -r '.[] | select(.Status.leader == .Status.header.member_id) | .Endpoint' | sed -E 's#http://([^.]+)\..*#\1#' | head -1; }
+  terme() { statut | jq '[.[].Status.raftTerm] | max // 0'; }
+  EOF
+  chmod +x /root/*.sh 2>/dev/null || true
+  kubectl apply -f - >/dev/null <<'EOF'
+  apiVersion: v1
+  kind: Namespace
+  metadata:
+    name: etcd-lab
+  ---
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: etcd
+    namespace: etcd-lab
+  spec:
+    clusterIP: None
+    publishNotReadyAddresses: true
+    selector:
+      app: etcd
+    ports:
+      - name: client
+        port: 2379
+      - name: peer
+        port: 2380
+      - name: metrics
+        port: 8080
+  ---
+  apiVersion: apps/v1
+  kind: StatefulSet
+  metadata:
+    name: etcd
+    namespace: etcd-lab
+  spec:
+    serviceName: etcd
+    replicas: 3
+    podManagementPolicy: Parallel
+    selector:
+      matchLabels:
+        app: etcd
+        membre: fondateur
+    template:
+      metadata:
+        labels:
+          app: etcd
+          membre: fondateur
+      spec:
+        terminationGracePeriodSeconds: 10
+        containers:
+          - name: etcd
+            image: gcr.io/etcd-development/etcd:v3.6.17
+            command: ["/usr/local/bin/etcd"]
+            args:
+              - --name=$(POD_NAME)
+              - --data-dir=/data
+              - --listen-peer-urls=http://0.0.0.0:2380
+              - --listen-client-urls=http://0.0.0.0:2379
+              - --advertise-client-urls=http://$(POD_NAME).etcd:2379
+              - --initial-advertise-peer-urls=http://$(POD_NAME).etcd:2380
+              - --initial-cluster=etcd-0=http://etcd-0.etcd:2380,etcd-1=http://etcd-1.etcd:2380,etcd-2=http://etcd-2.etcd:2380
+              - --initial-cluster-state=new
+              - --initial-cluster-token=etcd-lab
+              - --listen-metrics-urls=http://0.0.0.0:8080
+            env:
+              - name: POD_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.name
+            ports:
+              - name: client
+                containerPort: 2379
+              - name: peer
+                containerPort: 2380
+              - name: metrics
+                containerPort: 8080
+            readinessProbe:
+              httpGet:
+                path: /readyz
+                port: 8080
+              periodSeconds: 5
+              failureThreshold: 3
+            livenessProbe:
+              httpGet:
+                path: /livez
+                port: 8080
+              initialDelaySeconds: 15
+              periodSeconds: 10
+              failureThreshold: 3
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+              limits:
+                memory: 256Mi
+            volumeMounts:
+              - name: data
+                mountPath: /data
+    volumeClaimTemplates:
+      - metadata:
+          name: data
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 1Gi
+  EOF
+  kubectl -n etcd-lab rollout status statefulset/etcd --timeout=240s >/dev/null
+  . /usr/local/lib/cursus/etcd-lab.sh
+  for i in $(seq 1 30); do [ -n "$(leader)" ] && break; sleep 2; done
+  ectl put /boutique/devise EUR >/dev/null
+  ectl put /boutique/pays FR >/dev/null
+  kubectl -n etcd-lab create configmap etat-initial --from-literal=leader="$(leader)" --from-literal=terme="$(terme)" >/dev/null
+
+tasks:
+  - type: input
+    title: "Quel membre (etcd-0, etcd-1 ou etcd-2) est le leader de cet etcd à trois membres ?"
+    hint: "Chaque Pod contient etcdctl ; sans option, il parle au membre du Pod (127.0.0.1:2379). L'option --cluster lui fait interroger tous les membres : kubectl -n etcd-lab exec etcd-0 -- etcdctl endpoint status --cluster -w table. Une colonne dit qui est leader."
+    answer_cmd: ". /usr/local/lib/cursus/etcd-lab.sh; leader"
+    solution: |
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl endpoint status --cluster -w table
+      # la ligne dont IS LEADER vaut true ; l'endpoint http://etcd-N.etcd:2379 donne le nom
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl member list -w table
+
+  - title: "Provoque une élection : arrête le leader. Le cluster doit élire un leader dans un terme plus grand, sans perdre de données."
+    hint: "Le leader est un Pod du StatefulSet : supprime-le, le StatefulSet le recrée avec le même volume. Compare ensuite la colonne RAFT TERM avant et après (endpoint status --cluster -w table). Pour aller plus loin, essaie aussi avec --grace-period=0 --force, et lis les logs du nouveau leader (kubectl -n etcd-lab logs etcd-N | grep -i leader)."
+    solution: |
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl endpoint status --cluster -w table   # repère le leader et le terme
+      kubectl -n etcd-lab delete pod etcd-1                                           # (si etcd-1 est le leader)
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl endpoint status --cluster -w table   # un autre leader, terme + 1 (ou plus)
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl get /boutique --prefix        # les données sont là
+    solve: |
+      . /usr/local/lib/cursus/etcd-lab.sh
+      kubectl -n etcd-lab delete pod "$(leader)" --wait=false
+      sleep 5
+    check: |
+      . /usr/local/lib/cursus/etcd-lab.sh
+      avant=$(kubectl -n etcd-lab get configmap etat-initial -o jsonpath='{.data.terme}')
+      test -n "$(leader)"
+      test "$(terme)" -gt "$avant"
+      test "$(ectl get /boutique/devise --print-value-only)" = "EUR"
+
+  - title: "Panne d'un membre : fais tourner l'etcd sur deux membres sur trois, durablement (le troisième ne doit pas revenir tout seul), puis écris la clé /lab/q3 avec la valeur deux-sur-trois."
+    hint: "Supprimer un Pod ne suffit pas : le StatefulSet le recrée. Réduis plutôt le nombre de réplicas du StatefulSet (il arrête le Pod de plus grand numéro). Ne retire surtout pas le membre de la liste d'etcd (member remove) : on simule une panne, pas une reconfiguration."
+    solution: |
+      kubectl -n etcd-lab scale statefulset etcd --replicas=2
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl endpoint status --cluster -w table   # etcd-2 : erreur ; les deux autres répondent, un leader
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl member list -w table         # toujours 3 membres
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl put /lab/q3 deux-sur-trois   # OK : 2 voix sur 3, c'est la majorité
+    solve: |
+      kubectl -n etcd-lab scale statefulset etcd --replicas=2
+      kubectl -n etcd-lab wait --for=delete pod/etcd-2 --timeout=60s || true
+      for i in $(seq 1 20); do kubectl -n etcd-lab exec etcd-0 -- etcdctl --command-timeout=4s put /lab/q3 deux-sur-trois && break; sleep 3; done
+    check: |
+      . /usr/local/lib/cursus/etcd-lab.sh
+      test "$(kubectl -n etcd-lab get pods -l membre=fondateur --no-headers | grep -vc Terminating)" -eq 2
+      test "$(ectl member list -w json | jq '.members | length')" -eq 3
+      test "$(ectl get /lab/q3 --print-value-only)" = "deux-sur-trois"
+
+  - title: "Perds le quorum : ne laisse tourner qu'un membre sur trois. Essaie d'écrire une clé, et copie le message d'erreur d'etcdctl dans le fichier /root/erreur.txt du poste."
+    hint: "Encore un réplica de moins. Lance ensuite un put depuis etcd-0, en redirigeant la sortie d'erreur : kubectl -n etcd-lab exec etcd-0 -- etcdctl put /lab/q4 seul 2> /root/erreur.txt. Patiente quelques secondes : etcdctl attend la fin de son délai (5 s par défaut). Puis compare avec une lecture : etcdctl get /lab/q3, et etcdctl get /lab/q3 --consistency=s."
+    solution: |
+      kubectl -n etcd-lab scale statefulset etcd --replicas=1
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl put /lab/q4 seul 2> /root/erreur.txt
+      cat /root/erreur.txt          # … context deadline exceeded
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl get /lab/q3                     # échoue aussi : lecture linéarisable
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl get /lab/q3 --consistency=s     # répond : lecture locale, peut-être périmée
+      kubectl -n etcd-lab get pods                                              # etcd-0 0/1 : /readyz échoue sans quorum
+    solve: |
+      kubectl -n etcd-lab scale statefulset etcd --replicas=1
+      kubectl -n etcd-lab wait --for=delete pod/etcd-1 --timeout=60s || true
+      sleep 5
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl put /lab/q4 seul 2> /root/erreur.txt || true
+    check: |
+      . /usr/local/lib/cursus/etcd-lab.sh
+      test "$(kubectl -n etcd-lab get statefulset etcd -o jsonpath='{.spec.replicas}')" = "1"
+      grep -qiE 'deadline exceeded|timed out|no leader' /root/erreur.txt
+      if ectl put /lab/sonde x >/dev/null 2>&1; then exit 1; fi
+
+  - title: "Rétablis le quorum : les trois membres doivent revenir, sains, avec toutes leurs données (/lab/q3 compris)."
+    hint: "Les données des membres arrêtés sont restées dans leurs PersistentVolumeClaims (kubectl -n etcd-lab get pvc). Il suffit de les relancer : ils reprennent leur place et rattrapent le journal du leader. Vérifie avec endpoint health --cluster et endpoint status --cluster."
+    solution: |
+      kubectl -n etcd-lab scale statefulset etcd --replicas=3
+      kubectl -n etcd-lab rollout status statefulset etcd
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl endpoint health --cluster -w table
+      kubectl -n etcd-lab exec etcd-2 -- etcdctl get /lab/q3 --consistency=s     # etcd-2 a rattrapé ce qu'il a manqué
+    solve: |
+      kubectl -n etcd-lab scale statefulset etcd --replicas=3
+      kubectl -n etcd-lab rollout status statefulset etcd --timeout=120s
+    check: |
+      . /usr/local/lib/cursus/etcd-lab.sh
+      test "$(kubectl -n etcd-lab get statefulset etcd -o jsonpath='{.status.readyReplicas}')" = "3"
+      ectl --endpoints=$FONDATEURS endpoint health >/dev/null 2>&1
+      test "$(ectl get /lab/q3 --print-value-only)" = "deux-sur-trois"
+      test "$(kubectl -n etcd-lab exec etcd-2 -- etcdctl get /lab/q3 --consistency=s --print-value-only)" = "deux-sur-trois"
+
+  - title: "Ajoute un quatrième membre, etcd-learner, comme learner (sans droit de vote) : déclare-le dans etcd, puis lance son Pod à partir de /root/etcd-learner.yaml. Il doit tourner et avoir rattrapé le journal, en restant learner."
+    hint: "Deux temps, dans cet ordre : 1) etcdctl member add etcd-learner --learner --peer-urls=http://etcd-learner.etcd:2380, qui affiche les valeurs ETCD_INITIAL_CLUSTER et ETCD_INITIAL_CLUSTER_STATE à recopier ; 2) complète les deux lignes A_COMPLETER du fichier et applique-le. Un learner reste 0/1 en READY : /readyz contient un test « non_learner ». C'est normal. Si etcd répond « unhealthy cluster », le quorum vient de revenir : attends quelques secondes et relance."
+    solution: |
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl member add etcd-learner --learner --peer-urls=http://etcd-learner.etcd:2380
+      # Member … added as learner to cluster …
+      # ETCD_INITIAL_CLUSTER="etcd-0=http://etcd-0.etcd:2380,…,etcd-learner=http://etcd-learner.etcd:2380"
+      # ETCD_INITIAL_CLUSTER_STATE="existing"
+      # Dans /root/etcd-learner.yaml :
+      #   - --initial-cluster=etcd-0=http://etcd-0.etcd:2380,etcd-1=http://etcd-1.etcd:2380,etcd-2=http://etcd-2.etcd:2380,etcd-learner=http://etcd-learner.etcd:2380
+      #   - --initial-cluster-state=existing
+      kubectl apply -f /root/etcd-learner.yaml
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl member list -w table           # IS LEARNER : true
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl endpoint status --endpoints=http://etcd-learner.etcd:2379 -w table
+    solve: |
+      # etcd refuse tout changement de membres (« unhealthy cluster ») pendant les secondes qui suivent le retour du quorum
+      for i in $(seq 1 15); do kubectl -n etcd-lab exec etcd-0 -- etcdctl member add etcd-learner --learner --peer-urls=http://etcd-learner.etcd:2380 && break; sleep 2; done
+      sed -e 's#--initial-cluster=A_COMPLETER#--initial-cluster=etcd-0=http://etcd-0.etcd:2380,etcd-1=http://etcd-1.etcd:2380,etcd-2=http://etcd-2.etcd:2380,etcd-learner=http://etcd-learner.etcd:2380#' -e 's#--initial-cluster-state=A_COMPLETER#--initial-cluster-state=existing#' /root/etcd-learner.yaml | kubectl apply -f -
+      kubectl -n etcd-lab wait --for=jsonpath='{.status.phase}'=Running pod/etcd-learner --timeout=90s
+    check: |
+      . /usr/local/lib/cursus/etcd-lab.sh
+      ectl member list -w json | jq -e '.members[] | select(.name == "etcd-learner" and .isLearner == true)' >/dev/null
+      l=$(ectl endpoint status --endpoints=http://etcd-learner.etcd:2379 -w json | jq '.[0].Status.raftAppliedIndex')
+      m=$(statut | jq '[.[].Status.raftAppliedIndex] | max')
+      test $((m - l)) -lt 100
+
+  - title: "Promeus etcd-learner en membre votant. Ensuite, combien de membres faut-il perdre pour perdre le quorum ? Écris ce nombre dans /root/tolerance.txt."
+    hint: "etcdctl member promote prend l'identifiant hexadécimal du membre (première colonne de member list). Puis compte : 4 membres votants, quorum = ⌊4/2⌋ + 1. La tolérance est le nombre de pannes au-delà duquel on passe sous le quorum… moins une."
+    solution: |
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl member list -w table           # l'ID d'etcd-learner, par exemple 8e9e05c52164694d
+      kubectl -n etcd-lab exec etcd-0 -- etcdctl member promote 8e9e05c52164694d
+      # Member 8e9e05c52164694d promoted in cluster …
+      kubectl -n etcd-lab get pod etcd-learner                                 # 1/1 : /readyz passe
+      echo 1 > /root/tolerance.txt     # quorum 3 sur 4 : on survit à 1 panne, comme avec 3 membres
+    solve: |
+      . /usr/local/lib/cursus/etcd-lab.sh
+      id=$(ectl member list -w table | awk -F'|' '$4 ~ /etcd-learner/ {gsub(/ /, "", $2); print $2}')
+      for i in $(seq 1 10); do ectl member promote "$id" && break; sleep 3; done
+      echo 1 > /root/tolerance.txt
+    check: |
+      . /usr/local/lib/cursus/etcd-lab.sh
+      ectl member list -w json | jq -e '.members[] | select(.name == "etcd-learner" and ((.isLearner // false) == false))' >/dev/null
+      test "$(ectl member list -w json | jq '[.members[] | select((.isLearner // false) == false)] | length')" -eq 4
+      test "$(tr -d ' \n' < /root/tolerance.txt)" = "1"

@@ -1,0 +1,288 @@
+---
+title: "Des applis qui survivent aux pannes : zones, anti-affinité, arrêt propre, chaos engineering"
+description: "Un control plane à toute épreuve ne sert à rien si l'appli tient sur un Pod. Les cinq pannes qu'une appli doit encaisser, la répartition par zone (topologySpreadConstraints, minDomains, nodeTaintsPolicy, matchLabelKeys) et ses pièges, la capacité de réserve, la course entre SIGTERM et kube-proxy, la mort brutale d'un nœud (50 s + 300 s), les PDB, puis le chaos engineering : principes, Chaos Mesh et LitmusChaos, et une injection de pannes par script."
+duration: 18
+---
+
+{/* ⟪NON RELEVÉ⟫ Écrit pendant la panne Docker du 12/12/2026. Sorties à relever avec
+    content/brouillons/_sauvegarde-scratchpad/ch31/12-lab-chaos.sh (cluster comme celui du lab chaos : 1 control plane, 2 workers). */}
+
+Les deux leçons précédentes ont rendu le control plane robuste. Mais quand une zone de cloud tombe, ce que voient les utilisateurs, ce n'est pas l'API server : c'est **ton appli**. Et une appli de trois réplicas que le scheduler a, par hasard, tous placés dans la même zone, tombe avec elle. Ce cas n'a rien d'exotique : c'est le comportement par défaut sur un cluster où une zone a plus de place libre que les autres.
+
+Cette leçon passe en revue les pannes qu'une appli doit encaisser et, pour chacune, le mécanisme de Kubernetes qui joue, ses délais réels et ses pièges. Elle se termine par la seule façon de savoir si tout ça marche : **casser exprès**. Tu le feras dans le [lab chaos](/parcours/kubernetes/haute-dispo/lab-chaos), sur la même appli que les exemples : une `vitrine` nginx qui met 5 secondes à démarrer.
+
+## Cinq pannes, cinq mécanismes
+
+| Panne | Ce qui se passe | Ce qui protège |
+| --- | --- | --- |
+| **un Pod meurt** (plantage, OOM, suppression) | le kubelet relance le conteneur, ou le ReplicaSet crée un remplaçant | plusieurs réplicas, une **readinessProbe** |
+| **arrêt d'un Pod** (mise à jour, éviction, réduction) | SIGTERM, puis retrait des Endpoints, **en parallèle** | un **preStop** et un arrêt propre |
+| **maintenance d'un nœud** (drain, mise à jour) | évictions par l'API | un **PodDisruptionBudget** |
+| **un nœud meurt** brutalement | rien pendant 50 s, puis `NotReady`, puis évictions 5 min plus tard | **répartition** sur les nœuds, tolérances courtes, réessais côté client |
+| **une zone tombe** | tous ses nœuds meurent en même temps | **répartition par zone**, **capacité de réserve** dans les autres |
+
+Les trois premières sont des **interruptions volontaires** ou réparables localement : Kubernetes prévient, on peut s'y préparer finement. Les deux dernières sont **involontaires** : le seul remède est d'avoir déjà, ailleurs, de quoi servir.
+
+## Répartir par zone
+
+### Le label de zone
+
+Chaque nœud d'un cloud porte le label bien connu **`topology.kubernetes.io/zone`** (et `topology.kubernetes.io/region`), posé par le cloud-controller-manager ou par le kubelet. Sur des machines à toi, tu le poses toi-même, comme dans le lab :
+
+```bash
+$ kubectl label node node01 topology.kubernetes.io/zone=zone-a
+$ kubectl label node node02 topology.kubernetes.io/zone=zone-b
+$ kubectl get nodes -L topology.kubernetes.io/zone
+⟪à relever : script 12 (controlplane sans zone, node01 zone-a, node02 zone-b)⟫
+```
+
+### topologySpreadConstraints, au-delà des bases
+
+La partie 1 a présenté les contraintes de répartition ([Affinité entre Pods](/parcours/kubernetes/scheduling/affinite-entre-pods)). Voici la version de production, champ par champ :
+
+```yaml title="vitrine.yaml (extrait)"
+spec:
+  replicas: 4
+  template:
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          minDomains: 2
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app: vitrine
+          matchLabelKeys: ["pod-template-hash"]
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: vitrine
+```
+
+| Champ | Ce qu'il change |
+| --- | --- |
+| `maxSkew: 1` | écart maximal entre le domaine le plus chargé et le moins chargé |
+| `whenUnsatisfiable: DoNotSchedule` | contrainte **dure** : plutôt `Pending` qu'un placement déséquilibré. `ScheduleAnyway` en fait une préférence (un score) |
+| `minDomains: 2` | tant que moins de 2 zones sont **éligibles**, le minimum global est compté comme 0 : impossible de tout mettre dans l'unique zone disponible. Seulement avec `DoNotSchedule` |
+| `nodeTaintsPolicy: Honor` | un nœud dont le Pod ne tolère pas les taints **ne compte pas** comme domaine. Par défaut (`Ignore`), une zone en panne ou vidée (taintée, cordonnée) reste un domaine… vide |
+| `nodeAffinityPolicy` | pareil pour `nodeSelector` et l'affinité de nœud ; `Honor` par défaut |
+| `matchLabelKeys: ["pod-template-hash"]` | ne compte que les Pods de la **même version** du Deployment (la valeur du label est lue sur le Pod à planifier) |
+
+`nodeTaintsPolicy` et `nodeAffinityPolicy` sont stables depuis la 1.33 ; `minDomains` est stable (sa feature gate a disparu en 1.36) ; `matchLabelKeys` est en bêta, actif par défaut, depuis la 1.27.
+
+La deuxième contrainte, sur `kubernetes.io/hostname` en `ScheduleAnyway`, étale aussi les Pods sur les nœuds **à l'intérieur** d'une zone, sans jamais bloquer : c'est souvent mieux qu'une `podAntiAffinity` obligatoire, qui interdit d'avoir plus de réplicas que de nœuds.
+
+### Trois pièges, tous rencontrés en production
+
+**1. Une zone en panne bloque la reconstruction.** Avec `DoNotSchedule` et le `nodeTaintsPolicy` par défaut (`Ignore`), la zone-a morte compte toujours comme domaine, avec 0 Pod. Les remplaçants des Pods perdus ne peuvent aller qu'en zone-b, ce qui creuserait l'écart : ils restent **`Pending`**, au moment précis où on a besoin de capacité.
+
+```bash
+$ kubectl -n boutique describe pod vitrine-…-xxxxx | tail -3
+⟪à relever : script 12 (événement FailedScheduling : « 0/3 nodes are available: 1 node(s) didn't match pod topology spread constraints, 1 node(s) had untolerated taint {chaos: panne}, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: } … »)⟫
+```
+
+`nodeTaintsPolicy: Honor` sort la zone taintée du calcul. Sur une **vraie** panne de nœud, c'est le contrôleur des nœuds qui pose les taints, au bout de 50 s : `node.kubernetes.io/unreachable:NoExecute`, que chaque Pod tolère 300 s (voir plus bas), et `node.kubernetes.io/unreachable:NoSchedule`, que les Pods ordinaires ne tolèrent pas. Avec `Honor`, c'est cette dernière qui fait sortir la zone du calcul. `ScheduleAnyway` évite aussi le blocage, au prix d'une répartition non garantie.
+
+**2. Le déploiement déséquilibre.** Sans `matchLabelKeys`, les Pods de l'**ancienne** version comptent pendant un rolling update. Les nouveaux Pods sont placés pour équilibrer l'ensemble ancien + nouveau, puis les anciens disparaissent : on peut finir à 3 contre 1. `matchLabelKeys: ["pod-template-hash"]` fait compter chaque version séparément.
+
+**3. Rien ne rééquilibre.** Le scheduler place les Pods **à leur création**, et ne les déplace jamais. Après une panne de zone, tout tourne dans la zone survivante, et y reste au retour de l'autre. Il faut un `kubectl rollout restart`, ou le **descheduler** (projet `kubernetes-sigs/descheduler`), dont la stratégie `RemovePodsViolatingTopologySpreadConstraint` évince les Pods qui violent les contraintes pour que le scheduler les replace.
+
+Et un rappel : si un Pod n'a **aucune** contrainte, le scheduler applique des contraintes par défaut, **souples** : `maxSkew: 3` par nœud et `maxSkew: 5` par zone, en `ScheduleAnyway` (code du plugin `PodTopologySpread`). Avec 4 réplicas, tout peut finir dans une seule zone sans que rien ne soit violé.
+
+### La capacité de réserve
+
+Répartir ne suffit pas : quand une zone sur trois tombe, les deux autres doivent absorber **50 % de charge en plus** ; sur deux zones, **100 %**. Ça se prépare à deux endroits :
+
+- les **réplicas** : assez pour que la charge d'une zone perdue tienne sur les autres sans saturer (l'HPA réagira, mais en minutes, pas en secondes) ;
+- les **nœuds** : de la place libre dans chaque zone, ou un autoscaler de nœuds capable d'en ajouter dans la bonne zone (chapitre 23, [Autoscaling des nœuds](/parcours/kubernetes/autoscaling/autoscaling-des-noeuds), et les Pods de réserve de [Planifier la capacité](/parcours/kubernetes/autoscaling/planifier-la-capacite)). Le jour d'une panne de zone, tout le monde demande des machines dans les mêmes zones survivantes : le cloud peut manquer de capacité.
+
+## Arrêter proprement : la course entre SIGTERM et kube-proxy
+
+La partie 1 a expliqué le hook `preStop` ([Hooks et arrêt propre](/parcours/kubernetes/sante/hooks-et-arret)). Le mécanisme précis, vu côté réseau : quand un Pod passe en `Terminating`, **deux chaînes démarrent en même temps** :
+
+1. le kubelet lance le `preStop`, puis envoie SIGTERM au conteneur ;
+2. le contrôleur d'EndpointSlices marque l'adresse du Pod `ready: false, serving: true, terminating: true`, puis **chaque** kube-proxy du cluster reçoit le changement par son watch et réécrit ses règles.
+
+La chaîne 2 prend de quelques dizaines de millisecondes à plusieurs secondes sur un gros cluster (un watch par nœud, des milliers de règles). Si l'appli s'arrête avant, les nouvelles connexions envoyées vers elle échouent. Le remède est d'**allonger la chaîne 1** :
+
+```yaml
+lifecycle:
+  preStop:
+    sleep:
+      seconds: 5
+```
+
+L'action `sleep` est stable depuis la 1.34 et n'a besoin d'aucun binaire dans l'image (elle marche avec une image distroless). Le délai de grâce (`terminationGracePeriodSeconds`, 30 s par défaut) inclut le preStop : 5 s de pause + le temps d'arrêt de l'appli doivent y tenir.
+
+Un détail utile : kube-proxy n'envoie du trafic vers les adresses `terminating` que s'il ne reste **aucune** adresse prête (comportement stable, sa feature gate a disparu) ; une appli d'un seul réplica en cours de remplacement continue donc de servir pendant son preStop.
+
+L'expérience, sur la vitrine du lab (un nginx qui s'arrête dès SIGTERM), avec 2 réplicas et une readinessProbe, puis la même chose avec le preStop :
+
+```bash
+$ bash mesure.sh 20 & sleep 2; bash chaos.sh pod; wait
+⟪à relever : script 12, vitrine à 2 réplicas avec readinessProbe, SANS preStop (quelques x au moment de la suppression, disponibilité ~98-99 %)⟫
+$ bash mesure.sh 20 & sleep 2; bash chaos.sh pod; wait
+⟪à relever : script 12, même chose AVEC preStop sleep 5 (aucun x, 100 %)⟫
+```
+
+## La mort brutale d'un nœud
+
+Une machine qui perd son alimentation ne prévient personne : pas de SIGTERM, pas de preStop, et surtout **personne pour retirer ses Pods des Endpoints**. La chronologie, avec les réglages par défaut de Kubernetes 1.36 :
+
+| Moment | Ce qui se passe |
+| --- | --- |
+| t = 0 | la machine meurt ; ses Pods sont toujours `Ready` dans l'API, leurs adresses toujours dans les EndpointSlices : une partie du trafic part dans le vide (délais de connexion) |
+| t + 50 s | le contrôleur des nœuds n'a pas vu le Lease du nœud changer depuis `--node-monitor-grace-period` (**50 s**) : le nœud passe `NotReady` (`Unknown`), ses Pods sont marqués non prêts, **leurs adresses sortent des Endpoints** |
+| t + 50 s | la taint `node.kubernetes.io/unreachable:NoExecute` est posée |
+| t + 50 s + 300 s | chaque Pod la tolérait **300 s** (tolérance ajoutée à tous les Pods par l'admission `DefaultTolerationSeconds`) : il est évincé, et son ReplicaSet crée un remplaçant ailleurs |
+
+Pendant les 50 premières secondes, une appli de N réplicas perd environ 1/N de ses nouvelles connexions. Ce que tu peux régler :
+
+- **plus de réplicas** sur plus de nœuds : 1/N diminue ;
+- des **réessais côté client** (ou dans le service mesh, chapitre 29) : une connexion qui échoue est retentée sur un autre Pod ;
+- des **tolérances plus courtes** pour les applis sans état, pour qu'elles soient recréées plus tôt :
+
+```yaml
+tolerations:
+  - key: node.kubernetes.io/unreachable
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: 30
+  - key: node.kubernetes.io/not-ready
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: 30
+```
+
+Baisser `--node-monitor-grace-period` pour tout le cluster est tentant mais risqué : une coupure réseau de quelques dizaines de secondes déclarerait des nœuds morts à tort, et déclencherait des évictions inutiles.
+
+Pour les Pods **avec un volume** attaché (StatefulSet, base de données), l'éviction ne suffit pas : le volume reste attaché au nœud mort, et le remplaçant ne peut pas démarrer. Si on est sûr que la machine est vraiment éteinte, la taint `node.kubernetes.io/out-of-service=nodeshutdown:NoExecute`, posée à la main, autorise Kubernetes à supprimer de force les Pods et à détacher les volumes (arrêt non gracieux d'un nœud, stable).
+
+## Les PodDisruptionBudgets, en production
+
+Le chapitre 15 ([PodDisruptionBudget](/parcours/kubernetes/administration/pod-disruption-budgets)) a tout dit du mécanisme. Trois règles de production :
+
+- un PDB ne protège que des **évictions par l'API** (drain, autoscaler de nœuds, mises à jour gérées) : ni d'un nœud qui meurt, ni d'un `kubectl delete pod`, ni d'une mise à jour du Deployment lui-même (c'est `maxUnavailable` de sa stratégie) ;
+- un PDB qui n'autorise **aucune** interruption (`minAvailable` égal au nombre de réplicas, ou `maxUnavailable: 0`) bloque les drains pour toujours : les mises à jour de nœuds s'arrêtent, et l'équipe plateforme finit par forcer ;
+- pour une appli qui grandit, `maxUnavailable` (absolu ou en pourcentage) suit l'échelle ; `minAvailable: 2` reste à 2 quand on passe à 50 réplicas.
+
+Avec 4 réplicas sur deux zones, `minAvailable: 2` permet de vider une zone entière d'un coup (2 évictions autorisées), et garantit que la vitrine ne descend jamais sous 2 Pods prêts pendant la maintenance.
+
+## Le chaos engineering
+
+### Pourquoi casser exprès
+
+Tout ce qui précède est une **hypothèse** tant qu'on ne l'a pas vu marcher. La readinessProbe est-elle vraiment sur le bon port ? Le preStop est-il assez long ? La zone b a-t-elle vraiment la place d'accueillir la zone a ? Le **chaos engineering** est la discipline qui transforme ces hypothèses en faits, en provoquant des pannes **contrôlées**. Ses principes, formulés par Netflix et repris par tout le domaine :
+
+<Etapes>
+<Etape title="Définir l'état stable">
+Une mesure de ce que voit l'utilisateur, pas un état interne : taux de succès, latence p99. Dans le lab, la disponibilité mesurée par `mesure.sh`.
+</Etape>
+<Etape title="Formuler une hypothèse">
+« Si la zone-a tombe, la disponibilité reste au-dessus de 99 %. »
+</Etape>
+<Etape title="Injecter une panne réaliste">
+Pod tué, nœud perdu, latence réseau, disque plein, horloge décalée, dépendance qui répond en 5 s.
+</Etape>
+<Etape title="Limiter le rayon d'impact">
+Un namespace, un pourcentage de Pods, une durée ; un bouton d'arrêt ; d'abord en préproduction, puis en production quand on maîtrise.
+</Etape>
+<Etape title="Comparer et corriger">
+L'état stable a-t-il tenu ? Sinon, on a trouvé une faiblesse **avant** qu'elle ne trouve les utilisateurs.
+</Etape>
+</Etapes>
+
+À l'échelle d'une organisation, on le pratique en **game days** : une demi-journée où une équipe joue une panne réelle (perte d'une zone, perte du quorum etcd, restauration d'une sauvegarde) avec l'astreinte qui la traite comme une vraie. C'est aussi le moyen de tester les **runbooks** de la leçon suivante.
+
+### Les outils
+
+| | **Chaos Mesh** | **LitmusChaos** |
+| --- | --- | --- |
+| Projet | CNCF (incubation), version **2.8.9** (28 novembre 2026) | CNCF (incubation), version **3.33.0** (15 octobre 2026) |
+| Modèle | une CRD par type de panne : `PodChaos`, `NetworkChaos`, `StressChaos`, `IOChaos`, `TimeChaos`, `DNSChaos`… ; `Schedule` et `Workflow` pour les enchaîner | des expériences (`ChaosExperiment`, issues d'un catalogue, le ChaosHub), lancées par un `ChaosEngine`, résultat dans un `ChaosResult` ; des **probes** vérifient l'état stable |
+| Comment il agit | un DaemonSet privilégié (`chaos-daemon`) entre dans les namespaces des conteneurs : `tc` pour le réseau, injection de fautes d'E/S, de stress CPU… | des Pods d'expérience, aidés d'un DaemonSet pour les pannes au niveau du nœud |
+| Interface | tableau de bord, ou YAML pur | ChaosCenter (interface web), ou YAML pur |
+
+Une panne Chaos Mesh, pour l'idée (non installé dans les labs : son DaemonSet privilégié et ses CRD sont lourds pour un cluster de lab) :
+
+```yaml title="podchaos.yaml (concept)"
+apiVersion: chaos-mesh.org/v1alpha1
+kind: PodChaos
+metadata:
+  name: tuer-une-vitrine
+  namespace: boutique
+spec:
+  action: pod-kill
+  mode: one                 # un Pod tiré au hasard parmi ceux qui correspondent
+  selector:
+    namespaces: [boutique]
+    labelSelectors:
+      app: vitrine
+```
+
+Et une latence réseau de 200 ms vers la base, pendant 2 minutes : `kind: NetworkChaos`, `action: delay`, `delay: {latency: "200ms"}`, `duration: "2m"`, avec un `target` qui désigne les Pods de la base.
+
+### Sans outil : un script
+
+Pour commencer, pas besoin d'opérateur : les pannes les plus utiles se provoquent avec `kubectl`. C'est ce que fait `chaos.sh` dans le lab :
+
+| Panne | Commande |
+| --- | --- |
+| un Pod meurt « poliment » | `kubectl delete pod <tiré au hasard>` |
+| un conteneur plante | `kubectl exec <pod> -- kill 1` (si le processus gère SIGTERM ; `kill -9 1` est ignoré : le noyau protège le PID 1 de son namespace) |
+| une zone tombe (vue de Kubernetes) | `kubectl taint nodes -l topology.kubernetes.io/zone=zone-a chaos=panne:NoExecute` |
+| maintenance | `kubectl drain <nœud> --ignore-daemonsets` |
+| retour | `kubectl taint nodes --all chaos-`, `kubectl uncordon <nœud>` |
+
+La taint `NoExecute` simule la perte d'une zone **telle que la voit l'ordonnancement** : tous les Pods partent, rien ne peut revenir. Elle ne simule pas la brutalité d'une machine qui s'éteint (les Pods reçoivent SIGTERM, les Endpoints sont mis à jour) : c'est un test de répartition et de capacité, pas des 50 premières secondes. Pour ces dernières, il faut couper vraiment une machine (sur kind : `docker stop` d'un nœud), ce que les labs ne permettent pas.
+
+## Essaie
+
+Le [lab chaos](/parcours/kubernetes/haute-dispo/lab-chaos) est l'essai de cette leçon. Avant de répondre aux questions :
+
+<Etapes>
+<Etape title="Mesurer l'état stable">
+`bash mesure.sh 10`, sans rien casser.
+
+**À observer :** 100 %, environ 80 à 90 requêtes (le temps de chaque `curl` s'ajoute aux 0,1 s de pause).
+</Etape>
+<Etape title="Casser la vitrine d'origine">
+`bash mesure.sh 20` et, dans un autre terminal, `bash chaos.sh pod` ; puis `bash chaos.sh zone zone-a` et `bash chaos.sh retablir`.
+
+**À observer :** le nombre de `x` d'affilée, et dans `kubectl -n boutique get pods -o wide -w` le remplaçant qui passe `Running` 5 s avant d'écouter.
+</Etape>
+<Etape title="Le piège de la zone">
+Après avoir réparti la vitrine sur deux zones (sans `nodeTaintsPolicy`), `bash chaos.sh zone zone-a`, puis `kubectl -n boutique get pods` et `kubectl -n boutique describe pod` d'un Pod `Pending`.
+
+**À observer :** le message du scheduler sur les contraintes de répartition. Puis `bash chaos.sh retablir`.
+</Etape>
+</Etapes>
+
+## Les erreurs et les modes de défaillance
+
+| Message ou symptôme | Ce qu'il veut dire |
+| --- | --- |
+| `didn't match pod topology spread constraints` sur des Pods `Pending` pendant une panne de zone | `DoNotSchedule` + zone taintée comptée comme domaine : `nodeTaintsPolicy: Honor`, ou `ScheduleAnyway` |
+| 3 Pods d'un côté, 1 de l'autre après un déploiement | Pods de l'ancienne version comptés : `matchLabelKeys: ["pod-template-hash"]` |
+| tout dans une zone après le retour d'une panne | le scheduler ne déplace pas : `rollout restart` ou descheduler |
+| quelques erreurs à chaque déploiement ou éviction | pas de preStop : l'appli s'arrête avant que kube-proxy l'ait retirée |
+| erreurs `connection refused` sur un Pod tout neuf | pas de readinessProbe : il reçoit du trafic avant d'écouter |
+| ~1/N des connexions en échec pendant 50 s après la mort d'un nœud | Endpoints pas encore mis à jour : plus de réplicas, réessais côté client |
+| Pods remplacés seulement 5 min après la mort d'un nœud | tolérance `unreachable` de 300 s par défaut : la raccourcir pour les applis sans état |
+| `Cannot evict pod as it would violate the pod's disruption budget` en boucle, drain bloqué | PDB qui n'autorise aucune interruption, ou Pods non prêts |
+
+## À retenir
+
+- Cinq pannes à encaisser : Pod, arrêt, maintenance, **nœud**, **zone**. Les deux dernières ne préviennent pas : il faut déjà avoir de quoi servir ailleurs.
+- **`topologySpreadConstraints`** par zone, en production : `maxSkew: 1`, `DoNotSchedule`, `minDomains`, **`nodeTaintsPolicy: Honor`** (sinon une zone en panne bloque la reconstruction), **`matchLabelKeys: ["pod-template-hash"]`** (sinon les déploiements déséquilibrent). Rien ne rééquilibre tout seul.
+- Prévoir la **capacité** : perdre une zone sur trois, c'est +50 % de charge sur les autres.
+- **readinessProbe** + **`preStop.sleep`** : pas de trafic avant d'écouter, pas d'arrêt avant le retrait des Endpoints.
+- La mort brutale d'un nœud : **50 s** avant le retrait des Endpoints, **300 s** de plus avant l'éviction. Plus de réplicas, des réessais, des tolérances courtes pour le sans-état.
+- Un **PDB** borne les évictions volontaires, rien d'autre ; il doit toujours autoriser au moins une interruption.
+- **Chaos engineering** : état stable, hypothèse, panne réaliste, rayon d'impact limité. Chaos Mesh (2.8.9) ou LitmusChaos (3.33.0) pour aller loin, `kubectl` et un script pour commencer.
+
+<Schema src="/schemas/kubernetes/fiabilite-des-applis.png" alt="Panne de zone : zone-a en pointillés rouges, node01 tainté chaos=panne:NoExecute, ses deux Pods vitrine évincés. En zone-b, node02 avec de la capacité de réserve garde ses deux Pods prêts et reçoit deux remplaçants. À droite, la contrainte de répartition avec nodeTaintsPolicy: Honor ; sans elle, zone-a reste un domaine à 0 Pod et les remplaçants restent Pending." />
