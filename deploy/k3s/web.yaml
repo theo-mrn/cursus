@@ -1,0 +1,117 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cursus-web
+  namespace: cursus
+  labels:
+    app.kubernetes.io/name: cursus-web
+spec:
+  replicas: 1
+  # Une seule instance à la fois : la migration du schéma tourne au démarrage du Pod.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cursus-web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cursus-web
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: worker
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: ghcr
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Sans --force : une migration qui perdrait des données bloque le déploiement.
+        - name: migrate
+          image: cursus/migrate
+          workingDir: /repo/apps/web
+          command: ["node_modules/.bin/drizzle-kit", "push"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cursus-db-app
+                  key: uri
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      containers:
+        - name: web
+          image: cursus/web
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cursus-db-app
+                  key: uri
+            - name: SANDBOX_URL
+              value: http://cursus-sandbox.cursus-labs.svc.cluster.local:4000
+            - name: ASSISTANT_MODEL
+              value: claude-opus-5-5
+            - name: ASSISTANT_EFFORT
+              value: medium
+            # Facultatif : sans ce secret, seul l'assistant est indisponible.
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cursus-assistant
+                  key: api-key
+                  optional: true
+          securityContext:
+            # Utilisateur « app » de l'image.
+            runAsUser: 100
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /icon.svg
+              port: http
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 192Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cursus-web
+  namespace: cursus
+spec:
+  selector:
+    app.kubernetes.io/name: cursus-web
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
