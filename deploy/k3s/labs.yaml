@@ -1,0 +1,122 @@
+# Service des labs et son Docker. Le conteneur « docker » est PRIVILÉGIÉ : un shell de lab peut
+# devenir root sur worker2, et contourner les NetworkPolicies. À réserver à un usage personnel.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cursus-sandbox
+  namespace: cursus-labs
+  labels:
+    app.kubernetes.io/name: cursus-sandbox
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cursus-sandbox
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cursus-sandbox
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: worker2
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets:
+        - name: ghcr
+      # Le temps de détruire les labs avant l'arrêt de Docker.
+      terminationGracePeriodSeconds: 60
+      initContainers:
+        # Sidecar natif (restartPolicy: Always) : démarre avant le service, s'arrête après lui.
+        - name: docker
+          image: cursus/docker
+          restartPolicy: Always
+          env:
+            # Pas d'API TCP : uniquement les sockets Unix du Pod.
+            - name: DOCKER_TLS_CERTDIR
+              value: ""
+          securityContext:
+            privileged: true
+          startupProbe:
+            exec:
+              command: ["docker", "info"]
+            periodSeconds: 2
+            timeoutSeconds: 5
+            failureThreshold: 60
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            # Plafond de tous les conteneurs des labs : protège les autres applis de worker2.
+            limits:
+              cpu: 1800m
+              memory: 4Gi
+          volumeMounts:
+            - name: docker-data
+              mountPath: /var/lib/docker
+            - name: docker-socket
+              mountPath: /shared
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+      containers:
+        - name: sandbox
+          image: cursus/sandbox
+          ports:
+            - name: http
+              containerPort: 4000
+          env:
+            - name: DOCKER_HOST
+              value: unix:///shared/docker.sock
+            - name: ALLOWED_ORIGINS
+              value: https://cursus.cluster.theomorin.com
+            - name: EDITOR_PROXY
+              value: "true"
+            - name: MAX_SESSIONS
+              value: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: docker-socket
+              mountPath: /shared
+      volumes:
+        # Images et données des labs. Perdues si le Pod est recréé : le premier lab suivant est plus long.
+        - name: docker-data
+          emptyDir:
+            sizeLimit: 30Gi
+        - name: docker-socket
+          emptyDir: {}
+        - name: modules
+          hostPath:
+            path: /lib/modules
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cursus-sandbox
+  namespace: cursus-labs
+spec:
+  selector:
+    app.kubernetes.io/name: cursus-sandbox
+  ports:
+    - name: http
+      port: 4000
+      targetPort: http
