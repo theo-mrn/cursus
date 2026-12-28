@@ -3,16 +3,19 @@
 | Élément | Où | Remarque |
 | --- | --- | --- |
 | Site (`cursus-web`) et base (`cursus-db`, CNPG) | `worker`, namespace `cursus` | Pods non privilégiés |
-| Labs (`cursus-sandbox` + Docker) | `worker2`, namespace `cursus-labs` | conteneur Docker **privilégié**, plafonné à 4 Go et 1,8 CPU |
+| Labs (`cursus-sandbox` + Docker) | `sgp1`, namespace `cursus-labs` | conteneur Docker **privilégié**, plafonné à 4 Go et 1,8 CPU |
 | Accès | `https://cursus.cluster.theomorin.com` | NetBird + SSO (groupe `admins`), certificat wildcard existant |
 
 ## Avant de déployer
 
-**Risque à accepter** : le terminal d'un lab permet de devenir root sur `worker2`, donc d'atteindre les
-autres applis de ce nœud. Les NetworkPolicies ne protègent pas contre un conteneur privilégié.
-Ne donne l'accès qu'à toi-même.
+**Risque à accepter** : le terminal d'un lab permet de devenir root sur `sgp1`. Ce nœud est choisi parce
+qu'il n'héberge aucune autre appli, mais root y donne aussi accès aux identifiants du nœud dans le cluster.
+Les NetworkPolicies ne protègent pas contre un conteneur privilégié. Ne donne l'accès qu'à toi-même, et ne
+place rien de sensible sur `sgp1`.
 
-Au démarrage, le conteneur Docker relève deux réglages inotify de `worker2` (jamais à la baisse, remis
+`sgp1` est à Singapour : compter environ 0,3 s d'aller-retour depuis l'Europe, sensible dans le terminal.
+
+Au démarrage, le conteneur Docker relève deux réglages inotify de `sgp1` (jamais à la baisse, remis
 à leur valeur d'origine au redémarrage du nœud).
 
 ## Déployer

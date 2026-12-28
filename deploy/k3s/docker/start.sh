@@ -12,7 +12,7 @@ if [ "$(cat /sys/fs/cgroup/memory.max)" = max ]; then
   exit 1
 fi
 
-# Kubernetes dans Docker ouvre beaucoup de watchers inotify. Réglage de l'hôte (worker2),
+# Kubernetes dans Docker ouvre beaucoup de watchers inotify. Réglage de l'hôte,
 # seulement relevé, jamais baissé ; il revient à sa valeur d'origine au redémarrage du nœud.
 raise() {
   if [ "$(cat "$1")" -lt "$2" ]; then echo "$2" > "$1"; fi
