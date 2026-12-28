@@ -4,7 +4,8 @@
 | --- | --- | --- |
 | Site (`cursus-web`) et base (`cursus-db`, CNPG) | `worker`, namespace `cursus` | Pods non privilégiés |
 | Labs (`cursus-sandbox` + Docker) | `sgp1`, namespace `cursus-labs` | conteneur Docker **privilégié**, plafonné à 4 Go et 1,8 CPU |
-| Accès | `https://cursus.cluster.theomorin.com` | NetBird + SSO (groupe `admins`), certificat wildcard existant |
+| Accès privé | `https://cursus.cluster.theomorin.com` | NetBird + SSO (groupe `admins`), certificat wildcard existant |
+| Accès public | `https://cursus.theomorin.com` | tunnel Cloudflare + Cloudflare Access (code par e-mail) |
 
 ## Avant de déployer
 
@@ -74,18 +75,28 @@ Toutes les commandes partent de la racine du dépôt.
 
 7. Vérifier que `cursus.cluster.theomorin.com` se résout via NetBird, comme `argocd.cluster.theomorin.com`.
 
+8. Facultatif, pour l'accès sans NetBird, **dans cet ordre** :
+   1. dans Cloudflare Access, créer l'application `cursus.theomorin.com`, avec une règle limitée à ton adresse ;
+   2. dans la config de `cloudflared` (dépôt GitOps), ajouter l'hôte avec `access.required: true`, le nom
+      d'équipe et l'`audTag` de l'application ;
+   3. créer le CNAME vers le tunnel, en dernier : l'adresse n'est ainsi jamais ouverte sans protection.
+
+   La route est dans `ingress-public.yaml`. Sans accès public, la retirer de `kustomization.yaml`.
+
 Le tout premier lab télécharge et construit ses images : compter quelques minutes. Il en va de même
 quand le Pod des labs est recréé (mise à jour, `kured` qui vide le nœud), car le stockage est éphémère.
 
 ## À savoir
 
+- **Accès public** : il ne passe pas par le SSO. Il est contrôlé deux fois, par Cloudflare Access puis par
+  `cloudflared`, qui refuse toute requête sans jeton valide. Ne jamais retirer `access.required`.
 - **Sauvegardes** : aucune pour `cursus-db`. À ajouter avec le plugin barman-cloud, comme `whoiam-db`.
-  La progression actuelle du Mac n'est pas transférée.
 - **Migrations** : `drizzle-kit push` tourne au démarrage du site, sans `--force`. Une migration qui
   perdrait des données bloque le nouveau Pod.
 - **Nœuds** : si les nœuds du cluster changent, mettre à jour leurs IP dans `deploy/k3s-local`.
-- **Onglet « Navigateur » des labs** : seule route sans SSO (l'iframe isolée n'envoie pas de cookie).
-  Elle reste réservée à NetBird, en lecture seule, et demande l'identifiant de session.
+- **Onglet « Navigateur » des labs** : côté privé, seule route sans SSO (l'iframe isolée n'envoie pas de
+  cookie). Elle reste réservée à NetBird, en lecture seule, et demande l'identifiant de session. Par
+  l'adresse publique, l'onglet n'a pas été vérifié et risque d'être bloqué par Cloudflare Access.
 
 ## Retirer
 
