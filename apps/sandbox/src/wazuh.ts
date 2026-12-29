@@ -122,11 +122,11 @@ async function run(id: string, script: string, what: string, timeoutMs = 30_000)
   return res.stdout;
 }
 
-async function until(id: string, script: string, seconds: number, error: string, stopped: () => boolean) {
+async function until(id: string, script: string, seconds: number, error: string, stopped: () => boolean, attemptMs = 15_000) {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
     if (stopped()) return;
-    if ((await runScript(id, script, { timeoutMs: 15_000 })).exitCode === 0) return;
+    if ((await runScript(id, script, { timeoutMs: attemptMs })).exitCode === 0) return;
     await sleep(1000);
   }
   throw new Error(error);
@@ -217,12 +217,13 @@ test "$(curl -f -m 10 -H "Authorization: Bearer $token" 'https://manager:55000/a
 /** Avant ce point, un événement reçu serait perdu, ou ne serait examiné par aucune règle. */
 export async function waitForDetection(ids: Record<Machine, string>, workspaceId: string, stopped: () => boolean) {
   await until(ids.manager, "grep -q 'Event processing is now active' /var/wazuh-manager/logs/wazuh-manager.log", 180, "Le moteur d'analyse du manager n'est pas devenu actif.", stopped);
-  await until(workspaceId, DETECTORS_READY, 180, "Les détecteurs de l'indexer ne sont pas prêts.", stopped);
+  await until(workspaceId, DETECTORS_READY, 240, "Les détecteurs de l'indexer ne sont pas prêts.", stopped, 90_000);
 }
 
 /**
  * Un détecteur neuf ignore ce qui a été indexé avant son premier passage (deux minutes après sa création).
  * On attend que tous existent, puis on déclenche ce premier passage : rien de ce que fait l'élève n'est perdu.
+ * Quatre à la fois : à la suite, cela prend plus de 15 s sur un nœud au processeur limité.
  * C'est le workflow qu'il faut exécuter, pas le monitor : lui seul est planifié, et chacun a sa propre position de lecture.
  */
 const DETECTORS_READY = `set -e
@@ -230,6 +231,5 @@ api=https://indexer:9200/_plugins
 list() { curl -f -m 10 "$api/_security_analytics/detectors/_search" -H 'content-type: application/json' -d '{"size":100,"query":{"match_all":{}}}'; }
 before=$(list | jq .hits.total.value); sleep 3; all=$(list)
 test "$before" -ge 20; test "$before" = "$(jq .hits.total.value <<<"$all")"
-for workflow in $(jq -r '.hits.hits[]._source | select(.enabled) | .workflow_ids[]' <<<"$all"); do
-  curl -f -m 20 -o /dev/null -X POST "$api/_alerting/workflows/$workflow/_execute"
-done`;
+jq -r '.hits.hits[]._source | select(.enabled) | .workflow_ids[]' <<<"$all" |
+  xargs -P 4 -I{} curl -f -m 40 -o /dev/null -X POST "$api/_alerting/workflows/{}/_execute"`;
