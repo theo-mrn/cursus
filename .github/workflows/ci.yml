@@ -2,7 +2,7 @@
 #   pull request  vérifie, construit et essaie ; ne publie rien
 #   main          publie :main et :sha-<commit>
 #   tag v*        publie aussi :<tag>, à reporter dans deploy/k3s/kustomization.yaml
-# Rien n'est déployé ici : voir deploy/k3s/README.md.
+# Sur main, met à jour argocd_registry automatiquement si le secret ARGOCD_REGISTRY_TOKEN est défini.
 name: CI
 
 on:
@@ -126,3 +126,53 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  deployer:
+    name: Mettre à jour ArgoCD
+    needs: images
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: gitops-cursus
+      cancel-in-progress: false
+    env:
+      ARGOCD_REGISTRY_TOKEN: ${{ secrets.ARGOCD_REGISTRY_TOKEN }}
+    steps:
+      - name: Vérifier le jeton argocd_registry
+        id: token
+        run: |
+          if [ -z "$ARGOCD_REGISTRY_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ARGOCD_REGISTRY_TOKEN non configuré ; mise à jour d'argocd_registry ignorée."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cloner argocd_registry
+        if: steps.token.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: theo-mrn/argocd_registry
+          ref: main
+          path: registry
+          token: ${{ secrets.ARGOCD_REGISTRY_TOKEN }}
+
+      - name: Mettre à jour les tags d'images
+        if: steps.token.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          FILE="registry/kubernetes/system/argocd/apps/cursus.yml"
+          test -f "$FILE"
+          sed -i -E "s|(ghcr\.io/theo-mrn/cursus-(web|migrate|sandbox|docker)):[^[:space:]]+|\1:sha-${SHORT_SHA}|g" "$FILE"
+          cd registry
+          if git diff --quiet; then
+            echo "Aucun changement à pousser."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add kubernetes/system/argocd/apps/cursus.yml
+          git commit -m "chore(cursus): deploy sha-${SHORT_SHA}"
+          git push origin main
