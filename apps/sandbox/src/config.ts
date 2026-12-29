@@ -3,14 +3,22 @@ import fs from "node:fs";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dirname, "..");
-const workspaceDir = path.join(root, "images", "workspace");
-
-/** Fichiers de l'image du poste (tout le dossier sert de contexte de construction). */
-export const workspaceFiles = fs.readdirSync(workspaceDir).filter((f) => fs.statSync(path.join(workspaceDir, f)).isFile()).sort();
+/** Image construite par le service à partir d'un dossier de images/. */
+export interface BuiltImage {
+  name: string;
+  dir: string;
+  /** Tout le dossier sert de contexte de construction. */
+  files: string[];
+}
 
 /** Tag dérivé du contenu : modifier bashrc, les réglages VS Code… reconstruit l'image automatiquement. */
-const workspaceHash = createHash("sha256");
-for (const f of workspaceFiles) workspaceHash.update(f).update(fs.readFileSync(path.join(workspaceDir, f)));
+function builtImage(repository: string, folder: string, override?: string): BuiltImage {
+  const dir = path.join(root, "images", folder);
+  const files = fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isFile()).sort();
+  const hash = createHash("sha256");
+  for (const f of files) hash.update(f).update(fs.readFileSync(path.join(dir, f)));
+  return { name: override ?? `${repository}:${hash.digest("hex").slice(0, 10)}`, dir, files };
+}
 
 export const config = {
   port: Number(process.env.PORT ?? 4000),
@@ -21,10 +29,18 @@ export const config = {
   /** Accès à distance : l'éditeur passe par ce service (editor.ts) au lieu d'un port de la machine. */
   editorProxy: process.env.EDITOR_PROXY === "true",
   contentDir: process.env.CONTENT_DIR ?? path.resolve(root, "..", "..", "content"),
-  workspaceDir,
   /** Image des nœuds : cluster kubeadm (image de nœud du projet kind, Kubernetes v1.36). */
   nodeImage: process.env.NODE_IMAGE ?? "kindest/node:v1.36.4",
-  workspaceImage: process.env.WORKSPACE_IMAGE ?? `cursus/workspace:${workspaceHash.digest("hex").slice(0, 10)}`,
+  /** Poste de travail (terminal + VS Code), commun à tous les environnements. */
+  workspace: builtImage("cursus/workspace", "workspace", process.env.WORKSPACE_IMAGE),
+  /** Labs Wazuh : images officielles, adaptées (voir chaque Dockerfile) : pas de base de CVE, une machine surveillée avec SSH. */
+  wazuh: {
+    manager: builtImage("cursus/wazuh-manager", "wazuh-manager", process.env.WAZUH_MANAGER_IMAGE),
+    indexer: builtImage("cursus/wazuh-indexer", "wazuh-indexer", process.env.WAZUH_INDEXER_IMAGE),
+    agent: builtImage("cursus/wazuh-agent", "wazuh-agent", process.env.WAZUH_AGENT_IMAGE),
+    /** Mémoire Java de l'indexer : assez pour les règles de détection, sous le plafond de 4 Go des labs. */
+    indexerHeap: process.env.WAZUH_INDEXER_HEAP ?? "768m",
+  },
   /** Un lab inactif (ni frappe au terminal ni vérification) est détruit après ce délai. */
   idleTimeoutMs: Number(process.env.IDLE_TIMEOUT_MIN ?? 30) * 60_000,
   /**
@@ -37,7 +53,7 @@ export const config = {
   releaseGraceMs: Number(process.env.RELEASE_GRACE_SEC ?? 15) * 1000,
   /** Durée de vie maximale d'un lab, même actif. */
   maxLifetimeMs: Number(process.env.MAX_LIFETIME_MIN ?? 180) * 60_000,
-  /** Nombre maximal de labs simultanés (chaque cluster consomme ~0,6 à 1 Go de RAM). */
+  /** Nombre maximal de labs simultanés (un cluster consomme ~0,6 à 1 Go de RAM, un lab Wazuh ~2,5 Go). */
   maxSessions: Number(process.env.MAX_SESSIONS ?? 1),
   /** Étiquette posée sur toutes les ressources Docker créées, pour pouvoir les retrouver. */
   label: "cursus.sandbox",

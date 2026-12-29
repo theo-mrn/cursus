@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { config, workspaceFiles } from "./config.ts";
+import { config, type BuiltImage } from "./config.ts";
 import { buildImage, docker, execCapture, imageExists, pullImage, removeSandboxResources, runScript } from "./docker.ts";
 import { DEADLINE_LABEL, ensureWatchdog } from "./watchdog.ts";
 import { bootstrapPodNetwork, bootstrapToken, initControlPlane, joinWorker, nodeContainer, readAdminKubeconfig, waitForNode } from "./cluster.ts";
@@ -8,6 +8,7 @@ import { getLab, labNodes, type LabDefinition } from "./labs.ts";
 
 import { HttpError } from "./errors.ts";
 import { writeFile } from "./files.ts";
+import { enrollAgent, startManager, startWazuh, waitForDetection, waitForIndexer, wazuhContainer, WAZUH_MACHINES } from "./wazuh.ts";
 
 
 type StepState = "pending" | "running" | "done" | "error";
@@ -48,20 +49,37 @@ const sessionLabel = `${config.label}.session`;
 const labLabel = `${config.label}.lab`;
 const roleLabel = `${config.label}.role`;
 
-/** Une seule construction d'image à la fois, même si plusieurs labs démarrent. */
-let imagesReady: Promise<void> | null = null;
+type Environment = LabDefinition["environment"];
 
-export function ensureImages() {
-  imagesReady ??= (async () => {
-    if (!(await imageExists(config.nodeImage))) await pullImage(config.nodeImage);
-    if (!(await imageExists(config.workspaceImage))) {
-      await buildImage(config.workspaceImage, config.workspaceDir, workspaceFiles);
-    }
-  })().catch((e) => {
-    imagesReady = null;
-    throw e;
-  });
-  return imagesReady;
+/** Images d'un environnement : à télécharger telles quelles, ou à construire depuis images/. */
+const IMAGES: Record<Environment, { pull: string[]; build: BuiltImage[] }> = {
+  kubernetes: { pull: [config.nodeImage], build: [config.workspace] },
+  wazuh: { pull: [], build: [config.workspace, config.wazuh.indexer, config.wazuh.manager, config.wazuh.agent] },
+};
+export const ENVIRONMENTS = Object.keys(IMAGES) as Environment[];
+export const imageNames = (env: Environment) => [...IMAGES[env].pull, ...IMAGES[env].build.map((i) => i.name)];
+
+/** Une seule préparation par image à la fois, même si plusieurs labs démarrent. */
+const imagesReady = new Map<string, Promise<void>>();
+
+function ensureImage(name: string, prepare: () => Promise<void>) {
+  let ready = imagesReady.get(name);
+  if (!ready) {
+    ready = (async () => {
+      if (!(await imageExists(name))) await prepare();
+    })().catch((e) => {
+      imagesReady.delete(name);
+      throw e;
+    });
+    imagesReady.set(name, ready);
+  }
+  return ready;
+}
+
+export async function ensureImages(environment: Environment) {
+  const { pull, build } = IMAGES[environment];
+  for (const name of pull) await ensureImage(name, () => pullImage(name));
+  for (const { name, dir, files } of build) await ensureImage(name, () => buildImage(name, dir, files));
 }
 
 function motd(lab: LabDefinition) {
@@ -90,6 +108,35 @@ async function editorOf(containerId: string): Promise<{ port: number; token: str
   const port = Number(info.NetworkSettings.Ports?.["3000/tcp"]?.[0]?.HostPort);
   const token = info.Config.Env?.find((e) => e.startsWith("VSCODE_TOKEN="))?.slice("VSCODE_TOKEN=".length);
   return port && token ? { port, token } : undefined;
+}
+
+/** Étapes affichées pendant le démarrage, propres à chaque environnement. */
+function environmentSteps(lab: LabDefinition): { id: string; label: string }[] {
+  if (lab.environment === "wazuh") {
+    return [
+      { id: "machines", label: "Démarrage des machines et certificats" },
+      { id: "indexer", label: "Démarrage de l'indexer" },
+      { id: "manager", label: "Démarrage du manager" },
+      { id: "agent", label: "Enrôlement de l'agent" },
+      { id: "detection", label: "Chargement des règles de détection" },
+    ];
+  }
+  const { workers } = lab.cluster;
+  return [
+    { id: "nodes", label: workers ? `Démarrage des ${workers + 1} nœuds` : "Démarrage du nœud" },
+    { id: "control-plane", label: "Initialisation du control plane (kubeadm init)" },
+    ...(workers > 0 ? [{ id: "workers", label: workers > 1 ? "Ajout des workers (kubeadm join)" : "Ajout de node01 (kubeadm join)" }] : []),
+    { id: "workspace", label: "Ouverture du terminal" },
+    { id: "cluster-ready", label: "Attente que le cluster soit prêt" },
+  ];
+}
+
+/** Ce dont un environnement a besoin pour créer ses conteneurs. */
+interface ProvisionContext {
+  network: string;
+  name: (suffix: string) => string;
+  /** Étiquettes d'un conteneur : session, regroupement dans Docker Desktop, rôle. */
+  labelsFor: (service: string, role: string) => Record<string, string>;
 }
 
 class SessionManager {
@@ -184,13 +231,7 @@ class SessionManager {
     const steps: Step[] = [
       { id: "images", label: "Préparation des images", state: "pending" },
       { id: "network", label: "Création d'un réseau isolé", state: "pending" },
-      { id: "nodes", label: lab.cluster.workers ? `Démarrage des ${lab.cluster.workers + 1} nœuds` : "Démarrage du nœud", state: "pending" },
-      { id: "control-plane", label: "Initialisation du control plane (kubeadm init)", state: "pending" },
-      ...(lab.cluster.workers > 0
-        ? [{ id: "workers", label: lab.cluster.workers > 1 ? "Ajout des workers (kubeadm join)" : "Ajout de node01 (kubeadm join)", state: "pending" as const }]
-        : []),
-      { id: "workspace", label: "Ouverture du terminal", state: "pending" },
-      { id: "cluster-ready", label: "Attente que le cluster soit prêt", state: "pending" },
+      ...environmentSteps(lab).map((s) => ({ ...s, state: "pending" as const })),
       ...(lab.setup ? [{ id: "setup", label: "Préparation de l'exercice", state: "pending" as const }] : []),
     ];
 
@@ -234,78 +275,21 @@ class SessionManager {
       "com.docker.compose.oneoff": "False",
     });
     const network = name("net");
-    const nodes = labNodes(lab);
-    const nodeIds = new Map<string, string>();
-    const controlPlane = () => nodeIds.get("controlplane")!;
-    const joinToken = bootstrapToken();
+    const ctx: ProvisionContext = {
+      network,
+      name,
+      labelsFor: (service, role) => ({ ...labels, ...compose(`${dockerSafe(lab.id)}-${service}`), [roleLabel]: role }),
+    };
 
     try {
-      await this.step(session, "images", ensureImages);
+      await this.step(session, "images", () => ensureImages(lab.environment));
 
       await this.step(session, "network", async () => {
         await docker.createNetwork({ Name: network, Labels: labels });
       });
 
-      // Tous les nœuds démarrent en même temps (systemd, containerd, kubelet).
-      await this.step(session, "nodes", async () => {
-        await Promise.all(
-          nodes.map(async (node) => {
-            const role = node === "controlplane" ? "controlplane" : "worker";
-            const container = await docker.createContainer(
-              nodeContainer({ name: name(node), hostname: node, network, labels: { ...labels, ...compose(`${dockerSafe(lab.id)}-${node}`), [roleLabel]: role } }),
-            );
-            await container.start();
-            nodeIds.set(node, container.id);
-            await waitForNode(container.id);
-          }),
-        );
-      });
-
-      await this.step(session, "control-plane", () => initControlPlane(controlPlane(), joinToken, { untaint: lab.cluster.workers === 0 }));
-
-      await this.step(session, "workers", async () => {
-        await Promise.all(nodes.slice(1).map((node) => joinWorker(nodeIds.get(node)!, node, joinToken)));
-      });
-
-      await this.step(session, "workspace", async () => {
-        // Réseau des Pods immédiat (sans attendre kindnet), puis kubeconfig admin du cluster.
-        await bootstrapPodNetwork(controlPlane(), nodes.map((n) => ({ name: n, id: nodeIds.get(n)! })));
-        const kubeconfig = await readAdminKubeconfig(controlPlane());
-
-        // VS Code (openvscode-server) écoute sur le port 3000 du poste. Il est publié sur
-        // 127.0.0.1 seulement (port choisi par Docker) et protégé par un jeton propre au lab.
-        const editorToken = randomBytes(24).toString("hex");
-        const container = await docker.createContainer({
-          name: name("poste"),
-          Hostname: "lab",
-          Image: config.workspaceImage,
-          Env: [`KUBECONFIG=${KUBECONFIG}`, `VSCODE_TOKEN=${editorToken}`, ...(config.editorProxy ? [`VSCODE_BASE_PATH=${editorPath(session.id)}`] : [])],
-          Labels: { ...labels, ...compose(`${dockerSafe(lab.id)}-poste`), [roleLabel]: "workspace" },
-          ExposedPorts: { "3000/tcp": {} },
-          HostConfig: { NetworkMode: network, PortBindings: { "3000/tcp": [{ HostIp: "127.0.0.1", HostPort: "" }] } },
-        });
-        await container.start();
-        session.workspaceId = container.id;
-        session.editor = await editorOf(container.id);
-
-        await writeFile(container.id, KUBECONFIG, kubeconfig, "600");
-        await writeFile(container.id, "/etc/lab-motd", motd(lab), "644");
-        // Fichiers de départ fournis par le lab (manifestes à compléter, exemples…).
-        for (const [file, content] of Object.entries(lab.files)) await writeFile(container.id, file, content);
-      });
-
-      await this.step(session, "cluster-ready", async () => {
-        const expectedNodes = 1 + lab.cluster.workers;
-        // Tous les nœuds Ready + compte de service "default" créé (sinon la création de Pods échoue).
-        const script = `test "$(kubectl get nodes --no-headers 2>/dev/null | grep -c ' Ready')" -eq ${expectedNodes} && kubectl get serviceaccount default >/dev/null 2>&1`;
-        for (let i = 0; i < 120; i++) {
-          const res = await execCapture(session.workspaceId!, ["bash", "-c", script]);
-          if (res.exitCode === 0) return;
-          if (session.destroyed) return;
-          await sleep(1000);
-        }
-        throw new Error("Le cluster n'est pas devenu prêt en 2 minutes.");
-      });
+      if (lab.environment === "wazuh") await this.provisionWazuh(session, lab, ctx);
+      else await this.provisionKubernetes(session, lab, ctx);
 
       await this.step(session, "setup", async () => {
         // 5 min : certains labs téléchargent des contrôleurs ou des binaires (mise à jour kubeadm : ~2 min sur une bonne connexion).
@@ -328,6 +312,99 @@ class SessionManager {
       // On libère immédiatement la mémoire ; la session reste visible pour afficher l'erreur.
       await removeSandboxResources(session.id);
     }
+  }
+
+  /** Poste de travail : terminal, VS Code et fichiers de départ du lab. */
+  private async createWorkspace(session: Session, lab: LabDefinition, { name, network, labelsFor }: ProvisionContext, env: string[] = []) {
+    // VS Code (openvscode-server) écoute sur le port 3000 du poste. Il est publié sur
+    // 127.0.0.1 seulement (port choisi par Docker) et protégé par un jeton propre au lab.
+    const editorToken = randomBytes(24).toString("hex");
+    const container = await docker.createContainer({
+      name: name("poste"),
+      Hostname: "lab",
+      Image: config.workspace.name,
+      Env: [...env, `VSCODE_TOKEN=${editorToken}`, ...(config.editorProxy ? [`VSCODE_BASE_PATH=${editorPath(session.id)}`] : [])],
+      Labels: labelsFor("poste", "workspace"),
+      ExposedPorts: { "3000/tcp": {} },
+      HostConfig: { NetworkMode: network, PortBindings: { "3000/tcp": [{ HostIp: "127.0.0.1", HostPort: "" }] } },
+    });
+    await container.start();
+    session.workspaceId = container.id;
+    session.editor = await editorOf(container.id);
+    await writeFile(container.id, "/etc/lab-motd", motd(lab), "644");
+    // Fichiers de départ fournis par le lab (manifestes à compléter, exemples…).
+    for (const [file, content] of Object.entries(lab.files)) await writeFile(container.id, file, content);
+    return container.id;
+  }
+
+  /** Cluster kubeadm : un control plane et de 0 à 2 workers (cluster.ts). */
+  private async provisionKubernetes(session: Session, lab: LabDefinition, ctx: ProvisionContext) {
+    const nodes = labNodes(lab);
+    const nodeIds = new Map<string, string>();
+    const controlPlane = () => nodeIds.get("controlplane")!;
+    const joinToken = bootstrapToken();
+
+    // Tous les nœuds démarrent en même temps (systemd, containerd, kubelet).
+    await this.step(session, "nodes", async () => {
+      await Promise.all(
+        nodes.map(async (node) => {
+          const role = node === "controlplane" ? "controlplane" : "worker";
+          const container = await docker.createContainer(nodeContainer({ name: ctx.name(node), hostname: node, network: ctx.network, labels: ctx.labelsFor(node, role) }));
+          await container.start();
+          nodeIds.set(node, container.id);
+          await waitForNode(container.id);
+        }),
+      );
+    });
+
+    await this.step(session, "control-plane", () => initControlPlane(controlPlane(), joinToken, { untaint: lab.cluster.workers === 0 }));
+
+    await this.step(session, "workers", async () => {
+      await Promise.all(nodes.slice(1).map((node) => joinWorker(nodeIds.get(node)!, node, joinToken)));
+    });
+
+    await this.step(session, "workspace", async () => {
+      // Réseau des Pods immédiat (sans attendre kindnet), puis kubeconfig admin du cluster.
+      await bootstrapPodNetwork(controlPlane(), nodes.map((n) => ({ name: n, id: nodeIds.get(n)! })));
+      const kubeconfig = await readAdminKubeconfig(controlPlane());
+      const id = await this.createWorkspace(session, lab, ctx, [`KUBECONFIG=${KUBECONFIG}`]);
+      await writeFile(id, KUBECONFIG, kubeconfig, "600");
+    });
+
+    await this.step(session, "cluster-ready", async () => {
+      const expectedNodes = 1 + lab.cluster.workers;
+      // Tous les nœuds Ready + compte de service "default" créé (sinon la création de Pods échoue).
+      const script = `test "$(kubectl get nodes --no-headers 2>/dev/null | grep -c ' Ready')" -eq ${expectedNodes} && kubectl get serviceaccount default >/dev/null 2>&1`;
+      for (let i = 0; i < 120; i++) {
+        const res = await execCapture(session.workspaceId!, ["bash", "-c", script]);
+        if (res.exitCode === 0) return;
+        if (session.destroyed) return;
+        await sleep(1000);
+      }
+      throw new Error("Le cluster n'est pas devenu prêt en 2 minutes.");
+    });
+  }
+
+  /** Wazuh : indexer, manager et une machine surveillée (wazuh.ts). */
+  private async provisionWazuh(session: Session, lab: LabDefinition, ctx: ProvisionContext) {
+    const ids = {} as Record<(typeof WAZUH_MACHINES)[number], string>;
+    const stopped = () => session.destroyed;
+
+    await this.step(session, "machines", async () => {
+      await Promise.all([
+        ...WAZUH_MACHINES.map(async (machine) => {
+          const container = await docker.createContainer(wazuhContainer({ name: ctx.name(machine), machine, network: ctx.network, labels: ctx.labelsFor(machine, machine) }));
+          await container.start();
+          ids[machine] = container.id;
+        }),
+        this.createWorkspace(session, lab, ctx),
+      ]);
+      await startWazuh(ids, session.workspaceId!);
+    });
+    await this.step(session, "indexer", () => waitForIndexer(session.workspaceId!, stopped));
+    await this.step(session, "manager", () => startManager(ids, session.workspaceId!, stopped));
+    await this.step(session, "agent", () => enrollAgent(ids, session.workspaceId!, stopped));
+    await this.step(session, "detection", () => waitForDetection(ids, session.workspaceId!, stopped));
   }
 
   async checkTask(id: string, index: number, answer?: string) {

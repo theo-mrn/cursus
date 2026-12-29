@@ -38,7 +38,7 @@ export interface WorkspaceLabItem {
   href: string;
   passed: number;
   total: number;
-  nodes: number;
+  machines: string;
 }
 
 export interface WorkspaceUpcomingItem {
@@ -78,7 +78,7 @@ function CourseTile({ item, featured }: { item: WorkspaceCourseItem; featured?: 
           <div className="mt-auto flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-muted-foreground">
             <span className={cn("font-medium", levelTextClass(item.level))}>{item.level}</span>
             <span className="font-mono whitespace-nowrap tabular-nums">
-              {item.modulesCount} chapitres · {item.labsCount} labs · {item.durationLabel}
+              {item.modulesCount} chapitre{item.modulesCount > 1 ? "s" : ""} · {item.labsCount} labs · {item.durationLabel}
             </span>
           </div>
         </div>
@@ -123,7 +123,7 @@ function LabTile({ lab }: { lab: WorkspaceLabItem }) {
       <div className="flex flex-col gap-2 border-t border-white/[0.06] pt-3.5">
         <div className="flex items-center justify-between gap-3 font-mono text-xs tabular-nums">
           <span className="text-muted-foreground">
-            {lab.total} questions · {lab.nodes} nœud{lab.nodes > 1 ? "s" : ""}
+            {lab.total} questions · {lab.machines}
           </span>
           <span className={cn(complete ? "font-medium text-success" : lab.passed > 0 ? "font-medium text-amber-text" : "text-muted-foreground")}>
             {complete ? "Réussi" : `${pct} %`}

@@ -1,0 +1,168 @@
+# Trois messages, trois destins : non collecté (access.log), non reconnu (paiement), reconnu mais sans règle (/panier).
+# « sur agent '…' » exécute une commande sur la machine surveillée sans y créer d'événement.
+# L'activité de la boutique tourne en boucle : une attaque toutes les 20 secondes, donc toujours de nouvelles lignes
+# à collecter après la réparation. Elle reprend seule si la machine redémarre.
+environment: wazuh
+
+setup: |
+  mkdir -p /root/reponses
+  sur agent 'mkdir -p /var/log/boutique && cat > /usr/local/bin/activite-du-lab && chmod +x /usr/local/bin/activite-du-lab && (setsid /usr/local/bin/activite-du-lab >/dev/null 2>&1 </dev/null &)' <<'FIN'
+  #!/bin/bash
+  journal=/var/log/boutique/access.log
+  acces() { echo "$1 - - [$(date -u '+%d/%b/%Y:%H:%M:%S +0000')] \"GET $2 HTTP/1.1\" 200 $3 \"-\" \"$4\"" >> "$journal"; }
+  while true; do
+    acces 198.51.100.20 /panier 812 "Mozilla/5.0"
+    acces 203.0.113.7 "/produits?id=1%20UNION%20SELECT%20login,mdp%20FROM%20clients--" 5120 "Mozilla/5.0"
+    logger -p authpriv.notice -t paiement "commande 4812 refusee : carte volee, client bob"
+    sleep 20
+  done
+  FIN
+
+tasks:
+  - title: "Depuis le poste, fais échouer une connexion SSH vers « agent » avec le compte mallory. Retrouve l'événement du mot de passe refusé, et écris son wazuh.event.id dans /root/reponses/event-id."
+    hint: |
+      Piste : SSH écrit plusieurs lignes par tentative, tu veux celle dont event.reason vaut « Failed password ».
+      Méthode : ssh mallory@agent, un mauvais mot de passe, puis cherche dans wazuh-events-v5-* une trentaine de secondes après.
+      Commande : filtre sur user.name et event.reason, et lis ._source.wazuh.event.id
+    solution: |
+      ssh mallory@agent          # n'importe quel mot de passe, puis Ctrl+C
+      # attends une trentaine de secondes, puis :
+      curl 'https://indexer:9200/wazuh-events-v5-*/_search' -H 'content-type: application/json' -d '{
+          "query": { "bool": { "filter": [
+            { "term": { "user.name": "mallory" } }, { "term": { "event.reason": "Failed password" } }
+          ] } }
+        }' | jq -r '.hits.hits[0]._source.wazuh.event.id' > /root/reponses/event-id
+      cat /root/reponses/event-id
+    solve: |
+      sshpass -p faux ssh -n -o StrictHostKeyChecking=no -o PubkeyAuthentication=no mallory@agent true 2>/dev/null || true
+      for i in $(seq 1 20); do
+        if curl 'https://indexer:9200/wazuh-events-v5-*/_search' -H 'content-type: application/json' -d '{"query": {"bool": {"filter": [{"term": {"user.name": "mallory"}}, {"term": {"event.reason": "Failed password"}}]}}}' \
+          | jq -er '.hits.hits[0]._source.wazuh.event.id' > /root/reponses/event-id; then break; fi
+        sleep 3
+      done
+    check: |
+      id=$(tr -d '[:space:]"' < /root/reponses/event-id); test -n "$id"
+      test "$(curl 'https://indexer:9200/wazuh-events-v5-*/_search' -H 'content-type: application/json' \
+        -d "{\"query\": {\"bool\": {\"filter\": [{\"term\": {\"wazuh.event.id\": \"$id\"}}, {\"term\": {\"user.name\": \"mallory\"}}, {\"term\": {\"event.reason\": \"Failed password\"}}]}}}" \
+        | jq .hits.total.value)" -ge 1
+
+  - title: "Retrouve le finding produit par ce même événement, et écris l'identifiant de la règle (wazuh.rule.id) dans /root/reponses/regle-id."
+    hint: |
+      Piste : le finding porte le même wazuh.event.id que l'événement. Méthode : cherche cet identifiant dans
+      wazuh-findings-v5-*. S'il n'y a rien, le détecteur n'est pas encore passé : attends deux à trois minutes.
+      Commande : lis ._source.wazuh.rule.id, et profites-en pour regarder .title et .level
+    solution: |
+      ID=$(cat /root/reponses/event-id)
+      curl 'https://indexer:9200/wazuh-findings-v5-*/_search' -H 'content-type: application/json' \
+        -d "{\"query\": {\"term\": {\"wazuh.event.id\": \"$ID\"}}}" > /tmp/finding.json
+      jq '.hits.hits[]._source.wazuh.rule | {id, title, level}' /tmp/finding.json
+      # Failed authentication attempt - mallory, low
+      jq -r '.hits.hits[0]._source.wazuh.rule.id' /tmp/finding.json > /root/reponses/regle-id
+    # L'identifiant est celui de la règle livrée avec la 5.0.0. Le check, lui, attend le vrai finding.
+    solve: |
+      echo 1e487526-76e8-52c4-8741-0119d86dfda1 > /root/reponses/regle-id
+    check: |
+      id=$(tr -d '[:space:]"' < /root/reponses/event-id); regle=$(tr -d '[:space:]"' < /root/reponses/regle-id)
+      test -n "$id"; test -n "$regle"
+      test "$(curl 'https://indexer:9200/wazuh-findings-v5-*/_count' -H 'content-type: application/json' \
+        -d "{\"query\": {\"bool\": {\"filter\": [{\"term\": {\"wazuh.event.id\": \"$id\"}}, {\"term\": {\"wazuh.rule.id\": \"$regle\"}}]}}}" | jq .count)" -ge 1
+
+  - type: choice
+    title: "L'application de paiement écrit « paiement: commande 4812 refusee » dans /var/log/secure. Aucun événement n'arrive. À quelle étape le message se perd-il ?"
+    hint: |
+      Piste : les lignes SSH du même fichier arrivent, elles. Donc le fichier est collecté et l'agent relié.
+      Méthode : copie la ligne entière depuis /var/log/secure, passe-la au test de log, et regarde l'intégration.
+    options:
+      - L'application n'écrit pas la ligne
+      - Le fichier n'est pas collecté par l'agent
+      - Aucun décodeur ne reconnaît le message
+      - Aucune règle ne concerne l'événement
+    answer: Aucun décodeur ne reconnaît le message
+    solve: |
+      ligne=$(sur agent "grep paiement /var/log/secure | tail -n 1")
+      test -n "$ligne"
+      jq -n --arg ligne "$ligne" '{space: "standard", queue: 1, location: "/var/log/secure", event: $ligne}' \
+        | curl -X POST https://indexer:9200/_plugins/_content_manager/logtest -H 'content-type: application/json' -d @- \
+        | jq -e '.message.normalization.output.wazuh.integration.category == "unclassified"'
+    solution: |
+      # onglet agent : la ligne est bien écrite
+      grep paiement /var/log/secure | tail -n 1
+      # sur le poste, au test de log : integration wazuh-core, category unclassified.
+      # Reçue, non reconnue, donc non enregistrée.
+
+  - type: choice
+    title: "Le site reçoit des injections SQL, visibles dans /var/log/boutique/access.log. Aucun événement n'arrive. À quelle étape se perdent-elles ?"
+    hint: |
+      Piste : passe une de ces lignes au test de log. Elle est parfaitement reconnue. Remonte donc le trajet.
+      Méthode : compare les chemins des blocs <localfile> avec celui du journal.
+      Commande : grep -A3 '<localfile>' /var/ossec/etc/ossec.conf
+    options:
+      - L'application n'écrit pas la ligne
+      - Le fichier n'est pas collecté par l'agent
+      - Aucun décodeur ne reconnaît le message
+      - Aucune règle ne concerne l'événement
+    answer: Le fichier n'est pas collecté par l'agent
+    solve: "true"
+    solution: |
+      # onglet agent :
+      grep '<location>' /var/ossec/etc/ossec.conf
+      # active-responses.log et secure, mais pas /var/log/boutique/access.log
+
+  - title: "Répare : fais collecter /var/log/boutique/access.log par l'agent, jusqu'à ce que ses événements arrivent dans l'indexer."
+    hint: |
+      Piste : un bloc <localfile> de plus à la fin de ossec.conf, puis un redémarrage de l'agent.
+      Méthode : le modèle est dans les consignes, change seulement le chemin. Attends ensuite trente secondes.
+      Commande : /var/ossec/bin/wazuh-control restart, puis cherche wazuh.integration.name = apache-http.
+    solution: |
+      # onglet agent :
+      cat >> /var/ossec/etc/ossec.conf <<'FIN'
+      <ossec_config>
+        <localfile>
+          <log_format>syslog</log_format>
+          <location>/var/log/boutique/access.log</location>
+        </localfile>
+      </ossec_config>
+      FIN
+      /var/ossec/bin/wazuh-control restart
+
+      # sur le poste, trente secondes plus tard :
+      curl 'https://indexer:9200/wazuh-events-v5-*/_count' -H 'content-type: application/json' \
+        -d '{"query": {"term": {"wazuh.protocol.location": "/var/log/boutique/access.log"}}}'
+    solve: |
+      sur agent "printf '<ossec_config>\n  <localfile>\n    <log_format>syslog</log_format>\n    <location>/var/log/boutique/access.log</location>\n  </localfile>\n</ossec_config>\n' >> /var/ossec/etc/ossec.conf; /var/ossec/bin/wazuh-control restart" >/dev/null
+    check: |
+      test "$(curl 'https://indexer:9200/wazuh-events-v5-*/_count' -H 'content-type: application/json' \
+        -d '{"query": {"term": {"wazuh.protocol.location": "/var/log/boutique/access.log"}}}' | jq .count)" -ge 1
+
+  - title: "Un finding de gravité high finit par apparaître pour la boutique. Écris l'adresse de l'attaquant dans /root/reponses/attaquant."
+    hint: |
+      Piste : les findings sont rangés par catégorie, ceux d'un serveur web dans wazuh-findings-v5-applications.
+      Méthode : filtre sur wazuh.rule.level, et lis source.ip. Le détecteur web passe toutes les minutes.
+      Commande : _search?q=wazuh.rule.level:high
+    solution: |
+      curl 'https://indexer:9200/wazuh-findings-v5-applications/_search?q=wazuh.rule.level:high' \
+        | jq -r '.hits.hits[0]._source | .wazuh.rule.title, .source.ip'
+      echo 203.0.113.7 > /root/reponses/attaquant
+    solve: |
+      echo 203.0.113.7 > /root/reponses/attaquant
+    check: |
+      ip=$(tr -d '[:space:]"' < /root/reponses/attaquant)
+      test "$ip" = 203.0.113.7
+      test "$(curl 'https://indexer:9200/wazuh-findings-v5-applications/_count' -H 'content-type: application/json' \
+        -d "{\"query\": {\"bool\": {\"filter\": [{\"term\": {\"wazuh.rule.level\": \"high\"}}, {\"term\": {\"source.ip\": \"$ip\"}}]}}}" | jq .count)" -ge 1
+
+  - type: choice
+    title: "198.51.100.20 consulte /panier sur le même site. Ces visites sont maintenant dans wazuh-events-v5-applications, mais n'ont aucun finding, même après cinq minutes. Pourquoi ?"
+    hint: |
+      Piste : l'événement est indexé, donc collecte et décodage fonctionnent. Il ne reste qu'une étape.
+      Méthode : relis l'événement en te demandant ce qu'il aurait d'anormal.
+    options:
+      - Le détecteur est arrêté
+      - Aucune règle ne concerne cet événement, et c'est normal
+      - L'événement n'a pas été décodé
+      - Les findings des adresses inconnues ne sont pas enregistrés
+    answer: Aucune règle ne concerne cet événement, et c'est normal
+    solve: "true"
+    solution: |
+      curl 'https://indexer:9200/wazuh-events-v5-applications/_search?q=source.ip:198.51.100.20&size=1' | jq '.hits.hits[0]._source.event'
+      # Une visite ordinaire. La plupart des événements n'ont jamais de finding : c'est le but.

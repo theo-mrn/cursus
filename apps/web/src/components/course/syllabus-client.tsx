@@ -81,7 +81,7 @@ export function SyllabusFiltered({
       {totalLabs > 0 && (
         <div className="flex items-center justify-between gap-2 px-1">
           <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-            {modules.length} chapitres
+            {modules.length} chapitre{modules.length > 1 ? "s" : ""}
           </span>
           <div role="tablist" aria-label="Filtrer le programme" className="inline-flex items-center rounded-full border border-white/10 bg-background p-0.5">
             {(

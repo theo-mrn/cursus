@@ -1,0 +1,200 @@
+---
+title: L'architecture de Wazuh
+description: Agent, manager, indexer, dashboard. Qui collecte, qui traduit, qui détecte, qui affiche, et par quels ports tout ce monde se parle.
+type: video
+video: /videos/wazuh/architecture-wazuh.mp4
+duration: 18
+---
+
+On a vu la chaîne (collecter, normaliser, stocker, détecter, réagir) et les métiers de Wazuh. Il reste à savoir **quelle machine fait quoi**. C'est la question la plus rentable de tout le chapitre : le jour où une détection manque, savoir où regarder te fait gagner des heures.
+
+La vidéo en donne la carte en moins de deux minutes. Le texte la reprend lentement, puis on la vérifie sur un vrai Wazuh.
+
+## Quatre composants
+
+Une plateforme Wazuh réunit quatre logiciels. Trois sont centraux, le quatrième est installé partout.
+
+<Etapes>
+<Etape title="L'agent : le correspondant">
+Installé sur chaque machine à surveiller. Il lit les journaux, observe les fichiers, dresse l'inventaire, et envoie tout au manager. Il ne juge rien.
+</Etape>
+<Etape title="Le manager : le traducteur">
+Il reçoit tous les agents, vérifie leur identité, et transforme chaque message brut en un **événement** structuré, avec des champs nommés de la même façon partout. Il transmet ensuite à l'indexer. C'est aussi lui qui distribue la configuration et les ordres.
+</Etape>
+<Etape title="L'indexer : la mémoire, et l'œil">
+Un moteur de recherche, bâti sur OpenSearch. Il range les événements, et ses **détecteurs** leur appliquent les règles. Une correspondance produit un **finding**.
+</Etape>
+<Etape title="Le dashboard : l'écran">
+Une interface web. Elle interroge l'indexer pour les données, le manager pour l'état des agents, et affiche. Elle ne collecte ni ne détecte rien.
+</Etape>
+</Etapes>
+
+<Encadre type="info" title="Une analogie : l'agence de presse">
+Les **agents** sont les correspondants sur le terrain, chacun racontant avec ses mots. Le **manager** est le bureau de traduction : il ramène toutes les dépêches au même format. L'**indexer** est la salle des archives, où des documentalistes relisent les nouvelles dépêches toutes les deux minutes avec une liste de sujets sensibles. Le **dashboard** est la vitrine. Si la vitrine casse, les archives continuent de se remplir.
+</Encadre>
+
+## Le trajet, d'un bout à l'autre
+
+```text
+ machine surveillée            manager                       indexer
+┌──────────────────┐   ┌─────────────────────┐   ┌──────────────────────────────┐
+│ /var/log/secure  │   │ remoted   (reçoit)  │   │ wazuh-events-v5-*            │
+│       │          │   │    │                │   │    │                         │
+│  logcollector    │   │    ▼                │   │    ▼  toutes les 2 minutes   │
+│       │          │   │ analysisd (traduit) │──▶│ détecteurs (règles)          │
+│    agentd  ──────┼──▶│                     │   │    │                         │
+└──────────────────┘   └─────────────────────┘   │    ▼                         │
+        1517 / HTTPS          9200 / HTTPS       │ wazuh-findings-v5-*          │
+                                                 └──────────────────────────────┘
+```
+
+Suis une ligne. SSH écrit dans `/var/log/secure`. L'agent la lit, l'envoie avec les suivantes. Le manager la reçoit et la décode. L'événement obtenu est écrit dans l'indexer, dans un index `wazuh-events-v5-…`. Un peu plus tard, un détecteur passe, compare l'événement à ses règles, et écrit s'il y a lieu un document dans `wazuh-findings-v5-…`.
+
+Retiens surtout **les deux temps**. D'abord l'événement arrive. **Ensuite** il est examiné. Entre les deux, il existe dans l'indexer sans qu'aucune détection n'ait eu lieu. Si tu regardes trop tôt, tu croiras à une panne.
+
+<Encadre type="attention" title="Le piège venu de la version 4">
+Avant la version 5, le manager décodait **et** appliquait les règles, à l'arrivée du message. Beaucoup de schémas en ligne le montrent encore. Aujourd'hui le manager traduit, et la détection se fait **dans l'indexer**. Conséquence directe : une règle qui ne se déclenche pas ne se dépanne plus au même endroit qu'un événement mal décodé.
+</Encadre>
+
+## Les ports : la carte à garder sous la main
+
+Chaque flèche du schéma est une connexion, avec un sens et un port. C'est ce tableau que te demandera la personne qui gère le pare-feu.
+
+| Qui appelle | Qui répond | Port | Pour quoi |
+| --- | --- | --- | --- |
+| agent | manager | **1517** | tout : enrôlement, événements, inventaire, ordres (HTTPS) |
+| manager | indexer | **9200** | écrire les événements, lire les règles et décodeurs |
+| dashboard | indexer | **9200** | chercher et afficher |
+| dashboard, toi | manager | **55000** | API : agents, groupes, configuration |
+| toi | dashboard | **443** | l'interface web |
+| manager | manager | 1516 | entre managers d'un même cluster |
+| indexer | indexer | 9300 | entre indexers d'un même cluster |
+| agent **4.x** | manager | 1514, 1515 | anciens agents seulement |
+
+Deux lignes méritent une pause.
+
+**Tout l'agent passe par 1517.** Un seul port à ouvrir, dans un seul sens, de l'agent vers le manager. Les ports 1514 et 1515 ne servent qu'à la compatibilité : si tu n'as aucun agent 4.x, ils n'ont pas à être accessibles.
+
+**Le manager lit aussi dans l'indexer.** On imagine un flux à sens unique, mais les décodeurs et les règles sont rangés dans l'indexer, et le manager vient y chercher les siens. Tant qu'il ne les a pas, il ne sait rien décoder. On en verra un effet spectaculaire à la leçon 7.
+
+## Vérifier la carte sur un vrai Wazuh
+
+Ouvre le playground **Wazuh**. Il contient un poste de travail et trois machines, `indexer`, `manager` et `agent`, avec un onglet pour chacune. Il n'y a pas de dashboard : tout se fera avec `curl`, ce qui oblige à comprendre ce que l'interface te cache d'habitude.
+
+Sur la machine **manager**, demande quels ports sont ouverts :
+
+```bash
+$ ss -tln
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port
+LISTEN 0      2048         0.0.0.0:55000      0.0.0.0:*
+LISTEN 0      128          0.0.0.0:1514       0.0.0.0:*
+LISTEN 0      128          0.0.0.0:1515       0.0.0.0:*
+LISTEN 0      128          0.0.0.0:1517       0.0.0.0:*
+LISTEN 0      100       172.19.0.4:1516       0.0.0.0:*
+LISTEN 0      4096      127.0.0.11:42175      0.0.0.0:*
+LISTEN 0      2048            [::]:55000         [::]:*
+```
+
+On retrouve le tableau : 1517 pour les agents, 1514 et 1515 pour les anciens, 1516 pour le cluster, 55000 pour l'API. (La ligne `127.0.0.11` est le DNS interne de Docker, propre au lab.)
+
+Même question sur **indexer** :
+
+```bash
+$ ss -tln
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port
+LISTEN 0      4096      127.0.0.11:40603      0.0.0.0:*
+LISTEN 0      4096               *:9300             *:*
+LISTEN 0      4096               *:9200             *:*
+```
+
+Depuis le **poste**, présente-toi à l'indexer :
+
+```bash
+$ curl https://indexer:9200
+{
+  "name" : "indexer",
+  "cluster_name" : "wazuh-cluster",
+  "cluster_uuid" : "fDTphFQRS1Cot0xK8zvuNg",
+  "version" : {
+    "distribution" : "opensearch",
+    "number" : "3.6.0",
+    …
+  },
+  "tagline" : "The OpenSearch Project: https://opensearch.org/"
+}
+```
+
+`"distribution" : "opensearch"` : l'indexer **est** un OpenSearch, avec des modules Wazuh en plus. Tout ce que tu apprendras sur les requêtes OpenSearch s'applique ici.
+
+<Encadre type="info" title="Où est passé le mot de passe ?">
+Sur le poste du lab, `curl` trouve les identifiants dans `~/.netrc` et fait confiance à l'autorité de certification du lab. Ailleurs, tu écrirais `curl -u admin --cacert root-ca.pem https://…`. Évite l'option `-k`, que tu verras dans tous les tutoriels : elle désactive la vérification du certificat, donc la garantie de parler au bon serveur.
+</Encadre>
+
+Enfin, demande au manager quels agents il connaît. Son API veut d'abord un jeton :
+
+```bash
+$ TOKEN=$(curl -X POST 'https://manager:55000/security/user/authenticate?raw=true')
+$ curl -H "Authorization: Bearer $TOKEN" 'https://manager:55000/agents' | jq '.data.affected_items[] | {id, name, status, ip, version}'
+{
+  "id": "001",
+  "name": "agent",
+  "status": "active",
+  "ip": "172.19.0.5",
+  "version": "v5.0.0"
+}
+```
+
+Tu viens de parler aux deux API de Wazuh. **9200** répond aux questions sur les **données** (« que s'est-il passé ? »), **55000** aux questions sur la **plateforme** (« qui est connecté ? »). Se tromper d'API est l'erreur la plus commune des premières semaines.
+
+## Que se passe-t-il si l'un tombe ?
+
+C'est la meilleure façon de vérifier qu'on a compris qui fait quoi.
+
+| En panne | Ce qui s'arrête | Ce qui continue |
+| --- | --- | --- |
+| **un agent** | la surveillance de cette machine | tout le reste |
+| **le manager** | la réception et le décodage ; les agents gardent un peu en mémoire, puis jettent | la recherche dans l'historique, la détection sur ce qui est déjà indexé |
+| **l'indexer** | le stockage, la détection, l'affichage | la collecte par les agents, tant que les files d'attente tiennent |
+| **le dashboard** | l'affichage | **tout** : collecte, décodage, détection |
+
+La dernière ligne surprend. « Le dashboard ne répond plus » n'est pas « Wazuh est en panne ». Et l'inverse est vrai aussi : un dashboard impeccable peut afficher les données d'il y a trois jours.
+
+## Une machine ou quinze
+
+Pour apprendre, ou pour une petite structure, les trois composants centraux tiennent sur **un seul serveur** : c'est l'installation tout-en-un. Quand le nombre d'agents grandit, on les sépare, puis on en met plusieurs de chaque : des managers derrière un répartiteur de charge, des indexers qui se partagent les données.
+
+Le schéma ne change pas pour autant. Même un manager isolé se considère comme un cluster d'une seule machine :
+
+```bash
+$ /var/wazuh-manager/bin/cluster_control -l
+NAME     TYPE    VERSION  ADDRESS
+manager  master  5.0.0    manager
+```
+
+## Essaie
+
+Dans le playground Wazuh :
+
+1. Depuis le poste, lance `curl https://manager:55000/`. Que répond-il, et qu'est-ce que ça prouve malgré l'erreur ?
+2. Trouve l'état de santé de l'indexer : `curl 'https://indexer:9200/_cluster/health?pretty'`. Combien de nœuds ?
+3. Un collègue te dit : « l'agent est actif, mais je ne vois aucune détection depuis une minute ». Donne trois explications possibles, dans l'ordre du trajet.
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. `Unauthorized` : le service est vivant, le réseau passe, il te manque seulement le jeton. Une erreur 401 est une bonne nouvelle quand on cherche une panne réseau. 2. Un nœud, statut `green`. 3. La source n'est pas collectée ; l'événement est arrivé mais le détecteur n'est pas encore passé (jusqu'à deux minutes) ; l'événement a été examiné et aucune règle ne le concerne.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Chercher les détections sur le manager.** Elles sont dans l'indexer, index `wazuh-findings-v5-*`.
+- **Regarder trop tôt.** Les détecteurs passent toutes les deux minutes.
+- **Confondre les deux API.** Données : 9200. Agents et configuration : 55000.
+- **Ouvrir 1514 et 1515 par habitude.** Inutiles sans agent 4.x.
+- **Juger la plateforme sur le dashboard.** Il ne montre que ce qu'il arrive à lire.
+
+## À retenir
+
+- L'**agent** collecte, le **manager** traduit, l'**indexer** garde et détecte, le **dashboard** affiche.
+- Un événement arrive **puis** est examiné, en deux temps séparés de deux minutes au plus en général.
+- Un seul port pour les agents : **1517**, toujours de l'agent vers le manager.
+- Deux API : **9200** pour les données, **55000** pour la plateforme.
+- L'indexer est un OpenSearch ; ses compétences se réutilisent ailleurs.

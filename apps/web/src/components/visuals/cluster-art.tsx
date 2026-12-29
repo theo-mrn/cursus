@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { Check } from "lucide-react";
 
 /** Mini-anneau de progression vectoriel (0–100). */
@@ -78,8 +79,27 @@ export function ChapterProgressCircle({ done, total }: { done: number; total: nu
   );
 }
 
-/** Schéma de topologie réel pour les Playgrounds (1 ou N nœuds). */
-export function TopologyDiagram({ nodes }: { nodes: string[] }) {
+/** Schéma de topologie réel pour les Playgrounds : 1 ou N nœuds, ou une chaîne de machines (Wazuh). */
+export function TopologyDiagram({ nodes, chain = false }: { nodes: string[]; chain?: boolean }) {
+  if (chain) {
+    // Sens de circulation des événements : de la machine surveillée vers le stockage.
+    return (
+      <div className="flex items-center justify-center rounded-xl border border-white/[0.07] bg-background px-4 py-5">
+        {[...nodes].reverse().map((node, i) => (
+          <Fragment key={node}>
+            {i > 0 && (
+              <svg viewBox="0 0 28 36" fill="none" className="h-9 w-7 shrink-0" aria-hidden>
+                <line x1="0" y1="18" x2="28" y2="18" stroke="rgba(255,255,255,0.2)" strokeWidth="1" />
+                <circle cx="14" cy="18" r="2.2" fill="#ffb224" />
+              </svg>
+            )}
+            <span className="rounded-lg border border-white/12 bg-card px-2.5 py-2 font-mono text-xs text-foreground/90">{node}</span>
+          </Fragment>
+        ))}
+      </div>
+    );
+  }
+
   const control = nodes[0] ?? "controlplane";
   const workers = nodes.slice(1);
 

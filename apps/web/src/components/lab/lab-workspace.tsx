@@ -23,6 +23,7 @@ import { checkLabTask, resetLabProgress } from "@/app/actions";
 import { AssistantGlyph } from "@/components/assistant/assistant-mark";
 import { useAssistant } from "@/components/assistant/assistant-provider";
 import { TerminalIcon } from "@/components/icons/cursus-icons";
+import { PanelLoader } from "@/components/loading/skeletons";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -37,6 +38,7 @@ import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { LabInfo } from "@/lib/content/labs";
+import { ENVIRONMENTS } from "@/lib/environments";
 import { formatClock } from "@/lib/format";
 import { useNumberPref } from "@/lib/prefs";
 import { cn } from "@/lib/utils";
@@ -45,11 +47,11 @@ import { NodeTerminals } from "./node-terminals";
 import { Solution } from "./solution";
 import { useSandboxSession } from "./use-sandbox-session";
 
-const EditorPanel = dynamic(() => import("./editor-panel").then((m) => m.EditorPanel), { ssr: false });
-const BrowserPanel = dynamic(() => import("./browser-panel").then((m) => m.BrowserPanel), { ssr: false });
+const EditorPanel = dynamic(() => import("./editor-panel").then((m) => m.EditorPanel), { ssr: false, loading: () => <PanelLoader label="Ouverture de l'éditeur…" /> });
+const BrowserPanel = dynamic(() => import("./browser-panel").then((m) => m.BrowserPanel), { ssr: false, loading: () => <PanelLoader label="Ouverture du navigateur…" /> });
 
 type Feedback = { kind: "ok" | "ko" | "error"; message: string };
-/** Après un lab réussi, délai avant l'arrêt automatique du cluster. */
+/** Après un lab réussi, délai avant l'arrêt automatique de l'environnement. */
 const LAB_DONE_AUTO_STOP_MS = 5 * 60_000;
 
 type Lab = Omit<LabInfo, "lesson"> & { courseHref?: string; next?: { href: string; title: string } };
@@ -69,7 +71,7 @@ const TAB_ICON: Record<WorkTab, React.ComponentType<{ className?: string }>> = {
 
 /**
  * Espace de lab : les questions une par une à gauche (QCM, réponse à saisir ou
- * tâche à réaliser dans le cluster), le terminal à droite. Un playground n'a
+ * tâche à réaliser dans l'environnement), le terminal à droite. Un playground n'a
  * pas de questions : le terminal prend toute la place.
  */
 export function LabWorkspace({
@@ -105,7 +107,7 @@ export function LabWorkspace({
   const [split, setSplit] = useNumberPref("lab-split", SPLIT_DEFAULT, SPLIT_MIN, SPLIT_MAX);
   const [dragSplit, setDragSplit] = useState<number | null>(null);
   const splitRef = useRef<HTMLDivElement>(null);
-  /** Nouveau cluster et questions remises à zéro. */
+  /** Nouvel environnement et questions remises à zéro. */
   function reset() {
     void recreate(async () => {
       if (!lab.playground) await resetLabProgress(lab.id);
@@ -138,7 +140,7 @@ export function LabWorkspace({
     setBriefOpen(briefDefault);
   }
 
-  // L'assistant voit la question en cours et peut lire l'état du cluster de cette session.
+  // L'assistant voit la question en cours et peut lire l'état de l'environnement de cette session.
   const assistant = useAssistant();
   const { setLabState } = assistant;
   useEffect(() => {
@@ -173,7 +175,7 @@ export function LabWorkspace({
 
   const showSummary = allDone && selected === null;
 
-  // Lab réussi : le cluster ne sert plus, il s'arrête tout seul après un délai (on peut encore regarder).
+  // Lab réussi : l'environnement ne sert plus, il s'arrête tout seul après un délai (on peut encore regarder).
   useEffect(() => {
     if (!allDone || phase !== "ready") return;
     const t = setTimeout(() => void stop(), LAB_DONE_AUTO_STOP_MS);
@@ -212,6 +214,8 @@ export function LabWorkspace({
   }, []);
 
   const nodes = lab.nodes;
+  // L'onglet « Navigateur » ne sert qu'aux applis exposées par un cluster.
+  const tabs: WorkTab[] = ENVIRONMENTS[lab.environment].browser ? ["terminal", "editor", "browser"] : ["terminal", "editor"];
 
   // Barre d'action de la colonne des questions : navigation à gauche, action principale à droite.
   const questionBar = (className?: string) =>
@@ -260,7 +264,7 @@ export function LabWorkspace({
             </Button>
           }
         />
-        <TooltipContent>{lab.playground ? "Nouveau cluster" : "Nouveau cluster et questions remises à zéro"}</TooltipContent>
+        <TooltipContent>{lab.playground ? "Nouvel environnement" : "Nouvel environnement et questions remises à zéro"}</TooltipContent>
       </Tooltip>
       {ready && (
         <Tooltip>
@@ -294,7 +298,7 @@ export function LabWorkspace({
             }
           />
           <DropdownMenuContent align="start" className="w-40">
-            {(["terminal", "editor", "browser"] as const).map((t) => {
+            {tabs.map((t) => {
               const Icon = TAB_ICON[t];
               const isActive = tab === t;
               return (
@@ -316,20 +320,22 @@ export function LabWorkspace({
       <div className="relative min-h-0 flex-1">
         {ready && session ? (
           <>
-            {/* Les trois restent montés : changer d'onglet ne coupe pas le shell. */}
+            {/* Tous restent montés : changer d'onglet ne coupe pas le shell. */}
             <div className={cn("absolute inset-0", tab !== "terminal" && "invisible")}>
-              <NodeTerminals key={session.id} sessionId={session.id} nodes={nodes} />
+              <NodeTerminals key={session.id} sessionId={session.id} nodes={nodes} environment={lab.environment} />
             </div>
             <div className={cn("absolute inset-0", tab !== "editor" && "invisible")}>
               <EditorPanel key={session.id} editor={session.editor} active={tab === "editor"} />
             </div>
-            <div className={cn("absolute inset-0", tab !== "browser" && "invisible")}>
-              <BrowserPanel sessionId={session.id} nodes={nodes} active={tab === "browser"} />
-            </div>
+            {tabs.includes("browser") && (
+              <div className={cn("absolute inset-0", tab !== "browser" && "invisible")}>
+                <BrowserPanel sessionId={session.id} nodes={nodes} active={tab === "browser"} />
+              </div>
+            )}
           </>
         ) : (
           <div className="flex h-full items-center justify-center overflow-y-auto p-6">
-            <EnvironmentState phase={phase} session={session} error={error} onRetry={restart} />
+            <EnvironmentState environment={lab.environment} phase={phase} session={session} error={error} onRetry={restart} />
           </div>
         )}
       </div>
@@ -425,7 +431,7 @@ export function LabWorkspace({
                   <CardTitle className="text-xl font-semibold tracking-tight">{lab.title}</CardTitle>
                   <CardDescription>
                     Toutes les questions sont validées. La leçon est marquée comme terminée.
-                    {phase === "ready" ? " Le cluster s'arrêtera tout seul dans 5 minutes." : " Le cluster est arrêté."}
+                    {phase === "ready" ? " L'environnement s'arrêtera tout seul dans 5 minutes." : " L'environnement est arrêté."}
                   </CardDescription>
                 </CardHeader>
                 <CardContent>
@@ -460,7 +466,7 @@ export function LabWorkspace({
                   </Button>
                   {phase === "ready" && (
                     <Button variant="ghost" onClick={() => void stop()} className="text-muted-foreground">
-                      Arrêter le cluster maintenant
+                      Arrêter l&apos;environnement maintenant
                     </Button>
                   )}
                 </CardFooter>
@@ -561,7 +567,7 @@ export function LabWorkspace({
                         variant="link"
                         size="xs"
                         className="h-auto px-0 text-foreground"
-                        onClick={() => assistant.ask(`J'ai essayé la question ${current + 1} mais ce n'est pas validé (« ${fb.message} »). Tu peux regarder mon cluster et me donner une piste ?`)}
+                        onClick={() => assistant.ask(`J'ai essayé la question ${current + 1} mais ce n'est pas validé (« ${fb.message} »). Tu peux regarder mon environnement et me donner une piste ?`)}
                       >
                         <AssistantGlyph className="size-3.5" data-icon="inline-start" />
                         Demander une piste à l&apos;assistant

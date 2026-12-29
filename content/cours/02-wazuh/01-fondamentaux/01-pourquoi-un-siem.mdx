@@ -1,0 +1,182 @@
+---
+title: Pourquoi un SIEM ?
+description: Dix machines, des milliers de lignes, une intrusion. Ce que les journaux savent, pourquoi personne ne les lit, et ce que SIEM, EDR et XDR apportent.
+duration: 15
+---
+
+Un serveur se fait compromettre un mardi à 3 h du matin. Quand quelqu'un s'en aperçoit, trois semaines plus tard, l'enquête commence par une surprise désagréable : **tout était écrit**. La première tentative de connexion, le compte utilisé, la commande lancée en root, le fichier modifié. Les machines avaient tout noté. Personne n'avait lu.
+
+Ce cours commence par ce paradoxe, parce que tout Wazuh en découle : l'information existe presque toujours, c'est la **détection** qui manque. Avant d'installer ou de configurer quoi que ce soit, on va voir ce que savent les journaux, pourquoi les lire à la main ne tient pas, et ce que recouvrent les sigles que tu croiseras partout : SIEM, EDR, XDR.
+
+## Ce qu'une machine sait déjà
+
+Voici un extrait réel de `/var/log/secure`, le journal d'authentification d'une machine Amazon Linux (sur Debian et Ubuntu, il s'appelle `/var/log/auth.log`) :
+
+```text title="/var/log/secure"
+Dec 29 14:48:58 agent sshd-session[1396]: Invalid user intrus from 172.19.0.4 port 33306
+Dec 29 14:49:00 agent sshd-session[1396]: Failed password for invalid user intrus from 172.19.0.4 port 33306 ssh2
+Dec 29 14:49:02 agent sshd-session[1396]: Connection closed by invalid user intrus 172.19.0.4 port 33306 [preauth]
+Dec 29 14:49:03 agent sshd-session[1398]: Failed password for invalid user intrus from 172.19.0.4 port 33316 ssh2
+Dec 29 14:49:06 agent sshd-session[1402]: Failed password for invalid user intrus from 172.19.0.4 port 33324 ssh2
+```
+
+Lis la deuxième ligne lentement. Elle répond à quatre questions d'enquêteur :
+
+| Question | Réponse dans la ligne |
+| --- | --- |
+| **Quand ?** | `Dec 29 14:49:00` |
+| **Où ?** | sur la machine `agent`, dans le service `sshd-session` |
+| **Qui, et d'où ?** | un utilisateur `intrus` qui n'existe pas, depuis `172.19.0.4` |
+| **Quoi ?** | un mot de passe refusé |
+
+Trois échecs en huit secondes, sur un compte qui n'existe pas : un humain qui a oublié son mot de passe ne fait pas ça. C'est un programme qui essaie.
+
+Un journal (*log*) n'est rien d'autre que ça : un programme qui note ce qu'il fait, une ligne à la fois. Et presque tout en produit :
+
+- **le système** : connexions, `sudo`, création de comptes, services démarrés ou arrêtés ;
+- **les applications** : serveur web, base de données, reverse proxy ;
+- **l'infrastructure** : pare-feu, orchestrateur, hébergeur cloud ;
+- **les outils de sécurité** eux-mêmes : antivirus, sonde réseau.
+
+## Pourquoi personne ne les lit
+
+Sur une machine, avec `grep`, ça marche. Tu peux compter les échecs de connexion en une commande :
+
+```bash
+$ grep -c 'Failed password' /var/log/secure
+3
+```
+
+Maintenant, passe à l'échelle d'une petite entreprise : dix serveurs, trente postes, un pare-feu. Quatre problèmes apparaissent, et aucun ne se règle avec un meilleur `grep`.
+
+### 1. Le volume
+
+Un serveur web moyennement fréquenté écrit facilement plusieurs centaines de milliers de lignes par jour. À raison d'une seconde par ligne, une journée de travail en couvre moins de trente mille. La lecture humaine est hors jeu avant même d'avoir commencé.
+
+### 2. La dispersion
+
+Un attaquant ne reste pas sur une machine. Il échoue sur la première, réussit sur la deuxième, rebondit vers la troisième. Vu depuis chaque machine, il ne s'est presque rien passé. **L'attaque n'existe que dans la vue d'ensemble**, et cette vue d'ensemble n'est écrite nulle part.
+
+### 3. Les formats
+
+La même idée, « quelqu'un s'est connecté », s'écrit de façon différente partout :
+
+```text
+Dec 29 14:52:11 web01 sshd-session[812]: Accepted password for alice from 10.0.4.18 port 50122 ssh2
+```
+
+```json
+{"time":"2026-12-29T14:52:11Z","action":"login","result":"SUCCESS","actor":{"email":"alice@exemple.fr"},"client_ip":"10.0.4.18"}
+```
+
+Windows ajoute sa propre version, avec un numéro (`4624`) et des dizaines de champs. Pour poser une question simple (« d'où se connecte alice ? »), il faut d'abord ramener tout le monde à un vocabulaire commun. Cette étape s'appelle la **normalisation**, et elle occupe une grande partie du travail d'un outil comme Wazuh. On lui consacrera un chapitre entier.
+
+### 4. La confiance
+
+Celui qui devient root sur une machine peut effacer ses traces :
+
+```bash
+$ sed -i '/intrus/d' /var/log/secure
+```
+
+Une commande, et les cinq lignes du début n'ont jamais existé. Un journal qui reste **uniquement** sur la machine attaquée est un témoin que l'attaquant peut faire taire. Une copie envoyée ailleurs, au fil de l'eau, change la donne : pour l'effacer, il faut attaquer aussi l'endroit où elle est rangée.
+
+<Encadre type="info" title="Cas réel : l'effacement se voit">
+Effacer un journal est en soi un événement. Un serveur qui se tait d'un coup, un fichier de log qui rétrécit, un agent qui ne répond plus : un bon système de détection surveille aussi **le silence**. On y revient au chapitre 11.
+</Encadre>
+
+## Ce qu'il faudrait : cinq étapes
+
+Pour transformer des lignes éparpillées en détection, il faut une chaîne. Elle est la même dans tous les produits, seuls les noms changent :
+
+<Etapes>
+<Etape title="Collecter">
+Un programme sur chaque machine lit les journaux dès qu'ils s'écrivent, et les envoie ailleurs.
+</Etape>
+<Etape title="Normaliser">
+Chaque ligne est découpée en champs qui portent le même nom partout : l'adresse d'origine s'appelle toujours `source.ip`, qu'elle vienne de SSH, de Windows ou d'un pare-feu.
+</Etape>
+<Etape title="Stocker et indexer">
+Les champs sont rangés dans un moteur de recherche. « Tout ce qu'a fait `172.19.0.4` depuis lundi » doit répondre en une seconde.
+</Etape>
+<Etape title="Détecter">
+Des règles examinent chaque événement et signalent ceux qui méritent un regard.
+</Etape>
+<Etape title="Réagir">
+Quelqu'un est prévenu, enquête, et parfois une action part toute seule : bloquer une adresse, désactiver un compte.
+</Etape>
+</Etapes>
+
+Retiens cet enchaînement. Quand on ouvrira Wazuh, chaque composant s'y rangera, et quand « ça ne détecte rien », c'est cette liste que tu descendras pour trouver le maillon cassé.
+
+## SIEM, EDR, XDR : qui fait quoi
+
+Ces sigles désignent des familles de produits. Les frontières sont floues, et le marketing n'aide pas, mais les idées de départ sont claires.
+
+**SIEM** (*Security Information and Event Management*) : la chaîne qu'on vient de décrire. Il reçoit des événements de **partout**, les normalise, les garde, et applique des règles. Sa force est la largeur : il voit le pare-feu, le cloud et les serveurs ensemble. Sa limite : il ne sait que ce qu'on lui envoie.
+
+**EDR** (*Endpoint Detection and Response*) : un agent installé sur chaque machine (*endpoint*), qui observe ce qui s'y passe vraiment, processus, fichiers, connexions, et peut **agir** dessus. Sa force est la profondeur. Sa limite : il ne voit rien des équipements où il n'est pas installé.
+
+**XDR** (*Extended Detection and Response*) : la réunion des deux. La profondeur sur les machines, plus la largeur des autres sources, dans un seul endroit.
+
+| | SIEM | EDR | XDR |
+| --- | --- | --- | --- |
+| **Regarde** | tous les journaux qu'on lui envoie | l'intérieur des machines | les deux |
+| **Exemple de question** | « cette adresse a-t-elle touché d'autres systèmes ? » | « quel processus a écrit ce fichier ? » | « ce processus est-il lié à cette connexion refusée par le pare-feu ? » |
+| **Agit sur la machine** | rarement | oui | oui |
+
+Wazuh se présente comme une plateforme qui unifie **SIEM et XDR**. En pratique : un agent sur chaque machine, qui envoie les journaux **et** ce qu'il observe lui-même (fichiers modifiés, configuration, inventaire), une chaîne centrale qui normalise et détecte, et la possibilité de répondre. La prochaine leçon trie ce qu'il fait bien et ce qu'il ne fait pas.
+
+<Encadre type="attention" title="Un outil ne remplace pas une équipe">
+Un SIEM installé et jamais regardé produit exactement la même chose que les journaux du début : une preuve, trois semaines trop tard. La valeur vient de ce qu'on fait des détections, d'où la place que prennent dans ce cours le réglage des faux positifs (chapitre 7), les alertes (chapitre 11) et l'enquête (chapitre 17).
+</Encadre>
+
+## Les deux façons de se tromper
+
+Toute détection oscille entre deux erreurs, et tu passeras une bonne partie de ta vie avec Wazuh à arbitrer entre elles.
+
+- Un **faux positif** : l'outil signale quelque chose d'anodin. Une sauvegarde nocturne prise pour une exfiltration.
+- Un **faux négatif** : l'outil ne dit rien alors qu'il se passe quelque chose.
+
+Le réflexe du débutant est de craindre surtout le second, et d'activer tout. Prenons des chiffres simples. Ton outil reçoit 100 000 événements par jour, dont 10 sont vraiment malveillants. Ta règle est excellente : elle attrape 9 attaques sur 10, et ne se trompe que sur **1 %** des événements normaux.
+
+- Vraies détections : **9**.
+- Fausses : 1 % de 99 990, soit environ **1 000**.
+
+Sur 1 009 signalements, 9 comptent. Moins de 1 %. Au bout de deux jours, plus personne ne les ouvre, et les 9 vraies attaques passent, *détectées et ignorées*. C'est la **fatigue d'alerte**, et c'est pour ça qu'une règle bruyante est un vrai problème de sécurité, pas un désagrément.
+
+## Essaie
+
+Pas encore de Wazuh ici : on s'entraîne à lire. Voici cinq lignes, prises sur la même machine à quelques secondes d'intervalle.
+
+```text
+Dec 29 15:10:02 agent sshd-session[2101]: Failed password for alice from 172.19.0.4 port 40112 ssh2
+Dec 29 15:10:05 agent sshd-session[2101]: Failed password for alice from 172.19.0.4 port 40112 ssh2
+Dec 29 15:10:09 agent sshd-session[2101]: Accepted password for alice from 172.19.0.4 port 40112 ssh2
+Dec 29 15:10:31 agent sudo[2140]:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/cat /etc/shadow
+Dec 29 15:10:58 agent useradd[2163]: new user: name=support, UID=1003, GID=1003, home=/home/support, shell=/bin/bash, from=/dev/pts/0
+```
+
+1. Raconte l'histoire en trois phrases, comme à un collègue.
+2. Quelle ligne, prise **seule**, est la plus inquiétante ? Laquelle est parfaitement banale seule, mais inquiétante **ici** ?
+3. Donne une explication innocente qui colle avec les cinq lignes.
+4. Quelle information irais-tu chercher ensuite pour trancher ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+Deux mots de passe ratés puis un bon, lecture du fichier des mots de passe chiffrés en root, puis création d'un compte `support` : ça ressemble à un accès volé, suivi d'une porte dérobée. La ligne `sudo` est la plus parlante seule. `Accepted password`, elle, est banale : c'est la suite qui l'éclaire. L'explication innocente : alice administre la machine, tape mal son mot de passe et crée un compte pour le support. Pour trancher : d'où se connecte-t-elle d'habitude, à quelle heure, et qui a demandé ce compte ? Ces réponses ne sont **pas** dans le journal, et aucun outil ne les invente.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **« On garde tout, donc on est protégés. »** Conserver n'est pas détecter. Sans règle ni lecteur, un entrepôt de journaux ne sert qu'à l'autopsie.
+- **« On commence par brancher toutes les sources. »** Chaque source ajoute du volume et du bruit. On commence par ce qui répond à une question précise : qui se connecte, qui devient root, qu'est-ce qui change dans `/etc`.
+- **« Une détection = une attaque. »** Une détection est une question posée à un humain. La plupart ont une réponse ennuyeuse, et c'est normal.
+- **« Pas de détection = pas d'attaque. »** Peut-être que la source n'est pas collectée, que le format n'est pas reconnu, ou qu'aucune règle ne couvre ce cas. Tu apprendras à distinguer ces trois silences dès le dernier lab de ce chapitre.
+
+## À retenir
+
+- Les machines notent presque tout. Ce qui manque, c'est la lecture, à l'échelle et à temps.
+- Lire à la main échoue pour quatre raisons : **volume, dispersion, formats, confiance**.
+- La chaîne de détection a cinq étapes : **collecter, normaliser, stocker, détecter, réagir**.
+- SIEM = largeur, EDR = profondeur sur les machines, XDR = les deux. Wazuh vise SIEM et XDR.
+- Une règle bruyante est dangereuse : ce qui noie les vraies détections les fait disparaître.

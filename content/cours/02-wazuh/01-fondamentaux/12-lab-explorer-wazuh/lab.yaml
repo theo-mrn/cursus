@@ -1,0 +1,107 @@
+# Lab d'observation : rien à casser, rien à réparer. Les réponses se lisent dans le vrai Wazuh.
+# Quand la valeur dépend de la machine (paquet, contrôles), answer_cmd la relit au moment de vérifier.
+environment: wazuh
+
+tasks:
+  - type: choice
+    title: Sur la machine « agent », un seul démon de Wazuh ne tourne pas en root. Lequel ?
+    hint: |
+      Piste : c'est le seul qui parle au réseau. Méthode : onglet agent, liste les processus avec leur utilisateur.
+      Commande : ps -eo user,args | grep ossec
+    options: [wazuh-agentd, wazuh-execd, wazuh-logcollector, wazuh-syscheckd]
+    answer: wazuh-agentd
+    # Observation dans l'onglet de la machine : rien à exécuter sur le poste.
+    solve: "true"
+    solution: |
+      # onglet agent :
+      ps -eo user,args | grep '[/]var/ossec/bin'
+      # wazuh   /var/ossec/bin/wazuh-agentd      les quatre autres sont en root
+
+  - type: choice
+    title: Sur la machine « manager », quel démon écoute le port 1517, celui des agents 5.x ?
+    hint: |
+      Piste : c'est l'accueil, pas le traducteur. Méthode : ss confirme que le port est ouvert, mais pas par qui.
+      Le journal du manager, lui, commence chaque ligne par le nom du démon.
+      Commande : grep 1517 /var/wazuh-manager/logs/wazuh-manager.log
+    options: [wazuh-manager-analysisd, wazuh-manager-authd, wazuh-manager-remoted, wazuh-manager-apid]
+    answer: wazuh-manager-remoted
+    solve: "true"
+    solution: |
+      # onglet manager :
+      ss -tln | grep 1517          # le port est bien ouvert
+      grep 'listening on https' /var/wazuh-manager/logs/wazuh-manager.log
+      # wazuh-manager-remoted:http-server: INFO: HTTP server listening on https://0.0.0.0:1517
+
+  - title: "Demande au manager la liste de ses agents, et enregistre la réponse JSON complète dans /root/agents.json."
+    hint: |
+      Piste : c'est une question sur la plateforme, donc l'API du manager, sur 55000.
+      Méthode : obtenir un jeton, puis appeler /agents avec ce jeton, et rediriger la sortie vers le fichier.
+      Commande : curl -H "Authorization: Bearer $TOKEN" https://manager:55000/agents > /root/agents.json
+    solution: |
+      TOKEN=$(curl -X POST 'https://manager:55000/security/user/authenticate?raw=true')
+      curl -H "Authorization: Bearer $TOKEN" https://manager:55000/agents > /root/agents.json
+      jq '.data.affected_items[] | {id, name, status}' /root/agents.json
+    check: |
+      jq -e '.data.affected_items | map(select(.id == "001" and .name == "agent")) | length == 1' /root/agents.json >/dev/null
+
+  - type: input
+    title: Sans te connecter à la machine « agent », trouve la version exacte du paquet openssh-server qui y est installé.
+    hint: |
+      Piste : « installé » décrit un état, pas un événement. Méthode : l'index wazuh-states-inventory-packages,
+      en cherchant sur package.name. Commande : _search?q=package.name:openssh-server, puis lis package.version.
+    answer_cmd: |
+      curl 'https://indexer:9200/wazuh-states-inventory-packages/_search?q=package.name:openssh-server' | jq -r '.hits.hits[0]._source.package.version'
+    solution: |
+      curl 'https://indexer:9200/wazuh-states-inventory-packages/_search?q=package.name:openssh-server' \
+        | jq -r '.hits.hits[0]._source.package.version'
+
+  - type: input
+    title: Combien de contrôles de configuration (SCA) cette machine a-t-elle ratés ? Donne le nombre.
+    hint: |
+      Piste : wazuh-states-sca, champ check.result. Méthode : compte les documents dont la valeur est Failed,
+      avec la majuscule. Commande : _count avec {"query": {"term": {"check.result": "Failed"}}}
+    answer_cmd: |
+      curl https://indexer:9200/wazuh-states-sca/_count -H 'content-type: application/json' \
+        -d '{"query": {"term": {"check.result": "Failed"}}}' | jq .count
+    solution: |
+      curl https://indexer:9200/wazuh-states-sca/_count -H 'content-type: application/json' \
+        -d '{"query": {"term": {"check.result": "Failed"}}}' | jq .count
+      # ou, pour voir toutes les valeurs d'un coup :
+      curl https://indexer:9200/wazuh-states-sca/_search -H 'content-type: application/json' \
+        -d '{"size": 0, "aggs": {"resultats": {"terms": {"field": "check.result"}}}}' | jq -c '.aggregations.resultats.buckets[]'
+
+  - type: input
+    title: Combien de règles le détecteur « normalized-authentication » applique-t-il ?
+    hint: |
+      Piste : les détecteurs se lisent par l'API de l'indexer, sous _plugins/_security_analytics/detectors/_search.
+      Méthode : filtre avec jq sur le nom, puis compte les éléments de .inputs[0].detector_input.pre_packaged_rules.
+      Commande : jq '… | length'
+    answer_cmd: |
+      curl https://indexer:9200/_plugins/_security_analytics/detectors/_search -H 'content-type: application/json' \
+        -d '{"size": 50, "query": {"match_all": {}}}' \
+        | jq '.hits.hits[]._source | select(.name == "normalized-authentication") | .inputs[0].detector_input.pre_packaged_rules | length'
+    solution: |
+      curl https://indexer:9200/_plugins/_security_analytics/detectors/_search -H 'content-type: application/json' \
+        -d '{"size": 50, "query": {"match_all": {}}}' \
+        | jq '.hits.hits[]._source | select(.name == "normalized-authentication") | .inputs[0].detector_input.pre_packaged_rules | length'
+
+  - type: choice
+    title: "Que deviendrait cette ligne si l'agent l'envoyait ? 2026/12/29 15:10:31 [paiement] echec carte client=bob"
+    hint: |
+      Piste : ne devine pas, demande au moteur. Méthode : le test de log des consignes, puis lis la catégorie obtenue.
+      Rappelle-toi ensuite ce que le manager fait, par défaut, des événements de cette catégorie.
+    options:
+      - Elle serait rangée dans wazuh-events-v5-applications
+      - Elle serait rangée dans wazuh-events-v5-other
+      - Elle ne serait enregistrée nulle part
+      - Elle produirait un finding de gravité low
+    answer: Elle ne serait enregistrée nulle part
+    solve: |
+      jq -n --arg ligne '2026/12/29 15:10:31 [paiement] echec carte client=bob' '{space: "standard", queue: 1, location: "/var/log/test", event: $ligne}' \
+        | curl -X POST https://indexer:9200/_plugins/_content_manager/logtest -H 'content-type: application/json' -d @- \
+        | jq -e '.message.normalization.output.wazuh.integration.category == "unclassified"'
+    solution: |
+      jq -n --arg ligne '2026/12/29 15:10:31 [paiement] echec carte client=bob' '{space: "standard", queue: 1, location: "/var/log/test", event: $ligne}' \
+        | curl -X POST https://indexer:9200/_plugins/_content_manager/logtest -H 'content-type: application/json' -d @- \
+        | jq .message.normalization.output.wazuh.integration
+      # category: unclassified. Par défaut, un événement non classé n'est pas enregistré.

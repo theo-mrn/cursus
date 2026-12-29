@@ -1,0 +1,188 @@
+---
+title: Événement, finding, alerte
+description: Trois mots que tout le monde mélange. Ce que chacun déclenche, ce que valent les niveaux de gravité, et pourquoi rien ne sonne par défaut.
+duration: 18
+---
+
+Un collègue t'écrit : « Wazuh a détecté mille attaques cette nuit ». Il a peut-être raison. Plus probablement, il a lu un nombre d'**événements** en croyant lire un nombre de **détections**, ou un nombre de détections en croyant lire un nombre d'attaques.
+
+À la leçon précédente, une seule ligne SSH a produit un événement, puis un finding. Et personne n'a été prévenu. Ces trois faits sont liés à trois objets distincts, et les confondre mène soit à la panique, soit à la fausse tranquillité.
+
+## Le registre, le surligneur, le téléphone
+
+Reprends le poste de garde.
+
+- Le gardien note **tout** passage dans son registre : ce sont les **événements**.
+- Il **surligne** les lignes qui correspondent à ses consignes : ce sont les **findings**.
+- Pour certaines, il **décroche le téléphone** et réveille quelqu'un : ce sont les **alertes**.
+
+Un registre sans surligneur est inutile. Un gardien qui téléphone à chaque ligne se fait débrancher au bout d'une semaine. Tout l'art est dans les proportions.
+
+| | Événement | Finding | Alerte |
+| --- | --- | --- | --- |
+| **Répond à** | que s'est-il passé ? | est-ce que ça ressemble à quelque chose de connu ? | faut-il prévenir quelqu'un ? |
+| **Créé par** | le manager, en décodant | un détecteur, avec une règle | un *monitor* et son déclencheur |
+| **Rangé dans** | `wazuh-events-v5-*` | `wazuh-findings-v5-*` | le module d'alerte de l'indexer |
+| **Actif par défaut** | oui | oui | **non** |
+| **Volume** | énorme | modéré | doit rester faible |
+
+Dans le playground, après quelques connexions et une requête web louche, le rapport est déjà net : 45 événements, 8 findings, 0 alerte.
+
+## L'événement : un fait, sans jugement
+
+« Alice s'est connectée à 15 h 02 depuis 172.19.0.3. » C'est exact, daté, et ça ne dit pas si c'est grave. Un événement ne se trompe pas, il rapporte.
+
+Même un échec reste un fait. `event.outcome: failure` signifie « l'opération a échoué », pas « c'est une attaque ». Ton propre mot de passe mal tapé ce matin a produit exactement le même événement que mallory.
+
+L'événement a aussi une valeur **avant** toute détection : c'est lui qu'on fouille pendant une enquête. Le finding te dit où regarder, les événements autour te disent ce qui s'est passé.
+
+## Le finding : un avis automatique
+
+Un finding, c'est « cet événement correspond à la règle X ». Ni plus, ni moins. Voici les huit de notre lab :
+
+| Finding | Gravité |
+| --- | --- |
+| SQL injection strings in URI - 203.0.113.7 | `high` |
+| Suspicious user-agents related to recon tools - sqlmap/1.8 | `medium` |
+| Failed authentication attempt - mallory (deux fois) | `low` |
+| Failed authentication attempt | `low` |
+| SSH connection closed before authentication - 172.19.0.3 | `low` |
+| Successful user authentication - alice | `informational` |
+| User logged out - alice | `informational` |
+
+Trois leçons dans ce tableau.
+
+**Une action, plusieurs findings.** Mallory n'a tapé qu'**un** mot de passe. On compte pourtant quatre findings : SSH a écrit plusieurs lignes (compte inconnu, échec du module d'authentification, mot de passe refusé, connexion fermée), et chacune a rencontré une règle. Compter les findings ne donne donc **pas** le nombre de tentatives.
+
+**Un événement, plusieurs findings.** Les deux premières lignes viennent d'une seule requête web. Une règle a reconnu l'injection dans l'adresse, une autre a reconnu l'outil `sqlmap`.
+
+**Un finding n'est pas forcément une mauvaise nouvelle.** « Successful user authentication » est une information, gardée pour le contexte. Elle deviendra précieuse le jour où tu demanderas « et ensuite, a-t-il réussi à entrer ? ».
+
+<Encadre type="attention" title="« Détecté » ne veut pas dire « réussi »">
+« SQL injection strings in URI » signifie que l'adresse demandée **contenait** une tentative d'injection. Le site était-il vulnérable ? La règle n'en sait rien. Pour le savoir, il faut regarder la réponse du serveur, sa taille, et ce que la base a fait ensuite.
+</Encadre>
+
+## Les cinq niveaux de gravité
+
+La version 5 a abandonné l'échelle de 0 à 15 pour cinq mots :
+
+| Niveau | Sens | Exemple | Réaction raisonnable |
+| --- | --- | --- | --- |
+| `informational` | utile comme contexte | connexion réussie | aucune, on le garde |
+| `low` | courant, à surveiller en masse | mot de passe refusé | regarder les tendances |
+| `medium` | inhabituel, mérite une explication | compte supprimé, outil d'attaque | traiter dans la journée |
+| `high` | probablement hostile | injection SQL | traiter rapidement |
+| `critical` | compromission très probable | | tout de suite |
+
+Deux précautions.
+
+La gravité est celle de la **règle**, pas de la situation. Elle ignore si la machine est un serveur de test ou ta base de clients. Un `medium` sur le contrôleur de domaine compte plus qu'un `high` sur une machine jetable. Cette pondération-là, c'est toi qui la fais.
+
+Et un `low` isolé ne vaut rien, mais **mille** `low` identiques en dix minutes sont une attaque par force brute. Or aucune règle ne compte : chacune ne voit qu'un événement. C'est précisément le rôle de l'étage suivant.
+
+## L'alerte : quelqu'un est prévenu
+
+Une **alerte** naît d'un ***monitor***. C'est une requête planifiée, assortie d'un déclencheur : « toutes les minutes, compte les échecs d'authentification par adresse ; s'il y en a plus de dix, préviens l'astreinte ».
+
+Le monitor apporte ce qui manque à la règle :
+
+- il **compte** et compare à un seuil ;
+- il **regroupe** : par adresse, par compte, par machine ;
+- il **agit** : courriel, message dans un salon, appel d'un service web, réponse active.
+
+Et il n'y en a aucun de configuré pour toi au départ. La documentation le dit sans détour : les détecteurs livrés enregistrent des findings, mais ne lèvent pas d'alerte et n'appellent aucun canal de notification.
+
+<Encadre type="info" title="Pourquoi ce choix ?">
+Parce que personne ne peut deviner ton seuil. Dix échecs par minute, c'est une attaque sur un petit serveur, et un lundi matin ordinaire dans une entreprise de mille personnes. Une alerte livrée d'office serait fausse chez presque tout le monde, donc coupée, donc inutile.
+</Encadre>
+
+On construira tout ça au chapitre 11. D'ici là, retiens qu'une installation neuve est une caméra qui enregistre sans que personne ne soit devant l'écran.
+
+## Un finding s'affiche : les six questions
+
+Reconnaître un finding est une chose, savoir quoi en faire en est une autre. Ce tri s'appelle le ***triage***, et il se fait toujours dans le même ordre. Prenons le plus grave du tableau : « SQL injection strings in URI - 203.0.113.7 », `high`.
+
+<Etapes>
+<Etape title="Que dit exactement la règle ?">
+Pas ce que tu imagines : ce qu'elle dit. Ici, « l'adresse demandée contient des mots typiques d'une injection SQL ». Rien sur la réussite.
+</Etape>
+<Etape title="Que montre l'événement d'origine ?">
+Lis `event.original`. La requête complète est là : `GET /produits?id=1%20UNION%20SELECT…`, envoyée par `sqlmap/1.8`. Aucun client ne tape ça par erreur.
+</Etape>
+<Etape title="Est-ce attendu ?">
+Un audit prévu, un outil de supervision, un collègue qui teste ? Une question posée à la bonne personne économise une heure d'analyse.
+</Etape>
+<Etape title="Est-ce que ça a marché ?">
+Cherche la suite. Pour le web : le code et la taille de la réponse. Pour une connexion : un `event.outcome: success` depuis la même adresse, après les échecs.
+</Etape>
+<Etape title="Est-ce isolé ?">
+La même adresse a-t-elle fait autre chose, ailleurs ? La même règle s'est-elle déclenchée sur d'autres machines ?
+</Etape>
+<Etape title="Qu'est-ce qu'on décide ?">
+Trois sorties possibles : on **agit** (bloquer, isoler, changer un mot de passe), on **corrige la détection** (faux positif), ou on **classe** en notant pourquoi. Ne rien décider n'est pas une sortie : le même finding reviendra demain.
+</Etape>
+</Etapes>
+
+La quatrième question est celle qui sépare un incident d'un bruit de fond. Un serveur exposé reçoit des tentatives toute la journée, et la plupart n'aboutissent à rien. « On nous attaque » est vrai en permanence. « Quelqu'un est entré » change ta soirée.
+
+<Encadre type="info" title="Deux adresses, deux histoires">
+Adresse A : 4 000 échecs SSH, aucune réussite, disparaît au bout d'une heure. Adresse B : 3 échecs, puis une réussite sur le compte `support`, puis un `sudo`. A produit mille fois plus de findings que B. C'est pourtant B qu'il faut appeler.
+</Encadre>
+
+## Quatre issues possibles
+
+Combine ce que l'outil dit et ce qui s'est réellement passé :
+
+| | C'était une attaque | C'était normal |
+| --- | --- | --- |
+| **Un finding** | vrai positif | **faux positif** |
+| **Pas de finding** | **faux négatif** | vrai négatif |
+
+Les deux cases en gras se soignent différemment. Un **faux positif** se règle en affinant la règle ou en excluant le cas connu (chapitre 7). Un **faux négatif** ne se voit pas : rien ne s'affiche. On ne le découvre qu'en **testant**, c'est-à-dire en jouant soi-même l'attaque pour vérifier que Wazuh réagit. C'est ce que tu as fait avec mallory, et c'est une habitude à garder.
+
+Il existe une cinquième situation, que beaucoup rangent à tort dans les faux positifs : la règle a raison, l'action a bien eu lieu, mais elle était **autorisée**. Un collègue a lancé `sqlmap` pour un audit prévu. Le finding est exact. On ne corrige pas la règle, on note le contexte.
+
+## Parler juste
+
+Le vocabulaire évite de vrais malentendus en réunion. Compare :
+
+- « On a eu 12 000 attaques. » Probablement faux.
+- « 12 000 findings `low`, à 98 % des échecs SSH, venant de 40 adresses, sur 3 machines exposées. Aucune connexion réussie depuis ces adresses. » Précis, vérifiable, et la dernière phrase est celle qui compte.
+
+Pour décrire une situation, donne toujours : **combien, de quel type, d'où, vers quoi, et avec quel résultat**.
+
+## Essaie
+
+Pour chaque phrase, dis s'il s'agit d'un événement, d'un finding ou d'une alerte.
+
+1. « L'utilisateur `support` a été créé à 14 h 55 sur la machine `agent`. »
+2. « User account support deleted, `medium`. »
+3. « L'astreinte a reçu un message : 57 échecs depuis la même adresse en 2 minutes. »
+4. « Le document contient `event.doc_id` et `wazuh.rule.id`. »
+5. « La table de la base a renvoyé une erreur », dans `wazuh-events-v5-other`.
+
+Puis, dans le playground, connecte-toi une fois en `alice` et rate une fois son mot de passe. Attends deux minutes. Combien de findings obtiens-tu pour ces deux actions ?
+
+```bash
+$ curl 'https://indexer:9200/wazuh-findings-v5-*/_search?size=20&q=user.name:alice' | jq -c '.hits.hits[]._source.wazuh.rule | [.level, .title]'
+```
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. Événement. 2. Finding : un titre de règle et une gravité. 3. Alerte : un comptage, et quelqu'un de prévenu. 4. Finding : ces deux champs n'existent que là. 5. Événement. Pour le playground, plusieurs findings pour deux actions : le nombre exact dépend des lignes que SSH a écrites. C'est bien la preuve qu'on ne compte pas des tentatives en comptant des findings.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Annoncer un nombre de findings comme un nombre d'attaques.**
+- **Croire que Wazuh préviendra.** Rien n'est configuré au départ.
+- **Ne regarder que `high` et `critical`.** Les attaques lentes sont faites de `low`.
+- **Fermer un finding parce que « c'est souvent faux ».** Règle la règle, ou il continuera d'user tout le monde.
+- **Confondre « pas de finding » et « rien à signaler ».** Vérifie que l'événement est arrivé.
+
+## À retenir
+
+- **Événement** : un fait. **Finding** : une règle l'a reconnu. **Alerte** : quelqu'un est prévenu.
+- Une action peut créer plusieurs événements, et un événement plusieurs findings.
+- Cinq niveaux, de `informational` à `critical`. Ils qualifient la règle, pas ta situation.
+- Les règles ne comptent pas. Seuils et regroupements sont le travail des monitors.
+- Par défaut, Wazuh détecte **en silence**.

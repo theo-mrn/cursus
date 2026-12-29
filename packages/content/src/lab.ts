@@ -1,22 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadCatalog, PLAYGROUNDS_DIR, STEP_FILES } from "./catalog.ts";
+import { LAB_ENVIRONMENTS } from "./constants.ts";
 import { fail } from "./errors.ts";
 import { listDirs, readYaml, str, walkFiles } from "./fs-utils.ts";
-import type { LabDefinition, LabTask } from "./types.ts";
+import type { LabDefinition, LabEnvironment, LabTask } from "./types.ts";
 
 /** Référence d'un lab : id d'étape « cours/chapitre/étape » ou « playgrounds/<nom> ». */
 export const LAB_REF = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-]*){1,2}$/;
 export const PLAYGROUNDS = "playgrounds";
 const MAX_WORKERS = 2;
 
-/** Nœuds d'un lab : controlplane, puis node01, node02… */
-export function labNodes(lab: Pick<LabDefinition, "cluster">): string[] {
+/** Machines d'un lab : controlplane, puis node01, node02… ; ou celles de Wazuh. */
+export function labNodes(lab: Pick<LabDefinition, "environment" | "cluster">): string[] {
+  if (lab.environment === "wazuh") return ["indexer", "manager", "agent"];
   return ["controlplane", ...Array.from({ length: lab.cluster.workers }, (_, i) => `node${String(i + 1).padStart(2, "0")}`)];
 }
 
 /** Nœud pour atteindre une appli (NodePort…) : le premier worker, sinon le control plane. */
-export function defaultNode(lab: Pick<LabDefinition, "cluster">): string {
+export function defaultNode(lab: Pick<LabDefinition, "environment" | "cluster">): string {
   const nodes = labNodes(lab);
   return nodes[1] ?? nodes[0];
 }
@@ -52,13 +54,16 @@ function readStarterFiles(dir: string): Record<string, string> {
   return Object.fromEntries(walkFiles(base).map((rel) => [path.posix.join("/root", rel.split(path.sep).join("/")), fs.readFileSync(path.join(base, rel), "utf8")]));
 }
 
-function parseCluster(file: string, raw: Record<string, unknown>) {
+function parseEnvironment(file: string, raw: Record<string, unknown>): Pick<LabDefinition, "environment" | "cluster"> {
+  const environment = (raw.environment ?? "kubernetes") as LabEnvironment;
+  if (!LAB_ENVIRONMENTS.includes(environment)) fail(file, `\`environment\` doit valoir ${LAB_ENVIRONMENTS.join(" ou ")}`);
+  if (environment !== "kubernetes" && raw.cluster !== undefined) fail(file, `\`cluster\` ne s'utilise qu'avec l'environnement kubernetes`);
   const workers = Number((raw.cluster as { workers?: unknown } | undefined)?.workers ?? 0);
   if (!Number.isInteger(workers) || workers < 0 || workers > MAX_WORKERS) fail(file, `\`cluster.workers\` doit valoir de 0 à ${MAX_WORKERS}`);
-  return { workers };
+  return { environment, cluster: { workers } };
 }
 
-/** Lab d'une étape : lab.yaml (cluster, préparation, questions) + fichiers/ ; titre et description viennent de l'étape. */
+/** Lab d'une étape : lab.yaml (environnement, préparation, questions) + fichiers/ ; titre et description viennent de l'étape. */
 export function parseStepLab(dir: string, meta: { id: string; title: string; description?: string }): LabDefinition {
   const file = path.join(dir, STEP_FILES.lab);
   const raw = readYaml(file);
@@ -71,14 +76,14 @@ export function parseStepLab(dir: string, meta: { id: string; title: string; des
     title: meta.title,
     description: meta.description,
     playground: false,
-    cluster: parseCluster(file, raw),
+    ...parseEnvironment(file, raw),
     setup: str(raw.setup),
     files: readStarterFiles(dir),
     tasks: tasks.map((t: Record<string, unknown>, i: number) => parseTask(file, t, i)),
   };
 }
 
-/** Playground : cours/NN-<cours>/playgrounds/<nom>.yaml (title, description, cluster). Référence : « playgrounds/<nom> ». */
+/** Playground : cours/NN-<cours>/playgrounds/<nom>.yaml (title, description, environment ou cluster). Référence : « playgrounds/<nom> ». */
 export function parsePlayground(file: string): LabDefinition {
   const raw = readYaml(file);
   const title = str(raw.title);
@@ -88,7 +93,7 @@ export function parsePlayground(file: string): LabDefinition {
     title,
     description: str(raw.description),
     playground: true,
-    cluster: parseCluster(file, raw),
+    ...parseEnvironment(file, raw),
     setup: str(raw.setup),
     files: {},
     tasks: [],

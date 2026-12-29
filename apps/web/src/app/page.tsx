@@ -11,9 +11,11 @@ import {
 import { ChapterIcon, ContainerIcon, LabIcon, PlayIcon, QuizIcon } from "@/components/icons/cursus-icons";
 import { ProgressRing } from "@/components/visuals/cluster-art";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { ListSkeleton } from "@/components/loading/skeletons";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getLabs, getPlaygrounds } from "@/lib/content/labs";
 import { getAllLessons, getLessonMeta, getTrack, getTracks } from "@/lib/content/loader";
+import { machineCount } from "@/lib/environments";
 import type { LessonType } from "@/lib/content/types";
 import { cleanLabTitle, formatDuration, formatRelative, pad } from "@/lib/format";
 import { nextStep } from "@/lib/next-step";
@@ -352,7 +354,7 @@ async function LowerWorkspace() {
         href: lab.href,
         passed: res.passed.size,
         total: lab.tasks.length,
-        nodes: 1 + lab.workers,
+        machines: machineCount(lab.environment, lab.nodes.length),
       };
     }),
   );
@@ -409,7 +411,13 @@ export default function HomePage() {
       </div>
 
       {/* Workspace à onglets */}
-      <Suspense fallback={<Skeleton className="mx-auto mt-8 h-96 w-full max-w-7xl rounded-2xl px-4 sm:px-6 lg:px-8" />}>
+      <Suspense
+        fallback={
+          <div className="mx-auto mt-8 w-full max-w-7xl px-4 sm:px-6 lg:px-8">
+            <ListSkeleton />
+          </div>
+        }
+      >
         <LowerWorkspace />
       </Suspense>
     </div>

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
+import { LAB_ENVIRONMENTS } from "./constants.ts";
 import { fail } from "./errors.ts";
 import { listDirs, parseOrdered, readYaml, str } from "./fs-utils.ts";
 import type { Catalog, Lesson, LessonMeta, LessonType, ModuleMeta, TrackMeta } from "./types.ts";
@@ -103,6 +104,8 @@ function loadTrack(coursesDir: string, dirName: string): TrackMeta {
     level: str(info.level) ?? "Débutant",
     command: str(info.command) ?? `cursus start ${slug}`,
     category: str(info.category) ?? "DevOps",
+    environment: LAB_ENVIRONMENTS.find((e) => e === info.environment) ?? "kubernetes",
+    prerequisites: str(info.prerequisites),
     href: `/parcours/${slug}`,
     modules,
     lessons,

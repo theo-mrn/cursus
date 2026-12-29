@@ -1,0 +1,266 @@
+---
+title: Le voyage d'un événement
+description: Une seule ligne SSH, suivie du journal de la machine jusqu'à la détection, avec les preuves à chaque étape et la méthode pour retrouver un événement perdu.
+duration: 25
+---
+
+Tu connais maintenant les trois machines, une par une. Cette leçon les relie. On va provoquer **un** échec de connexion et le suivre à la trace, en vérifiant sa présence à chaque étape. C'est la leçon la plus importante du chapitre : la méthode que tu vas dérouler est exactement celle qui te servira, dans six mois, quand quelqu'un te dira « Wazuh n'a rien vu ».
+
+Ouvre le playground **Wazuh**, et refais tout en même temps.
+
+## Le départ : mallory frappe à la porte
+
+Depuis le **poste**, on tente une connexion SSH vers la machine surveillée, avec un compte qui n'existe pas :
+
+```bash
+$ ssh mallory@agent
+mallory@agent's password:
+Permission denied, please try again.
+```
+
+(`Ctrl+C` après le premier refus.) Rien d'autre à l'écran. Pour l'attaquant, il ne s'est rien passé d'intéressant. Côté machine, c'est une autre histoire.
+
+## Étape 1 : la ligne est écrite
+
+Sur **agent** :
+
+```bash
+$ grep mallory /var/log/secure
+Dec 29 15:02:44 agent sshd-session[2331]: Invalid user mallory from 172.19.0.3 port 52688
+Dec 29 15:02:46 agent sshd-session[2331]: Failed password for invalid user mallory from 172.19.0.3 port 52688 ssh2
+Dec 29 15:02:48 agent sshd-session[2331]: Connection closed by invalid user mallory 172.19.0.3 port 52688 [preauth]
+```
+
+Une seule tentative, plusieurs lignes. SSH commente chaque phase : le compte est inconnu, le mot de passe est refusé, la connexion se ferme. On suivra la deuxième, celle de **15:02:46**.
+
+<Encadre type="info" title="Première question d'une enquête">
+La ligne existe-t-elle dans le fichier d'origine ? Si non, inutile de regarder Wazuh : c'est l'application qui n'a rien écrit. On saute souvent cette vérification, et on perd une heure.
+</Encadre>
+
+## Étape 2 : l'agent la collecte
+
+`logcollector` surveille `/var/log/secure` parce qu'un `<localfile>` le lui demande. Il note où il en est dans chaque fichier :
+
+```bash
+$ cat /var/ossec/queue/logcollector/file_status.json
+{"files":[{"path":"/var/ossec/logs/active-responses.log","hash":"da39a3ee…","offset":"0"},{"path":"/var/log/secure","hash":"9846cca5…","offset":"6785"}]}
+
+$ wc -c /var/log/secure
+6785 /var/log/secure
+```
+
+`offset` est la position de lecture, en octets. Elle est égale à la taille du fichier : tout a été lu. C'est une preuve simple que ce fichier est bien suivi. S'il n'apparaît pas dans la liste, il ne l'est pas.
+
+Ce marque-page est enregistré de temps en temps, pas à chaque ligne : un léger retard est normal.
+
+## Étape 3 : l'agent l'envoie
+
+`agentd` met la ligne dans un lot, qui part au plus tard 10 secondes après. On le vérifie de deux façons. L'agent est-il relié ?
+
+```bash
+$ grep ^status /var/ossec/var/run/wazuh-agentd.state
+status='connected'
+```
+
+Et, vu du **manager**, l'agent est-il actif ?
+
+```bash
+$ /var/wazuh-manager/bin/cluster_control -a
+ID   NAME   IP          STATUS  VERSION
+001  agent  172.19.0.5  active  v5.0.0
+```
+
+## Étape 4 : le manager la décode
+
+`remoted` a reçu le lot, `analysisd` décode chaque message. À ce moment précis, le moteur fait deux choses que tu dois connaître :
+
+- il écrit **`@timestamp`** : l'heure à laquelle **lui** a reçu le message ;
+- il attribue un identifiant unique, **`wazuh.event.id`**, qui suivra l'événement partout.
+
+Pour savoir comment la ligne a été comprise sans fouiller l'indexer, le test de log de la leçon 5 suffit. Ici, on sait déjà que `system-auth` la reconnaît.
+
+## Étape 5 : l'événement est indexé
+
+Depuis le **poste**, cherche-le. La question est : « les événements dont le compte est mallory et dont la raison est un mot de passe refusé ».
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-*/_search' -H 'content-type: application/json' -d '{
+    "query": { "bool": { "filter": [
+      { "term": { "user.name": "mallory" } },
+      { "term": { "event.reason": "Failed password" } }
+    ] } }
+  }' | jq '.hits.hits[0]'
+```
+
+La réponse est longue. En voici l'essentiel :
+
+```json
+{
+  "_index": ".ds-wazuh-events-v5-system-activity-000001",
+  "_id": "GPXBrS0bHebWDVVJ4P6rK93jt6s",
+  "_source": {
+    "@timestamp": "2026-12-29T15:02:55.729934339Z",
+    "event": {
+      "original": "Dec 29 15:02:46 agent sshd-session[2331]: Failed password for invalid user mallory from 172.19.0.3 port 52688 ssh2",
+      "start": "2026-12-29T15:02:46.000Z",
+      "action": "authentication-failure",
+      "outcome": "failure",
+      "reason": "Failed password"
+    },
+    "user": { "name": "mallory" },
+    "source": { "ip": "172.19.0.3", "port": 52688 },
+    "wazuh": {
+      "agent": { "id": "001", "name": "agent" },
+      "event": { "id": "13681d87-d4c6-4b1f-8e2e-f8c6b150df13" },
+      "integration": { "name": "system-auth", "category": "system-activity" },
+      "protocol": { "location": "/var/log/secure" }
+    }
+  }
+}
+```
+
+La ligne d'origine est toujours là, intacte, dans `event.original`. Autour d'elle, tout ce que le trajet a ajouté : la machine, le fichier, les champs, l'identifiant.
+
+### Deux heures, pas une
+
+Compare :
+
+| Champ | Valeur | Ce que c'est |
+| --- | --- | --- |
+| `event.start` | 15:02:**46** | quand ça s'est **produit**, selon le journal |
+| `@timestamp` | 15:02:**55** | quand le manager l'a **reçu** |
+
+Neuf secondes d'écart : c'est le lot de l'agent. Un écart de quelques secondes est sain. Un écart d'une heure raconte autre chose : un agent resté coupé qui vide sa réserve, ou une horloge mal réglée.
+
+Le dashboard filtre sur `@timestamp`. Un événement arrivé en retard apparaît donc à son heure d'**arrivée**. Pour reconstituer une chronologie d'attaque, trie sur `event.start`.
+
+## Étape 6 : un détecteur l'examine
+
+Pendant une à deux minutes, il ne se passe rien. L'événement est là, et `wazuh-findings-v5-*` ne contient rien sur mallory. Puis un détecteur passe.
+
+On utilise maintenant l'identifiant unique, en cherchant dans les deux familles à la fois :
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-*,wazuh-findings-v5-*/_search' -H 'content-type: application/json' -d '{
+    "query": { "term": { "wazuh.event.id": "13681d87-d4c6-4b1f-8e2e-f8c6b150df13" } }
+  }' | jq -c '.hits.hits[] | [._index, ._source["@timestamp"], ._source.wazuh.rule.title, ._source.wazuh.rule.level]'
+[".ds-wazuh-events-v5-system-activity-000001","2026-12-29T15:02:55.729934339Z",null,null]
+[".ds-wazuh-findings-v5-system-activity-000001","2026-12-29T15:02:55.729934339Z","Failed authentication attempt - mallory","low"]
+```
+
+Deux documents, un seul identifiant : l'événement, et le finding qu'il a produit. Leur `@timestamp` est **identique**, car le finding recopie celui de l'événement. Aucun champ ne dit à quelle heure la détection a eu lieu. Ne conclus donc jamais « détecté à 15:02:55 ».
+
+Le finding porte aussi de quoi remonter à sa source :
+
+```json
+"event": { "index": ".ds-wazuh-events-v5-system-activity-000001", "doc_id": "GPXBrS0bHebWDVVJ4P6rK93jt6s" },
+"wazuh": { "rule": {
+  "title": "Failed authentication attempt - mallory",
+  "level": "low",
+  "mitre": { "technique": { "id": ["T1110", "T1078"], "name": ["Brute Force", "Valid Accounts"] } }
+} }
+```
+
+## Le bilan, chronomètre en main
+
+Sur cet essai précis, dans notre lab :
+
+```text
+15:02:46   SSH écrit la ligne
+15:02:55   le manager la reçoit et la décode           + 9 s
+~ 15:03:05   l'événement est cherchable dans l'indexer   + 20 s environ
+~ 15:03:30   le finding apparaît                         + 40 s environ
+```
+
+L'écart entre la deuxième et la troisième ligne surprend : l'événement est décodé, mais on ne le trouve pas encore. Le manager écrit lui aussi par **lots** vers l'indexer, et un document n'est cherchable qu'après un court rafraîchissement de l'index. Compte 10 à 30 secondes entre l'action et l'événement.
+
+Quarante secondes, parce qu'un détecteur est passé peu après. Avec moins de chance, on aurait attendu deux minutes de plus. C'est l'ordre de grandeur à annoncer autour de toi : **Wazuh détecte en une à trois minutes, pas en temps réel**.
+
+<Schema src="/schemas/wazuh/voyage-d-un-evenement.png" alt="Six étapes numérotées : le journal reçoit la ligne, l'agent la collecte, il l'envoie sous dix secondes, le manager la décode, l'indexer range l'événement, un détecteur produit le finding. Sous chaque étape, la vérification qui prouve que l'événement y est passé." />
+
+## Une connexion entière, vue par Wazuh
+
+On a suivi une ligne. Regardons maintenant toutes celles d'une **même** connexion, pour voir ce qu'un analyste en tire. Cette fois, alice se trompe une fois de mot de passe, puis entre et repart aussitôt. Sept lignes de journal intéressantes, deux secondes :
+
+| Heure | `process.pid` | `event.action` | `event.outcome` | `user.name` |
+| --- | --- | --- | --- | --- |
+| 15:21:40 | 1636 | `authentication-failure` | `failure` | alice |
+| 15:21:41 | 1636 | `authentication-failure` | `failure` | alice |
+| 15:21:42 | 1636 | `logged-in` | `success` | alice |
+| 15:21:42 | 1636 | `session-started` | `success` | (absent) |
+| 15:21:42 | 1641 | `connection-closed` | `success` | (absent) |
+| 15:21:42 | 1641 | `logged-out` | `success` | alice |
+| 15:21:42 | 1636 | `session-ended` | `success` | alice |
+
+Quatre choses à en retenir.
+
+**Les deux premières lignes sont une seule erreur.** Le module d'authentification du système et SSH la commentent chacun de leur côté.
+
+**Le `pid` tient l'histoire ensemble.** 1636 est le processus qui a géré la connexion d'alice. Filtrer sur `process.pid: 1636` ramène son récit, y compris la ligne où le nom d'alice n'apparaît pas. Il change ensuite en 1641, car SSH délègue la session à un processus sans privilège : le fil casse à cet endroit, et c'est `source.ip` et l'heure qui prennent le relais.
+
+**L'ordre fin n'est pas garanti.** Cinq événements portent 15:21:42. Le journal est précis à la seconde, pas mieux, et l'indexer rend les ex æquo dans l'ordre qui l'arrange. Ne bâtis pas un raisonnement sur l'ordre de deux lignes de la même seconde : retourne au fichier, qui, lui, est dans l'ordre d'écriture.
+
+**Échec puis réussite, une seconde plus tard.** Pour alice, c'est une faute de frappe. La même séquence après trois cents échecs, depuis une adresse inconnue, est un mot de passe trouvé. Les événements sont identiques. C'est ce qui les **entoure** qui fait la différence.
+
+## Quand un événement se perd
+
+Le trajet sert surtout à ça. On remonte les étapes dans l'ordre et on s'arrête à la première qui échoue.
+
+| # | Question | Comment vérifier | Si la réponse est non |
+| --- | --- | --- | --- |
+| 1 | La ligne est-elle dans le fichier ? | `grep` sur la machine | l'application n'écrit pas |
+| 2 | Le fichier est-il collecté ? | un `<localfile>` dans `ossec.conf`, sa ligne dans `file_status.json` | ajouter le `<localfile>`, redémarrer l'agent |
+| 3 | L'agent est-il relié ? | `wazuh-agentd.state`, `cluster_control -a` | réseau, port 1517, clé |
+| 4 | Le message est-il reconnu ? | test de log : `category` différente de `unclassified` | activer l'intégration ou écrire un décodeur |
+| 5 | L'événement est-il indexé ? | `_search` dans `wazuh-events-v5-*` | journal du manager, santé de l'indexer |
+| 6 | Une règle le concerne-t-elle ? | `_search` dans `wazuh-findings-v5-*`, **après deux minutes** | détecteur arrêté, ou aucune règle : en écrire une |
+
+L'ordre compte. Écrire une règle (étape 6) pour un message qui n'est pas décodé (étape 4) est la perte de temps la plus répandue.
+
+### Trois disparitions réelles
+
+Toutes observées dans ce lab, pendant l'écriture du cours.
+
+**Perdu à l'étape 2.** L'application écrit dans `/var/log/boutique/access.log`. Le fichier se remplit, l'agent est actif, et rien n'arrive : aucun `<localfile>` ne mentionne ce chemin.
+
+**Perdu à l'étape 4.** La ligne `boutique: commande 4812 refusee` est bien dans `/var/log/secure`, donc collectée et reçue. Aucun décodeur ne la connaît : non classée, donc non enregistrée.
+
+**Perdu parce que trop tôt.** Trois tentatives lancées à 14:53:32, juste après l'installation. Elles n'apparaîtront jamais. L'explication est dans le journal du manager :
+
+```text
+14:52:40  [CMSync] No active routes available. Incoming events will be discarded until content synchronization completes
+14:53:53  [CMSync] Event processing is now active
+```
+
+Le manager n'avait pas encore reçu ses décodeurs de l'indexer. Il a reçu les messages, et les a jetés. Les détecteurs neufs ont la même particularité : ce qui est indexé avant leur tout premier passage n'est jamais examiné. D'où une règle simple après une installation : attends cinq minutes, **puis** teste.
+
+(Dans tes labs, l'environnement ne te rend la main qu'une fois ces deux étapes franchies.)
+
+## Essaie
+
+Refais le voyage avec un autre événement, une connexion **réussie** cette fois. Le compte `alice` existe sur la machine, avec le mot de passe `cursus`.
+
+1. Connecte-toi : `ssh alice@agent`, puis `exit`.
+2. Trouve la ligne `Accepted password` dans `/var/log/secure`.
+3. Retrouve l'événement dans l'indexer. Quelles sont les valeurs de `event.action` et `event.outcome` ?
+4. Note son `wazuh.event.id`, attends deux minutes, et cherche le finding. Quelle gravité a-t-il ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+`event.action` vaut `logged-in`, `event.outcome` vaut `success`. Le finding s'appelle « Successful user authentication - alice », de gravité `informational`. Une connexion réussie est donc aussi une détection, au niveau le plus bas. À toi de savoir si alice avait une raison d'être là.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Commencer par la fin.** Ouvrir l'éditeur de règles avant d'avoir vérifié que l'événement est indexé.
+- **Ne pas attendre.** Un finding absent après trente secondes ne prouve rien.
+- **Chercher le texte dans `event.original`.** Ce champ se lit mais ne se cherche pas (leçon 10). Cherche `user.name`, `source.ip`.
+- **Confondre les deux heures.** `event.start` pour l'histoire, `@timestamp` pour l'arrivée.
+- **Tester avec un seul essai.** Une ligne peut être perdue pour une raison passagère. Recommence une fois avant de conclure.
+
+## À retenir
+
+- Six étapes : **écrire, collecter, envoyer, décoder, indexer, examiner**. Chacune se vérifie.
+- `wazuh.event.id` relie l'événement et tous ses findings.
+- `event.start` = quand c'est arrivé. `@timestamp` = quand Wazuh l'a su.
+- Compte une à trois minutes entre l'action et la détection.
+- Pour retrouver un événement perdu, avance dans l'ordre et arrête-toi à la première étape qui échoue.

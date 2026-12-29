@@ -9,7 +9,7 @@ import { HttpError } from "./errors.ts";
 import { sessions } from "./sessions.ts";
 import { BrowseError, errorPage, fetchInCluster, listNodePorts, matchService, parseTarget, proxyPath, rewriteHtml } from "./web.ts";
 import { attachTerminal } from "./terminal.ts";
-import { clusterSnapshot } from "./snapshot.ts";
+import { environmentSnapshot } from "./snapshot.ts";
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? "info" } });
 
@@ -78,8 +78,10 @@ app.post<{ Params: { id: string; index: string }; Body: { answer?: string } | un
 // --- Onglet « Navigateur » : applis exposées en NodePort dans le cluster ---
 app.get<{ Params: { id: string } }>("/sessions/:id/services", async (req) => listNodePorts(sessions.workspaceOf(req.params.id)));
 
-// Instantané en lecture seule du cluster (commandes fixes), lu par l'assistant IA.
-app.get<{ Params: { id: string } }>("/sessions/:id/snapshot", async (req) => clusterSnapshot(sessions.workspaceOf(req.params.id)));
+// Instantané en lecture seule de l'environnement (commandes fixes), lu par l'assistant IA.
+app.get<{ Params: { id: string } }>("/sessions/:id/snapshot", async (req) =>
+  environmentSnapshot(sessions.workspaceOf(req.params.id), getLab(sessions.get(req.params.id).labId)?.environment ?? "kubernetes"),
+);
 
 // Navigateur du poste : /sessions/<id>/browse/<http|https>/<hôte[:port]>/<chemin>
 app.get<{ Params: { id: string; scheme: string; authority: string } }>("/sessions/:id/browse/:scheme/:authority", async (req, reply) => {

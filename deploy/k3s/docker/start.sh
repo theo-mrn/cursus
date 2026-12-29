@@ -19,6 +19,8 @@ raise() {
 }
 raise /proc/sys/fs/inotify/max_user_instances 512
 raise /proc/sys/fs/inotify/max_user_watches 524288
+# L'indexer Wazuh (OpenSearch) refuse de démarrer en dessous.
+raise /proc/sys/vm/max_map_count 262144
 
 # Le réseau des Pods (WireGuard) a une MTU inférieure à 1500 : les réseaux Docker doivent la suivre,
 # sinon les téléchargements des labs se figent.

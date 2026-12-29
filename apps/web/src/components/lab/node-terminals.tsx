@@ -2,21 +2,24 @@
 
 import { useState } from "react";
 import dynamic from "next/dynamic";
+import type { LabEnvironment } from "@cursus/content";
 import { AArrowDown, AArrowUp } from "lucide-react";
+import { PanelLoader } from "@/components/loading/skeletons";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ENVIRONMENTS } from "@/lib/environments";
 import { useNumberPref } from "@/lib/prefs";
 import { terminalUrl } from "@/lib/sandbox";
 import { cn } from "@/lib/utils";
 
-const Terminal = dynamic(() => import("./terminal").then((m) => m.Terminal), { ssr: false });
+const Terminal = dynamic(() => import("./terminal").then((m) => m.Terminal), { ssr: false, loading: () => <PanelLoader label="Ouverture du terminal…" /> });
 
 /**
- * Shells du lab : le poste de travail (kubectl configuré) et, comme un
- * « ssh node01 », un shell sur chaque nœud. Un shell ouvert reste monté.
+ * Shells du lab : le poste de travail et, comme un « ssh node01 », un shell sur
+ * chaque nœud ou machine. Un shell ouvert reste monté.
  */
-export function NodeTerminals({ sessionId, nodes }: { sessionId: string; nodes: string[] }) {
+export function NodeTerminals({ sessionId, nodes, environment }: { sessionId: string; nodes: string[]; environment: LabEnvironment }) {
   const [target, setTarget] = useState("poste");
   const [opened, setOpened] = useState<string[]>(["poste"]);
   const [fontSize, setFontSize] = useNumberPref("terminal-font", 13, 10, 20);
@@ -41,7 +44,7 @@ export function NodeTerminals({ sessionId, nodes }: { sessionId: string; nodes: 
                     </TabsTrigger>
                   }
                 />
-                <TooltipContent side="bottom">{t === "poste" ? "Poste de travail : kubectl déjà configuré" : `Shell directement sur ${t} (comme ssh ${t})`}</TooltipContent>
+                <TooltipContent side="bottom">{t === "poste" ? ENVIRONMENTS[environment].workspaceHint : `Shell directement sur ${t} (comme ssh ${t})`}</TooltipContent>
               </Tooltip>
             ))}
           </TabsList>

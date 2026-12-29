@@ -1,6 +1,6 @@
 export const siteConfig = {
   name: "Cursus",
-  description: "Apprendre, pas à pas. Kubernetes et le DevSecOps, en français, sur de vrais clusters.",
+  description: "Apprendre, pas à pas. Kubernetes, Wazuh et le DevSecOps, en français, sur de vrais environnements.",
   /** Parcours prévus mais pas encore rédigés (affichés comme « à venir ») */
   upcomingTracks: [
     { title: "Docker en pratique", tagline: "Images, réseaux, volumes, Compose", category: "Conteneurs", command: "docker build -t api:1.0 ." },

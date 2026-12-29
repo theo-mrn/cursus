@@ -2,9 +2,10 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import { LabsDirectory, type LabChapterGroup } from "@/components/lab/labs-list";
 import { Page, PageHeading } from "@/components/shell/page";
-import { Skeleton } from "@/components/ui/skeleton";
+import { ListSkeleton } from "@/components/loading/skeletons";
 import { getLabs } from "@/lib/content/labs";
 import { getTracks } from "@/lib/content/loader";
+import { machineCount } from "@/lib/environments";
 import { cleanLabTitle, pad } from "@/lib/format";
 import { getLabResults } from "@/lib/progress";
 
@@ -39,7 +40,7 @@ async function LabsContent() {
           href: lab.href,
           total: lab.tasks.length,
           passed: res.passed.size,
-          nodes: 1 + lab.workers,
+          machines: machineCount(lab.environment, lab.nodes.length),
         },
       };
     }),
@@ -62,8 +63,8 @@ async function LabsContent() {
 export default function LabsPage() {
   return (
     <Page>
-      <PageHeading title="Labs" description="Un vrai cluster Kubernetes par exercice, avec vérifications automatiques." />
-      <Suspense fallback={<Skeleton className="h-96 rounded-2xl" />}>
+      <PageHeading title="Labs" description="Un vrai environnement par exercice, cluster Kubernetes ou Wazuh, avec vérifications automatiques." />
+      <Suspense fallback={<ListSkeleton rows={8} />}>
         <LabsContent />
       </Suspense>
     </Page>

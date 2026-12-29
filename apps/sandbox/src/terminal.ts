@@ -15,7 +15,7 @@ type ClientMessage = { type: "input"; data: string } | { type: "resize"; cols: n
 
 /**
  * Ouvre un shell dans le poste de travail (par défaut) ou directement sur un
- * nœud du cluster (`node` = controlplane, node01…), comme un « ssh node01 ».
+ * machine du lab (`node` = controlplane, node01…, ou manager, agent…), comme un « ssh node01 ».
  */
 export async function attachTerminal(socket: WebSocket, sessionId: string, node?: string) {
   let session;
@@ -53,7 +53,7 @@ export async function attachTerminal(socket: WebSocket, sessionId: string, node?
       socket.close(4404, "Nœud introuvable");
       return;
     }
-    // Nœud kubeadm : bash, crictl, journalctl ; kubectl (admin) sur le control plane.
+    // Nœud kubeadm : bash, crictl, journalctl ; kubectl (admin) sur le control plane. Machine Wazuh : bash.
     cmd = ["bash"];
     env = [...env, `PS1=\\[\x1b[1;33m\\]${node}\\[\x1b[0m\\]:\\w# `, "HOME=/root", ...(node === "controlplane" ? [`KUBECONFIG=${ADMIN_KUBECONFIG}`] : [])];
     cwd = "/root";

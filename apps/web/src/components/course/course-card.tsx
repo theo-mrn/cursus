@@ -39,7 +39,7 @@ export function CourseCard({ track, done, featured }: { track: TrackMeta; done?:
           <div className="mt-auto flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
             <span className={cn("font-medium", levelTextClass(track.level))}>{track.level}</span>
             <span className="font-mono whitespace-nowrap tabular-nums">
-              {track.modules.length} chapitres · {labs} labs · {formatDuration(track.duration)}
+              {track.modules.length} chapitre{track.modules.length > 1 ? "s" : ""} · {labs} labs · {formatDuration(track.duration)}
             </span>
           </div>
         </div>

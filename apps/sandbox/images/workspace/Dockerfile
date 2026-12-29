@@ -1,5 +1,5 @@
 # Poste de travail de l'apprenant : terminal web + VS Code (openvscode-server),
-# relié au cluster kubeadm du lab par un réseau Docker dédié.
+# relié au cluster kubeadm (ou aux machines Wazuh) du lab par un réseau Docker dédié.
 # Base Debian : les serveurs VS Code ont besoin de la glibc (pas d'Alpine).
 FROM debian:trixie-slim
 
@@ -8,7 +8,7 @@ ARG OPENVSCODE_VERSION=v1.109.5
 ARG HELM_VERSION=v4.3.2
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends bash-completion ca-certificates curl git jq less nano procps tini vim-tiny \
+ && apt-get install -y --no-install-recommends bash-completion ca-certificates curl git jq less nano openssh-client openssl procps sshpass tini vim-tiny \
  && rm -rf /var/lib/apt/lists/* \
  && ARCH="$(dpkg --print-architecture)" \
  && case "$ARCH" in arm64) VS_ARCH=arm64 ;; amd64) VS_ARCH=x64 ;; *) echo "arch non supportée : $ARCH" && exit 1 ;; esac \

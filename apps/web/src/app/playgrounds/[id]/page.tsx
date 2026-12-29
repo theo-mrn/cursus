@@ -1,10 +1,10 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { Loader2 } from "lucide-react";
 import { AssistantContextSetter } from "@/components/assistant/assistant-context-setter";
 import { LabWorkspace } from "@/components/lab/lab-workspace";
 import { AppBar } from "@/components/lesson/app-bar";
+import { LabSkeleton } from "@/components/loading/skeletons";
 import { getPlayground, getPlaygrounds } from "@/lib/content/labs";
 
 type Props = PageProps<"/playgrounds/[id]">;
@@ -22,14 +22,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default function PlaygroundPage({ params }: Props) {
   return (
-    <Suspense
-      fallback={
-        <div className="flex h-dvh items-center justify-center gap-2 text-sm text-muted-foreground">
-          <Loader2 className="size-4 animate-spin" />
-          Chargement du cluster…
-        </div>
-      }
-    >
+    <Suspense fallback={<LabSkeleton playground />}>
       <PlaygroundView params={params} />
     </Suspense>
   );

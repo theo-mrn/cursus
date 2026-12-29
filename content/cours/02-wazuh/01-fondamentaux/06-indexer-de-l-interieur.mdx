@@ -1,0 +1,280 @@
+---
+title: L'indexer de l'intérieur
+description: Où vont les événements, qui les examine et quand. Index, data streams, états, détecteurs, et la durée de vie des données.
+duration: 20
+---
+
+Le manager a rendu sa fiche. Elle part vers l'indexer, où deux choses très différentes vont lui arriver : elle est **rangée**, puis elle est **relue**. La salle des archives, et les documentalistes.
+
+On va visiter les deux, parce que presque toutes les questions que tu poseras à Wazuh s'adressent à cette machine.
+
+## Un moteur de recherche, pas une base de données
+
+L'indexer est un **OpenSearch**. Si tu connais les bases SQL, oublie les tables et les jointures un moment :
+
+| Base SQL | OpenSearch | Ici |
+| --- | --- | --- |
+| une ligne | un **document** (du JSON) | un événement |
+| une table | un **index** | `wazuh-events-v5-applications` |
+| une colonne | un **champ** | `source.ip` |
+| le schéma | le ***mapping*** | « `source.ip` est une adresse IP » |
+
+La différence tient au nom : un moteur **indexe**. À l'écriture, il prépare pour chaque champ un répertoire inversé, comme l'index à la fin d'un livre : « l'adresse 172.19.0.3 apparaît dans les documents 12, 45 et 46 ». Chercher revient à lire l'index, pas à relire tous les livres. C'est ce qui rend la fouille de millions d'événements supportable, et c'est ce qui coûte de la mémoire et du disque.
+
+```bash
+$ ps -eo pid,rss,comm
+    PID   RSS COMMAND
+      1 2000384 java
+    650 168208 wazuh-engine
+```
+
+Sur la machine **indexer** du lab, un seul processus occupe 1,9 Go. Le second, `wazuh-engine`, est la copie du moteur qui sert au test de log.
+
+## Quatre familles d'index
+
+Depuis le poste, demande la liste :
+
+```bash
+$ curl 'https://indexer:9200/_cat/indices?h=index,docs.count&s=index'
+.ds-wazuh-events-v5-access-management-000001            0
+.ds-wazuh-events-v5-applications-000001                 2
+.ds-wazuh-events-v5-system-activity-000001             41
+.ds-wazuh-events-v5-unclassified-000001                 0
+.ds-wazuh-findings-v5-system-activity-000001            6
+wazuh-states-fim-files-a                             1175
+wazuh-states-inventory-packages-a                     139
+wazuh-states-inventory-users-a                         19
+wazuh-states-sca-a                                    182
+wazuh-threatintel-decoders-a                          510
+wazuh-threatintel-rules-a                             618
+…
+```
+
+La vraie liste est bien plus longue (cet extrait en montre une dizaine), mais elle se range en quatre familles. Apprends-les : savoir laquelle interroger, c'est la moitié d'une bonne question.
+
+### Les événements : `wazuh-events-v5-<catégorie>`
+
+« Que s'est-il passé ? » Tout ce que le manager a su classer, avec un index par catégorie. C'est de loin la famille la plus volumineuse.
+
+### Les findings : `wazuh-findings-v5-<catégorie>`
+
+« Qu'est-ce qu'une règle a reconnu ? » Mêmes catégories. Un finding est une **copie complète** de l'événement, à laquelle s'ajoute la règle.
+
+### Les états : `wazuh-states-*`
+
+« Comment est la machine **maintenant** ? » Ici, pas d'historique : une fiche par objet, mise à jour quand il change. 139 paquets installés, 19 comptes, 1 175 fichiers surveillés, 182 contrôles de configuration.
+
+La nuance avec les événements est essentielle. « Le paquet X a été installé mardi » est un événement. « Le paquet X est installé » est un état.
+
+```bash
+$ curl 'https://indexer:9200/wazuh-states-inventory-packages/_search?q=package.name:openssh-server' | jq '.hits.hits[0]._source.package | {name, version, installed}'
+{
+  "name": "openssh-server",
+  "version": "9.9p1-16.amzn2023.0.1",
+  "installed": "2026-12-29T14:58:57.000Z"
+}
+```
+
+Une commande, et tu connais la version d'OpenSSH d'une machine sans t'y connecter. Avec deux cents agents, la même commande répond pour les deux cents.
+
+### Le savoir : `wazuh-threatintel-*`
+
+« Comment Wazuh reconnaît-il les choses ? » Les décodeurs, les règles, les intégrations, les indicateurs. Le contenu de détection n'est pas dans des fichiers : ce sont des **documents**, dans l'indexer. Le manager vient y chercher ses décodeurs, et les détecteurs leurs règles.
+
+<Encadre type="info" title="Des données sur les données">
+S'y ajoutent des familles techniques : `wazuh-metrics-*` (la santé de la plateforme), `security-auditlogs` (qui s'est connecté à l'indexer), et des index dont le nom commence par un point, internes au moteur. On les ouvrira quand on en aura besoin.
+</Encadre>
+
+## Ce nom bizarre : `.ds-…-000001`
+
+Tu écris `wazuh-events-v5-system-activity`, l'indexer affiche `.ds-wazuh-events-v5-system-activity-000001`. Ce sont deux choses différentes.
+
+Le premier est un ***data stream***, un flux : un nom stable auquel on écrit et qu'on interroge. Derrière, les données sont rangées dans une suite d'index numérotés, les ***backing indices***. Quand le numéro 1 est plein, l'indexer ouvre le 2, et le flux garde son nom.
+
+```text
+wazuh-events-v5-system-activity          ← le nom que tu utilises
+├── .ds-wazuh-events-v5-system-activity-000001     (plein, lecture seule)
+├── .ds-wazuh-events-v5-system-activity-000002     (plein, lecture seule)
+└── .ds-wazuh-events-v5-system-activity-000003     ← on écrit ici
+```
+
+Pourquoi cette complication ? Pour **jeter**. Supprimer un million de documents un par un est lent et coûteux. Supprimer un index entier est immédiat. Des cahiers numérotés : on ne gomme pas les vieilles pages, on jette le cahier.
+
+Dans tes requêtes, utilise toujours le nom du flux, ou un motif : `wazuh-events-v5-*` cherche dans toutes les catégories à la fois.
+
+### Combien de temps ça vit
+
+Une **politique ISM** (*Index State Management*) décide quand changer de cahier et quand jeter. Les réglages d'origine :
+
+| Données | Nouveau cahier à | Suppression |
+| --- | --- | --- |
+| événements | 20 Go ou 200 millions de documents | **1 heure** après le changement |
+| findings | 20 Go ou 200 millions de documents | **90 jours** après le changement |
+| états | jamais | la fiche est mise à jour sur place |
+
+Relis la première ligne : une **heure**. Les événements sont considérés comme de la matière première, à examiner puis à jeter ; ce sont les findings qu'on garde. Sur un petit parc, le seuil de 20 Go met des mois à être atteint, et tout reste donc disponible longtemps. Sur un gros, les événements peuvent ne survivre que quelques heures.
+
+Si ton métier t'impose de conserver les journaux un an, le réglage d'origine **ne convient pas**. On apprendra à le changer au chapitre 14.
+
+Tu peux demander où en est un index :
+
+```bash
+$ curl 'https://indexer:9200/_plugins/_ism/explain/.ds-wazuh-events-v5-system-activity-000001' | jq '.[".ds-wazuh-events-v5-system-activity-000001"] | {policy_id, etat: .state.name, conditions: .info.conditions}'
+{
+  "policy_id": "stream-events-policy",
+  "etat": "hot",
+  "conditions": {
+    "min_primary_shard_size": { "condition": "20gb", "current": "28.3kb", "shard": 0 },
+    "min_doc_count": { "condition": 200000000, "current": 10 }
+  }
+}
+```
+
+28 ko sur 20 Go : ce cahier-là a de l'avenir.
+
+## Les détecteurs : la relecture
+
+Ranger ne détecte rien. La détection est faite par les **détecteurs**, et leur fonctionnement explique la plupart des « pourquoi je ne vois rien ».
+
+Un détecteur, c'est trois choses : **des index à lire**, **une liste de règles**, **un rythme**.
+
+```bash
+$ curl https://indexer:9200/_plugins/_security_analytics/detectors/_search \
+    -H 'content-type: application/json' -d '{"size": 50, "query": {"match_all": {}}}' \
+  | jq '.hits.hits[]._source | select(.name == "normalized-authentication") | {name, enabled, schedule, regles: (.inputs[0].detector_input.pre_packaged_rules | length)}'
+{
+  "name": "normalized-authentication",
+  "enabled": true,
+  "schedule": {
+    "period": { "interval": 2, "unit": "MINUTES" }
+  },
+  "regles": 20
+}
+```
+
+Celui-ci relit les nouveaux événements toutes les **2 minutes**, avec vingt règles sur l'authentification. Une installation neuve en compte 31, dont 23 actifs : un par grande source (`linux`, `apache-http`, `windows`…), plus quelques détecteurs « normalisés » qui s'appliquent à toutes les sources à la fois. Ceux du cloud ou de Docker attendent que tu les actives.
+
+À chaque passage, le détecteur :
+
+1. prend les événements arrivés **depuis son dernier passage** ;
+2. les compare à chacune de ses règles ;
+3. écrit un finding **par règle** qui correspond.
+
+### À quoi ressemble une règle
+
+Voici le cœur de celle qui reconnaît un échec d'authentification, simplifiée :
+
+```yaml
+title: "Failed authentication attempt - {{user.name}}"
+level: low
+detection:
+  selection:
+    event.action: authentication-failure
+    event.outcome: failure
+  condition: selection
+```
+
+Aucune trace de SSH, de Windows ou de « Failed password ». La règle parle le vocabulaire commun, et marche donc pour toutes les sources que le manager sait décoder. C'est le bénéfice concret de tout le travail de normalisation.
+
+Le format est inspiré de **Sigma**, un langage de règles ouvert et commun à de nombreux outils. Tu en écriras au chapitre 6.
+
+### Trois conséquences pratiques
+
+**Un délai.** Un événement qui arrive juste après un passage attend le suivant. Compte de quelques secondes à un peu plus de deux minutes.
+
+**Un événement peut produire plusieurs findings.** Une requête web contenant une injection SQL et envoyée par l'outil `sqlmap` en donne deux : une pour l'injection, une pour l'outil.
+
+**Le passé n'est pas relu.** Un détecteur avance, il ne revient pas en arrière. S'il est arrêté une heure, les événements de cette heure ne seront **jamais** examinés, même après redémarrage. De même, une règle ajoutée aujourd'hui ne dira rien d'hier. Pour fouiller le passé, on cherche à la main : c'est la *chasse aux menaces*.
+
+<Encadre type="attention" title="Une règle ne compte pas">
+Une règle regarde **un** événement à la fois. « Dix échecs en une minute » n'est pas une règle, dans la version 5 : dix échecs donnent dix findings de gravité basse. Reconnaître une série est le travail des *monitors* d'alerte, au chapitre 11.
+</Encadre>
+
+## Est-ce que l'indexer va bien ?
+
+Tout Wazuh dépend de cette machine. Si elle refuse d'écrire, le manager décode pour rien. Trois commandes suffisent pour l'ausculter.
+
+### La couleur
+
+```bash
+$ curl https://indexer:9200/_cluster/health | jq '{status, number_of_nodes, active_shards, unassigned_shards}'
+{
+  "status": "green",
+  "number_of_nodes": 1,
+  "active_shards": 131,
+  "unassigned_shards": 0
+}
+```
+
+Pour lire ce résultat, il faut un mot de plus. Un index est découpé en ***shards***, des morceaux qui peuvent vivre sur des machines différentes. Chaque morceau existe en un exemplaire **primaire**, et éventuellement en **répliques**, des copies placées ailleurs.
+
+| Couleur | Sens | Conséquence |
+| --- | --- | --- |
+| `green` | primaires et répliques en place | tout va bien |
+| `yellow` | des **répliques** manquent | tout fonctionne, mais sans filet |
+| `red` | des **primaires** manquent | une partie des données est inaccessible |
+
+Pourquoi du vert avec une seule machine, alors qu'il n'y a aucune copie ? Parce que les index de Wazuh s'adaptent : leur réglage `auto_expand_replicas` vaut `0-1`, soit « une réplique si une deuxième machine existe, sinon aucune ». Vert veut donc dire « conforme à ce qui est demandé », pas « tes données sont en double ». Avec un seul nœud, une panne de disque emporte tout.
+
+### Les shards
+
+```bash
+$ curl 'https://indexer:9200/_cat/shards/.ds-wazuh-events-v5-*?v&h=index,shard,prirep,state,docs,store,node'
+index                                        shard prirep state   docs  store node
+.ds-wazuh-events-v5-system-activity-000001   0     p      STARTED    5 44.1kb indexer
+.ds-wazuh-events-v5-applications-000001      0     p      STARTED    0   208b indexer
+…
+```
+
+Un seul morceau par index, `p` pour primaire. Remarque que 131 shards sont ouverts sur une plateforme presque vide. Chacun consomme de la mémoire, même sans document, et un nœud en accepte **1 000** par défaut. C'est une limite qu'on atteint par accumulation d'index, pas par volume de données.
+
+### Le disque
+
+La panne la plus banale, et la plus sournoise :
+
+```bash
+$ curl 'https://indexer:9200/_cat/allocation?v&h=node,shards,disk.indices,disk.used,disk.avail,disk.percent'
+node    shards disk.indices disk.used disk.avail disk.percent
+indexer    131       12.3mb    64.2gb    387.8gb           14
+```
+
+`disk.indices` est la place prise par les index, `disk.percent` l'occupation du disque **entier**, tout compris. L'indexer surveille ce pourcentage et réagit à trois seuils :
+
+| Seuil | Par défaut | Réaction |
+| --- | --- | --- |
+| bas | 85 % | plus de nouvelle réplique sur ce nœud |
+| haut | 90 % | il essaie de déplacer des shards ailleurs |
+| ***flood stage*** | 95 % | les index touchés passent en **lecture seule** |
+
+Au troisième seuil, Wazuh devient aveugle d'une drôle de façon. Les recherches fonctionnent, le dashboard s'affiche, les agents sont actifs. Seulement, rien de nouveau n'est écrit. Le dernier événement date d'hier soir, et personne ne s'en étonne.
+
+<Encadre type="astuce" title="Le contrôle qui vaut tous les autres">
+« De quand date le dernier événement ? » Une seule question, qui teste d'un coup l'agent, le réseau, le manager et l'indexer : `curl 'https://indexer:9200/wazuh-events-v5-*/_search?size=1&sort=@timestamp:desc' | jq -r '.hits.hits[0]._source["@timestamp"]'`. Une vieille réponse est un incident, même si toutes les couleurs sont vertes.
+</Encadre>
+
+## Essaie
+
+1. Affiche les index d'état avec leur nombre de documents : `curl 'https://indexer:9200/_cat/indices/wazuh-states-*?v&h=index,docs.count&s=index'`. Combien de comptes utilisateurs la machine surveillée a-t-elle ?
+2. Liste le nom des détecteurs **arrêtés**. Quel point commun ont-ils ?
+3. Quelqu'un crée un compte sur la machine. Dans quelle famille d'index vas-tu chercher : qui l'a créé et quand ? s'il existe toujours ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. La ligne `wazuh-states-inventory-users-a`. 2. Reprends la commande des détecteurs et termine par `jq -r '.hits.hits[]._source | select(.enabled | not) | .name'`. On y trouve surtout du cloud, plus Docker, HAProxy et Suricata : des sources qui n'existent que si tu les as branchées. 3. Quand : dans les **événements** (et les findings). S'il existe toujours : dans les **états**.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Chercher `wazuh-alerts-*`.** Cet index appartient à la version 4.
+- **Interroger les événements pour connaître l'état actuel.** « Quels ports sont ouverts ? » se demande à `wazuh-states-inventory-ports`.
+- **Croire que tout est conservé.** Les événements sont faits pour être jetés. Vérifie la politique avant d'en avoir besoin.
+- **Arrêter un détecteur « le temps de » faire une opération.** Ce qui passe pendant ce temps ne sera jamais examiné.
+- **Écrire vers un index `.ds-…`.** On utilise toujours le nom du flux.
+
+## À retenir
+
+- L'indexer est un OpenSearch : des **documents** JSON, dans des **index**, avec des **champs** typés.
+- Quatre familles : **events** (ce qui s'est passé), **findings** (ce qu'une règle a reconnu), **states** (l'état actuel), **threatintel** (les règles et décodeurs).
+- Un *data stream* est un nom stable devant des index numérotés, qu'on jette entiers.
+- Par défaut, les **findings** vivent 90 jours, les **événements** beaucoup moins sur un gros parc.
+- `green` ne veut pas dire « sauvegardé », et un disque à 95 % coupe l'écriture sans rien afficher.
+- Un **détecteur** relit les nouveaux événements toutes les deux minutes, et ne revient jamais en arrière.

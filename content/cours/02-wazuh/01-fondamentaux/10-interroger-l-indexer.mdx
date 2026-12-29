@@ -1,0 +1,268 @@
+---
+title: Interroger l'indexer
+description: Chercher, filtrer, compter. Le strict nécessaire du langage de requête, avec des réponses réelles et les pièges qui rendent « zéro résultat ».
+duration: 20
+---
+
+Le dashboard fera bientôt des recherches à ta place, avec des menus et des graphiques. Alors pourquoi apprendre à les écrire ? Parce qu'il traduit tes clics en requêtes, et qu'il affiche le même écran vide pour « il n'y a rien » et pour « ta question est mal posée ». Savoir poser la question toi-même, c'est savoir faire la différence.
+
+C'est aussi ce que tu écriras dans les alertes, dans tes scripts, et le jour où le dashboard sera en panne.
+
+Tout se passe dans l'onglet **poste** du playground.
+
+## La forme d'une recherche
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-*/_search' -H 'content-type: application/json' -d '{
+    "query": { "term": { "event.outcome": "failure" } },
+    "size": 1
+  }'
+```
+
+Trois morceaux : **où** chercher (`wazuh-events-v5-*`), **quoi faire** (`_search`), **la question** (le JSON, un langage nommé *Query DSL*).
+
+La réponse contient plus que les documents :
+
+```bash
+… | jq -c '{took, total: .hits.total, rendus: (.hits.hits | length)}'
+{"took":1,"total":{"value":22,"relation":"eq"},"rendus":1}
+```
+
+`total` dit combien de documents correspondent, `rendus` combien on en a reçu. Sans `size`, tu en reçois **10**, même s'il y en a dix mille. Ne compte jamais les documents affichés : lis `total`.
+
+Si seul le nombre t'intéresse, demande `_count` :
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-*/_count' -H 'content-type: application/json' \
+    -d '{"query": {"term": {"user.name": "mallory"}}}'
+{"count":3,"_shards":{"total":8,"successful":8,"skipped":0,"failed":0}}
+```
+
+<Encadre type="astuce" title="La version courte">
+Pour une question simple, la question peut tenir dans l'adresse : `_search?q=user.name:mallory&size=5&sort=@timestamp:desc`. Pratique au clavier, vite illisible. Dès qu'il y a deux conditions, passe au JSON.
+</Encadre>
+
+## Le type du champ décide de tout
+
+Avant de chercher dans un champ, il faut savoir ce qu'il est. Le *mapping* répond :
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-system-activity/_mapping/field/user.name,source.ip,message,event.original,event.start' \
+  | jq -c '.[].mappings | to_entries[] | [.key, (.value.mapping | to_entries[0].value)]'
+["event.original",{"type":"keyword","index":false,"doc_values":false}]
+["user.name",{"type":"keyword","ignore_above":4096}]
+["source.ip",{"type":"ip"}]
+["message",{"type":"match_only_text"}]
+["event.start",{"type":"date"}]
+```
+
+| Type | Comment il est rangé | Ce qu'on peut faire |
+| --- | --- | --- |
+| `keyword` | la valeur entière, telle quelle | égalité exacte, regroupement |
+| `text`, `match_only_text` | découpé en mots, en minuscules | recherche de mots |
+| `ip` | comme une adresse | égalité, plage réseau |
+| `date` | comme un instant | avant, après, intervalle |
+| `index: false` | non indexé | **rien**, seulement le lire |
+
+La dernière ligne concerne `event.original`. Que se passe-t-il si on y cherche quand même ?
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-system-activity/_search' -H 'content-type: application/json' \
+    -d '{"query": {"match": {"event.original": "mallory"}}}' | jq -r '.error.root_cause[0].reason // ._shards.failures[0].reason.reason'
+failed to create query: Cannot search on field [event.original] since it is both not indexed, and does not have doc_values enabled.
+```
+
+L'indexer le dit clairement, à qui lit la réponse entière. Un script qui n'afficherait que `.hits.total` montrerait **0**, et tu conclurais à tort que mallory n'est jamais venue. Prends l'habitude de regarder `_shards.failed`.
+
+## Les quatre questions utiles
+
+### `term` : exactement cette valeur
+
+Pour les `keyword`, les nombres, les adresses. C'est la question la plus fréquente.
+
+```json
+{ "query": { "term": { "user.name": "mallory" } } }
+```
+
+« Exactement » est à prendre au pied de la lettre : `Mallory`, avec une majuscule, renvoie `"count":0`.
+
+Sur une adresse, `term` accepte aussi un réseau entier, ce qui est précieux :
+
+```json
+{ "query": { "term": { "source.ip": "172.19.0.0/16" } } }
+```
+
+### `match` : ces mots, dans un texte
+
+Pour `message`. Les mots sont cherchés séparément, et **un seul suffit** par défaut : `match` sur `password mallory` trouve ce qui contient l'un **ou** l'autre. Pour une expression, utilise `match_phrase` :
+
+```json
+{ "query": { "match_phrase": { "message": "Failed password" } } }
+```
+
+### `range` : entre deux bornes
+
+Surtout pour les dates, avec une notation relative très commode :
+
+```json
+{ "query": { "range": { "@timestamp": { "gte": "now-1h" } } } }
+```
+
+`gte` signifie « supérieur ou égal ». `now-15m`, `now-24h`, `now-7d` font ce qu'on imagine.
+
+### `bool` : combiner
+
+C'est l'assemblage des autres. Quatre tiroirs :
+
+| Tiroir | Sens |
+| --- | --- |
+| `filter` | toutes ces conditions (**ET**) |
+| `must_not` | aucune de celles-ci (**SAUF**) |
+| `should` | au moins une, s'il n'y a pas de `filter` (**OU**) |
+| `must` | comme `filter`, mais compte dans la pertinence |
+
+En sécurité, la pertinence n'a pas de sens : un événement correspond ou non. Utilise `filter`, plus rapide.
+
+Une vraie question d'analyste : « les échecs d'authentification de la dernière heure, du plus récent au plus ancien » :
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-*/_search' -H 'content-type: application/json' -d '{
+    "size": 3,
+    "sort": [ { "event.start": "desc" } ],
+    "_source": ["event.start", "user.name", "source.ip"],
+    "query": { "bool": { "filter": [
+      { "term":  { "event.category": "authentication" } },
+      { "term":  { "event.outcome": "failure" } },
+      { "range": { "@timestamp": { "gte": "now-1h" } } }
+    ] } }
+  }' | jq -c '.hits.hits[]._source'
+{"source":{"ip":"172.19.0.3"},"event":{"start":"2026-12-29T15:07:03.000Z"},"user":{"name":"admin"}}
+{"source":{"ip":"172.19.0.3"},"event":{"start":"2026-12-29T15:07:03.000Z"},"user":{"name":"bob"}}
+{"source":{"ip":"172.19.0.3"},"event":{"start":"2026-12-29T15:07:03.000Z"},"user":{"name":"oracle"}}
+```
+
+`_source` ne garde que les champs demandés. Sans lui, chaque événement remplit un écran.
+
+Trois comptes différents, la même seconde, la même adresse. On tient quelque chose. Mais lire des lignes ne dira pas **combien**.
+
+## Compter et regrouper : les agrégations
+
+Une **agrégation** est l'équivalent d'un `GROUP BY` : au lieu de rendre des documents, l'indexer rend des comptages. C'est elle qui transforme des milliers d'événements en une réponse.
+
+« Quels comptes ont été visés, et combien de fois ? »
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-*/_search' -H 'content-type: application/json' -d '{
+    "size": 0,
+    "query": { "term": { "event.reason": "Failed password" } },
+    "aggs": { "comptes": { "terms": { "field": "user.name" } } }
+  }' | jq -c '.aggregations.comptes.buckets[]'
+{"key":"admin","doc_count":2}
+{"key":"bob","doc_count":1}
+{"key":"mallory","doc_count":1}
+{"key":"oracle","doc_count":1}
+{"key":"root","doc_count":1}
+```
+
+`"size": 0` signifie « pas de documents, seulement les comptages ». `terms` fait un tas par valeur distincte, chaque tas s'appelle un *bucket*.
+
+Remarque le filtre : `event.reason: "Failed password"`, et pas `event.action: authentication-failure`. SSH écrit plusieurs lignes par tentative, et le second filtre les compterait toutes. Ici, une ligne = un mot de passe refusé. **Choisir ce qu'on compte** est plus important que la syntaxe.
+
+On peut imbriquer. « Par adresse : combien d'essais, sur combien de comptes, et quand le dernier ? »
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-*/_search' -H 'content-type: application/json' -d '{
+    "size": 0,
+    "query": { "term": { "event.reason": "Failed password" } },
+    "aggs": { "adresses": {
+      "terms": { "field": "source.ip" },
+      "aggs": {
+        "comptes_vises": { "cardinality": { "field": "user.name" } },
+        "dernier_essai": { "max": { "field": "event.start" } }
+      }
+    } }
+  }' | jq -c '.aggregations.adresses.buckets[] | {adresse: .key, essais: .doc_count, comptes: .comptes_vises.value, dernier: .dernier_essai.value_as_string}'
+{"adresse":"172.19.0.3","essais":6,"comptes":5,"dernier":"2026-12-29T15:07:03.000Z"}
+```
+
+Six essais sur cinq comptes, depuis une seule adresse. Quelqu'un qui a oublié son mot de passe insiste sur **un** compte. Ici, on en essaie plusieurs, une ou deux fois chacun : c'est la signature du *password spraying*, une attaque qui évite de verrouiller les comptes. Aucun événement isolé ne le montrait. **Le nombre raconte ce que la ligne tait.**
+
+Dernière brique, le temps :
+
+```json
+"aggs": { "temps": { "date_histogram": { "field": "event.start", "fixed_interval": "1m", "min_doc_count": 1 } } }
+```
+
+```text
+["2026-12-29T15:02:00.000Z",1]
+["2026-12-29T15:07:00.000Z",5]
+```
+
+Un essai à 15 h 02, puis cinq dans la même minute. Tous les graphiques du dashboard sont faits de ces trois briques : `terms`, `cardinality`, `date_histogram`.
+
+## Zéro résultat : la liste de contrôle
+
+C'est la réponse la plus dangereuse, parce qu'elle ressemble à une bonne nouvelle. Avant d'y croire :
+
+<Etapes>
+<Etape title="Le champ existe-t-il ?">
+`user.nom` n'existe pas. L'indexer ne proteste pas, il répond `"count":0`. Vérifie dans un vrai document, ou avec `_mapping/field/<champ>` : une réponse vide veut dire « inconnu ».
+</Etape>
+<Etape title="La valeur est-elle exacte ?">
+Une majuscule suffit à tout rater sur un `keyword`. En cas de doute, une agrégation `terms` montre les valeurs réellement présentes.
+</Etape>
+<Etape title="Le champ est-il cherchable ?">
+Regarde `_shards.failed` et `.error`.
+</Etape>
+<Etape title="La période est-elle la bonne ?">
+Les heures de l'indexer sont en **UTC**. Une heure ou deux de décalage avec ta montre, c'est tout à fait normal.
+</Etape>
+<Etape title="Est-ce le bon index ?">
+Un motif qui ne correspond à rien, `wazuh-event-*` sans le « s », répond zéro lui aussi, sans erreur.
+</Etape>
+</Etapes>
+
+La contre-épreuve la plus sûre : retire une condition à la fois, jusqu'à obtenir quelque chose. La dernière retirée est la coupable.
+
+## Et le dashboard, alors ?
+
+La barre de recherche du dashboard utilise un langage plus court, **DQL**. Tu reconnaîtras tout :
+
+| Query DSL | DQL |
+| --- | --- |
+| `term` sur `user.name` | `user.name: mallory` |
+| `bool` / `filter` | `event.category: authentication and event.outcome: failure` |
+| `must_not` | `not user.name: alice` |
+| `range` sur `@timestamp` | le sélecteur de dates, en haut à droite |
+
+Les champs, les types et les pièges sont les mêmes. C'est ce qui rend cette leçon durable.
+
+## Essaie
+
+Prépare quelques données : depuis le poste, rate trois connexions SSH vers `agent` avec des comptes de ton choix, puis réussis-en une avec `alice` (mot de passe `cursus`).
+
+1. Combien d'événements concernent `alice` ?
+2. Affiche uniquement `event.action` et `event.start` pour ces événements, dans l'ordre chronologique.
+3. Avec une agrégation, donne le nombre d'événements par `wazuh.integration.name`.
+4. Dans les **findings**, compte par `wazuh.rule.level`.
+5. Trouve les connexions réussies venant d'une adresse qui avait échoué auparavant. Peut-on le faire en une requête ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. `_count` avec `term` sur `user.name`. 2. `"sort": [{"event.start": "asc"}]` et `_source`. 3. `"aggs": {"i": {"terms": {"field": "wazuh.integration.name"}}}` avec `"size": 0`. 4. La même sur `wazuh-findings-v5-*`. 5. Pas en une requête simple : il faut d'abord la liste des adresses en échec, puis les réussites parmi elles (`terms` avec plusieurs valeurs). Relier deux événements est de la **corrélation**, sujet du chapitre 11.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Compter les documents reçus** au lieu de lire `total`. Par défaut, dix au maximum.
+- **`match` sur un `keyword`, `term` sur un texte.** Regarde le mapping en premier.
+- **Oublier une accolade.** L'indexer répond `parsing_exception`, avec le numéro de colonne. C'est l'erreur la plus facile à corriger, parce qu'elle se voit.
+- **Compter toutes les lignes d'une tentative.** Choisis un champ qui n'apparaît qu'une fois par action.
+- **Chercher sans borne de temps** sur une grosse plateforme : tu fais relire des semaines de données pour rien.
+
+## À retenir
+
+- Une recherche = où (`wazuh-events-v5-*`), quoi (`_search`, `_count`), et une question en JSON.
+- Le **type** du champ impose la question : `term` pour l'exact, `match` pour les mots, `range` pour les bornes, `bool` pour combiner.
+- `event.original` se lit, ne se cherche pas.
+- Les **agrégations** révèlent ce qu'aucune ligne ne montre seule.
+- « Zéro » n'est pas une réponse tant que tu n'as pas vérifié le champ, la valeur, la période et l'index.

@@ -6,8 +6,9 @@ import { ArrowRight } from "lucide-react";
 import { CurriculumAccordion } from "@/components/course/curriculum";
 import { CurriculumAccordionWithProgress, TrackProgressSummary } from "@/components/lesson/track-progress";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
-import { Skeleton } from "@/components/ui/skeleton";
+import { CourseSkeleton } from "@/components/loading/skeletons";
 import { getTrack, getTracks } from "@/lib/content/loader";
+import { ENVIRONMENTS } from "@/lib/environments";
 import type { TrackMeta } from "@/lib/content/types";
 import { formatDuration, pluralize } from "@/lib/format";
 import { nextStep } from "@/lib/next-step";
@@ -43,7 +44,7 @@ async function StartButton({ track }: { track: TrackMeta }) {
 
 export default function CoursePage({ params }: Props) {
   return (
-    <Suspense fallback={<Skeleton className="m-8 h-80 rounded-2xl" />}>
+    <Suspense fallback={<CourseSkeleton />}>
       <CourseView params={params} />
     </Suspense>
   );
@@ -54,6 +55,8 @@ async function CourseView({ params }: Pick<Props, "params">) {
   if (!track || track.lessons.length === 0) notFound();
   const labs = track.lessons.filter((l) => l.lab || l.type === "lab").length;
   const quizzes = track.lessons.filter((l) => l.type === "quiz").length;
+  const environment = ENVIRONMENTS[track.environment];
+  const machines = track.environment === "wazuh" ? "indexer, manager, agent" : "controlplane, node01";
 
   return (
     <div className="flex min-h-full flex-col">
@@ -77,7 +80,7 @@ async function CourseView({ params }: Pick<Props, "params">) {
 
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-medium text-success">{track.level}</span>
-              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-mono text-muted-foreground">Kubernetes 1.36</span>
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-mono text-muted-foreground">{environment.label}</span>
             </div>
 
             <h1 className="text-3xl font-semibold tracking-tight text-foreground md:text-4xl">{track.title}</h1>
@@ -131,9 +134,9 @@ async function CourseView({ params }: Pick<Props, "params">) {
             <h3 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Environnement du lab</h3>
             <dl className="mt-3 divide-y divide-white/[0.06] text-sm">
               {[
-                ["Kubernetes", "v1.36 (kubeadm)"],
-                ["Nœuds", "controlplane, node01"],
-                ["Outils", "kubectl, vim, bash"],
+                ["Version", environment.version],
+                ["Machines", machines],
+                ["Outils", environment.tools],
                 ["Session", "30 min d'inactivité"],
               ].map(([k, v]) => (
                 <div key={k} className="flex items-baseline justify-between gap-4 py-2.5 last:pb-0">
@@ -147,7 +150,7 @@ async function CourseView({ params }: Pick<Props, "params">) {
           <section className="rounded-2xl border border-white/10 bg-card p-5">
             <h3 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Prérequis</h3>
             <p className="mt-2.5 text-sm leading-relaxed text-muted-foreground">
-              Être à l&apos;aise avec la ligne de commande Linux et savoir lancer un conteneur Docker.
+              {track.prerequisites ?? "Être à l'aise avec la ligne de commande Linux et savoir lancer un conteneur Docker."}
             </p>
           </section>
 

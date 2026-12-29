@@ -1,0 +1,245 @@
+---
+title: Le manager de l'intérieur
+description: Du message brut à l'événement structuré. Les démons du manager, l'arbre des décodeurs, et ce qui arrive aux messages que personne ne reconnaît.
+duration: 20
+---
+
+L'agent nous a laissés sur une ligne de texte accompagnée de son contexte. Cette ligne arrive au manager, et c'est ici que se joue la qualité de tout le reste : si le manager comprend de travers, aucune règle, aussi bonne soit-elle, ne rattrapera l'erreur.
+
+Dans l'agence de presse, on entre dans le bureau de traduction. Des dépêches arrivent dans toutes les langues ; il en sort des fiches, toutes au même format, avec les mêmes cases.
+
+## Sept démons
+
+Onglet **manager** du playground :
+
+```bash
+$ /var/wazuh-manager/bin/wazuh-manager-control status
+wazuh-manager-clusterd is running...
+wazuh-manager-modulesd is running...
+wazuh-manager-remoted is running...
+wazuh-manager-analysisd is running...
+wazuh-manager-db is running...
+wazuh-manager-authd is running...
+wazuh-manager-apid is running...
+```
+
+| Démon | Rôle | Port |
+| --- | --- | --- |
+| `remoted` | reçoit les agents et vérifie leur clé | 1517 (et 1514 pour les 4.x) |
+| `authd` | gère les identités et les jetons d'enrôlement | 1515 pour les 4.x |
+| **`analysisd`** | **le moteur de normalisation** : décode, enrichit, route | |
+| `modulesd` | inventaire reçu des agents, vulnérabilités, tâches | |
+| `db` | les bases internes : agents, groupes | |
+| `clusterd` | la synchronisation entre managers | 1516 |
+| `apid` | l'API REST | 55000 |
+
+Deux dossiers, et la règle est simple : ce qui se **règle** est dans `/etc/wazuh-manager`, ce qui **vit** est dans `/var/wazuh-manager`.
+
+| Chemin | Contenu |
+| --- | --- |
+| `/etc/wazuh-manager/wazuh-manager.conf` | la configuration |
+| `/etc/wazuh-manager/client.keys` | les clés de **tous** les agents |
+| `/etc/wazuh-manager/shared/` | la configuration partagée, un dossier par groupe |
+| `/var/wazuh-manager/logs/wazuh-manager.log` | le journal du manager |
+| `/var/wazuh-manager/data/` | décodeurs chargés, bases de géolocalisation |
+
+On va suivre le message dans l'ordre où il traverse la machine : `remoted`, puis `analysisd`.
+
+## remoted : l'accueil
+
+`remoted` tient l'accueil. Il termine la connexion HTTPS, contrôle la clé de l'agent dans `client.keys`, et refuse les inconnus. Le message accepté est passé à `analysisd` par une *socket* locale, un canal interne à la machine.
+
+Rien de plus. Il ne regarde pas le contenu. Si un agent n'arrive pas à se connecter, c'est ici que ça se passe. Si l'agent est connecté mais que ses événements sont mal compris, c'est l'étape suivante.
+
+## analysisd : de la phrase aux champs
+
+Voici ce qui entre :
+
+```text
+Dec 29 15:02:46 agent sshd-session[2331]: Failed password for invalid user mallory from 172.19.0.3 port 52688 ssh2
+```
+
+Et une partie de ce qui sort :
+
+```json
+{
+  "event": {
+    "action": "authentication-failure",
+    "category": ["authentication"],
+    "outcome": "failure",
+    "reason": "Failed password",
+    "start": "2026-12-29T15:02:46.000Z"
+  },
+  "user": { "name": "mallory" },
+  "source": { "ip": "172.19.0.3", "port": 52688 },
+  "process": { "name": "sshd-session", "pid": 2331 },
+  "host": { "hostname": "agent" }
+}
+```
+
+Une phrase est devenue une fiche. Remarque ce qui a changé de nature : `Failed password` est du texte propre à SSH, alors que `event.outcome: failure` est un **vocabulaire commun**. Un échec de connexion Windows, dont le message ne contient ni « failed » ni « password », portera la même valeur. Une seule règle peut donc surveiller les deux.
+
+Ce vocabulaire commun s'appelle **WCS**, le *Wazuh Common Schema*. La leçon 9 lui est consacrée.
+
+### L'arbre des décodeurs
+
+Un **décodeur** est une petite description : « si le message ressemble à ceci, extrais cela et range-le dans tel champ ». Wazuh 5.0.0 en embarque environ cinq cents. Les essayer tous sur chaque message serait absurde, alors ils sont rangés en **arbre**.
+
+```text
+core-wazuh-message        tout message entre ici
+├── syslog                « ça commence par une date, une machine, un programme »
+│   ├── linux-kernel
+│   ├── linux-systemd
+│   ├── system-auth       ◀── notre ligne SSH
+│   └── …
+├── wazuh-fim
+├── wazuh-rootcheck
+└── …
+```
+
+Le message entre par la racine. Chaque décodeur qui l'accepte fait sa part du travail puis le confie à ses enfants. `syslog` découpe l'en-tête : la date, la machine, le programme. `system-auth` reconnaît le programme `sshd-session` et s'occupe du reste. Chacun s'occupe d'un étage, personne ne refait le travail du précédent.
+
+L'événement garde la trace de son parcours :
+
+```json
+"integration": {
+  "category": "system-activity",
+  "name": "system-auth",
+  "decoders": [
+    "decoder/core-wazuh-message/0",
+    "decoder/syslog/0",
+    "decoder/system-auth/0"
+  ]
+}
+```
+
+Trois mots à distinguer ici. Un **décodeur** traite un format. Une **intégration** regroupe tout ce qui concerne une source (ses décodeurs, ses règles). Une **catégorie** est un grand rayon : `system-activity`, `applications`, `network-activity`, `cloud-services`, `access-management`, `security`, `other`. La catégorie décide de l'index où l'événement sera rangé.
+
+### Voir le moteur travailler
+
+Pas besoin de provoquer une vraie connexion pour savoir comment une ligne sera comprise. Wazuh propose un **test de log** : tu donnes une ligne, il te rend l'événement et le chemin parcouru, sans rien enregistrer. Depuis le **poste** :
+
+```bash
+$ jq -n --arg ligne 'Dec 29 15:02:46 agent sshd-session[2331]: Failed password for invalid user mallory from 172.19.0.3 port 52688 ssh2' \
+    '{space: "standard", queue: 1, location: "/var/log/secure", event: $ligne, trace_level: "ASSET_ONLY"}' \
+  | curl -X POST https://indexer:9200/_plugins/_content_manager/logtest -H 'content-type: application/json' -d @- \
+  | jq -r '.message.normalization.asset_traces[] | "\(.success)\t\(.asset)"'
+true	decoder/core-wazuh-message/0
+true	decoder/syslog/0
+false	decoder/wazuh-dashboard/0
+false	decoder/sysmon-linux/0
+false	decoder/linux-kernel/0
+false	decoder/linux-systemd/0
+true	decoder/system-auth/0
+true	filter/DiscardedEvents
+true	cleanup/DecoderTemporaryVariables
+false	enrichment/Geo
+…
+```
+
+C'est l'arbre en action : la racine accepte, `syslog` accepte, quatre enfants refusent, `system-auth` accepte et la recherche s'arrête. Garde cette commande : c'est ton meilleur outil de dépannage du décodage, et tu l'utiliseras au second lab.
+
+<Encadre type="info" title="Pourquoi demander à l'indexer ?">
+Les décodeurs sont rangés dans l'indexer, qui embarque une copie du moteur pour les essayer. Le manager, lui, garde sa propre copie des décodeurs et la resynchronise régulièrement. Même moteur, deux emplacements.
+</Encadre>
+
+## Après le décodage : enrichir, puis router
+
+Trois étapes suivent, dans l'ordre.
+
+<Etapes>
+<Etape title="Enrichir">
+Le moteur ajoute ce que le message ne disait pas. Une adresse publique reçoit son pays, sa ville et son opérateur (`source.geo`, `source.as`). Les adresses, domaines et empreintes sont comparés aux indicateurs de compromission connus. Dans notre exemple `enrichment/Geo` vaut `false`, et c'est normal : `172.19.0.3` est une adresse privée, elle n'est dans aucun pays.
+</Etape>
+<Etape title="Filtrer">
+Des filtres peuvent écarter des événements avant (*pre-filter*) ou après (*post-filter*) le décodage. Aucun n'est actif par défaut.
+</Etape>
+<Etape title="Envoyer">
+L'événement part vers l'indexer, dans l'index de sa catégorie : ici `wazuh-events-v5-system-activity`.
+</Etape>
+</Etapes>
+
+Remarque ce qui **manque** à cette liste : les règles. Le manager n'a pas décidé que cette connexion ratée était suspecte. Il l'a décrite. La décision appartient à l'indexer.
+
+## Et si aucun décodeur ne reconnaît le message ?
+
+Voici la ligne d'une application maison, écrite proprement au format syslog :
+
+```text
+Dec 29 14:54:58 agent boutique: commande 4812 refusee : carte volee, client bob
+```
+
+Passe-la au test de log et regarde l'intégration obtenue :
+
+```json
+"integration": {
+  "category": "unclassified",
+  "name": "wazuh-core",
+  "decoders": ["decoder/core-wazuh-message/0", "decoder/syslog/0"]
+}
+```
+
+`syslog` a fait son étage : la date et le nom `boutique` sont extraits. Mais aucun de ses enfants ne connaît cette application. L'événement est déclaré **`unclassified`**, non classé.
+
+Et voici le point le plus important de la leçon : **par défaut, un événement non classé n'est pas enregistré**. Ni dans un index à part, ni avec un avertissement. L'agent l'a lu, le manager l'a reçu, et il disparaît. On peut le constater dans la règle de sortie du manager :
+
+```yaml title="/etc/wazuh-manager/outputs/default/indexer.yml (extrait)"
+outputs:
+  - first_of:
+    - check: index_unclassified_events($wazuh.integration.category)
+      then:
+        - wazuh-indexer:
+            index: "wazuh-events-v5-unclassified"
+    - check: string_ne($wazuh.integration.category, "unclassified")
+      then:
+        - wazuh-indexer:
+            index: "wazuh-events-v5-${wazuh.integration.category}"
+```
+
+Traduction : si l'option est activée, les non classés vont dans leur index ; sinon, seuls les événements classés sont écrits. L'option `index_unclassified_events` vaut `false` au départ.
+
+C'est un choix raisonnable, puisque ces messages coûteraient de la place sans pouvoir être exploités. Mais il faut le savoir. Quand tu branches une nouvelle application, active cette option le temps de la mise au point, ou utilise le test de log.
+
+<Encadre type="attention" title="Trois façons de disparaître">
+À ce stade du trajet, un message peut déjà s'être perdu à trois endroits : **pas collecté** (aucun `<localfile>`), **pas reçu** (agent coupé trop longtemps), **pas reconnu** (non classé). Dans les trois cas, le résultat vu du dashboard est identique : rien.
+</Encadre>
+
+## Le journal du manager
+
+`/var/wazuh-manager/logs/wazuh-manager.log` raconte tout ça. Chaque ligne porte le nom du démon, ce qui permet de filtrer :
+
+```bash
+$ grep 'CMSync' /var/wazuh-manager/logs/wazuh-manager.log | cut -c1-150
+2026/12/29 14:52:40 wazuh-manager-analysisd: INFO: [CMSync] No active routes available. Incoming events will be discarded until content synchronization completes
+…
+2026/12/29 14:53:53 wazuh-manager-analysisd: INFO: [CMSync] Event processing is now active
+```
+
+Lis la première ligne en entier. Au démarrage, le manager n'a pas encore ses décodeurs, et il **jette** ce qui arrive jusqu'à les avoir. Ici, 73 secondes. Ça n'arrive qu'à la toute première mise en route, mais c'est écrit noir sur blanc pour qui prend la peine de lire.
+
+## Essaie
+
+1. Depuis le poste, passe cette ligne au test de log : `Dec 29 15:10:58 agent useradd[2163]: new user: name=support, UID=1003, GID=1003, home=/home/support, shell=/bin/bash, from=/dev/pts/0`. Quelle est la valeur de `event.action` ?
+2. Remplace l'adresse de la ligne SSH par `8.8.8.8` et recommence. Que contient maintenant `source` ?
+3. Passe la simple phrase `bonjour`. Combien de décodeurs l'acceptent ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. `user-created`, catégorie `iam` (gestion des identités). 2. `source.geo` avec un pays et une position, `source.as` avec l'opérateur du réseau : l'enrichissement a joué. 3. Un seul, la racine. L'intégration est `wazuh-core`, catégorie `unclassified` : en vrai, cette ligne ne laisserait aucune trace.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Écrire une règle pour un événement jamais décodé.** Vérifie d'abord le test de log. Une règle ne voit que des événements classés.
+- **Chercher `/var/ossec` sur le manager.** C'était la version 4. Ici : `/var/wazuh-manager` et `/etc/wazuh-manager`.
+- **Attendre un avertissement.** Un message non classé disparaît en silence.
+- **Confondre « le manager l'a reçu » et « il est dans l'indexer ».** Entre les deux, il y a le décodage.
+- **Laisser fuiter `client.keys`.** Celui du manager contient les clés de toute la flotte.
+
+## À retenir
+
+- `remoted` accueille, `analysisd` comprend. Le premier vérifie **qui** parle, le second **ce qui** est dit.
+- Les décodeurs forment un **arbre** : du général (`syslog`) au particulier (`system-auth`).
+- La sortie est un événement au vocabulaire commun, rangé par **catégorie**.
+- Un message que personne ne reconnaît est `unclassified`, et **n'est pas enregistré** par défaut.
+- Le **test de log** montre comment une ligne sera comprise, sans rien enregistrer.
+- Le manager décrit. Il ne juge pas.

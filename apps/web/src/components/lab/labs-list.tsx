@@ -11,7 +11,7 @@ export interface LabDirectoryEntry {
   href: string;
   total: number;
   passed: number;
-  nodes: number;
+  machines: string;
 }
 
 export interface LabChapterGroup {

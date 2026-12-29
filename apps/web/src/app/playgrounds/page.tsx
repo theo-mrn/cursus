@@ -5,6 +5,7 @@ import { ContainerIcon } from "@/components/icons/cursus-icons";
 import { Page, PageHeading } from "@/components/shell/page";
 import { TopologyDiagram } from "@/components/visuals/cluster-art";
 import { getPlaygrounds } from "@/lib/content/labs";
+import { ENVIRONMENTS, machineCount } from "@/lib/environments";
 import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Playgrounds" };
@@ -16,7 +17,7 @@ export default function PlaygroundsPage() {
     <Page>
       <PageHeading
         title="Playgrounds"
-        description="Un cluster libre, sans exercice ni vérification. Pour tester une commande ou reproduire un comportement."
+        description="Un environnement libre, sans exercice ni vérification. Pour tester une commande ou reproduire un comportement."
       />
       <div className="grid gap-5 lg:grid-cols-3">
         {playgrounds.map((p, index) => (
@@ -31,9 +32,9 @@ export default function PlaygroundsPage() {
               <div className="flex items-center justify-between gap-3">
                 <span className="inline-flex items-center gap-1.5 font-mono text-xs text-muted-foreground tabular-nums">
                   <ContainerIcon className="size-4 text-muted-foreground" />
-                  {p.nodes.length} nœud{p.nodes.length > 1 ? "s" : ""}
+                  {machineCount(p.environment, p.nodes.length)}
                 </span>
-                <span className="font-mono text-xs text-muted-foreground">v1.36 (kubeadm)</span>
+                <span className="font-mono text-xs text-muted-foreground">{ENVIRONMENTS[p.environment].version}</span>
               </div>
 
               <div className="flex flex-col gap-1.5">
@@ -41,12 +42,12 @@ export default function PlaygroundsPage() {
                 <p className="text-sm leading-relaxed text-muted-foreground">{p.description}</p>
               </div>
 
-              <TopologyDiagram nodes={p.nodes} />
+              <TopologyDiagram nodes={p.nodes} chain={p.environment === "wazuh"} />
 
               <dl className="divide-y divide-white/[0.06] border-y border-white/[0.06] text-xs">
                 <div className="flex items-center justify-between gap-4 py-2.5">
                   <dt className="text-muted-foreground">Outils préinstallés</dt>
-                  <dd className="font-mono text-foreground/90">kubectl, vim, bash</dd>
+                  <dd className="font-mono text-foreground/90">{ENVIRONMENTS[p.environment].tools}</dd>
                 </div>
                 <div className="flex items-center justify-between gap-4 py-2.5">
                   <dt className="text-muted-foreground">Expiration</dt>

@@ -20,7 +20,7 @@ const SUGGESTIONS_LESSON = [
   "Pose-moi trois questions pour vérifier",
 ];
 
-const SUGGESTIONS_LAB = ["Je bloque sur cette question, une piste ?", "Que se passe-t-il dans mon cluster ?", "Explique-moi la commande à utiliser ici"];
+const SUGGESTIONS_LAB = ["Je bloque sur cette question, une piste ?", "Que se passe-t-il dans mon environnement ?", "Explique-moi la commande à utiliser ici"];
 
 const SUGGESTIONS_GLOBAL = ["Par où commencer avec Kubernetes ?", "Différence entre un Pod et un conteneur ?", "À quoi sert le control plane ?"];
 
@@ -81,7 +81,7 @@ export function AssistantPanel() {
           <AssistantMark size="sm" />
           <div className="flex min-w-0 flex-col leading-tight">
             <span className="text-sm font-semibold">Assistant</span>
-            <span className="truncate text-xs text-muted-foreground">{lab ? "Voit ton lab et ton cluster" : context ? "A lu la leçon en cours" : "Kubernetes, en français"}</span>
+            <span className="truncate text-xs text-muted-foreground">{lab ? "Voit ton lab et son environnement" : context ? "A lu la leçon en cours" : "Kubernetes et Wazuh, en français"}</span>
           </div>
           <div className="ml-auto flex items-center gap-0.5">
             {messages.length > 0 && (
@@ -120,14 +120,14 @@ export function AssistantPanel() {
                 <AssistantMark size="lg" />
                 <div className="flex flex-col gap-1">
                   <p className="text-base font-semibold tracking-tight">
-                    {lab ? "Bloqué sur une question ?" : context ? "Une question sur cette leçon ?" : "Une question sur Kubernetes ?"}
+                    {lab ? "Bloqué sur une question ?" : context ? "Une question sur cette leçon ?" : "Une question sur tes cours ?"}
                   </p>
                   <p className="text-sm text-muted-foreground">
                     {lab
-                      ? "Je vois la question en cours et l'état de ton cluster. Je te donne une piste, sans la réponse directe."
+                      ? "Je vois la question en cours et l'état de ton environnement. Je te donne une piste, sans la réponse directe."
                       : context
                         ? "J'ai lu la leçon en cours. Je t'explique en français avec des exemples concrets."
-                        : "Pose une question technique ou conceptuelle sur Kubernetes."}
+                        : "Pose une question technique ou conceptuelle sur Kubernetes ou Wazuh."}
                   </p>
                 </div>
               </div>
@@ -169,7 +169,7 @@ export function AssistantPanel() {
                   </div>
                 ),
               )}
-              {waiting && <Typing label={lab ? "Je regarde ton cluster…" : "Je réfléchis…"} />}
+              {waiting && <Typing label={lab ? "Je regarde ton environnement…" : "Je réfléchis…"} />}
             </div>
           )}
         </ScrollArea>
@@ -216,7 +216,7 @@ export function AssistantPanel() {
               )}
             </div>
           </div>
-          <p className="mt-2 px-1 text-center text-[11px] text-muted-foreground">L&apos;assistant peut se tromper : vérifie dans ton cluster.</p>
+          <p className="mt-2 px-1 text-center text-[11px] text-muted-foreground">L&apos;assistant peut se tromper : vérifie dans ton environnement.</p>
         </form>
       </div>
     </aside>

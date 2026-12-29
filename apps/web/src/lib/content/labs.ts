@@ -16,8 +16,8 @@ export interface LabInfo {
   title: string;
   description?: string;
   playground: boolean;
-  workers: number;
-  /** Nœuds du cluster : controlplane, node01… (même règle que le service sandbox) */
+  environment: LabDefinition["environment"];
+  /** Machines : controlplane, node01… ou indexer, manager, agent (même règle que le service sandbox) */
   nodes: string[];
   tasks: { type: LabQuestionType; title: string; hint?: string; solution?: string; options?: string[] }[];
   /** Où ouvrir le lab : son étape dans le cours, ou la page du playground */
@@ -33,7 +33,7 @@ function toInfo(lab: LabDefinition): LabInfo {
     title: lab.title,
     description: lab.description,
     playground: lab.playground,
-    workers: lab.cluster.workers,
+    environment: lab.environment,
     nodes: labNodes(lab),
     tasks: lab.tasks.map((t) => ({ type: t.type, title: t.title, hint: t.hint, solution: t.solution, options: t.type === "choice" ? t.options : undefined })),
     href: lesson?.href ?? `/${lab.id}`,
@@ -70,7 +70,7 @@ export function getLabs(): LabInfo[] {
 export function getPlaygrounds(): LabInfo[] {
   return getAllLabs()
     .filter((l) => l.playground)
-    .sort((a, b) => a.nodes.length - b.nodes.length);
+    .sort((a, b) => a.environment.localeCompare(b.environment) || a.nodes.length - b.nodes.length);
 }
 
 /** Playground par son nom (URL /playgrounds/<nom>). */

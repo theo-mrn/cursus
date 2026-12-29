@@ -179,6 +179,27 @@ tasks:
       test "$(kubectl get pod web -o jsonpath='{.spec.containers[0].image}')" = "nginx:1.27"
 ```
 
+**Lab Wazuh** : `environment: wazuh` remplace le bloc `cluster:`. L'apprenant reçoit un Wazuh 5 complet
+(machines `indexer`, `manager` et `agent`, plus son poste), sans dashboard. Le reste du fichier est identique.
+
+```yaml
+environment: wazuh
+
+tasks:
+  - title: Fais collecter /var/log/boutique/access.log par l'agent.
+    solve: |
+      sur agent '/var/ossec/bin/wazuh-control restart'
+    check: |
+      sur agent 'grep -c boutique /var/ossec/etc/ossec.conf'
+```
+
+- `sur <machine> '<commande>'` exécute une commande sur `agent` depuis le poste, sans produire
+  d'événement de connexion. À réserver aux scripts du lab : l'apprenant, lui, ouvre l'onglet de la machine.
+- `curl` et `jq` sont réglés sur le poste pour `https://indexer:9200` et `https://manager:55000`.
+- Un finding arrive une à trois minutes après l'action. Un `check` qui en dépend n'attend pas : il
+  échoue, et l'apprenant réessaie (`pnpm lab:test` insiste quatre minutes).
+- Prévois environ 2,3 Go de mémoire par environnement.
+
 **Fichiers de départ** : tout ce qui est dans `fichiers/` est recopié dans `/root` sur le poste de
 l'apprenant (visible dans le terminal et dans l'éditeur VS Code), en gardant l'arborescence.
 
@@ -215,6 +236,8 @@ description: Un cluster kubeadm avec un control plane et deux workers.
 cluster:
   workers: 2
 ```
+
+Pour un playground Wazuh, remplace `cluster:` par `environment: wazuh`.
 
 ## Vérifier
 

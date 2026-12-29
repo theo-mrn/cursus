@@ -1,0 +1,243 @@
+---
+title: L'agent de l'intérieur
+description: Cinq démons, un fichier de configuration, une seule connexion sortante. Ce qui tourne sur la machine surveillée, et comment l'agent se fait reconnaître.
+duration: 18
+---
+
+La vidéo a montré la carte. On entre maintenant dans chaque machine, en commençant par celle qui compte le plus : la machine surveillée. C'est là que tout commence, et c'est là que se perdent la plupart des événements qu'on ne voit jamais.
+
+L'agent Wazuh, c'est un **correspondant local**. Il vit sur place, il voit ce qui s'y passe, et il téléphone à la rédaction. Il ne juge pas : ce n'est pas lui qui décide si une information est grave. Il collecte et il transmet.
+
+<Encadre type="astuce" title="Suis avec un vrai Wazuh">
+Le playground **Wazuh** démarre en trois minutes environ et te donne exactement les machines de cette leçon. Les commandes se tapent dans l'onglet **agent**, sauf indication contraire. Les sorties ci-dessous viennent de là ; tes PID et tes dates seront différents.
+</Encadre>
+
+## Cinq démons, cinq métiers
+
+Sur la machine surveillée, demande l'état de l'agent :
+
+```bash
+$ /var/ossec/bin/wazuh-control status
+wazuh-modulesd is running...
+wazuh-logcollector is running...
+wazuh-syscheckd is running...
+wazuh-agentd is running...
+wazuh-execd is running...
+```
+
+Ce n'est pas un gros programme, mais cinq petits, chacun avec sa spécialité :
+
+| Démon | Son métier | S'il s'arrête |
+| --- | --- | --- |
+| `wazuh-agentd` | parle au manager : enrôlement, envoi, réception | l'agent est muet, tout s'accumule sur place |
+| `wazuh-logcollector` | lit les fichiers de journaux et les transmet | plus aucun journal |
+| `wazuh-syscheckd` | surveille les fichiers (FIM) et cherche les rootkits | les modifications passent inaperçues |
+| `wazuh-modulesd` | inventaire, audit de configuration, sources cloud et Docker | l'inventaire se fige |
+| `wazuh-execd` | exécute les réponses actives demandées | les blocages automatiques ne partent plus |
+
+Ce découpage explique une situation déroutante mais fréquente : un agent affiché **actif**, dont on ne reçoit plus un seul journal. `agentd` va bien et donne signe de vie, `logcollector` est tombé. « Actif » veut dire « joignable », pas « en bonne santé ».
+
+Regarde qui exécute quoi :
+
+```bash
+$ ps -eo user,pid,rss,args | grep '[/]var/ossec'
+root         211  2320 /usr/bin/coreutils --coreutils-prog-shebang=tail /usr/bin/tail -F /var/ossec/logs/ossec.log
+wazuh        271 20328 /var/ossec/bin/wazuh-agentd
+root         544  5988 /var/ossec/bin/wazuh-execd
+root         570 18500 /var/ossec/bin/wazuh-syscheckd
+root         592  9452 /var/ossec/bin/wazuh-logcollector
+root         613 32568 /var/ossec/bin/wazuh-modulesd
+```
+
+Deux choses à remarquer. D'abord l'utilisateur : quatre démons tournent en **root**, parce qu'il faut l'être pour lire `/var/log/secure`, parcourir `/etc` ou bloquer une adresse. Mais `agentd`, le seul qui parle au réseau, tourne avec un compte sans privilège, `wazuh`. Si quelqu'un exploitait une faille dans la partie exposée, il n'obtiendrait pas root pour autant.
+
+Ensuite la mémoire : la colonne `RSS` est en kilo-octets. Additionne, tu arrives à environ 85 Mo. Un agent est léger ; c'est la partie centrale qui est gourmande.
+
+## Le dossier `/var/ossec`
+
+Tout l'agent tient dans un seul dossier. Le nom vient d'OSSEC, le projet dont Wazuh est issu.
+
+| Chemin | Contenu |
+| --- | --- |
+| `bin/` | les démons et `wazuh-control` |
+| `etc/ossec.conf` | **la configuration** de l'agent |
+| `etc/client.keys` | son identité : numéro, nom et clé |
+| `etc/shared/` | la configuration reçue de son **groupe**, depuis le manager |
+| `logs/ossec.log` | le journal de l'agent lui-même |
+| `queue/` | ce qui attend, et la mémoire des modules (positions de lecture, bases locales) |
+
+Le réflexe à prendre : quand un agent se comporte bizarrement, `logs/ossec.log` d'abord.
+
+## `ossec.conf` : ce que l'agent regarde
+
+La configuration est en XML. Elle est longue, mais elle se lit bloc par bloc, un par fonction. Le premier dit à qui parler :
+
+```xml title="/var/ossec/etc/ossec.conf (extrait)"
+<ossec_config>
+  <agent>
+    <enrollment>
+      <enabled>yes</enabled>
+      <agent_name>agent</agent_name>
+    </enrollment>
+    <manager>
+      <endpoint>manager</endpoint>
+    </manager>
+    <config-profile>amzn, amzn2023</config-profile>
+  </agent>
+```
+
+Une seule ligne compte vraiment : `<endpoint>manager</endpoint>`. Sans port précisé, c'est **1517**, en HTTPS.
+
+Plus loin, le bloc qui nous intéressera tout le cours, celui des journaux à lire :
+
+```xml title="/var/ossec/etc/ossec.conf (fin)" {4-5}
+<ossec_config>
+  <!-- Connexions SSH, sudo, comptes -->
+  <localfile>
+    <log_format>syslog</log_format>
+    <location>/var/log/secure</location>
+  </localfile>
+</ossec_config>
+```
+
+Un `<localfile>` par fichier. `location` dit **où**, `log_format` dit **comment découper** le fichier en messages (`syslog` signifie : une ligne, un message).
+
+<Encadre type="attention" title="Ce bloc, on l'a ajouté pour toi">
+Sur l'image officielle de l'agent qui sert au lab, `/var/log/secure` n'est **pas** surveillé au départ. L'agent est installé, connecté, actif, et ne voit aucune connexion SSH. Rien ne le signale. C'est la première chose à vérifier sur une vraie machine : `grep -A3 '<localfile>' /var/ossec/etc/ossec.conf`, et demande-toi ce qui **manque**.
+</Encadre>
+
+Les autres blocs correspondent aux autres métiers. Leurs réglages d'origine donnent une idée du rythme de chacun :
+
+| Bloc | Fonction | Rythme par défaut |
+| --- | --- | --- |
+| `<localfile>` | journaux | en continu |
+| `<syscheck>` | intégrité des fichiers | toutes les 12 h |
+| `<sca>` | audit de configuration | toutes les 12 h |
+| `<wodle name="syscollector">` | inventaire | toutes les heures |
+| `<rootcheck>` | recherche de rootkits | toutes les 12 h |
+
+Retiens la différence de nature : les journaux arrivent **au fil de l'eau**, le reste est une **ronde** périodique. Si tu installes un paquet, l'inventaire peut mettre une heure à le savoir.
+
+Après toute modification, l'agent doit relire son fichier :
+
+```bash
+$ /var/ossec/bin/wazuh-control restart
+Killing wazuh-modulesd...
+Killing wazuh-logcollector...
+Killing wazuh-syscheckd...
+Killing wazuh-agentd...
+Killing wazuh-execd...
+Wazuh v5.0.0 Stopped
+Starting Wazuh v5.0.0...
+Started wazuh-execd...
+Started wazuh-agentd...
+Started wazuh-syscheckd...
+Started wazuh-logcollector...
+Started wazuh-modulesd...
+Completed.
+```
+
+Sur un serveur classique, tu passeras plutôt par `systemctl restart wazuh-agent`. Nos machines de lab n'ont pas systemd.
+
+## L'enrôlement : se faire reconnaître
+
+Un manager n'accepte pas les messages de n'importe qui. Sinon, il suffirait d'envoyer de faux événements pour noyer les vrais. Avant de parler, un agent doit donc s'**enrôler** : se présenter une fois, et recevoir une identité.
+
+Le journal de l'agent raconte la scène :
+
+```bash
+$ grep -E 'Enroll|key|enrollment|server=' /var/ossec/logs/ossec.log
+2026/12/29 14:47:34 wazuh-agentd:https-client: INFO: Fetching the manager's certificate authority over an unverified connection; it is checked against the enrollment token's pin before it is trusted.
+2026/12/29 14:47:34 wazuh-agentd: INFO: Enrolling as 'agent'. Groups: none.
+2026/12/29 14:47:34 wazuh-agentd: INFO: Valid key received
+2026/12/29 14:47:34 wazuh-agentd: INFO: Token bootstrap: enrollment succeeded; the manager's CA is now the agent's trust anchor.
+2026/12/29 14:47:34 wazuh-agentd:https-client: INFO: Starting https_client (server=manager:1517, agent=001, body compression enabled).
+```
+
+<Etapes>
+<Etape title="Un jeton, créé sur le manager">
+L'administrateur génère un **jeton d'enrôlement** (*enrollment token*), limité en durée et en nombre d'usages, et le donne à la nouvelle machine. C'est l'invitation.
+</Etape>
+<Etape title="Vérifier à qui on parle">
+Le jeton contient aussi l'empreinte de l'autorité de certification du manager. L'agent récupère le certificat, compare, et refuse si ça ne correspond pas. L'agent vérifie le manager autant que l'inverse.
+</Etape>
+<Etape title="Recevoir une identité">
+Le manager attribue un numéro, `001`, et une clé secrète. L'agent les range dans `client.keys`.
+</Etape>
+<Etape title="Travailler">
+Chaque envoi est ensuite authentifié avec cette clé, dans la connexion HTTPS.
+</Etape>
+</Etapes>
+
+L'identité tient en une ligne : le numéro, le nom, l'adresse autorisée (`any` : n'importe laquelle), puis la clé, masquée ici.
+
+```bash
+$ cat /var/ossec/etc/client.keys
+001 agent any …
+```
+
+Ce fichier **est** l'agent. Celui qui le copie peut se faire passer pour cette machine. D'où ses droits serrés, et l'erreur classique du clonage : dupliquer une machine virtuelle où l'agent est déjà enrôlé produit deux machines avec la même identité.
+
+## Une connexion, toujours dans le même sens
+
+C'est **l'agent qui appelle** le manager, jamais l'inverse. Aucun port à ouvrir sur les machines surveillées : elles doivent seulement pouvoir **sortir** vers le manager, sur le port 1517. Pratique pour un portable en déplacement ou un serveur derrière un NAT.
+
+Mais alors, comment le manager envoie-t-il une nouvelle configuration ou un ordre de blocage ? L'agent demande régulièrement s'il y a quelque chose pour lui. Son fichier d'état en garde la trace :
+
+```bash
+$ grep -v '^#' /var/ossec/var/run/wazuh-agentd.state | grep .
+status='connected'
+last_keepalive='2026-12-29 14:49:02'
+msg_count='4'
+msg_buffer=''
+dispatched='0'
+discarded_duplicate='0'
+failed='0'
+```
+
+`last_keepalive` est son dernier signe de vie. L'agent en envoie un toutes les **10 secondes**. Si le manager n'en reçoit plus pendant 15 minutes, il classe l'agent *disconnected*. Un agent coupé il y a cinq minutes est donc encore affiché actif : garde cette marge en tête.
+
+### Des lots, pas des lignes
+
+L'agent ne fait pas un appel par ligne de journal. Il regroupe : un envoi toutes les **10 secondes**, ou plus tôt si le lot atteint 1 Mio. C'est le premier morceau du délai de détection.
+
+Et si le manager ne répond plus ? L'agent garde les événements **en mémoire**, jusqu'à quatre fois la taille d'un lot. Au-delà, les nouveaux sont **jetés**. Une coupure de quelques minutes passe inaperçue sur une machine calme ; une coupure longue sur une machine bavarde laisse un trou.
+
+## Ce que l'agent ajoute à chaque message
+
+L'agent n'envoie pas la ligne nue. Il l'accompagne de son contexte, et c'est ce qui permettra plus tard de filtrer par machine :
+
+- **qui** : numéro, nom, groupes, système d'exploitation de l'agent ;
+- **d'où** : le fichier lu, `/var/log/secure` ;
+- **par quel chemin** : journaux, intégrité, inventaire…
+
+Il ne découpe pas la ligne, ne cherche pas l'adresse IP, ne décide de rien. Tout ça, c'est le manager. On le visite à la prochaine leçon.
+
+## Essaie
+
+Dans le playground Wazuh, onglet **agent** :
+
+1. Affiche l'état des démons. Lequel tourne sous un autre utilisateur que root, et pourquoi ?
+2. Compte les blocs `<localfile>` de `ossec.conf`. Quels fichiers lisent-ils ?
+3. Lis `/var/ossec/var/run/wazuh-agentd.state` deux fois, à vingt secondes d'écart. Quelle ligne a bougé ?
+4. Ouvre `/var/log/messages`. Il existe, le système y écrit. Wazuh le voit-il ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+`agentd` tourne sous `wazuh` : c'est le seul exposé au réseau. Deux `<localfile>` : le journal des réponses actives et `/var/log/secure`. `last_keepalive` avance toutes les dix secondes. Et `/var/log/messages` n'est dans aucun `<localfile>` : pour Wazuh, il n'existe pas.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Modifier `ossec.conf` sans redémarrer.** Le fichier est lu au démarrage de l'agent. Rien ne te prévient.
+- **« Actif » pris pour « tout est collecté ».** Actif = il donne signe de vie. Vérifie les démons, puis les `<localfile>`.
+- **Une faute de frappe dans `location`.** L'agent ne s'arrête pas pour un fichier introuvable, il l'écrit dans son journal : `ERROR: (1103): Could not open file '/var/log/boutique/access.log' due to [(2)-(No such file or directory)]`.
+- **Cloner une machine enrôlée.** Deux machines, un seul `client.keys`. Enrôle après le clonage.
+- **Ouvrir un port entrant sur les machines surveillées.** Inutile : c'est l'agent qui appelle.
+
+## À retenir
+
+- L'agent est fait de cinq démons : `agentd` parle, `logcollector` lit les journaux, `syscheckd` surveille les fichiers, `modulesd` inventorie et audite, `execd` agit.
+- Sa configuration est dans `/var/ossec/etc/ossec.conf`, son journal dans `/var/ossec/logs/ossec.log`, son identité dans `/var/ossec/etc/client.keys`.
+- Pas de `<localfile>`, pas de journal : **ce qui n'est pas listé est invisible**, sans avertissement.
+- L'agent s'enrôle avec un jeton, puis envoie ses lots toutes les 10 secondes en HTTPS vers le port 1517. Il appelle toujours, on ne l'appelle jamais.
+- Il collecte et transmet. Comprendre et juger se fait plus loin.

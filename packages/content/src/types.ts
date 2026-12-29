@@ -5,7 +5,7 @@
  * Vocabulaire du code : track = cours, module = chapitre, lesson = étape.
  */
 
-import type { LESSON_TYPES } from "./constants.ts";
+import type { LAB_ENVIRONMENTS, LESSON_TYPES } from "./constants.ts";
 
 export type LessonType = (typeof LESSON_TYPES)[number];
 
@@ -50,6 +50,10 @@ export interface TrackMeta {
   command: string;
   /** Catégorie (overline de la carte) */
   category: string;
+  /** Environnement des labs et du playground ouvert depuis une leçon */
+  environment: LabEnvironment;
+  /** Ce qu'il faut savoir avant de commencer (page du cours) */
+  prerequisites?: string;
   order: number;
   href: string;
   modules: ModuleMeta[];
@@ -76,8 +80,8 @@ export interface Catalog {
 
 /**
  * Une question de lab :
- * - `task`   : une action dans le cluster, vérifiée par un script (`check`) ;
- * - `choice` : un QCM ; bonne réponse fixe (`answer`) ou lue dans le cluster (`answer_cmd`) ;
+ * - `task`   : une action dans l'environnement, vérifiée par un script (`check`) ;
+ * - `choice` : un QCM ; bonne réponse fixe (`answer`) ou lue dans l'environnement (`answer_cmd`) ;
  * - `input`  : une réponse à saisir, comparée à `answer` ou à la sortie de `answer_cmd`.
  * `solution` est montrée à l'apprenant ; `solve` (facultatif) est un script non interactif
  * utilisé par l'auto-test (`pnpm lab:test`), `solution` à défaut.
@@ -88,6 +92,8 @@ export type LabTask =
   | (TaskBase & { type: "choice"; options: string[]; answer?: string; answerCmd?: string })
   | (TaskBase & { type: "input"; answer?: string; answerCmd?: string });
 
+export type LabEnvironment = (typeof LAB_ENVIRONMENTS)[number];
+
 export interface LabDefinition {
   /** Id de l'étape (« cours/chapitre/étape ») ou « playgrounds/<nom> » */
   id: string;
@@ -95,8 +101,11 @@ export interface LabDefinition {
   description?: string;
   /** Environnement libre, sans questions */
   playground: boolean;
+  /** Ce que le service des labs démarre : un cluster kubeadm (par défaut) ou un Wazuh complet */
+  environment: LabEnvironment;
+  /** Taille du cluster (environnement kubernetes) */
   cluster: { workers: number };
-  /** Script bash exécuté une fois le cluster prêt */
+  /** Script bash exécuté une fois l'environnement prêt */
   setup?: string;
   /** Fichiers de départ, écrits dans /root (chemin absolu → contenu) */
   files: Record<string, string>;

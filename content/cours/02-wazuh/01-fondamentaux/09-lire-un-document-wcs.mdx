@@ -1,0 +1,253 @@
+---
+title: Lire un événement
+description: Des dizaines de champs, cinq questions. Le schéma commun WCS, ce que chaque partie veut dire, et les paires de champs qu'on confond.
+duration: 18
+---
+
+La première fois qu'on ouvre un événement Wazuh en entier, on voit un mur de JSON. Des accolades dans des accolades, `agent` qui apparaît deux fois, deux dates qui ne sont pas les mêmes. Le réflexe est de refermer et de se fier au titre du finding.
+
+C'est dommage, car ce mur est très bien rangé. Une fois l'ordre compris, tu trouveras n'importe quelle information en quelques secondes, et surtout tu sauras quels champs utiliser dans tes recherches et tes règles.
+
+## Un vocabulaire commun : WCS
+
+Le ***Wazuh Common Schema*** est une liste de noms de champs, avec leur type et leur sens. Toutes les sources doivent s'y plier. Il reprend en grande partie **ECS**, le schéma ouvert d'Elastic : si tu l'as déjà croisé, tu es chez toi.
+
+Pourquoi s'imposer ça ? Regarde la même idée, « l'adresse d'où vient la connexion », dans trois sources :
+
+| Source | Dans le message d'origine | Dans WCS |
+| --- | --- | --- |
+| SSH | `from 172.19.0.3 port 52688` | `source.ip`, `source.port` |
+| Apache | premier mot de la ligne | `source.ip` |
+| Windows | `IpAddress` | `source.ip` |
+
+Une recherche sur `source.ip` couvre les trois. Sans schéma commun, il te faudrait trois recherches, et connaître les trois formats par cœur.
+
+L'analogie utile est le **formulaire administratif**. Chacun arrive avec son histoire, racontée à sa façon. Le guichet reporte tout dans les mêmes cases. On perd un peu de style, on gagne la possibilité de trier.
+
+## Deux étages à ne pas mélanger
+
+Voici un événement complet, celui de mallory. Prends le temps de le parcourir avant de continuer.
+
+```json title="Un événement de wazuh-events-v5-system-activity"
+{
+  "@timestamp": "2026-12-29T15:02:55.729934339Z",
+  "message": "Failed password for invalid user mallory from 172.19.0.3 port 52688 ssh2",
+  "event": {
+    "original": "Dec 29 15:02:46 agent sshd-session[2331]: Failed password for invalid user mallory from 172.19.0.3 port 52688 ssh2",
+    "start": "2026-12-29T15:02:46.000Z",
+    "kind": "event",
+    "dataset": "system-auth",
+    "category": ["authentication"],
+    "type": ["info"],
+    "action": "authentication-failure",
+    "outcome": "failure",
+    "reason": "Failed password"
+  },
+  "user": { "name": "mallory" },
+  "source": { "ip": "172.19.0.3", "port": 52688, "address": "172.19.0.3" },
+  "process": { "name": "sshd-session", "pid": 2331 },
+  "host": { "hostname": "agent" },
+  "related": { "hosts": ["agent"], "user": ["mallory"], "ip": ["172.19.0.3"] },
+  "wazuh": {
+    "agent": {
+      "id": "001", "name": "agent", "version": "v5.0.0", "groups": ["default"],
+      "host": {
+        "hostname": "agent", "architecture": "aarch64",
+        "os": { "name": "Amazon Linux", "version": "2023", "platform": "amzn", "type": "linux" }
+      }
+    },
+    "cluster": { "name": "wazuh", "node": "manager" },
+    "event": { "id": "13681d87-d4c6-4b1f-8e2e-f8c6b150df13" },
+    "integration": {
+      "name": "system-auth", "category": "system-activity",
+      "decoders": ["decoder/core-wazuh-message/0", "decoder/syslog/0", "decoder/system-auth/0"]
+    },
+    "protocol": { "location": "/var/log/secure", "queue": 49 },
+    "space": { "name": "standard" }
+  }
+}
+```
+
+La clé de lecture tient en une phrase : **`wazuh.*` parle du trajet, tout le reste parle de ce qui s'est passé**.
+
+- Hors de `wazuh` : ce que **dit le journal**. Qui, quoi, d'où.
+- Dans `wazuh` : ce que **sait Wazuh** de la collecte. Quel agent, quel fichier, quel décodeur.
+
+C'est l'enveloppe et la lettre. L'enveloppe porte le cachet de la poste, le bureau de tri et la date de réception. La lettre raconte l'histoire.
+
+## Cinq questions, cinq endroits
+
+N'essaie pas de lire un événement de haut en bas. Pose-lui des questions, dans cet ordre.
+
+### Quoi ? → `event.*`
+
+| Champ | Ce qu'il dit | Exemples de valeurs |
+| --- | --- | --- |
+| `event.action` | l'action précise | `authentication-failure`, `logged-in`, `user-created` |
+| `event.category` | la grande famille | `authentication`, `network`, `iam`, `session` |
+| `event.outcome` | le résultat | `success`, `failure`, `unknown` |
+| `event.reason` | le détail donné par la source | `Failed password` |
+
+`event.outcome` est probablement le champ le plus rentable de tous. `event.category` est une **liste** : un `Accepted password` y met `authentication` **et** `session`.
+
+### Qui ? → `user.*`, `process.*`
+
+`user.name` est le compte concerné. Pour une création de compte, la **victime** de l'action n'est pas son auteur : le nouveau compte est dans `user.target.name`.
+
+`process.name` et `process.pid` désignent le programme qui a écrit la ligne. Le `pid` permet de regrouper les lignes d'une même connexion SSH.
+
+### D'où, vers où ? → `source.*`, `destination.*`
+
+`source.ip` et `source.port`, et pour une adresse publique, `source.geo` et `source.as` ajoutés par l'enrichissement.
+
+### Quand ? → `event.start`, `@timestamp`
+
+Tu connais déjà la différence : le moment des faits, et le moment de la réception.
+
+### Sur quelle machine, collecté comment ? → `wazuh.agent.*`, `wazuh.protocol.location`
+
+`wazuh.agent.name` est l'agent qui a envoyé le message. `wazuh.protocol.location` est le fichier dont il vient : le champ parfait pour vérifier qu'une source est bien branchée.
+
+## Les paires trompeuses
+
+La moitié des recherches qui « ne marchent pas » viennent d'ici.
+
+### `host.*` et `wazuh.agent.*`
+
+`host.hostname` est la machine dont **parle** le journal. `wazuh.agent.name` est celle qui l'a **envoyé**. Ici, c'est la même. Mais quand un serveur collecte les journaux de vingt équipements réseau, `wazuh.agent.name` est toujours ce serveur, et `host.hostname` change à chaque ligne.
+
+### `event.id` et `wazuh.event.id`
+
+Le premier est le numéro donné par la source, quand elle en a un. Le second est l'identifiant de Wazuh, présent partout, qui relie événement et findings.
+
+### `event.original` et `message`
+
+`event.original` est la ligne brute, complète. `message` est sa partie utile, sans la date ni le nom de la machine. On peut chercher des mots dans `message`. On ne peut **pas** chercher dans `event.original` : il n'est conservé que pour être lu.
+
+### `event.category` et `wazuh.integration.category`
+
+Le premier décrit la nature de l'action (`authentication`). Le second est le rayon où l'événement est rangé (`system-activity`), donc le suffixe de son index.
+
+<Encadre type="info" title="Et « related » ?">
+`related.ip`, `related.user` et `related.hosts` rassemblent toutes les adresses, tous les comptes et toutes les machines cités, où qu'ils soient dans l'événement. Très pratique en enquête : `related.ip` trouve une adresse qu'elle soit source ou destination, sans avoir à y penser.
+</Encadre>
+
+## Ce que le finding ajoute
+
+Un finding contient **tout** ce qui précède, plus deux blocs :
+
+```json
+"event": {
+  "doc_id": "GPXBrS0bHebWDVVJ4P6rK93jt6s",
+  "index": ".ds-wazuh-events-v5-system-activity-000001"
+},
+"wazuh": {
+  "rule": {
+    "id": "1e487526-76e8-52c4-8741-0119d86dfda1",
+    "title": "Failed authentication attempt - mallory",
+    "level": "low",
+    "status": "stable",
+    "mitre": {
+      "tactic": { "id": ["TA0006", "TA0001"], "name": ["Credential Access", "Initial Access"] },
+      "technique": { "id": ["T1110", "T1078"], "name": ["Brute Force", "Valid Accounts"] }
+    },
+    "compliance": { "pci_dss": ["10.2.1.4"], "hipaa": ["164.308(a)(5)(ii)(C)"] }
+  }
+}
+```
+
+- `event.doc_id` et `event.index` ramènent au document d'origine.
+- `wazuh.rule.id` est stable, alors que `wazuh.rule.title` contient le nom du compte : pour regrouper des findings, utilise **l'identifiant**.
+- `mitre` situe la technique dans le référentiel ATT&CK. `T1110` est la force brute.
+- `compliance` relie la règle aux exigences réglementaires.
+
+## Le même œil sur une autre source
+
+Vérifions que la méthode tient avec une source qui n'a rien à voir : un serveur web. Voici une ligne d'accès Apache.
+
+```text title="/var/log/boutique/access.log"
+203.0.113.7 - - [29/Dec/2026:15:17:53 +0000] "GET /produits?id=1%20UNION%20SELECT%20login,mdp%20FROM%20clients-- HTTP/1.1" 200 5120 "-" "Mozilla/5.0"
+```
+
+Et l'événement qu'en tire le manager, sans son enveloppe `wazuh` :
+
+```json
+{
+  "@timestamp": "2026-12-29T15:17:56.643118089Z",
+  "event": {
+    "start": "2026-12-29T15:17:53.000Z",
+    "kind": "event",
+    "dataset": "apache-access",
+    "category": ["web"],
+    "type": ["access"],
+    "action": "http-request",
+    "outcome": "success"
+  },
+  "source": { "ip": "203.0.113.7", "address": "203.0.113.7" },
+  "url": {
+    "original": "/produits?id=1%20UNION%20SELECT%20login,mdp%20FROM%20clients--",
+    "path": "/produits",
+    "query": "id=1%20UNION%20SELECT%20login,mdp%20FROM%20clients--"
+  },
+  "http": {
+    "version": "1.1",
+    "request": { "method": "GET" },
+    "response": { "status_code": 200, "body": { "bytes": 5120 } }
+  },
+  "user_agent": { "original": "Mozilla/5.0" },
+  "service": { "type": "apache" },
+  "related": { "ip": ["203.0.113.7"] }
+}
+```
+
+Repose les cinq questions. **Quoi** : `event.action`, une requête web. **D'où** : `source.ip`, au même endroit que pour SSH. **Quand** : `event.start`, même place aussi. **Qui** : personne, le visiteur n'était pas connecté, et `user` est vide. **Vers quoi** : une réponse nouvelle, `url.*`, propre au web.
+
+La structure ne change pas, elle s'enrichit. Chaque domaine ajoute son bloc (`url` et `http` pour le web, `process` pour le système, `file` pour l'intégrité), et le tronc commun reste en place. Une seule recherche sur `source.ip: 203.0.113.7` te rend donc ses requêtes web **et** ses tentatives SSH.
+
+<Encadre type="attention" title="« success » ne veut pas dire ce que tu crois">
+Cette injection SQL porte `event.outcome: success`. Le champ décrit la **requête** : le serveur a répondu 200. Il ne dit ni que l'attaque a réussi, ni qu'elle a échoué. Le même mot n'a pas la même portée selon la source : pour SSH, `success` signifie que quelqu'un est entré. Lis toujours `event.outcome` **avec** `event.action`.
+</Encadre>
+
+## Un champ absent est une information
+
+Compare avec une ligne du module d'authentification, produite par la même tentative :
+
+```text
+Dec 29 15:02:44 agent sshd-session[2331]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=172.19.0.3
+```
+
+Aucun compte n'y est cité. L'événement correspondant n'a donc pas de `user.name`, et le finding s'intitule « Failed authentication attempt », sans nom derrière.
+
+Un champ manquant signifie « la source ne l'a pas dit ». Une recherche `user.name: mallory` ne le trouvera pas, alors qu'il appartient à la même tentative. Le lien se fait ici par `process.pid` et `source.ip`.
+
+## Essaie
+
+Affiche le dernier événement reçu, en entier :
+
+```bash
+$ curl 'https://indexer:9200/wazuh-events-v5-*/_search?size=1&sort=@timestamp:desc' | jq '.hits.hits[0]._source'
+```
+
+1. Range chaque bloc du premier niveau : enveloppe ou lettre ?
+2. Calcule le délai entre les faits et la réception. S'il manque `event.start`, pourquoi ?
+3. Crée un compte sur la machine **agent** (`useradd essai`). Attends trente secondes et retrouve l'événement. Où est le nom du nouveau compte ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. Tout est « lettre », sauf `wazuh` et `@timestamp`. 2. Quelques secondes ; un événement d'inventaire ou de rootcheck n'a pas de `event.start`, car il ne vient pas d'une ligne datée. 3. Dans `user.target.name`, avec `event.action: user-created`. Une recherche sur `user.name: essai` ne donnerait rien.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Filtrer sur `agent.name`.** Le champ s'appelle `wazuh.agent.name`.
+- **Reprendre `data.srcip` ou `rule.level` d'un vieil article.** Ce sont les noms de la version 4.
+- **Mettre une majuscule.** `Mallory` et `mallory` sont deux valeurs différentes pour `user.name`.
+- **Regrouper par titre de règle.** Le titre change avec le compte ou l'adresse. Regroupe par `wazuh.rule.id`.
+- **Supposer qu'un champ existe.** Regarde un vrai document avant d'écrire une recherche ou une règle.
+
+## À retenir
+
+- WCS donne le **même nom** à la même idée, quelle que soit la source.
+- `wazuh.*` est l'**enveloppe** (collecte), le reste est la **lettre** (les faits).
+- Cinq questions : quoi (`event`), qui (`user`), d'où (`source`), quand (`event.start`), par quel chemin (`wazuh.agent`, `wazuh.protocol.location`).
+- Un finding est l'événement complet, plus `wazuh.rule.*` et de quoi retrouver l'original.
+- Un champ absent veut dire que la source n'en parlait pas.

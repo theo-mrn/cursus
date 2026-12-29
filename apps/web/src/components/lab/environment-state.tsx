@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import type { LabEnvironment } from "@cursus/content";
 import { Check, Circle, CircleAlert, Loader2, PowerOff, ServerCrash, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -9,6 +10,7 @@ import { Badge } from "@/components/ui/cursus-badge";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Progress } from "@/components/ui/progress";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ENVIRONMENTS } from "@/lib/environments";
 import { formatClock } from "@/lib/format";
 import type { SandboxSession } from "@/lib/sandbox";
 import { cn } from "@/lib/utils";
@@ -16,7 +18,7 @@ import type { Phase } from "./use-sandbox-session";
 
 const STATUS: Record<Phase, { label: string; tone: "neutral" | "amber" | "success" | "danger" }> = {
   starting: { label: "Connexion…", tone: "neutral" },
-  provisioning: { label: "Démarrage du cluster…", tone: "amber" },
+  provisioning: { label: "Démarrage…", tone: "amber" },
   ready: { label: "Connecté", tone: "success" },
   error: { label: "Erreur", tone: "danger" },
   unreachable: { label: "Service indisponible", tone: "danger" },
@@ -53,6 +55,16 @@ export function StatusLabel({ phase, expiresAt }: { phase: Phase; expiresAt?: st
   );
 }
 
+/** Temps écoulé depuis la demande : un démarrage de trois minutes doit se voir avancer. */
+function Elapsed({ since }: { since: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  return <span className="font-mono text-xs text-muted-foreground tabular-nums">{formatClock(now - new Date(since).getTime())}</span>;
+}
+
 function StepIcon({ state }: { state: string }) {
   if (state === "done") return <Check className="size-4 text-success" />;
   if (state === "running") return <Loader2 className="size-4 animate-spin text-primary" />;
@@ -60,7 +72,7 @@ function StepIcon({ state }: { state: string }) {
   return <Circle className="size-4 text-muted-foreground/50" />;
 }
 
-export function EnvironmentState({ phase, session, error, onRetry }: { phase: Phase; session: SandboxSession | null; error: string | null; onRetry: () => void }) {
+export function EnvironmentState({ environment, phase, session, error, onRetry }: { environment: LabEnvironment; phase: Phase; session: SandboxSession | null; error: string | null; onRetry: () => void }) {
   if (phase === "unreachable") {
     return (
       <Empty>
@@ -92,18 +104,22 @@ export function EnvironmentState({ phase, session, error, onRetry }: { phase: Ph
           <EmptyDescription>Tes réponses validées sont conservées.</EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
-          <Button onClick={onRetry}>Relancer un cluster</Button>
+          <Button onClick={onRetry}>Relancer l&apos;environnement</Button>
         </EmptyContent>
       </Empty>
     );
   }
+  const info = ENVIRONMENTS[environment];
   const steps = session?.steps ?? [];
   const done = steps.filter((s) => s.state === "done").length;
   return (
     <Card className="w-full max-w-md">
       <CardHeader>
-        <CardTitle>Préparation de ton cluster</CardTitle>
-        <CardDescription>Un vrai cluster Kubernetes, prêt en une vingtaine de secondes.</CardDescription>
+        <CardTitle className="flex items-baseline justify-between gap-3">
+          Préparation de {info.yours}
+          {session && phase === "provisioning" && <Elapsed since={session.createdAt} />}
+        </CardTitle>
+        <CardDescription>{info.startup}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <Progress value={steps.length ? (done / steps.length) * 100 : null} aria-label="Avancement du démarrage" />
@@ -124,7 +140,7 @@ export function EnvironmentState({ phase, session, error, onRetry }: { phase: Ph
         {phase === "error" && (
           <Alert variant="destructive">
             <CircleAlert />
-            <AlertTitle>Le cluster n&apos;a pas pu démarrer</AlertTitle>
+            <AlertTitle>L&apos;environnement n&apos;a pas pu démarrer</AlertTitle>
             <AlertDescription className="flex flex-col items-start gap-3">
               <span>{error}</span>
               <Button variant="outline" size="sm" onClick={onRetry}>

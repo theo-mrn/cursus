@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { LabInfo } from "@/lib/content/labs";
+import { ENVIRONMENTS } from "@/lib/environments";
 import { useNumberPref } from "@/lib/prefs";
 import { cn } from "@/lib/utils";
 import { AppBar } from "./app-bar";
@@ -22,7 +23,7 @@ const nodeLabel = (count: number) => `${count} ${count > 1 ? "nœuds" : "nœud"}
 
 /**
  * Lecteur de leçon : programme latéral repliable, barre haute, texte (+ sommaire) et,
- * à la demande, un Playground Kubernetes ouvert en écran partagé redimensionnable sans quitter la leçon.
+ * à la demande, un Playground (celui du cours) ouvert en écran partagé redimensionnable sans quitter la leçon.
  */
 export function LessonReader({
   title,
@@ -257,7 +258,7 @@ export function LessonReader({
               </div>
 
               <section
-                aria-label="Playground Kubernetes"
+                aria-label={`Playground ${ENVIRONMENTS[active.environment].label}`}
                 className="fixed inset-0 z-30 flex min-h-0 flex-col bg-term lg:static lg:w-(--pg-w) lg:min-w-[300px] lg:shrink-0 lg:border-l lg:border-white/[0.08]"
               >
                 <LabWorkspace

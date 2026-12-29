@@ -25,7 +25,7 @@ export default function CataloguePage() {
   const tracks = getTracks();
   return (
     <Page>
-      <PageHeading title="Parcours" description="Cours structurés en chapitres, avec des labs sur un vrai cluster Kubernetes." />
+      <PageHeading title="Parcours" description="Cours structurés en chapitres, avec des labs sur de vrais environnements." />
       <div className={cn("grid gap-5", tracks.length >= 2 && "md:grid-cols-2")}>
         <Suspense
           fallback={tracks.map((t) => (

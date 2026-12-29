@@ -1,5 +1,5 @@
 /**
- * Auto-test des labs : monte un vrai cluster, joue chaque question comme un
+ * Auto-test des labs : monte le vrai environnement, joue chaque question comme un
  * apprenant et vérifie que le lab est faisable.
  *
  *   pnpm lab:test                 tous les labs (hors playgrounds)
@@ -8,7 +8,7 @@
  *
  * Pour chaque question :
  * - tâche   : le check doit échouer avant (sinon il ne vérifie rien), puis passer
- *             après la solution (on réessaie pendant 2 min, le temps qu'un Pod démarre) ;
+ *             après la solution (on réessaie quelques minutes, le temps qu'un Pod démarre ou qu'une règle Wazuh passe) ;
  * - QCM     : la bonne réponse doit figurer parmi les options ; elle est acceptée,
  *             une autre option est refusée ;
  * - réponse : la bonne réponse est non vide et acceptée, une réponse fausse est refusée.
@@ -34,7 +34,9 @@ const c = {
 };
 
 const INTERACTIVE = /(^|\s)(-w|--watch)(\s|$)|\bkubectl\s+edit\b|(^|[\s;&|])(vi|vim|nano|less|top)(\s|$)/m;
-const CHECK_RETRY_MS = 120_000;
+/** Temps laissé à un check pour passer : un Pod qui démarre ; avec Wazuh, un détecteur qui tourne toutes les 2 min. */
+const CHECK_RETRY_MS: Record<LabDefinition["environment"], number> = { kubernetes: 120_000, wazuh: 240_000 };
+const READY_MS: Record<LabDefinition["environment"], number> = { kubernetes: 240_000, wazuh: 420_000 };
 
 type Outcome = { status: "ok" | "warn" | "fail"; detail?: string; output?: string };
 
@@ -46,18 +48,18 @@ const indent = (text: string) =>
     .map((l) => `       ${c.dim(l)}`)
     .join("\n");
 
-async function waitReady(id: string) {
-  const deadline = Date.now() + 240_000;
+async function waitReady(id: string, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     const s = sessions.get(id);
     if (s.status === "ready") return;
     if (s.status === "error") throw new Error(s.error ?? "échec du provisionnement");
-    if (Date.now() > deadline) throw new Error("cluster pas prêt après 4 min");
+    if (Date.now() > deadline) throw new Error(`environnement pas prêt après ${timeoutMs / 60_000} min`);
     await sleep(1000);
   }
 }
 
-async function testTask(sessionId: string, workspace: string, task: LabTask, index: number): Promise<Outcome> {
+async function testTask(sessionId: string, workspace: string, task: LabTask, index: number, retryMs: number): Promise<Outcome> {
   const run = (script: string, timeoutMs = 30_000) => runScript(workspace, script, { timeoutMs });
 
   const script = task.solve ?? task.solution;
@@ -83,14 +85,14 @@ async function testTask(sessionId: string, workspace: string, task: LabTask, ind
   }
 
   if (task.type === "task") {
-    const deadline = Date.now() + CHECK_RETRY_MS;
+    const deadline = Date.now() + retryMs;
     let last;
     do {
       last = await run(task.check);
       if (last.exitCode === 0) break;
       await sleep(3000);
     } while (Date.now() < deadline);
-    if (last.exitCode !== 0) return { status: "fail", detail: `le check échoue encore après ${CHECK_RETRY_MS / 1000} s`, output: last.stderr || last.stdout };
+    if (last.exitCode !== 0) return { status: "fail", detail: `le check échoue encore après ${retryMs / 1000} s`, output: last.stderr || last.stdout };
     // Le service doit lui aussi valider la tâche (même chemin que le bouton « Vérifier »).
     const { passed } = await sessions.checkTask(sessionId, index);
     if (!passed) return { status: "fail", detail: "le service refuse la tâche alors que le check passe" };
@@ -124,13 +126,13 @@ async function testLab(lab: LabDefinition) {
   const session = await sessions.create(lab.id);
   let failed = false;
   try {
-    await waitReady(session.id);
-    console.log(c.dim(`  cluster prêt en ${Math.round((Date.now() - started) / 1000)} s`));
+    await waitReady(session.id, READY_MS[lab.environment]);
+    console.log(c.dim(`  environnement prêt en ${Math.round((Date.now() - started) / 1000)} s`));
     const workspace = sessions.workspaceOf(session.id);
 
     for (const [i, task] of lab.tasks.entries()) {
       const t0 = Date.now();
-      const r = await testTask(session.id, workspace, task, i);
+      const r = await testTask(session.id, workspace, task, i, CHECK_RETRY_MS[lab.environment]);
       const mark = r.status === "ok" ? c.ok("✓") : r.status === "warn" ? c.warn("!") : c.ko("✗");
       const secs = c.dim(`${((Date.now() - t0) / 1000).toFixed(1)} s`);
       console.log(`  ${mark} ${String(i + 1).padStart(2)} ${c.dim(task.type.padEnd(6))} ${task.title} ${secs}`);

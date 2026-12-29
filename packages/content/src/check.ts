@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { chapterDirs, loadCatalog, STEP_FILES } from "./catalog.ts";
-import { listDirs, parseOrdered } from "./fs-utils.ts";
+import { listDirs, parseOrdered, readYaml } from "./fs-utils.ts";
 import { listPlaygroundFiles, parsePlayground, parseStepLab } from "./lab.ts";
 import { parseQuiz } from "./quiz.ts";
 import { pipedQuietGreps } from "./shell.ts";
@@ -68,6 +68,8 @@ export function checkContent(contentDir: string): CheckReport {
   for (const track of catalog.tracks) {
     stats.tracks++;
     const infoFile = path.join(coursesDir, listDirs(coursesDir).find((d) => parseOrdered(d).slug === track.slug) ?? track.slug, "cours.yaml");
+    const { environment } = readYaml(infoFile);
+    if (environment !== undefined && environment !== track.environment) errors.push(`${rel(infoFile)} : \`environment\` inconnu « ${environment} »`);
     for (const f of TRACK_FIELDS) if (!track[f]) errors.push(`${rel(infoFile)} : \`${f}\` manquant`);
     if (!track.modules.length) warnings.push(`${track.slug} : aucun chapitre`);
     const ids = new Set<string>();

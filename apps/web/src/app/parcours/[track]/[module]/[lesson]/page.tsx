@@ -15,6 +15,7 @@ import { VisitTracker } from "@/components/lesson/visit-tracker";
 import { getMdxComponents } from "@/components/mdx";
 import { Quiz } from "@/components/mdx/quiz";
 import { Video } from "@/components/mdx/video";
+import { LabSkeleton, LessonSkeleton } from "@/components/loading/skeletons";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -52,7 +53,7 @@ async function Completion({ lessonId, compact, nextHref, next }: { lessonId: str
 
 export default function LessonPage({ params }: Props) {
   return (
-    <Suspense fallback={<Skeleton className="m-8 h-96 rounded-xl bg-card" />}>
+    <Suspense fallback={<LessonSkeleton />}>
       <LessonView params={params} />
     </Suspense>
   );
@@ -130,7 +131,12 @@ async function LessonView({ params }: Pick<Props, "params">) {
   const lesson = getLesson(trackSlug, moduleSlug, lessonSlug);
   if (!lesson) notFound();
 
-  if (lesson.meta.type === "lab") return <LabStep lesson={lesson} />;
+  if (lesson.meta.type === "lab")
+    return (
+      <Suspense fallback={<LabSkeleton />}>
+        <LabStep lesson={lesson} />
+      </Suspense>
+    );
 
   const { meta, track, prev, next } = lesson;
   const quiz = getQuiz(meta);
@@ -145,11 +151,14 @@ async function LessonView({ params }: Pick<Props, "params">) {
       }
     : undefined;
 
-  const playgrounds = getPlaygrounds().map((p) => {
-    const info = { ...p };
-    delete info.lesson;
-    return info;
-  });
+  // Le playground ouvert depuis une leçon est celui du cours : un cluster, ou un Wazuh.
+  const playgrounds = getPlaygrounds()
+    .filter((p) => p.environment === track.environment)
+    .map((p) => {
+      const info = { ...p };
+      delete info.lesson;
+      return info;
+    });
 
   return (
     <div className="flex h-dvh overflow-hidden">
