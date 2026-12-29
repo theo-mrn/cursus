@@ -1,9 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AssistantProvider } from "@/components/assistant/assistant-provider";
-import { Suspense } from "react";
 import { Shell } from "@/components/shell/shell";
-import { SidebarCourses } from "@/components/shell/sidebar-courses";
 import type { SearchItem } from "@/components/shell/search";
 import { getLab, getLabIds } from "@/lib/content/labs";
 import { getAllLessons, getTrack } from "@/lib/content/loader";
@@ -11,8 +9,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { siteConfig } from "@/lib/site";
 import "./globals.css";
 
-// Polices du thème Cursus v2 : Geist (interface, titres, texte) et Geist Mono
-// (code, libellés, chiffres).
+// Polices : Geist (interface, titres, texte) et Geist Mono (code, commandes, chiffres).
 const geist = Geist({ variable: "--font-geist", subsets: ["latin"], display: "swap" });
 const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"], display: "swap" });
 
@@ -41,16 +38,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body>
         <TooltipProvider>
           <AssistantProvider>
-            <Shell
-              searchItems={buildSearchIndex()}
-              courses={
-                <Suspense fallback={null}>
-                  <SidebarCourses />
-                </Suspense>
-              }
-            >
-              {children}
-            </Shell>
+            <Shell searchItems={buildSearchIndex()}>{children}</Shell>
           </AssistantProvider>
         </TooltipProvider>
       </body>

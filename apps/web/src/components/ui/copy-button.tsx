@@ -19,7 +19,7 @@ export function CopyButton({ text, className, label = "Copier" }: { text: string
         clearTimeout(timer.current);
         timer.current = setTimeout(() => setCopied(false), 1500);
       }}
-      className={cn("text-text-muted transition-colors hover:text-text", className)}
+      className={cn("text-muted-foreground transition-colors hover:text-foreground", className)}
     >
       {copied ? <span className="text-success">✓ copié</span> : "copier"}
     </button>

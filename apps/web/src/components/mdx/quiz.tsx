@@ -119,7 +119,15 @@ export function Quiz({ id, title = "Quiz", questions, passRatio, lessonId }: { i
   }, []);
 
   return (
-    <section ref={root} className="flex flex-col gap-6 rounded-xl bg-card p-6 text-card-foreground ring-1 ring-foreground/10 md:p-8" aria-label={title}>
+    <section
+      ref={root}
+      className="surface-bevel relative flex flex-col gap-6 overflow-hidden rounded-2xl border border-white/10 bg-card p-6 text-card-foreground md:p-8"
+      aria-label={title}
+    >
+      <span
+        aria-hidden
+        className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-primary/70 to-transparent"
+      />
       <div className="flex flex-col gap-3">
         <div className="flex items-baseline justify-between gap-3">
           <span className="text-sm font-medium text-muted-foreground">{finished ? `${title} · bilan` : `Question ${index + 1} sur ${questions.length}`}</span>
@@ -194,12 +202,12 @@ export function Quiz({ id, title = "Quiz", questions, passRatio, lessonId }: { i
                   onClick={() => pick(oi)}
                   disabled={isRevealed}
                   className={cn(
-                    "flex min-h-12 w-full items-center gap-3 rounded-lg border px-3 py-2.5 text-left text-[15px] transition-colors",
-                    !isRevealed && !selected && "bg-background hover:bg-muted/60",
+                    "flex min-h-12 w-full items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left text-[15px] transition-colors",
+                    !isRevealed && !selected && "border-white/[0.08] bg-background hover:bg-muted/60",
                     !isRevealed && selected && "border-primary bg-amber-soft",
                     isRevealed && right && "border-success/60 bg-success-soft",
                     isRevealed && selected && !right && "border-destructive/60 bg-danger-soft",
-                    isRevealed && !selected && !right && "bg-background opacity-60",
+                    isRevealed && !selected && !right && "border-white/[0.06] bg-background opacity-60",
                   )}
                 >
                   <Kbd className="shrink-0">{oi + 1}</Kbd>
@@ -221,15 +229,24 @@ export function Quiz({ id, title = "Quiz", questions, passRatio, lessonId }: { i
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <span className="hidden text-xs text-muted-foreground sm:inline">Touches 1–{Math.min(q.options.length, 9)} pour répondre, Entrée pour valider</span>
             {isRevealed ? (
-              <Button onClick={next}>
+              <button
+                type="button"
+                onClick={next}
+                className="cta-amber inline-flex h-9 items-center justify-center gap-2 rounded-full px-4 text-sm font-semibold whitespace-nowrap transition-all hover:bg-[#ffc043] active:scale-[0.98]"
+              >
                 {last ? "Voir le bilan" : "Question suivante"}
-                <Kbd>↵</Kbd>
-              </Button>
+                <Kbd className="border border-black/15 bg-black/15 text-[#120d02]">↵</Kbd>
+              </button>
             ) : (
-              <Button onClick={validate} disabled={!answers[index].length}>
+              <button
+                type="button"
+                onClick={validate}
+                disabled={!answers[index].length}
+                className="cta-amber inline-flex h-9 items-center justify-center gap-2 rounded-full px-4 text-sm font-semibold whitespace-nowrap transition-all hover:bg-[#ffc043] active:scale-[0.98] disabled:pointer-events-none disabled:opacity-45"
+              >
                 Valider
-                <Kbd>↵</Kbd>
-              </Button>
+                <Kbd className="border border-black/15 bg-black/15 text-[#120d02]">↵</Kbd>
+              </button>
             )}
           </div>
         </>

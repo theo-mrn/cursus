@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, ArrowUpRight, CircleAlert, FileText, FlaskConical, SquarePen, Square, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, CircleAlert, Loader2, Square, SquarePen, X } from "lucide-react";
+import { ChapterIcon, LabIcon } from "@/components/icons/cursus-icons";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
@@ -23,16 +24,12 @@ const SUGGESTIONS_LAB = ["Je bloque sur cette question, une piste ?", "Que se pa
 
 const SUGGESTIONS_GLOBAL = ["Par où commencer avec Kubernetes ?", "Différence entre un Pod et un conteneur ?", "À quoi sert le control plane ?"];
 
-/** Trois points qui s'animent pendant que l'assistant prépare sa réponse. */
+/** Indicateur de préparation de réponse, respectueux de prefers-reduced-motion. */
 function Typing({ label }: { label: string }) {
   return (
     <div role="status" className="flex items-center gap-3">
       <AssistantMark size="xs" />
-      <span className="flex items-center gap-1" aria-hidden>
-        {[0, 150, 300].map((d) => (
-          <span key={d} className="size-1.5 animate-bounce rounded-full bg-muted-foreground/70" style={{ animationDelay: `${d}ms` }} />
-        ))}
-      </span>
+      <Loader2 className="size-3.5 animate-spin text-muted-foreground motion-reduce:animate-none" aria-hidden />
       <span className="text-xs text-muted-foreground">{label}</span>
     </div>
   );
@@ -65,7 +62,7 @@ export function AssistantPanel() {
   const suggestions = lab ? SUGGESTIONS_LAB : context ? SUGGESTIONS_LESSON : SUGGESTIONS_GLOBAL;
   const last = messages[messages.length - 1];
   const waiting = pending && last?.role !== "assistant";
-  const ContextIcon = lab ? FlaskConical : FileText;
+  const ContextIcon = lab ? LabIcon : ChapterIcon;
 
   return (
     <aside
@@ -118,33 +115,37 @@ export function AssistantPanel() {
         {/* Conversation */}
         <ScrollArea ref={scrollRef} className="min-h-0 flex-1">
           {messages.length === 0 ? (
-            <div className="flex min-h-full flex-col justify-center gap-8 px-5 py-8">
-              <div className="flex flex-col items-center gap-3 text-center">
+            <div className="flex min-h-full flex-col justify-center gap-6 px-5 py-8">
+              <div className="flex flex-col items-start gap-3">
                 <AssistantMark size="lg" />
-                <div className="flex flex-col gap-1.5">
-                  <p className="text-lg font-semibold tracking-tight">Comment je peux t&apos;aider ?</p>
-                  <p className="mx-auto max-w-xs text-sm text-muted-foreground">
+                <div className="flex flex-col gap-1">
+                  <p className="text-base font-semibold tracking-tight">
+                    {lab ? "Bloqué sur une question ?" : context ? "Une question sur cette leçon ?" : "Une question sur Kubernetes ?"}
+                  </p>
+                  <p className="text-sm text-muted-foreground">
                     {lab
-                      ? "Je vois la question en cours et l'état de ton cluster. Je te mets sur la piste, sans te donner la réponse d'emblée."
+                      ? "Je vois la question en cours et l'état de ton cluster. Je te donne une piste, sans la réponse directe."
                       : context
-                        ? "J'ai lu la leçon. Je t'explique en français, avec des exemples concrets."
-                        : "Pose-moi une question sur Kubernetes : je t'explique en français, avec des exemples."}
+                        ? "J'ai lu la leçon en cours. Je t'explique en français avec des exemples concrets."
+                        : "Pose une question technique ou conceptuelle sur Kubernetes."}
                   </p>
                 </div>
               </div>
               <div className="flex flex-col gap-2">
-                <span className="px-1 text-xs font-medium text-muted-foreground">Suggestions</span>
-                {suggestions.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => submit(s)}
-                    className="group/sugg flex items-center gap-3 rounded-xl border bg-card px-3.5 py-3 text-left text-sm transition-colors hover:border-primary/40 hover:bg-amber-soft"
-                  >
-                    <span className="flex-1">{s}</span>
-                    <ArrowUpRight className="size-4 shrink-0 text-muted-foreground transition-colors group-hover/sugg:text-primary" />
-                  </button>
-                ))}
+                <span className="text-xs font-medium text-muted-foreground">Pistes rapides</span>
+                <div className="divide-y overflow-hidden rounded-lg border bg-card/50">
+                  {suggestions.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => submit(s)}
+                      className="group/sugg flex w-full items-center gap-3 px-3.5 py-2.5 text-left text-sm transition-colors hover:bg-muted/60"
+                    >
+                      <span className="flex-1">{s}</span>
+                      <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/sugg:text-foreground" />
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           ) : (
@@ -195,6 +196,7 @@ export function AssistantPanel() {
               rows={2}
               placeholder={lab ? "Décris où tu bloques…" : "Pose ta question…"}
               aria-label="Ta question"
+              // unslop-anything-ignore focus-removed — focus ring is rendered on the enclosing focus-within container
               className="field-sizing-content max-h-48 min-h-14 resize-none bg-transparent px-4 pt-3 text-sm outline-none placeholder:text-muted-foreground"
             />
             <div className="flex items-center gap-2 px-2.5 pb-2.5">

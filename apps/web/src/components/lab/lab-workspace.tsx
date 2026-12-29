@@ -7,24 +7,28 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  CheckCircle2,
   ChevronDown,
   CircleCheck,
   CircleX,
+  Code,
   Eye,
+  Globe,
   Lightbulb,
   Loader2,
   Power,
   RotateCcw,
-  Sparkles,
-  Trophy,
 } from "lucide-react";
 import { checkLabTask, resetLabProgress } from "@/app/actions";
+import { AssistantGlyph } from "@/components/assistant/assistant-mark";
 import { useAssistant } from "@/components/assistant/assistant-provider";
+import { TerminalIcon } from "@/components/icons/cursus-icons";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Field, FieldContent, FieldLabel, FieldTitle } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
@@ -57,13 +61,32 @@ const SPLIT_MAX = 60;
 
 const TYPE_LABEL = { task: "Tâche dans le terminal", choice: "QCM", input: "Réponse à saisir" } as const;
 const TAB_LABEL: Record<WorkTab, string> = { terminal: "Terminal", editor: "Éditeur", browser: "Navigateur" };
+const TAB_ICON: Record<WorkTab, React.ComponentType<{ className?: string }>> = {
+  terminal: TerminalIcon,
+  editor: Code,
+  browser: Globe,
+};
 
 /**
  * Espace de lab : les questions une par une à gauche (QCM, réponse à saisir ou
  * tâche à réaliser dans le cluster), le terminal à droite. Un playground n'a
  * pas de questions : le terminal prend toute la place.
  */
-export function LabWorkspace({ lab, initialPassed, briefing }: { lab: Lab; initialPassed: number[]; briefing?: React.ReactNode }) {
+export function LabWorkspace({
+  lab,
+  initialPassed,
+  briefing,
+  headerStart,
+  headerEnd,
+  embedded,
+}: {
+  lab: Lab;
+  initialPassed: number[];
+  briefing?: React.ReactNode;
+  headerStart?: React.ReactNode;
+  headerEnd?: React.ReactNode;
+  embedded?: boolean;
+}) {
   const { phase, session, error, readyAt, restart, stop, recreate } = useSandboxSession(lab.id);
   const [passed, setPassed] = useState<Set<number>>(() => new Set(initialPassed));
   const [checking, setChecking] = useState(false);
@@ -219,16 +242,21 @@ export function LabWorkspace({ lab, initialPassed, briefing }: { lab: Lab; initi
       </div>
     );
 
-  // Commandes de l'environnement : dans la barre du lab, à côté du minuteur.
+  // Commandes de l'environnement : icônes compactes pour éviter tout débordement.
   const labControls = (
     <div className="flex shrink-0 items-center gap-0.5">
       <Tooltip>
         <TooltipTrigger
           render={
-            <Button variant="ghost" size="sm" onClick={reset} disabled={phase === "starting" || phase === "provisioning"} className="text-muted-foreground">
-              <RotateCcw data-icon="inline-start" />
-              <span className="hidden xl:inline">Réinitialiser</span>
-              <span className="sr-only xl:hidden">Réinitialiser</span>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Réinitialiser"
+              onClick={reset}
+              disabled={phase === "starting" || phase === "provisioning"}
+              className="text-muted-foreground"
+            >
+              <RotateCcw />
             </Button>
           }
         />
@@ -238,10 +266,8 @@ export function LabWorkspace({ lab, initialPassed, briefing }: { lab: Lab; initi
         <Tooltip>
           <TooltipTrigger
             render={
-              <Button variant="ghost" size="sm" onClick={stop} className="text-muted-foreground">
-                <Power data-icon="inline-start" />
-                <span className="hidden xl:inline">Arrêter</span>
-                <span className="sr-only xl:hidden">Arrêter</span>
+              <Button variant="ghost" size="icon-sm" aria-label="Arrêter" onClick={stop} className="text-muted-foreground">
+                <Power />
               </Button>
             }
           />
@@ -251,21 +277,41 @@ export function LabWorkspace({ lab, initialPassed, briefing }: { lab: Lab; initi
     </div>
   );
 
+  const ActiveTabIcon = TAB_ICON[tab];
+
   const terminal = (
-    <section aria-label="Terminal" data-theme="dark" className="flex min-h-0 min-w-0 flex-1 flex-col border-l bg-term text-foreground">
-      <div className="flex h-12 shrink-0 items-center gap-1.5 overflow-x-auto border-b px-2 sm:gap-2 sm:px-3">
-        <Tabs value={tab} onValueChange={(v) => setTab(v as WorkTab)} className="shrink-0">
-          <TabsList>
-            {(["terminal", "editor", "browser"] as const).map((t) => (
-              <TabsTrigger key={t} value={t} disabled={!ready} className="px-2 sm:px-2.5">
-                {TAB_LABEL[t]}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </Tabs>
+    <section aria-label="Terminal" data-theme="dark" className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-term text-foreground", !embedded && "border-l")}>
+      <div className={cn("flex shrink-0 items-center gap-1.5 overflow-x-auto border-b px-2.5", embedded ? "h-11" : "h-12")}>
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            disabled={!ready}
+            render={
+              <Button variant="outline" size="sm" aria-label={`Outil actif : ${TAB_LABEL[tab]}`} className="h-7 shrink-0 gap-1.5 px-2.5 text-xs">
+                <ActiveTabIcon className="size-3.5 text-muted-foreground" />
+                <span>{TAB_LABEL[tab]}</span>
+                <ChevronDown className="size-3 text-muted-foreground" />
+              </Button>
+            }
+          />
+          <DropdownMenuContent align="start" className="w-40">
+            {(["terminal", "editor", "browser"] as const).map((t) => {
+              const Icon = TAB_ICON[t];
+              const isActive = tab === t;
+              return (
+                <DropdownMenuItem key={t} onClick={() => setTab(t)} className="gap-2 text-xs">
+                  <Icon className="size-3.5 text-muted-foreground" />
+                  <span>{TAB_LABEL[t]}</span>
+                  {isActive && <Check className="ml-auto size-3.5 text-primary" />}
+                </DropdownMenuItem>
+              );
+            })}
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {headerStart}
         <StatusLabel phase={phase} expiresAt={ready ? session?.expiresAt : undefined} />
-        <Separator orientation="vertical" className="my-3 max-sm:hidden" />
+        <Separator orientation="vertical" className="my-2.5 max-sm:hidden" />
         {labControls}
+        {headerEnd}
       </div>
       <div className="relative min-h-0 flex-1">
         {ready && session ? (
@@ -373,7 +419,7 @@ export function LabWorkspace({ lab, initialPassed, briefing }: { lab: Lab; initi
               <Card>
                 <CardHeader>
                   <Badge variant="secondary" className="mb-1 bg-success-soft text-success">
-                    <Trophy data-icon="inline-start" />
+                    <CheckCircle2 data-icon="inline-start" />
                     Lab réussi
                   </Badge>
                   <CardTitle className="text-xl font-semibold tracking-tight">{lab.title}</CardTitle>
@@ -517,7 +563,7 @@ export function LabWorkspace({ lab, initialPassed, briefing }: { lab: Lab; initi
                         className="h-auto px-0 text-foreground"
                         onClick={() => assistant.ask(`J'ai essayé la question ${current + 1} mais ce n'est pas validé (« ${fb.message} »). Tu peux regarder mon cluster et me donner une piste ?`)}
                       >
-                        <Sparkles data-icon="inline-start" />
+                        <AssistantGlyph className="size-3.5" data-icon="inline-start" />
                         Demander une piste à l&apos;assistant
                       </Button>
                     </AlertDescription>
@@ -605,7 +651,7 @@ export function LabWorkspace({ lab, initialPassed, briefing }: { lab: Lab; initi
           if (e.key === "ArrowLeft") setSplit(split - 2);
           if (e.key === "ArrowRight") setSplit(split + 2);
         }}
-        className="group relative z-10 -mx-1 hidden w-2 shrink-0 cursor-col-resize outline-none lg:block"
+        className="group relative z-10 -mx-1 hidden w-2 shrink-0 cursor-col-resize rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none lg:block"
       >
         <span className={cn("absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 transition-colors group-hover:bg-primary group-focus-visible:bg-primary", dragSplit !== null && "bg-primary")} />
       </div>

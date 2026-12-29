@@ -28,16 +28,16 @@ export function NodeTerminals({ sessionId, nodes }: { sessionId: string; nodes: 
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b px-3">
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b px-2.5">
         <Tabs value={target} onValueChange={(v) => open(String(v))} className="min-w-0 overflow-x-auto">
-          <TabsList variant="line" aria-label="Shell" className="h-8">
+          <TabsList variant="line" aria-label="Shell" className="h-7">
             {["poste", ...nodes].map((t) => (
               <Tooltip key={t}>
                 <TooltipTrigger
                   render={
-                    <TabsTrigger value={t} className="flex-none px-2 text-xs">
+                    <TabsTrigger value={t} className="flex-none px-2 font-mono text-xs">
                       <span className={cn("size-1.5 rounded-full", opened.includes(t) ? "bg-primary" : "bg-muted-foreground/40")} aria-hidden />
-                      {t === "poste" ? "Poste de travail" : <span className="font-mono">ssh {t}</span>}
+                      {t}
                     </TabsTrigger>
                   }
                 />

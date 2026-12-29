@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { BookOpen, FlaskConical } from "lucide-react";
+import { ChapterIcon, LabIcon } from "@/components/icons/cursus-icons";
 import { Command, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Kbd } from "@/components/ui/kbd";
 
@@ -86,7 +86,7 @@ export function SearchPalette({ items }: { items: SearchItem[] }) {
           {groups.map((g) => (
             <CommandGroup key={g.heading} heading={g.heading}>
               {g.items.map((r) => {
-                const Icon = r.kind === "lab" ? FlaskConical : BookOpen;
+                const Icon = r.kind === "lab" ? LabIcon : ChapterIcon;
                 return (
                   <CommandItem
                     key={r.href}

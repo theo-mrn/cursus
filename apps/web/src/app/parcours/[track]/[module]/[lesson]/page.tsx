@@ -3,22 +3,24 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AssistantContextSetter } from "@/components/assistant/assistant-context-setter";
-import { STEP_ICON, Syllabus } from "@/components/course/curriculum";
+import { Syllabus } from "@/components/course/curriculum";
 import { LabWorkspace } from "@/components/lab/lab-workspace";
-import { LESSON_KIND } from "@/components/icons/cursus-icons";
+import { ChapterIcon, LabIcon, LESSON_KIND, PlayIcon, QuizIcon } from "@/components/icons/cursus-icons";
 import { AppBar } from "@/components/lesson/app-bar";
-import { CompleteButton } from "@/components/lesson/complete-button";
-import { SyllabusWithProgress, TrackProgressLine } from "@/components/lesson/track-progress";
+import { CompleteButton, type NextStepSummary } from "@/components/lesson/complete-button";
+import { LessonReader } from "@/components/lesson/lesson-reader";
+import { TableOfContents } from "@/components/lesson/table-of-contents";
+import { SyllabusWithProgress, TrackProgressBarLink, TrackProgressHeader, TrackProgressLine } from "@/components/lesson/track-progress";
 import { VisitTracker } from "@/components/lesson/visit-tracker";
 import { getMdxComponents } from "@/components/mdx";
 import { Quiz } from "@/components/mdx/quiz";
 import { Video } from "@/components/mdx/video";
-import { ArrowRight, Clock } from "lucide-react";
-import { Button, buttonVariants } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
-import { Badge } from "@/components/ui/cursus-badge";
+import { ArrowLeft, ArrowRight } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { getLab } from "@/lib/content/labs";
+import { cn } from "@/lib/utils";
+import { cleanLabTitle } from "@/lib/format";
+import { getLab, getPlaygrounds } from "@/lib/content/labs";
 import { getAllLessons, getLesson, getQuiz } from "@/lib/content/loader";
 import type { Lesson } from "@/lib/content/types";
 import { MdxContent } from "@/lib/content/mdx";
@@ -36,15 +38,21 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   return data ? { title: data.meta.title, description: data.meta.description } : {};
 }
 
-async function Completion({ lessonId, compact, nextHref }: { lessonId: string; compact?: boolean; nextHref?: string }) {
+async function Completion({ lessonId, compact, nextHref, next }: { lessonId: string; compact?: boolean; nextHref?: string; next?: NextStepSummary }) {
   const progress = await getProgress();
-  if (!progress.available) return compact ? null : <Button disabled>Progression indisponible</Button>;
-  return <CompleteButton lessonId={lessonId} completed={progress.completed.has(lessonId)} compact={compact} nextHref={nextHref} />;
+  if (!progress.available)
+    return compact ? null : (
+      <div className="surface-bevel flex flex-col gap-3 rounded-2xl border border-white/10 bg-card p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
+        <span className="text-sm text-muted-foreground">Progression indisponible</span>
+        <Button disabled>Progression indisponible</Button>
+      </div>
+    );
+  return <CompleteButton lessonId={lessonId} completed={progress.completed.has(lessonId)} compact={compact} nextHref={nextHref} next={next} />;
 }
 
 export default function LessonPage({ params }: Props) {
   return (
-    <Suspense fallback={<Skeleton className="m-8 h-96 rounded-lg bg-surface" />}>
+    <Suspense fallback={<Skeleton className="m-8 h-96 rounded-xl bg-card" />}>
       <LessonView params={params} />
     </Suspense>
   );
@@ -52,7 +60,7 @@ export default function LessonPage({ params }: Props) {
 
 /** Barre commune à toutes les étapes : cours et chapitre, position, programme, progression. */
 function StepBar({ lesson, outlineMobileOnly }: { lesson: Lesson; outlineMobileOnly?: boolean }) {
-  const { meta, track, module: mod, prev, next } = lesson;
+  const { meta, track, module: mod, next } = lesson;
   const mi = track.modules.findIndex((m) => m.slug === mod.slug);
   return (
     <AppBar
@@ -64,12 +72,6 @@ function StepBar({ lesson, outlineMobileOnly }: { lesson: Lesson; outlineMobileO
           <Completion lessonId={meta.id} compact nextHref={next?.href} />
         </Suspense>
       }
-      step={{
-        index: track.lessons.findIndex((l) => l.id === meta.id),
-        total: track.lessons.length,
-        prev: prev && { href: prev.href, title: prev.title },
-        next: next && { href: next.href, title: next.title },
-      }}
       outline={
         <Suspense fallback={<Syllabus track={track} currentId={meta.id} />}>
           <SyllabusWithProgress track={track} currentId={meta.id} />
@@ -118,8 +120,8 @@ async function LabStep({ lesson }: { lesson: Lesson }) {
 }
 
 function StepTypeIcon({ type }: { type: Lesson["meta"]["type"] }) {
-  const Icon = STEP_ICON[type];
-  return <Icon />;
+  const Icon = type === "lab" ? LabIcon : type === "quiz" ? QuizIcon : type === "video" ? PlayIcon : ChapterIcon;
+  return <Icon className="size-3.5" />;
 }
 
 /** Lecteur : une seule page pour toutes les étapes d'un cours (leçon, vidéo, quiz, lab). */
@@ -130,40 +132,71 @@ async function LessonView({ params }: Pick<Props, "params">) {
 
   if (lesson.meta.type === "lab") return <LabStep lesson={lesson} />;
 
-  const { meta, track, next } = lesson;
+  const { meta, track, prev, next } = lesson;
   const quiz = getQuiz(meta);
+  const kindLabel = LESSON_KIND[meta.type][0].toUpperCase() + LESSON_KIND[meta.type].slice(1);
+  const displayTitle = (step: { title: string; type: Lesson["meta"]["type"] }) => (step.type === "lab" ? cleanLabTitle(step.title) : step.title);
+  const nextSummary: NextStepSummary | undefined = next
+    ? {
+        href: next.href,
+        title: displayTitle(next),
+        kind: LESSON_KIND[next.type][0].toUpperCase() + LESSON_KIND[next.type].slice(1),
+        duration: next.duration,
+      }
+    : undefined;
+
+  const playgrounds = getPlaygrounds().map((p) => {
+    const info = { ...p };
+    delete info.lesson;
+    return info;
+  });
 
   return (
-    <div className="flex min-h-full flex-col">
+    <div className="flex h-dvh overflow-hidden">
       <VisitTracker lessonId={meta.id} />
       <AssistantContextSetter title={meta.title} page={{ kind: "lesson", lessonId: meta.id }} />
 
-      <StepBar lesson={lesson} outlineMobileOnly />
-
-      <div className="flex flex-1 items-stretch">
-        <aside className="hidden w-80 shrink-0 border-r bg-sidebar/40 lg:block">
-          <div className="sticky top-14 max-h-[calc(100dvh-3.5rem)] overflow-y-auto px-4 py-5">
-            <Suspense fallback={<Syllabus track={track} currentId={meta.id} />}>
-              <SyllabusWithProgress track={track} currentId={meta.id} />
-            </Suspense>
-          </div>
-        </aside>
-
-        <main className="min-w-0 flex-1 px-4 pt-10 pb-20 md:px-10">
-          <article className="mx-auto flex max-w-3xl flex-col gap-6">
-            <header className="flex flex-col gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge tone={meta.type === "quiz" ? "cyan" : meta.type === "video" ? "amber" : "neutral"}>
+      {/* Barre latérale pleine hauteur (repliable) + colonne de lecture + playground redimensionnable */}
+      <LessonReader
+        title={meta.title}
+        playgrounds={playgrounds}
+        sidebar={
+          <>
+            <div className="shrink-0 border-b border-white/[0.07] px-4 pt-4 pb-3.5">
+              <Suspense fallback={<TrackProgressBarLink track={track} />}>
+                <TrackProgressHeader track={track} />
+              </Suspense>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
+              <Suspense fallback={<Syllabus track={track} currentId={meta.id} />}>
+                <SyllabusWithProgress track={track} currentId={meta.id} />
+              </Suspense>
+            </div>
+          </>
+        }
+        outline={
+          <Suspense fallback={<Syllabus track={track} currentId={meta.id} />}>
+            <SyllabusWithProgress track={track} currentId={meta.id} />
+          </Suspense>
+        }
+        article={
+          <article className="mx-auto flex w-full max-w-[740px] min-w-0 flex-1 flex-col gap-6">
+            <header className="flex flex-col gap-3 border-b border-white/[0.08] pb-7">
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1.5 font-medium",
+                    meta.type === "video" ? "text-amber-text" : "text-muted-foreground",
+                  )}
+                >
                   <StepTypeIcon type={meta.type} />
-                  {LESSON_KIND[meta.type][0].toUpperCase() + LESSON_KIND[meta.type].slice(1)}
-                </Badge>
-                <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                  <Clock className="size-3.5" />
-                  {meta.duration} min
+                  {kindLabel}
                 </span>
+                <span className="text-white/20" aria-hidden>·</span>
+                <span className="font-mono tabular-nums">{meta.duration} min</span>
               </div>
-              <h1 className="text-3xl font-semibold tracking-tight md:text-4xl">{meta.title}</h1>
-              {meta.description && <p className="text-lg text-muted-foreground">{meta.description}</p>}
+              <h1 className="text-3xl leading-[1.15] font-semibold tracking-tight sm:text-[34px]">{meta.title}</h1>
+              {meta.description && <p className="text-base leading-relaxed text-muted-foreground sm:text-[17px]">{meta.description}</p>}
             </header>
             {meta.videos.map((src) => (
               <Video key={src} src={src} title={meta.title} />
@@ -173,23 +206,55 @@ async function LessonView({ params }: Pick<Props, "params">) {
               <MdxContent source={lesson.source} components={getMdxComponents()} />
             </div>
             {quiz && <Quiz id={meta.id} title={meta.title} questions={quiz.questions} passRatio={quiz.passRatio} lessonId={meta.id} />}
-            {/* Fin de l'étape : la navigation précédente / suivante est aussi dans la barre du haut. */}
-            <Separator className="mt-10" />
-            <div className="flex flex-wrap items-center justify-between gap-4 py-4">
-              <Suspense fallback={<Button size="lg" className="h-10 px-4" disabled>Marquer comme terminée</Button>}>
-                <Completion lessonId={meta.id} nextHref={next?.href} />
+
+            {/* Fin de l'étape : une seule carte claire puis navigation discrète précédent / suivant. */}
+            <div className="mt-8 flex flex-col gap-4">
+              <Suspense
+                fallback={
+                  <div className="surface-bevel flex flex-col gap-4 rounded-2xl border border-white/10 bg-card p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
+                    <div className="flex flex-col gap-2">
+                      <Skeleton className="h-3.5 w-24 bg-muted" />
+                      <Skeleton className="h-5 w-48 bg-muted" />
+                    </div>
+                    <Skeleton className="h-10 w-48 rounded-full bg-muted" />
+                  </div>
+                }
+              >
+                <Completion lessonId={meta.id} next={nextSummary} />
               </Suspense>
-              {next && (
-                <Link href={next.href} prefetch className={buttonVariants({ variant: "outline", size: "lg", className: "h-10 px-4" })}>
-                  <span className="max-w-64 truncate">{next.title}</span>
-                  <ArrowRight data-icon="inline-end" />
-                </Link>
+
+              {(prev || next) && (
+                <nav
+                  aria-label="Navigation entre étapes"
+                  className="flex items-center justify-between gap-4 border-t border-white/[0.08] pt-4 text-xs text-muted-foreground sm:text-sm"
+                >
+                  {prev ? (
+                    <Link href={prev.href} prefetch className="inline-flex min-w-0 items-center gap-1.5 transition-colors hover:text-foreground">
+                      <ArrowLeft className="size-3.5 shrink-0" />
+                      <span className="truncate">{displayTitle(prev)}</span>
+                    </Link>
+                  ) : (
+                    <span />
+                  )}
+                  {next && (
+                    <Link href={next.href} prefetch className="inline-flex min-w-0 items-center gap-1.5 text-right transition-colors hover:text-foreground">
+                      <span className="truncate">{displayTitle(next)}</span>
+                      <ArrowRight className="size-3.5 shrink-0" />
+                    </Link>
+                  )}
+                </nav>
               )}
             </div>
           </article>
-        </main>
-      </div>
-
+        }
+        toc={
+          <aside className="hidden w-52 shrink-0 xl:block">
+            <div className="sticky top-8 max-h-[calc(100dvh-6rem)] overflow-y-auto">
+              <TableOfContents key={meta.id} />
+            </div>
+          </aside>
+        }
+      />
     </div>
   );
 }

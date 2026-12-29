@@ -44,11 +44,11 @@ export function StatusLabel({ phase, expiresAt }: { phase: Phase; expiresAt?: st
   return (
     <Tooltip>
       <TooltipTrigger render={<span className="ml-auto inline-flex shrink-0" />}>
-        <Badge tone={tone} dot className="tabular-nums">
-          <span className="hidden sm:inline">{label} ·</span> {formatClock(remaining)}
+        <Badge tone={tone} dot className="font-mono tabular-nums" aria-label={`${label} · ${formatClock(remaining)}`}>
+          {formatClock(remaining)}
         </Badge>
       </TooltipTrigger>
-      <TooltipContent>Temps avant l&apos;arrêt automatique (s&apos;allonge quand tu travailles)</TooltipContent>
+      <TooltipContent>{label} · arrêt automatique dans {formatClock(remaining)}</TooltipContent>
     </Tooltip>
   );
 }

@@ -68,7 +68,9 @@ export function getLabs(): LabInfo[] {
 }
 
 export function getPlaygrounds(): LabInfo[] {
-  return getAllLabs().filter((l) => l.playground);
+  return getAllLabs()
+    .filter((l) => l.playground)
+    .sort((a, b) => a.nodes.length - b.nodes.length);
 }
 
 /** Playground par son nom (URL /playgrounds/<nom>). */

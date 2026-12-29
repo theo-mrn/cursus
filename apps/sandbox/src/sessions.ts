@@ -66,16 +66,8 @@ export function ensureImages() {
 
 function motd(lab: LabDefinition) {
   const nodes = labNodes(lab);
-  return [
-    "",
-    `  \x1b[1;34m${lab.title}\x1b[0m`,
-    `  \x1b[2mCluster Kubernetes jetable · nœuds : ${nodes.join(", ")}\x1b[0m`,
-    "",
-    lab.playground ? "  Environnement libre : rien n'est vérifié, expérimente." : "  Réponds aux questions du lab et vérifie ton travail avec ⌘↵.",
-    "  Astuce : \x1b[1mk\x1b[0m est un alias de kubectl, et la touche Tab complète les commandes.",
-    "",
-    "",
-  ].join("\n");
+  const meta = lab.playground ? nodes.join(", ") : `${nodes.join(", ")} · ⌘↵ vérifier`;
+  return `\n  \x1b[1m${lab.title}\x1b[0m  \x1b[2m(${meta})\x1b[0m\n\n`;
 }
 
 /**

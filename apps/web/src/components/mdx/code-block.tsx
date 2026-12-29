@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef } from "react";
-import { FileCode2, SquareTerminal } from "lucide-react";
+import { ChapterIcon, TerminalIcon } from "@/components/icons/cursus-icons";
 import { CopyButton } from "@/components/ui/copy-button";
 import { cn } from "@/lib/utils";
 
@@ -29,9 +29,9 @@ export function CodeBlock({ className, children, ...props }: React.ComponentProp
   }
 
   return (
-    <div data-theme="dark" className="overflow-hidden rounded-xl border bg-term">
-      <div className="flex h-9 items-center gap-2 border-b px-3 text-xs text-muted-foreground">
-        {TERMINAL.has(lang) && !props["data-title"] ? <SquareTerminal className="size-3.5" /> : <FileCode2 className="size-3.5" />}
+    <div data-theme="dark" className="surface-bevel overflow-hidden rounded-xl border border-white/10 bg-term">
+      <div className="flex h-9 items-center gap-2 border-b border-white/[0.07] bg-card/60 px-3.5 text-xs text-muted-foreground">
+        {TERMINAL.has(lang) && !props["data-title"] ? <TerminalIcon className="size-3.5" /> : <ChapterIcon className="size-3.5" />}
         <span className="font-medium">{title}</span>
         <CopyButton text={copyText} label="Copier le code" className="ml-auto rounded-md px-2 py-1 hover:bg-muted" />
       </div>

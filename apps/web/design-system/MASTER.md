@@ -1,26 +1,27 @@
 # Cursus : règles d'interface
 
-Décision du 24/11/2026 : l'interface suit **shadcn/ui standard**. Elle remplace les anciennes maquettes « Cursus v2 » (police mono partout, capitales espacées, fond à points), jugées peu lisibles.
+Refonte du 29/12/2026 : interface de travail sombre en gris carbone neutres (sans flou ni teinte bleutée), navigation supérieure en pilule texte et surfaces à filets fins (`border-white/10`, `divide-y`).
 
 ## Principes
 
 - **Composants shadcn d'abord** : `src/components/ui/`, style `base-nova`, construits sur Base UI. Pour passer un enfant personnalisé, on utilise la prop `render` (pas `asChild`).
-  - Il en manque un : `pnpm exec shadcn add -y <nom>`, **sans `-o`** (l'option écrase les fichiers existants).
-- **Couleurs** : la palette neutre de shadcn, définie dans `src/app/globals.css`. L'ambre est la seule couleur d'accent (`primary`) :
-  - cyan pour l'info et les liens ;
-  - vert et rouge pour les verdicts (`success`, `destructive`).
-- **Typographie** : Geist pour l'interface et les titres. La police mono (Geist Mono) est réservée au code, aux commandes et aux terminaux.
-- **Icônes** : lucide-react.
-- **Noms de classes** : dans le code neuf, `bg-card`, `bg-muted`, `text-muted-foreground`, `border`, `bg-primary`…
-  - Les anciens noms (`bg-surface`, `text-text-muted`, `border-line`…) sont des alias provisoires, à remplacer au fil de l'eau.
-- **Thème** : sombre uniquement. Le thème clair a été retiré le 24/11/2026 à la demande de l'utilisateur.
+  - Il en manque un : `pnpm exec shadcn add -y <nom>`, **sans `-o`**.
+- **Couleurs** : fond `#09090b`, en-tête/sidebar `#0d0d0f`, cartes `#111113`, bordures `rgba(255,255,255,0.09)`, texte `#f4f4f5` / `#94949c`.
+  - L'ambre Cursus (`#ffb224`, `primary`) est l'accent unique de la marque.
+  - Vert (`#34d399`) et rouge (`#f87171`) pour les verdicts ; cyan (`#38bdf8`) réservé aux terminaux ANSI, liens de prose et encadrés d'info.
+- **Typographie** : Geist pour l'interface et les titres. Geist Mono est réservée aux données techniques (commandes, compteurs `24/226`, nœuds, versions, raccourcis clavier).
+- **Icônes** : jeu Cursus maison (`src/components/icons/cursus-icons.tsx`) pour les concepts métier (chapitres, labs, conteneurs, quiz, vidéo, terminal), complété par lucide-react uniquement pour les contrôles génériques (`strokeWidth={1.75}`). Pas de tuiles d'icônes décoratives ni de `backdrop-blur`.
+- **Thème** : sombre uniquement.
 
 ## Où trouver quoi
 
 | Élément | Fichier |
 | --- | --- |
-| Coquille et navigation (Sidebar shadcn) | `src/components/shell/shell.tsx` |
-| Briques de page (titre, chiffres clés) | `src/components/shell/page.tsx` |
+| Coquille et navigation haute | `src/components/shell/shell.tsx` |
+| Icônes métier Cursus | `src/components/icons/cursus-icons.tsx` |
+| Briques de page (titre, métriques sur filets) | `src/components/shell/page.tsx` |
+| Espace d'accueil (onglets, assistant) | `src/app/page.tsx`, `src/components/home/` |
 | Programme d'un cours (Accordion) | `src/components/course/curriculum.tsx` |
+| Annuaire des labs (filtres par chapitre) | `src/components/lab/labs-list.tsx` |
 | Barre du lecteur | `src/components/lesson/app-bar.tsx` |
-| Composants des leçons (Encadre = Alert, Etapes, Video, Schema) | `src/components/mdx/` |
+| Composants des leçons (Encadre, Etapes, Video, Schema) | `src/components/mdx/` |

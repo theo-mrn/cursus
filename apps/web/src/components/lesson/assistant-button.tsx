@@ -1,6 +1,6 @@
 "use client";
 
-import { AssistantMark } from "@/components/assistant/assistant-mark";
+import { AssistantGlyph } from "@/components/assistant/assistant-mark";
 import { useAssistant } from "@/components/assistant/assistant-provider";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
@@ -16,9 +16,9 @@ export function AssistantButton() {
       onClick={toggle}
       aria-pressed={open}
       aria-label="Assistant"
-      className={cn("gap-2 pr-1.5 pl-1", open && "border-primary/50 bg-amber-soft")}
+      className={cn("gap-2 pr-1.5 pl-2", open && "border-primary/40 bg-amber-soft text-amber-text hover:bg-amber-soft hover:text-amber-text")}
     >
-      <AssistantMark size="xs" />
+      <AssistantGlyph className="size-3.5" />
       <span className="hidden sm:inline">Assistant</span>
       <Kbd className="hidden sm:inline-flex">⌘J</Kbd>
     </Button>

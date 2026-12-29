@@ -2,17 +2,10 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { ArrowRight } from "lucide-react";
 import { CurriculumAccordion } from "@/components/course/curriculum";
-import { CourseCover } from "@/components/course/cover";
 import { CurriculumAccordionWithProgress, TrackProgressSummary } from "@/components/lesson/track-progress";
-import { CheckCircle2, Info } from "lucide-react";
-import { Metrics } from "@/components/shell/page";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Separator } from "@/components/ui/separator";
-import { buttonVariants } from "@/components/ui/button";
-import { Badge, levelTone } from "@/components/ui/cursus-badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getTrack, getTracks } from "@/lib/content/loader";
 import type { TrackMeta } from "@/lib/content/types";
@@ -37,15 +30,20 @@ async function StartButton({ track }: { track: TrackMeta }) {
   const started = track.lessons.some((l) => progress.visited.has(l.id) || progress.completed.has(l.id));
   const next = nextStep(track.lessons, progress.completed, progress.lastVisited?.lessonId).lesson ?? track.lessons[0];
   return (
-    <Link href={next.href} prefetch className={buttonVariants({ size: "lg", className: "w-full" })}>
-      {started ? "Reprendre le cours" : "Démarrer le cours"}
+    <Link
+      href={next.href}
+      prefetch
+      className="cta-amber group/cta inline-flex h-11 w-full items-center justify-center gap-2 rounded-full px-5 text-sm font-semibold transition-[background-color,transform] hover:bg-[#ffc043] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+    >
+      {started ? "Reprendre le parcours" : "Démarrer le parcours"}
+      <ArrowRight className="size-4 transition-transform group-hover/cta:translate-x-0.5" />
     </Link>
   );
 }
 
 export default function CoursePage({ params }: Props) {
   return (
-    <Suspense fallback={<Skeleton className="m-8 h-80 rounded-xl" />}>
+    <Suspense fallback={<Skeleton className="m-8 h-80 rounded-2xl" />}>
       <CourseView params={params} />
     </Suspense>
   );
@@ -58,75 +56,68 @@ async function CourseView({ params }: Pick<Props, "params">) {
   const quizzes = track.lessons.filter((l) => l.type === "quiz").length;
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-10 px-4 pt-8 pb-24 md:px-8">
-      <div className="grid items-start gap-8 lg:grid-cols-[1fr_360px]">
-        <div className="flex min-w-0 flex-col gap-5">
-          <Breadcrumb>
-            <BreadcrumbList>
-              <BreadcrumbItem>
-                <BreadcrumbLink render={<Link href="/parcours" />}>Catalogue</BreadcrumbLink>
-              </BreadcrumbItem>
-              <BreadcrumbSeparator />
-              <BreadcrumbItem>{track.category}</BreadcrumbItem>
-              <BreadcrumbSeparator />
-              <BreadcrumbItem>
-                <BreadcrumbPage>{track.title}</BreadcrumbPage>
-              </BreadcrumbItem>
-            </BreadcrumbList>
-          </Breadcrumb>
-          <div className="flex flex-wrap gap-2">
-            <Badge tone={levelTone(track.level)}>{track.level}</Badge>
-            <Badge>Kubernetes 1.36</Badge>
-          </div>
-          <h1 className="text-4xl font-semibold tracking-tight md:text-5xl">{track.title}</h1>
-          <p className="max-w-2xl text-lg text-muted-foreground">{track.description}</p>
-          <Metrics
-            className="max-w-2xl lg:grid-cols-4"
-            items={[
-              { label: "Chapitres", value: track.modules.length },
-              { label: "Durée", value: formatDuration(track.duration) },
-              { label: "Labs", value: labs },
-              { label: "Quiz", value: quizzes },
-            ]}
-          />
-        </div>
+    <div className="flex min-h-full flex-col">
+      {/* En-tête du parcours */}
+      <div>
+        <div className="mx-auto grid w-full max-w-7xl items-start gap-8 px-4 pt-6 pb-8 sm:px-6 lg:grid-cols-[1fr_320px] lg:px-8">
+          <div className="flex min-w-0 flex-col gap-4">
+            <Breadcrumb>
+              <BreadcrumbList>
+                <BreadcrumbItem>
+                  <BreadcrumbLink render={<Link href="/parcours" />}>Parcours</BreadcrumbLink>
+                </BreadcrumbItem>
+                <BreadcrumbSeparator />
+                <BreadcrumbItem>{track.category}</BreadcrumbItem>
+                <BreadcrumbSeparator />
+                <BreadcrumbItem>
+                  <BreadcrumbPage>{track.title}</BreadcrumbPage>
+                </BreadcrumbItem>
+              </BreadcrumbList>
+            </Breadcrumb>
 
-        <Card className="pt-0 lg:sticky lg:top-6">
-          <CourseCover command={track.command} className="h-36" />
-          <CardContent className="flex flex-col gap-4">
-            <Suspense fallback={<div className="h-8" />}>
-              <TrackProgressSummary track={track} />
-            </Suspense>
-            <Suspense
-              fallback={
-                <Link href={track.lessons[0].href} className={buttonVariants({ size: "lg", className: "w-full" })}>
-                  Démarrer le cours
-                </Link>
-              }
-            >
-              <StartButton track={track} />
-            </Suspense>
-            <a href="#programme" className={buttonVariants({ variant: "outline", size: "lg", className: "w-full" })}>
-              Voir le programme
-            </a>
-            <Separator />
-            <ul className="flex flex-col gap-2.5 text-sm text-muted-foreground">
-              {["Terminal en ligne, rien à installer", "Vérifications automatiques des labs", "Un vrai cluster Kubernetes par lab"].map((t) => (
-                <li key={t} className="flex items-center gap-2">
-                  <CheckCircle2 className="size-4 shrink-0 text-success" />
-                  {t}
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-medium text-success">{track.level}</span>
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-mono text-muted-foreground">Kubernetes 1.36</span>
+            </div>
+
+            <h1 className="text-3xl font-semibold tracking-tight text-foreground md:text-4xl">{track.title}</h1>
+            <p className="max-w-2xl text-base text-muted-foreground">{track.description}</p>
+            <p className="font-mono text-xs text-muted-foreground tabular-nums">
+              {pluralize(track.modules.length, "chapitre")} · {pluralize(track.lessons.length, "étape")} · {pluralize(labs, "lab")} · {pluralize(quizzes, "quiz")} ·{" "}
+              {formatDuration(track.duration)}
+            </p>
+          </div>
+
+          <div className="surface-bevel relative overflow-hidden rounded-2xl border border-white/10 bg-card p-5">
+            <span aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-primary/75 to-transparent" />
+            <div className="relative z-10 flex flex-col gap-5">
+              <Suspense fallback={<div className="h-9" />}>
+                <TrackProgressSummary track={track} />
+              </Suspense>
+              <Suspense
+                fallback={
+                  <Link
+                    href={track.lessons[0].href}
+                    className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-sm font-semibold text-background"
+                  >
+                    Démarrer le parcours
+                    <ArrowRight className="size-4" />
+                  </Link>
+                }
+              >
+                <StartButton track={track} />
+              </Suspense>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div className="grid items-start gap-8 lg:grid-cols-[1fr_360px]">
-        <section id="programme" className="flex min-w-0 scroll-mt-6 flex-col gap-4">
+      {/* Corps : programme + référence */}
+      <div className="mx-auto grid w-full max-w-7xl items-start gap-10 px-4 py-10 sm:px-6 lg:grid-cols-[1fr_320px] lg:px-8">
+        <section id="programme" className="flex min-w-0 scroll-mt-20 flex-col gap-4">
           <div className="flex flex-wrap items-baseline justify-between gap-3">
-            <h2 className="text-2xl font-semibold tracking-tight">Programme</h2>
-            <span className="text-sm text-muted-foreground">
+            <h2 className="text-lg font-semibold tracking-tight">Programme</h2>
+            <span className="font-mono text-xs text-muted-foreground tabular-nums">
               {pluralize(track.modules.length, "chapitre")} · {pluralize(track.lessons.length, "étape")} · {formatDuration(track.duration)}
             </span>
           </div>
@@ -135,45 +126,42 @@ async function CourseView({ params }: Pick<Props, "params">) {
           </Suspense>
         </section>
 
-        <aside className="flex flex-col gap-4">
-          <Card size="sm">
-            <CardHeader>
-              <CardTitle>Environnement du lab</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <dl className="divide-y text-sm">
-                {[
-                  ["Kubernetes", "v1.36 (kubeadm)"],
-                  ["Nœuds", "controlplane, node01"],
-                  ["Outils", "kubectl, vim, bash"],
-                  ["Session", "30 min d'inactivité"],
-                ].map(([k, v]) => (
-                  <div key={k} className="flex justify-between gap-4 py-2">
-                    <dt className="text-muted-foreground">{k}</dt>
-                    <dd>{v}</dd>
-                  </div>
-                ))}
-              </dl>
-            </CardContent>
-          </Card>
-          <Alert>
-            <Info />
-            <AlertTitle>Prérequis</AlertTitle>
-            <AlertDescription>Être à l&apos;aise avec la ligne de commande et savoir lancer un conteneur Docker.</AlertDescription>
-          </Alert>
-          <Card size="sm">
-            <CardHeader>
-              <CardTitle>Ensuite</CardTitle>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-2">
-              {siteConfig.upcomingTracks.slice(1, 3).map((t) => (
-                <div key={t.title} className="flex items-center justify-between text-sm">
-                  <span>{t.title}</span>
-                  <Badge>Bientôt</Badge>
+        <aside className="flex flex-col gap-5 lg:sticky lg:top-24">
+          <section className="rounded-2xl border border-white/10 bg-card p-5">
+            <h3 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Environnement du lab</h3>
+            <dl className="mt-3 divide-y divide-white/[0.06] text-sm">
+              {[
+                ["Kubernetes", "v1.36 (kubeadm)"],
+                ["Nœuds", "controlplane, node01"],
+                ["Outils", "kubectl, vim, bash"],
+                ["Session", "30 min d'inactivité"],
+              ].map(([k, v]) => (
+                <div key={k} className="flex items-baseline justify-between gap-4 py-2.5 last:pb-0">
+                  <dt className="text-muted-foreground">{k}</dt>
+                  <dd className="font-mono text-xs text-foreground">{v}</dd>
                 </div>
               ))}
-            </CardContent>
-          </Card>
+            </dl>
+          </section>
+
+          <section className="rounded-2xl border border-white/10 bg-card p-5">
+            <h3 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Prérequis</h3>
+            <p className="mt-2.5 text-sm leading-relaxed text-muted-foreground">
+              Être à l&apos;aise avec la ligne de commande Linux et savoir lancer un conteneur Docker.
+            </p>
+          </section>
+
+          <section className="rounded-2xl border border-white/10 bg-card p-5">
+            <h3 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">À suivre</h3>
+            <ul className="mt-3 divide-y divide-white/[0.06] text-sm">
+              {siteConfig.upcomingTracks.slice(0, 3).map((t) => (
+                <li key={t.title} className="flex items-baseline justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                  <span className="text-foreground/90">{t.title}</span>
+                  <span className="text-xs text-muted-foreground">Bientôt</span>
+                </li>
+              ))}
+            </ul>
+          </section>
         </aside>
       </div>
     </div>

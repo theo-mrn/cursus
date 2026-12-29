@@ -34,3 +34,9 @@ export function formatClock(ms: number) {
   const m = Math.floor((s % 3600) / 60);
   return h ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
 }
+
+/** Retire le préfixe redondant « Lab : » et met une majuscule initiale. */
+export function cleanLabTitle(title: string) {
+  const stripped = title.replace(/^lab\s*:\s*/i, "").trim();
+  return stripped ? stripped[0].toUpperCase() + stripped.slice(1) : title;
+}

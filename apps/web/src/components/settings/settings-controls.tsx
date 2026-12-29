@@ -67,7 +67,7 @@ export function ResetProgress({ tracks }: { tracks: { slug: string; title: strin
 
       <div>
         <Dialog open={confirming} onOpenChange={setConfirming}>
-          <DialogTrigger render={<Button variant="destructive" disabled={pending} />}>
+          <DialogTrigger render={<Button variant="destructive" disabled={pending} className="border-destructive/40 bg-destructive/15 text-red-300 hover:bg-destructive/25" />}>
             <RotateCcw data-icon="inline-start" />
             {pending ? "Effacement…" : "Remettre à zéro"}
           </DialogTrigger>

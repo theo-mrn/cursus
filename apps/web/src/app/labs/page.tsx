@@ -1,44 +1,71 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
-import Link from "next/link";
-import { ArrowRight, FlaskConical } from "lucide-react";
-import { LabStatusBadge } from "@/components/lab/lab-status";
+import { LabsDirectory, type LabChapterGroup } from "@/components/lab/labs-list";
 import { Page, PageHeading } from "@/components/shell/page";
-import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { Skeleton } from "@/components/ui/skeleton";
 import { getLabs } from "@/lib/content/labs";
+import { getTracks } from "@/lib/content/loader";
+import { cleanLabTitle, pad } from "@/lib/format";
+import { getLabResults } from "@/lib/progress";
 
 export const metadata: Metadata = { title: "Labs" };
 
-export default function LabsPage() {
+async function LabsContent() {
+  const tracks = getTracks();
   const labs = getLabs();
+
+  // Associe chaque lab à son vrai numéro et titre de chapitre.
+  const chapterMeta = new Map<string, { index: string; order: number; title: string }>();
+  let order = 0;
+  for (const t of tracks) {
+    t.modules.forEach((m, mi) => {
+      chapterMeta.set(`${t.slug}/${m.slug}`, { index: pad(mi + 1), order: order++, title: m.title });
+    });
+  }
+
+  const withResults = await Promise.all(
+    labs.map(async (lab) => {
+      const res = await getLabResults(lab.id);
+      const key = lab.lesson ? `${lab.lesson.trackSlug}/${lab.lesson.moduleSlug}` : "autres";
+      const meta = chapterMeta.get(key) ?? { index: "—", order: 999, title: "Autres labs" };
+      return {
+        groupKey: key,
+        groupIndex: meta.index,
+        groupOrder: meta.order,
+        groupTitle: meta.title,
+        entry: {
+          id: lab.id,
+          title: cleanLabTitle(lab.title),
+          href: lab.href,
+          total: lab.tasks.length,
+          passed: res.passed.size,
+          nodes: 1 + lab.workers,
+        },
+      };
+    }),
+  );
+
+  const map = new Map<string, LabChapterGroup & { order: number }>();
+  for (const item of withResults) {
+    const existing = map.get(item.groupKey);
+    if (existing) existing.labs.push(item.entry);
+    else map.set(item.groupKey, { key: item.groupKey, index: item.groupIndex, order: item.groupOrder, title: item.groupTitle, labs: [item.entry] });
+  }
+
+  const groups: LabChapterGroup[] = [...map.values()]
+    .sort((a, b) => a.order - b.order)
+    .map(({ key, index, title, labs: groupLabs }) => ({ key, index, title, labs: groupLabs }));
+
+  return <LabsDirectory groups={groups} />;
+}
+
+export default function LabsPage() {
   return (
     <Page>
-      <PageHeading title="Labs" description="Un vrai cluster Kubernetes par exercice, prêt en une vingtaine de secondes. Chaque étape est vérifiée automatiquement." />
-      <ItemGroup className="gap-2">
-        {labs.map((lab) => (
-          <Item key={lab.id} variant="outline" render={<Link href={lab.href} />} className="bg-card px-4 py-3.5">
-            <ItemMedia variant="icon" className="size-9 rounded-lg bg-muted text-muted-foreground">
-              <FlaskConical />
-            </ItemMedia>
-            <ItemContent className="min-w-0">
-              <ItemTitle className="text-base">{lab.title}</ItemTitle>
-              <ItemDescription>
-                {lab.tasks.length} questions · {1 + lab.workers} nœud{lab.workers ? "s" : ""}
-                {lab.lesson ? ` · ${lab.lesson.trackSlug}/${lab.lesson.moduleSlug}` : ""}
-              </ItemDescription>
-            </ItemContent>
-            <ItemActions>
-              <Suspense fallback={null}>
-                <LabStatusBadge id={lab.id} total={lab.tasks.length} todo />
-              </Suspense>
-              <span className="hidden items-center gap-1 text-sm font-medium text-muted-foreground transition-colors group-hover/item:text-foreground sm:inline-flex">
-                Lancer
-                <ArrowRight className="size-4" />
-              </span>
-            </ItemActions>
-          </Item>
-        ))}
-      </ItemGroup>
+      <PageHeading title="Labs" description="Un vrai cluster Kubernetes par exercice, avec vérifications automatiques." />
+      <Suspense fallback={<Skeleton className="h-96 rounded-2xl" />}>
+        <LabsContent />
+      </Suspense>
     </Page>
   );
 }
