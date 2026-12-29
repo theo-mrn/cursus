@@ -3,6 +3,7 @@
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef, useState } from "react";
 import { ClipboardPaste, RotateCw } from "lucide-react";
+import { PanelLoader } from "@/components/loading/skeletons";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 
@@ -72,7 +73,7 @@ export function Terminal({ url, fontSize = 13 }: { url: string; fontSize?: numbe
       ]);
       if (disposed || !containerRef.current) return;
 
-      const fontFamily = getComputedStyle(document.documentElement).getPropertyValue("--font-geist-mono").trim();
+      const fontFamily = getComputedStyle(document.documentElement).getPropertyValue("--font-code").trim();
       term = new XTerm({
         cursorBlink: true,
         fontFamily: `${fontFamily}, ui-monospace, monospace`,
@@ -148,6 +149,7 @@ export function Terminal({ url, fontSize = 13 }: { url: string; fontSize?: numbe
   return (
     <div className="relative h-full min-h-0 w-full bg-term">
       <div ref={containerRef} className="absolute inset-0 px-3 py-2" />
+      {state === "connecting" && <PanelLoader label="Connexion au terminal…" />}
       {pendingPaste !== null && (
         <Alert role="dialog" aria-label="Confirmer le collage" className="absolute inset-x-3 bottom-3 w-auto bg-popover shadow-lg">
           <ClipboardPaste />

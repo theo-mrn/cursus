@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Inter, JetBrains_Mono } from "next/font/google";
 import { AssistantProvider } from "@/components/assistant/assistant-provider";
 import { Shell } from "@/components/shell/shell";
 import type { SearchItem } from "@/components/shell/search";
@@ -9,9 +9,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { siteConfig } from "@/lib/site";
 import "./globals.css";
 
-// Polices : Geist (interface, titres, texte) et Geist Mono (code, commandes, chiffres).
-const geist = Geist({ variable: "--font-geist", subsets: ["latin"], display: "swap" });
-const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"], display: "swap" });
+// Polices : Inter (interface, titres, texte) et JetBrains Mono (code, commandes, chiffres).
+const sans = Inter({ variable: "--font-interface", subsets: ["latin"], display: "swap" });
+const mono = JetBrains_Mono({ variable: "--font-code", subsets: ["latin"], display: "swap" });
 
 export const metadata: Metadata = {
   title: { default: siteConfig.name, template: `%s · ${siteConfig.name}` },
@@ -34,7 +34,7 @@ function buildSearchIndex(): SearchItem[] {
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="fr" suppressHydrationWarning data-theme="dark" className={`${geist.variable} ${geistMono.variable} antialiased`}>
+    <html lang="fr" suppressHydrationWarning data-theme="dark" className={`${sans.variable} ${mono.variable} antialiased`}>
       <body>
         <TooltipProvider>
           <AssistantProvider>

@@ -13,6 +13,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { BrandLogo } from "./brand";
+import { NavProgress } from "./nav-progress";
 import { openSearch, SearchPalette, type SearchItem } from "./search";
 
 const NAV = [
@@ -222,6 +223,7 @@ export function Shell({ children, searchItems }: { children: React.ReactNode; se
 
   return (
     <>
+      <NavProgress />
       <a
         href="#content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-primary focus:px-3 focus:py-1.5 focus:text-primary-foreground"

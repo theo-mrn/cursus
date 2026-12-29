@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Code } from "lucide-react";
+import { PanelLoader } from "@/components/loading/skeletons";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { editorUrl, type SandboxEditor } from "@/lib/sandbox";
 
@@ -12,6 +13,7 @@ import { editorUrl, type SandboxEditor } from "@/lib/sandbox";
  */
 export function EditorPanel({ editor, active }: { editor?: SandboxEditor; active: boolean }) {
   const [opened, setOpened] = useState(active);
+  const [loaded, setLoaded] = useState(false);
   if (active && !opened) setOpened(true);
 
   if (!editor) {
@@ -31,11 +33,15 @@ export function EditorPanel({ editor, active }: { editor?: SandboxEditor; active
 
   const src = editorUrl(editor);
   return (
-    <iframe
-      src={src}
-      title="VS Code"
-      allow="clipboard-read; clipboard-write"
-      className="absolute inset-0 size-full border-0 bg-term"
-    />
+    <>
+      <iframe
+        src={src}
+        title="VS Code"
+        allow="clipboard-read; clipboard-write"
+        onLoad={() => setLoaded(true)}
+        className="absolute inset-0 size-full border-0 bg-term"
+      />
+      {!loaded && <PanelLoader label="Chargement de VS Code…" />}
+    </>
   );
 }
