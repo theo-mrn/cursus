@@ -13,7 +13,7 @@ const MAX_WORKERS = 2;
 
 /** Machines d'un lab : controlplane, puis node01, node02… ; ou celles de Wazuh. */
 export function labNodes(lab: Pick<LabDefinition, "environment" | "cluster">): string[] {
-  if (lab.environment === "wazuh") return ["indexer", "manager", "agent"];
+  if (lab.environment === "wazuh") return ["indexer", "manager", "agent", "dashboard"];
   return ["controlplane", ...Array.from({ length: lab.cluster.workers }, (_, i) => `node${String(i + 1).padStart(2, "0")}`)];
 }
 

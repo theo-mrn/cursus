@@ -8,7 +8,8 @@ import { getLab, labNodes, type LabDefinition } from "./labs.ts";
 
 import { HttpError } from "./errors.ts";
 import { writeFile } from "./files.ts";
-import { enrollAgent, startManager, startWazuh, waitForDetection, waitForIndexer, wazuhContainer, WAZUH_MACHINES } from "./wazuh.ts";
+import { dashboardOf, dashboardPath, type DashboardAccess } from "./dashboard.ts";
+import { enrollAgent, startDashboard, startManager, startWazuh, waitForDashboard, waitForDetection, waitForIndexer, wazuhContainer, WAZUH_MACHINES } from "./wazuh.ts";
 
 
 type StepState = "pending" | "running" | "done" | "error";
@@ -23,6 +24,8 @@ interface Step {
 interface Session {
   id: string;
   labId: string;
+  /** Référence utilisée dans les noms de conteneurs : le lab, ou « wazuh » pour un environnement pris en réserve. */
+  nameRef: string;
   status: SessionStatus;
   steps: Step[];
   error?: string;
@@ -31,6 +34,8 @@ interface Session {
   workspaceId?: string;
   /** VS Code du poste : port publié sur 127.0.0.1 et jeton d'accès. */
   editor?: { port: number; token: string };
+  /** Dashboard Wazuh : port publié et identifiants ajoutés par le relais (dashboard.ts). */
+  dashboard?: DashboardAccess;
   /** Tâches validées pendant cette session (une tâche validée le reste). */
   results: boolean[];
   destroyed: boolean;
@@ -54,7 +59,7 @@ type Environment = LabDefinition["environment"];
 /** Images d'un environnement : à télécharger telles quelles, ou à construire depuis images/. */
 const IMAGES: Record<Environment, { pull: string[]; build: BuiltImage[] }> = {
   kubernetes: { pull: [config.nodeImage], build: [config.workspace] },
-  wazuh: { pull: [], build: [config.workspace, config.wazuh.indexer, config.wazuh.manager, config.wazuh.agent] },
+  wazuh: { pull: [config.wazuh.dashboard], build: [config.workspace, config.wazuh.indexer, config.wazuh.manager, config.wazuh.agent] },
 };
 export const ENVIRONMENTS = Object.keys(IMAGES) as Environment[];
 export const imageNames = (env: Environment) => [...IMAGES[env].pull, ...IMAGES[env].build.map((i) => i.name)];
@@ -76,10 +81,17 @@ function ensureImage(name: string, prepare: () => Promise<void>) {
   return ready;
 }
 
-export async function ensureImages(environment: Environment) {
+/** `onMissing` : appelé avant chaque image absente, avec son rang (sa préparation peut prendre une minute ou plus). */
+export async function ensureImages(environment: Environment, onMissing?: (rank: number, total: number) => void) {
   const { pull, build } = IMAGES[environment];
-  for (const name of pull) await ensureImage(name, () => pullImage(name));
-  for (const { name, dir, files } of build) await ensureImage(name, () => buildImage(name, dir, files));
+  const tasks = [
+    ...pull.map((name) => ({ name, prepare: () => pullImage(name) })),
+    ...build.map(({ name, dir, files }) => ({ name, prepare: () => buildImage(name, dir, files) })),
+  ];
+  for (const [i, { name, prepare }] of tasks.entries()) {
+    if (onMissing && !(await imageExists(name))) onMissing(i + 1, tasks.length);
+    await ensureImage(name, prepare);
+  }
 }
 
 function motd(lab: LabDefinition) {
@@ -92,8 +104,8 @@ function motd(lab: LabDefinition) {
  * Nom d'un conteneur de lab : cursus-<lab>-<session>-<controlplane|node01|poste>. Lisible dans
  * Docker Desktop, et unique même si le même lab tourne deux fois (auto-test pendant une session).
  */
-export function containerName(session: { id: string; labId: string }, suffix: string) {
-  return `cursus-${dockerSafe(session.labId)}-${session.id}-${suffix}`;
+export function containerName(session: { id: string; nameRef: string }, suffix: string) {
+  return `cursus-${dockerSafe(session.nameRef)}-${session.id}-${suffix}`;
 }
 
 /** « kubernetes/pods/lab-premier-pod » → « kubernetes-pods-lab-premier-pod » (noms Docker, services Compose). */
@@ -110,17 +122,18 @@ async function editorOf(containerId: string): Promise<{ port: number; token: str
   return port && token ? { port, token } : undefined;
 }
 
+const WAZUH_STEPS = [
+  { id: "machines", label: "Démarrage des machines et certificats" },
+  { id: "indexer", label: "Démarrage de l'indexer" },
+  { id: "manager", label: "Démarrage du manager" },
+  { id: "agent", label: "Enrôlement de l'agent" },
+  { id: "detection", label: "Chargement des règles de détection" },
+  { id: "dashboard", label: "Ouverture du dashboard" },
+];
+
 /** Étapes affichées pendant le démarrage, propres à chaque environnement. */
 function environmentSteps(lab: LabDefinition): { id: string; label: string }[] {
-  if (lab.environment === "wazuh") {
-    return [
-      { id: "machines", label: "Démarrage des machines et certificats" },
-      { id: "indexer", label: "Démarrage de l'indexer" },
-      { id: "manager", label: "Démarrage du manager" },
-      { id: "agent", label: "Enrôlement de l'agent" },
-      { id: "detection", label: "Chargement des règles de détection" },
-    ];
-  }
+  if (lab.environment === "wazuh") return WAZUH_STEPS;
   const { workers } = lab.cluster;
   return [
     { id: "nodes", label: workers ? `Démarrage des ${workers + 1} nœuds` : "Démarrage du nœud" },
@@ -130,6 +143,16 @@ function environmentSteps(lab: LabDefinition): { id: string; label: string }[] {
     { id: "cluster-ready", label: "Attente que le cluster soit prêt" },
   ];
 }
+
+const pending = (steps: { id: string; label: string }[]): Step[] => steps.map((s) => ({ ...s, state: "pending" }));
+const COMMON_STEPS = [
+  { id: "images", label: "Préparation des images" },
+  { id: "network", label: "Création d'un réseau isolé" },
+];
+const setupSteps = (lab: LabDefinition) => (lab.setup ? [{ id: "setup", label: "Préparation de l'exercice" }] : []);
+
+/** Étiquette de lab d'un environnement en réserve : aucun lab ne porte ce nom, adopt() le supprime donc au redémarrage. */
+const RESERVE = "reserve";
 
 /** Ce dont un environnement a besoin pour créer ses conteneurs. */
 interface ProvisionContext {
@@ -141,6 +164,9 @@ interface ProvisionContext {
 
 class SessionManager {
   private sessions = new Map<string, Session>();
+  /** Un Wazuh démarré d'avance, sans lab attribué : l'ouverture d'un lab le prend au lieu d'attendre des minutes. */
+  private reserve?: { session: Session; built: Promise<void> };
+  private reserveNotBefore = 0;
 
   list() {
     return [...this.sessions.values()].map((s) => this.toPublic(s));
@@ -162,6 +188,7 @@ class SessionManager {
       results: s.results,
       // Accès à distance : le navigateur reçoit un chemin de ce service, pas un port de la machine.
       editor: s.status === "ready" && s.editor ? (config.editorProxy ? { path: editorPath(s.id), token: s.editor.token } : s.editor) : undefined,
+      dashboard: s.status === "ready" && s.dashboard ? dashboardPath(s.id) : undefined,
       createdAt: new Date(s.createdAt).toISOString(),
       expiresAt: new Date(
         Math.min(s.lastActivityAt + config.idleTimeoutMs, s.createdAt + config.maxLifetimeMs),
@@ -199,7 +226,8 @@ class SessionManager {
 
   /** Arrête tous les labs (arrêt du service). */
   async destroyAll() {
-    await Promise.all([...this.sessions.keys()].map((id) => this.destroy(id)));
+    this.reserveNotBefore = Infinity;
+    await Promise.all([...[...this.sessions.keys()].map((id) => this.destroy(id)), this.dropReserve()]);
   }
 
   /** File d'attente : deux créations simultanées ne doivent pas dépasser la limite de labs. */
@@ -228,27 +256,87 @@ class SessionManager {
     const byAge = [...this.sessions.values()].sort((a, b) => a.lastActivityAt - b.lastActivityAt);
     while (byAge.length >= config.maxSessions) await this.destroy(byAge.shift()!.id);
 
-    const steps: Step[] = [
-      { id: "images", label: "Préparation des images", state: "pending" },
-      { id: "network", label: "Création d'un réseau isolé", state: "pending" },
-      ...environmentSteps(lab).map((s) => ({ ...s, state: "pending" as const })),
-      ...(lab.setup ? [{ id: "setup", label: "Préparation de l'exercice", state: "pending" as const }] : []),
-    ];
+    if (lab.environment === "wazuh" && this.reserve) return this.claimReserve(lab);
 
-    const session: Session = {
+    const session = this.newSession(labId, labId, pending([...COMMON_STEPS, ...environmentSteps(lab), ...setupSteps(lab)]), lab.tasks.length);
+    this.sessions.set(session.id, session);
+    void this.open(session, lab, this.build(session, lab));
+    return session;
+  }
+
+  private newSession(labId: string, nameRef: string, steps: Step[], tasks: number): Session {
+    return {
       id: randomBytes(4).toString("hex"),
       labId,
+      nameRef,
       status: "provisioning",
       steps,
       createdAt: Date.now(),
       lastActivityAt: Date.now(),
-      results: lab.tasks.map(() => false),
+      results: Array<boolean>(tasks).fill(false),
       destroyed: false,
       leaseUntil: Date.now() + config.leaseMs,
     };
+  }
+
+  /** Attribue l'environnement en réserve à un lab, même s'il finit de démarrer. */
+  private claimReserve(lab: LabDefinition) {
+    const { session, built } = this.reserve!;
+    this.reserve = undefined;
+    // Le suivant se prépare une fois ce lab bien ouvert, pour ne pas le ralentir.
+    this.reserveNotBefore = Date.now() + 60_000;
+    session.labId = lab.id;
+    session.status = "provisioning";
+    session.results = lab.tasks.map(() => false);
+    session.createdAt = session.lastActivityAt = Date.now();
+    session.leaseUntil = Date.now() + config.leaseMs;
+    session.steps.push(...pending(setupSteps(lab)));
     this.sessions.set(session.id, session);
-    void this.provision(session, lab);
+    console.info(`[session ${session.id}] environnement en réserve attribué à « ${lab.id} »`);
+    void this.open(session, lab, built);
     return session;
+  }
+
+  private async dropReserve() {
+    const reserve = this.reserve;
+    if (!reserve) return;
+    this.reserve = undefined;
+    reserve.session.destroyed = true;
+    await removeSandboxResources(reserve.session.id);
+  }
+
+  /** Garde un Wazuh d'avance (config.reserve) : le remplace s'il a été pris, s'il ne répond plus ou s'il est trop vieux. */
+  async keepReserve() {
+    if (!config.reserve) return;
+    if (this.reserve) {
+      const { session } = this.reserve;
+      if (session.status !== "ready") return;
+      const healthy = await runScript(session.workspaceId!, "curl -f -m 10 -o /dev/null https://indexer:9200/_cluster/health");
+      // Prise pendant la vérification : elle ne nous appartient plus.
+      if (this.reserve?.session !== session) return;
+      if (healthy.exitCode === 0 && Date.now() - session.createdAt < config.reserveMaxAgeMs) return;
+      await this.dropReserve();
+    }
+    const opening = [...this.sessions.values()].some((s) => s.status === "provisioning");
+    if (opening || Date.now() < this.reserveNotBefore) return;
+
+    const session = this.newSession(RESERVE, "wazuh", pending([...COMMON_STEPS, ...WAZUH_STEPS]), 0);
+    const built = this.build(session);
+    this.reserve = { session, built };
+    built.then(
+      () => {
+        if (this.reserve?.session !== session) return;
+        session.status = "ready";
+        console.info(`[réserve ${session.id}] Wazuh prêt en ${Math.round((Date.now() - session.createdAt) / 1000)} s`);
+      },
+      async (err: Error) => {
+        // Déjà attribuée à un lab, ou arrêtée : open() ou dropReserve() s'en occupent.
+        if (this.reserve?.session !== session) return;
+        console.error(`[réserve ${session.id}] échec : ${err.message}`);
+        this.reserveNotBefore = Date.now() + 5 * 60_000;
+        await this.dropReserve();
+      },
+    );
   }
 
   private async step(session: Session, id: string, fn: () => Promise<void>) {
@@ -261,10 +349,13 @@ class SessionManager {
     step.state = "done";
   }
 
-  private async provision(session: Session, lab: LabDefinition) {
+  /** Construit l'environnement ; sans `lab`, un Wazuh pour la réserve. */
+  private async build(session: Session, lab?: LabDefinition) {
     // Échéance lue par le chien de garde (watchdog.ts) : durée de vie max + 10 min de marge.
-    const deadline = String(Math.floor((session.createdAt + config.maxLifetimeMs) / 1000) + 600);
-    const labels = { [sessionLabel]: session.id, [labLabel]: lab.id, [DEADLINE_LABEL]: deadline };
+    const lifetime = config.maxLifetimeMs + (lab ? 0 : config.reserveMaxAgeMs);
+    const deadline = String(Math.floor((session.createdAt + lifetime) / 1000) + 600);
+    const environment = lab?.environment ?? "wazuh";
+    const labels = { [sessionLabel]: session.id, [labLabel]: session.labId, [DEADLINE_LABEL]: deadline };
     void ensureWatchdog();
     const name = (suffix: string) => containerName(session, suffix);
     // Labels Compose : Docker Desktop regroupe les conteneurs des labs sous « cursus-labs ».
@@ -278,18 +369,34 @@ class SessionManager {
     const ctx: ProvisionContext = {
       network,
       name,
-      labelsFor: (service, role) => ({ ...labels, ...compose(`${dockerSafe(lab.id)}-${service}`), [roleLabel]: role }),
+      labelsFor: (service, role) => ({ ...labels, ...compose(`${dockerSafe(session.nameRef)}-${service}`), [roleLabel]: role }),
     };
 
+    const images = session.steps.find((s) => s.id === "images")!;
+    const label = images.label;
+    await this.step(session, "images", () =>
+      ensureImages(environment, (rank, total) => {
+        images.label = `${label} : ${rank} sur ${total} (quelques minutes, seulement après une mise à jour)`;
+      }),
+    );
+    images.label = label;
+
+    await this.step(session, "network", async () => {
+      await docker.createNetwork({ Name: network, Labels: labels });
+    });
+
+    if (!lab || environment === "wazuh") await this.provisionWazuh(session, ctx);
+    else await this.provisionKubernetes(session, lab, ctx);
+  }
+
+  /** Attend l'environnement, y installe le lab, puis l'ouvre. */
+  private async open(session: Session, lab: LabDefinition, built: Promise<void>) {
     try {
-      await this.step(session, "images", () => ensureImages(lab.environment));
-
-      await this.step(session, "network", async () => {
-        await docker.createNetwork({ Name: network, Labels: labels });
-      });
-
-      if (lab.environment === "wazuh") await this.provisionWazuh(session, lab, ctx);
-      else await this.provisionKubernetes(session, lab, ctx);
+      await built;
+      if (session.destroyed) throw new Error("Session arrêtée");
+      await writeFile(session.workspaceId!, "/etc/lab-motd", motd(lab), "644");
+      // Fichiers de départ fournis par le lab (manifestes à compléter, exemples…).
+      for (const [file, content] of Object.entries(lab.files)) await writeFile(session.workspaceId!, file, content);
 
       await this.step(session, "setup", async () => {
         // 5 min : certains labs téléchargent des contrôleurs ou des binaires (mise à jour kubeadm : ~2 min sur une bonne connexion).
@@ -315,7 +422,7 @@ class SessionManager {
   }
 
   /** Poste de travail : terminal, VS Code et fichiers de départ du lab. */
-  private async createWorkspace(session: Session, lab: LabDefinition, { name, network, labelsFor }: ProvisionContext, env: string[] = []) {
+  private async createWorkspace(session: Session, { name, network, labelsFor }: ProvisionContext, env: string[] = []) {
     // VS Code (openvscode-server) écoute sur le port 3000 du poste. Il est publié sur
     // 127.0.0.1 seulement (port choisi par Docker) et protégé par un jeton propre au lab.
     const editorToken = randomBytes(24).toString("hex");
@@ -331,9 +438,6 @@ class SessionManager {
     await container.start();
     session.workspaceId = container.id;
     session.editor = await editorOf(container.id);
-    await writeFile(container.id, "/etc/lab-motd", motd(lab), "644");
-    // Fichiers de départ fournis par le lab (manifestes à compléter, exemples…).
-    for (const [file, content] of Object.entries(lab.files)) await writeFile(container.id, file, content);
     return container.id;
   }
 
@@ -367,7 +471,7 @@ class SessionManager {
       // Réseau des Pods immédiat (sans attendre kindnet), puis kubeconfig admin du cluster.
       await bootstrapPodNetwork(controlPlane(), nodes.map((n) => ({ name: n, id: nodeIds.get(n)! })));
       const kubeconfig = await readAdminKubeconfig(controlPlane());
-      const id = await this.createWorkspace(session, lab, ctx, [`KUBECONFIG=${KUBECONFIG}`]);
+      const id = await this.createWorkspace(session, ctx, [`KUBECONFIG=${KUBECONFIG}`]);
       await writeFile(id, KUBECONFIG, kubeconfig, "600");
     });
 
@@ -386,25 +490,30 @@ class SessionManager {
   }
 
   /** Wazuh : indexer, manager et une machine surveillée (wazuh.ts). */
-  private async provisionWazuh(session: Session, lab: LabDefinition, ctx: ProvisionContext) {
+  private async provisionWazuh(session: Session, ctx: ProvisionContext) {
     const ids = {} as Record<(typeof WAZUH_MACHINES)[number], string>;
     const stopped = () => session.destroyed;
 
     await this.step(session, "machines", async () => {
       await Promise.all([
         ...WAZUH_MACHINES.map(async (machine) => {
-          const container = await docker.createContainer(wazuhContainer({ name: ctx.name(machine), machine, network: ctx.network, labels: ctx.labelsFor(machine, machine) }));
+          const container = await docker.createContainer(wazuhContainer({ name: ctx.name(machine), machine, network: ctx.network, labels: ctx.labelsFor(machine, machine), basePath: dashboardPath(session.id) }));
           await container.start();
           ids[machine] = container.id;
         }),
-        this.createWorkspace(session, lab, ctx),
+        this.createWorkspace(session, ctx),
       ]);
       await startWazuh(ids, session.workspaceId!);
     });
     await this.step(session, "indexer", () => waitForIndexer(session.workspaceId!, stopped));
     await this.step(session, "manager", () => startManager(ids, session.workspaceId!, stopped));
+    await startDashboard(ids.dashboard);
     await this.step(session, "agent", () => enrollAgent(ids, session.workspaceId!, stopped));
     await this.step(session, "detection", () => waitForDetection(ids, session.workspaceId!, stopped));
+    await this.step(session, "dashboard", async () => {
+      await waitForDashboard(session.workspaceId!, dashboardPath(session.id), stopped);
+      session.dashboard = await dashboardOf(ids.dashboard, session.workspaceId!);
+    });
   }
 
   async checkTask(id: string, index: number, answer?: string) {
@@ -448,7 +557,7 @@ class SessionManager {
 
   /** Détruit les labs abandonnés, inactifs ou trop anciens ; garde le chien de garde en vie tant qu'il y a des labs. */
   async reap() {
-    if (this.sessions.size) void ensureWatchdog();
+    if (this.sessions.size || this.reserve) void ensureWatchdog();
     const now = Date.now();
     for (const s of this.sessions.values()) {
       const idle = now - s.lastActivityAt > config.idleTimeoutMs;
@@ -475,17 +584,20 @@ class SessionManager {
       const workspace = list.find((c) => c.Labels[roleLabel] === "workspace" && c.State === "running");
       const labId = list[0].Labels[labLabel];
       const lab = labId ? getLab(labId) : undefined;
+      const dashboard = list.find((c) => c.Labels[roleLabel] === "dashboard");
       const allRunning = list.every((c) => c.State === "running");
       if (workspace && lab && allRunning) {
         this.sessions.set(id, {
           id,
           labId: lab.id,
+          nameRef: lab.id,
           status: "ready",
           steps: [],
           createdAt: Date.now(),
           lastActivityAt: Date.now(),
           workspaceId: workspace.Id,
           editor: await editorOf(workspace.Id),
+          dashboard: dashboard && (await dashboardOf(dashboard.Id, workspace.Id)),
           results: lab.tasks.map(() => false),
           destroyed: false,
           // La page a un bail complet pour se manifester ; sinon le lab repris est détruit.

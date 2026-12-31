@@ -12,8 +12,10 @@ import {
   CircleCheck,
   CircleX,
   Code,
+  ExternalLink,
   Eye,
   Globe,
+  LayoutDashboard,
   Lightbulb,
   Loader2,
   Power,
@@ -42,11 +44,13 @@ import { ENVIRONMENTS } from "@/lib/environments";
 import { formatClock } from "@/lib/format";
 import { useNumberPref } from "@/lib/prefs";
 import { cn } from "@/lib/utils";
+import { dashboardUrl } from "@/lib/sandbox";
 import { EnvironmentState, StatusLabel } from "./environment-state";
 import { NodeTerminals } from "./node-terminals";
 import { Solution } from "./solution";
 import { useSandboxSession } from "./use-sandbox-session";
 
+const DashboardPanel = dynamic(() => import("./dashboard-panel").then((m) => m.DashboardPanel), { ssr: false, loading: () => <PanelLoader label="Ouverture du dashboard…" /> });
 const EditorPanel = dynamic(() => import("./editor-panel").then((m) => m.EditorPanel), { ssr: false, loading: () => <PanelLoader label="Ouverture de l'éditeur…" /> });
 const BrowserPanel = dynamic(() => import("./browser-panel").then((m) => m.BrowserPanel), { ssr: false, loading: () => <PanelLoader label="Ouverture du navigateur…" /> });
 
@@ -55,16 +59,17 @@ type Feedback = { kind: "ok" | "ko" | "error"; message: string };
 const LAB_DONE_AUTO_STOP_MS = 5 * 60_000;
 
 type Lab = Omit<LabInfo, "lesson"> & { courseHref?: string; next?: { href: string; title: string } };
-type WorkTab = "terminal" | "editor" | "browser";
+type WorkTab = "terminal" | "dashboard" | "editor" | "browser";
 
 const SPLIT_DEFAULT = 25;
 const SPLIT_MIN = 20;
 const SPLIT_MAX = 60;
 
 const TYPE_LABEL = { task: "Tâche dans le terminal", choice: "QCM", input: "Réponse à saisir" } as const;
-const TAB_LABEL: Record<WorkTab, string> = { terminal: "Terminal", editor: "Éditeur", browser: "Navigateur" };
+const TAB_LABEL: Record<WorkTab, string> = { terminal: "Terminal", dashboard: "Dashboard", editor: "Éditeur", browser: "Navigateur" };
 const TAB_ICON: Record<WorkTab, React.ComponentType<{ className?: string }>> = {
   terminal: TerminalIcon,
+  dashboard: LayoutDashboard,
   editor: Code,
   browser: Globe,
 };
@@ -215,7 +220,12 @@ export function LabWorkspace({
 
   const nodes = lab.nodes;
   // L'onglet « Navigateur » ne sert qu'aux applis exposées par un cluster.
-  const tabs: WorkTab[] = ENVIRONMENTS[lab.environment].browser ? ["terminal", "editor", "browser"] : ["terminal", "editor"];
+  const tabs: WorkTab[] = [
+    "terminal",
+    ...(ENVIRONMENTS[lab.environment].dashboard ? (["dashboard"] as const) : []),
+    "editor",
+    ...(ENVIRONMENTS[lab.environment].browser ? (["browser"] as const) : []),
+  ];
 
   // Barre d'action de la colonne des questions : navigation à gauche, action principale à droite.
   const questionBar = (className?: string) =>
@@ -286,31 +296,66 @@ export function LabWorkspace({
   const terminal = (
     <section aria-label="Terminal" data-theme="dark" className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-term text-foreground", !embedded && "border-l")}>
       <div className={cn("flex shrink-0 items-center gap-1.5 overflow-x-auto border-b px-2.5", embedded ? "h-11" : "h-12")}>
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            disabled={!ready}
-            render={
-              <Button variant="outline" size="sm" aria-label={`Outil actif : ${TAB_LABEL[tab]}`} className="h-7 shrink-0 gap-1.5 px-2.5 text-xs">
-                <ActiveTabIcon className="size-3.5 text-muted-foreground" />
-                <span>{TAB_LABEL[tab]}</span>
-                <ChevronDown className="size-3 text-muted-foreground" />
-              </Button>
-            }
-          />
-          <DropdownMenuContent align="start" className="w-40">
-            {tabs.map((t) => {
-              const Icon = TAB_ICON[t];
-              const isActive = tab === t;
-              return (
-                <DropdownMenuItem key={t} onClick={() => setTab(t)} className="gap-2 text-xs">
-                  <Icon className="size-3.5 text-muted-foreground" />
-                  <span>{TAB_LABEL[t]}</span>
-                  {isActive && <Check className="ml-auto size-3.5 text-primary" />}
-                </DropdownMenuItem>
-              );
-            })}
-          </DropdownMenuContent>
-        </DropdownMenu>
+        {/* Le dashboard est l'outil principal de son environnement : onglets visibles, pas de menu. */}
+        {tabs.includes("dashboard") ? (
+          <Tabs value={tab} onValueChange={(value) => setTab(value as WorkTab)} className="shrink-0">
+            <TabsList className="h-7!">
+              {tabs.map((t) => {
+                const Icon = TAB_ICON[t];
+                return (
+                  <TabsTrigger key={t} value={t} disabled={!ready} className="gap-1.5 px-2.5 text-xs">
+                    <Icon className="size-3.5" />
+                    {TAB_LABEL[t]}
+                  </TabsTrigger>
+                );
+              })}
+            </TabsList>
+          </Tabs>
+        ) : (
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              disabled={!ready}
+              render={
+                <Button variant="outline" size="sm" aria-label={`Outil actif : ${TAB_LABEL[tab]}`} className="h-7 shrink-0 gap-1.5 px-2.5 text-xs">
+                  <ActiveTabIcon className="size-3.5 text-muted-foreground" />
+                  <span>{TAB_LABEL[tab]}</span>
+                  <ChevronDown className="size-3 text-muted-foreground" />
+                </Button>
+              }
+            />
+            <DropdownMenuContent align="start" className="w-40">
+              {tabs.map((t) => {
+                const Icon = TAB_ICON[t];
+                const isActive = tab === t;
+                return (
+                  <DropdownMenuItem key={t} onClick={() => setTab(t)} className="gap-2 text-xs">
+                    <Icon className="size-3.5 text-muted-foreground" />
+                    <span>{TAB_LABEL[t]}</span>
+                    {isActive && <Check className="ml-auto size-3.5 text-primary" />}
+                  </DropdownMenuItem>
+                );
+              })}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+        {ready && tab === "dashboard" && session?.dashboard && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <a
+                  href={dashboardUrl(session.dashboard)}
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label="Ouvrir le dashboard dans un nouvel onglet"
+                  className={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "shrink-0")}
+                >
+                  <ExternalLink />
+                </a>
+              }
+            />
+            <TooltipContent>Ouvrir en grand dans un nouvel onglet</TooltipContent>
+          </Tooltip>
+        )}
         {headerStart}
         <StatusLabel phase={phase} expiresAt={ready ? session?.expiresAt : undefined} />
         <Separator orientation="vertical" className="my-2.5 max-sm:hidden" />
@@ -324,6 +369,11 @@ export function LabWorkspace({
             <div className={cn("absolute inset-0", tab !== "terminal" && "invisible")}>
               <NodeTerminals key={session.id} sessionId={session.id} nodes={nodes} environment={lab.environment} />
             </div>
+            {session.dashboard && (
+              <div className={cn("absolute inset-0", tab !== "dashboard" && "invisible")}>
+                <DashboardPanel key={session.id} path={session.dashboard} active={tab === "dashboard"} />
+              </div>
+            )}
             <div className={cn("absolute inset-0", tab !== "editor" && "invisible")}>
               <EditorPanel key={session.id} editor={session.editor} active={tab === "editor"} />
             </div>

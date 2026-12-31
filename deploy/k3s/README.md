@@ -3,7 +3,7 @@
 | Élément | Où | Remarque |
 | --- | --- | --- |
 | Site (`cursus-web`) et base (`cursus-db`, CNPG) | `worker`, namespace `cursus` | Pods non privilégiés |
-| Labs (`cursus-sandbox` + Docker) | `sgp1`, namespace `cursus-labs` | conteneur Docker **privilégié**, plafonné à 4 Go et 1,8 CPU |
+| Labs (`cursus-sandbox` + Docker) | `sgp1`, namespace `cursus-labs` | conteneur Docker **privilégié**, plafonné à 7 Go et 4,5 CPU ; un Wazuh y tourne en réserve (~2,8 Go) |
 | Accès privé | `https://cursus.cluster.theomorin.com` | NetBird + SSO (groupe `admins`), certificat wildcard existant |
 | Accès public | `https://cursus.theomorin.com` | tunnel Cloudflare + Cloudflare Access (code par e-mail) |
 

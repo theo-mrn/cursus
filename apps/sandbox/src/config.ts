@@ -38,7 +38,9 @@ export const config = {
     manager: builtImage("cursus/wazuh-manager", "wazuh-manager", process.env.WAZUH_MANAGER_IMAGE),
     indexer: builtImage("cursus/wazuh-indexer", "wazuh-indexer", process.env.WAZUH_INDEXER_IMAGE),
     agent: builtImage("cursus/wazuh-agent", "wazuh-agent", process.env.WAZUH_AGENT_IMAGE),
-    /** Mémoire Java de l'indexer : assez pour les règles de détection, sous le plafond de 4 Go des labs. */
+    /** Officielle, sans adaptation. */
+    dashboard: process.env.WAZUH_DASHBOARD_IMAGE ?? "wazuh/wazuh-dashboard:5.0.0",
+    /** Mémoire Java de l'indexer : assez pour les règles de détection, sous le plafond de mémoire des labs. */
     indexerHeap: process.env.WAZUH_INDEXER_HEAP ?? "768m",
   },
   /** Un lab inactif (ni frappe au terminal ni vérification) est détruit après ce délai. */
@@ -55,6 +57,12 @@ export const config = {
   maxLifetimeMs: Number(process.env.MAX_LIFETIME_MIN ?? 180) * 60_000,
   /** Nombre maximal de labs simultanés (un cluster consomme ~0,6 à 1 Go de RAM, un lab Wazuh ~2,5 Go). */
   maxSessions: Number(process.env.MAX_SESSIONS ?? 1),
+  /** Prépare les images de tous les labs dès le démarrage du service, plutôt qu'au premier lab ouvert. */
+  prepareImages: process.env.PREPARE_IMAGES === "true",
+  /** Garde un Wazuh démarré d'avance (~2,3 Go de mémoire en permanence) : un lab Wazuh s'ouvre alors en quelques secondes. */
+  reserve: process.env.WAZUH_RESERVE === "true",
+  /** Au-delà, la réserve est refaite : ses index et journaux ne grossissent pas sans fin. */
+  reserveMaxAgeMs: Number(process.env.WAZUH_RESERVE_MAX_AGE_H ?? 12) * 3_600_000,
   /** Étiquette posée sur toutes les ressources Docker créées, pour pouvoir les retrouver. */
   label: "cursus.sandbox",
   /** Projet Compose sous lequel Docker Desktop regroupe les conteneurs des labs. */

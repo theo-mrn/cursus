@@ -7,13 +7,13 @@ import { writeFile } from "./files.ts";
 /**
  * Un vrai Wazuh 5 dans Docker, avec les images officielles : l'indexer (stockage, règles de
  * détection), le manager (réception et normalisation) et une machine surveillée par un agent.
- * Pas de dashboard : il ne tiendrait pas confortablement sous le plafond de mémoire des labs.
+ * Le dashboard complète l'ensemble ; Cursus l'affiche dans un onglet (dashboard.ts).
  *
  * Certificats et mots de passe sont tirés à chaque lab. Les conteneurs démarrent tout de suite mais
  * attendent leurs fichiers (START_FILE) avant de lancer Wazuh : pas de volume partagé à gérer.
  */
 
-export const WAZUH_MACHINES = ["indexer", "manager", "agent"] as const;
+export const WAZUH_MACHINES = ["indexer", "manager", "agent", "dashboard"] as const;
 type Machine = (typeof WAZUH_MACHINES)[number];
 
 const START_FILE = "/run/cursus-pret";
@@ -53,6 +53,12 @@ const MACHINES: Record<Machine, { image: string; command: string[]; env: string[
     command: ["/usr/local/bin/tini", "--", "/entrypoint.sh"],
     env: ["WAZUH_INDEXER_HOSTS=indexer:9200", "WAZUH_NODE_NAME=manager", "WAZUH_CLUSTER_NODES=manager", "WAZUH_CLUSTER_BIND_ADDR=manager"],
   },
+  dashboard: {
+    image: config.wazuh.dashboard,
+    // `server.basePath` est ajouté à la création du conteneur : il dépend de la session.
+    command: ["/entrypoint.sh", "--server.rewriteBasePath=true", "--wazuh_check_updates.ctiRegistrationUiEnabled=false"],
+    env: ["SERVER_PORT=5601", "SERVER_SSL_ENABLED=false", "OPENSEARCH_HOSTS=https://indexer:9200", "WAZUH_API_URL=https://manager", "NODE_OPTIONS=--max-old-space-size=640"],
+  },
   agent: {
     image: config.wazuh.agent.name,
     command: ["/usr/local/bin/demarrer-machine"],
@@ -61,19 +67,23 @@ const MACHINES: Record<Machine, { image: string; command: string[]; env: string[
 };
 
 /** Conteneur d'une machine Wazuh ; son nom (indexer, manager, agent) est aussi son nom sur le réseau du lab. */
-export function wazuhContainer(opts: { name: string; machine: Machine; network: string; labels: Record<string, string> }) {
+export function wazuhContainer(opts: { name: string; machine: Machine; network: string; labels: Record<string, string>; basePath: string }) {
   const { image, command, env } = MACHINES[opts.machine];
+  const dashboard = opts.machine === "dashboard";
+  const ports: Record<string, { HostIp: string; HostPort: string }[]> = dashboard ? { "5601/tcp": [{ HostIp: "127.0.0.1", HostPort: "" }] } : {};
   const unlimited = { Soft: -1, Hard: -1 };
   return {
     name: opts.name,
     Hostname: opts.machine,
     Image: image,
-    Entrypoint: ["bash", "-c", WAIT, "cursus", ...command],
+    Entrypoint: ["bash", "-c", WAIT, "cursus", ...command, ...(dashboard ? [`--server.basePath=${opts.basePath}`] : [])],
     Cmd: [],
     Env: env,
     Labels: opts.labels,
+    ExposedPorts: Object.fromEntries(Object.keys(ports).map((port) => [port, {}])),
     HostConfig: {
       NetworkMode: opts.network,
+      PortBindings: ports,
       // Les images s'arrêtent d'elles-mêmes si un service Wazuh tombe : la machine doit revenir.
       RestartPolicy: { Name: "unless-stopped" },
       Ulimits: [
@@ -108,6 +118,7 @@ certificat indexer "$sujet/CN=indexer" serverAuth,clientAuth DNS:indexer,DNS:ind
 wait
 certificat remoted "$sujet/CN=manager" serverAuth DNS:manager,DNS:manager.lab,DNS:localhost
 certificat apid "$sujet/CN=manager" serverAuth DNS:manager,DNS:manager.lab,DNS:localhost
+certificat dashboard "$sujet/CN=dashboard" serverAuth DNS:dashboard,DNS:dashboard.lab,DNS:localhost
 for f in *.pem; do jq -n --arg nom "$f" --rawfile contenu "$f" '{($nom): $contenu}'; done | jq -s add`;
 
 const SUR = `#!/bin/bash
@@ -180,9 +191,17 @@ export async function startWazuh(ids: Record<Machine, string>, workspaceId: stri
       );
     })(),
     (async () => {
+      const dir = "/usr/share/wazuh-dashboard/config/certs";
+      for (const name of ["indexer-ca", "manager-ca"]) await writeFile(ids.dashboard, `${dir}/${name}.pem`, certs["root-ca.pem"], "640");
+      // Exigés au démarrage, même si le dashboard est servi en HTTP derrière le relais.
+      for (const name of ["dashboard", "dashboard-key"]) await writeFile(ids.dashboard, `${dir}/${name}.pem`, certs[`${name}.pem`], "640");
+      await run(ids.dashboard, `chown root:wazuh-dashboard ${dir}/*.pem`, "Certificats du dashboard");
+      await writeFile(ids.dashboard, CREDENTIALS_FILE, `WAZUH_INDEXER_KIBANASERVER_PASSWORD=${secrets.kibanaserver}\nWAZUH_MANAGER_WUI_PASSWORD=${secrets.wui}\n`, "600");
+    })(),
+    (async () => {
       // curl reconnaît l'autorité du lab et trouve les identifiants dans ~/.netrc.
       await writeFile(workspaceId, "/usr/local/share/ca-certificates/wazuh-root-ca.crt", certs["root-ca.pem"], "644");
-      await writeFile(workspaceId, "/root/.netrc", `machine indexer login admin password ${secrets.admin}\nmachine manager login wazuh password ${secrets.api}\n`, "600");
+      await writeFile(workspaceId, "/root/.netrc", `machine indexer login admin password ${secrets.admin}\nmachine manager login wazuh password ${secrets.api}\nmachine dashboard login admin password ${secrets.admin}\n`, "600");
       await writeFile(workspaceId, "/root/.curlrc", "netrc\nsilent\nshow-error\n", "644");
       // « sur agent '<commande>' » : exécute une commande sur la machine surveillée, sans laisser d'événement.
       await writeFile(workspaceId, "/usr/local/bin/sur", SUR, "755");
@@ -202,6 +221,18 @@ export async function waitForIndexer(workspaceId: string, stopped: () => boolean
 export async function startManager(ids: Record<Machine, string>, workspaceId: string, stopped: () => boolean) {
   await run(ids.manager, `touch ${START_FILE}`, "Démarrage du manager");
   await until(workspaceId, "curl -f -m 10 -X POST https://manager:55000/security/user/authenticate >/dev/null", 180, "Le manager Wazuh n'a pas démarré en 3 minutes.", stopped);
+}
+
+/**
+ * Lancé une fois l'API du manager en marche : le dashboard la contrôle à son démarrage, puis seulement toutes les
+ * 15 minutes. Il démarre pendant l'enrôlement et le chargement des règles ; on l'attend à la fin.
+ */
+export async function startDashboard(id: string) {
+  await run(id, `touch ${START_FILE}`, "Démarrage du dashboard");
+}
+
+export async function waitForDashboard(workspaceId: string, basePath: string, stopped: () => boolean) {
+  await until(workspaceId, `curl -f -m 10 http://dashboard:5601${basePath}/api/status | jq -e '.status.overall.state == "green"' >/dev/null`, 180, "Le dashboard Wazuh n'a pas démarré en 3 minutes.", stopped);
 }
 
 /** Crée un jeton d'enrôlement, démarre la machine surveillée et attend que l'agent soit actif. */

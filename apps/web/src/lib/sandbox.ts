@@ -20,6 +20,8 @@ export interface SandboxSession {
   results: boolean[];
   /** VS Code du poste : port publié sur 127.0.0.1, ou chemin du service sandbox (accès à distance). */
   editor?: SandboxEditor;
+  /** Dashboard Wazuh : chemin du relais dans le service sandbox. */
+  dashboard?: string;
   createdAt: string;
   expiresAt: string;
 }
@@ -52,6 +54,9 @@ export function terminalUrl(sessionId: string, node?: string) {
   const base = `${(PUBLIC_SANDBOX_URL || window.location.origin).replace(/^http/, "ws")}/sessions/${sessionId}/terminal`;
   return node ? `${base}?node=${encodeURIComponent(node)}` : base;
 }
+
+/** Dashboard Wazuh du lab ; `route` : page à ouvrir (« /app/data-explorer/discover »). */
+export const dashboardUrl = (path: string, route = "/app/wz-home") => `${PUBLIC_SANDBOX_URL}${path}${route}`;
 
 /** Page vue depuis le poste, via le proxy du navigateur intégré. */
 export function browseUrl(sessionId: string, url: URL) {

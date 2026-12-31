@@ -4,9 +4,10 @@ import websocket from "@fastify/websocket";
 import { config } from "./config.ts";
 import { defaultNode, getLab } from "./labs.ts";
 import { docker } from "./docker.ts";
+import { dashboardProxy } from "./dashboard.ts";
 import { editorProxy } from "./editor.ts";
 import { HttpError } from "./errors.ts";
-import { sessions } from "./sessions.ts";
+import { ensureImages, ENVIRONMENTS, sessions } from "./sessions.ts";
 import { BrowseError, errorPage, fetchInCluster, listNodePorts, matchService, parseTarget, proxyPath, rewriteHtml } from "./web.ts";
 import { attachTerminal } from "./terminal.ts";
 import { environmentSnapshot } from "./snapshot.ts";
@@ -135,6 +136,7 @@ app.get<{ Params: { id: string }; Querystring: { node?: string } }>("/sessions/:
 });
 
 if (config.editorProxy) await app.register(editorProxy);
+await app.register(dashboardProxy);
 
 try {
   await docker.ping();
@@ -143,7 +145,10 @@ try {
   app.log.error(`Docker est injoignable : ${(err as Error).message}. Les labs ne pourront pas démarrer.`);
 }
 
-const reaper = setInterval(() => void sessions.reap().catch((e) => app.log.error(e)), 30_000);
+const reaper = setInterval(() => {
+  void sessions.reap().catch((e) => app.log.error(e));
+  void sessions.keepReserve().catch((e) => app.log.error(e));
+}, 30_000);
 
 // Redémarrage par `node --watch` (dev, à chaque modification du code) : SIGTERM, et la variable
 // WATCH_REPORT_DEPENDENCIES posée par node --watch. Seul ce cas garde les labs (repris au démarrage,
@@ -164,3 +169,15 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 
 await app.listen({ port: config.port, host: config.host });
+
+// En arrière-plan : un lab ouvert entre-temps attend la même préparation, sans la refaire.
+void sessions.keepReserve();
+if (config.prepareImages) {
+  for (const env of ENVIRONMENTS) {
+    const start = Date.now();
+    await ensureImages(env).then(
+      () => console.info(`images ${env} prêtes en ${Math.round((Date.now() - start) / 1000)} s`),
+      (err) => app.log.error(`Images ${env} non préparées : ${(err as Error).message}. Nouvel essai au premier lab.`),
+    );
+  }
+}

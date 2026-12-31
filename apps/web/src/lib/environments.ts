@@ -21,6 +21,8 @@ export interface EnvironmentInfo {
   tools: string;
   /** L'onglet « Navigateur » atteint les applis exposées par les nœuds (NodePort) */
   browser: boolean;
+  /** L'onglet « Dashboard » affiche l'interface web du produit */
+  dashboard: boolean;
 }
 
 export const ENVIRONMENTS: Record<LabEnvironment, EnvironmentInfo> = {
@@ -34,6 +36,7 @@ export const ENVIRONMENTS: Record<LabEnvironment, EnvironmentInfo> = {
     workspaceHint: "Poste de travail : kubectl déjà configuré",
     tools: "kubectl, vim, bash",
     browser: true,
+    dashboard: false,
   },
   wazuh: {
     label: "Wazuh 5.0.0",
@@ -41,10 +44,11 @@ export const ENVIRONMENTS: Record<LabEnvironment, EnvironmentInfo> = {
     yours: "ton Wazuh",
     noun: "Wazuh",
     machine: ["machine", "machines"],
-    startup: "Un vrai Wazuh : indexer, manager et une machine surveillée. Compte environ trois minutes.",
+    startup: "Un vrai Wazuh : indexer, manager, dashboard et une machine surveillée. Quelques secondes si un environnement est déjà prêt, deux à trois minutes sinon.",
     workspaceHint: "Poste de travail : curl déjà configuré pour l'indexer et l'API",
-    tools: "curl, jq, ssh, vim, bash",
+    tools: "dashboard, curl, jq, ssh, vim, bash",
     browser: false,
+    dashboard: true,
   },
 };
 
