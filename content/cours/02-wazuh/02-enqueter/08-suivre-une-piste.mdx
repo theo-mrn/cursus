@@ -1,0 +1,158 @@
+---
+title: Suivre un compte, une adresse, une machine
+description: Changer de pivot au bon moment, reconstruire une chronologie, et retrouver l'attaquant quand sa trace semble s'arrêter.
+duration: 18
+---
+
+Tu as isolé `203.0.113.77`. Trente échecs, une réussite. Tu cherches la suite avec la même adresse : rien. Pas un événement après la connexion.
+
+Deux conclusions possibles. L'intrus est entré et n'a rien touché. Ou bien il a tout fait sous un autre nom, et tu suis une piste qui s'arrête à la porte.
+
+La seconde est presque toujours la bonne. Une adresse, un compte, une machine : aucun de ces fils ne traverse toute l'attaque. Enquêter, c'est savoir **passer d'un fil à l'autre**. On appelle cela pivoter.
+
+## Trois fils, trois portées
+
+| Pivot | Champ à utiliser | Bon pour | S'arrête quand |
+| --- | --- | --- | --- |
+| Une adresse | `source.ip`, ou `related.ip` | l'arrivée, les tentatives | l'intrus rebondit d'une machine à l'autre, ou change d'adresse |
+| Un compte | `related.user` | les actions après l'entrée | l'intrus crée ou vole un autre compte |
+| Une machine | `wazuh.agent.name` | tout ce qui s'est passé là, à cette heure | l'intrus part ailleurs |
+
+Il en existe un quatrième, plus discret : **l'heure**. Elle ne désigne personne, mais relie tout. Deux événements à dix secondes d'écart sur la même machine ont souvent la même cause. C'est ce qu'exploite **View surrounding documents**.
+
+## L'enquête, pivot par pivot
+
+Prends `wazuh-events-v5*`, vingt-quatre heures. On travaille sur les **événements**, pas sur les findings : l'intrus a surtout fait des choses qu'aucune règle ne signale. Affiche les colonnes `wazuh.agent.name`, `event.action`, `source.ip` et `message`.
+
+Les heures ci-dessous sont celles de mes captures, à Paris. Les tiennes seront décalées, les écarts resteront les mêmes.
+
+<Etapes>
+<Etape title="Pivot 1 : l'adresse">
+`source.ip : 203.0.113.77`. 31 événements, tous sur `bastion`. Le dernier, à 02:33 : `Accepted password for karim`. On a une heure d'entrée, une machine et un compte.
+</Etape>
+<Etape title="Pivot 2 : le compte">
+On lâche l'adresse. `related.user : karim`, à partir de 02:33. L'histoire continue : 02:43, connexion à `db-01`, depuis `10.0.0.5`. C'est l'adresse interne de `bastion`. L'intrus a rebondi.
+</Etape>
+<Etape title="Pivot 3 : la machine">
+On garde l'heure, on change encore. `wazuh.agent.name : "db-01"`, de 02:43 à 03:10, sans `supervision`. Tout y est : l'archive, le nouveau compte, le groupe `wheel`, la déconnexion.
+</Etape>
+<Etape title="Pivot 4 : le nouveau compte">
+`related.user : svc-backup`. Six heures plus tard, à 08:39, il se connecte à `db-01`, encore depuis le bastion. Mais qui était sur le bastion à ce moment-là ?
+</Etape>
+<Etape title="Pivot 5 : retour à la machine, puis à l'adresse">
+`wazuh.agent.name : bastion and event.reason : Accepted*`, juste avant 08:39. À 08:33, `karim`, par mot de passe, depuis **203.0.113.91**. Une adresse jamais vue.
+</Etape>
+</Etapes>
+
+Cinq pivots. Aucun ne donnait la réponse seul. Et regarde ce que la dernière étape apporte : l'équipe de nuit pensait se protéger en bloquant des adresses. L'intrus en a simplement pris une autre.
+
+<Encadre type="astuce" title="Quand changer de pivot ?">
+Au moment où ta recherche ne t'apprend plus rien. Pose-toi alors : « dans le dernier événement utile, quel champ **nouveau** est apparu ? » Un compte, une machine, une adresse. C'est lui, le prochain pivot.
+</Encadre>
+
+## Le rebond, en détail
+
+Le rebond trompe tant d'enquêtes qu'il mérite un schéma :
+
+```text
+Internet                 bastion                   db-01
+203.0.113.77  ───────▶   10.0.0.5     ───────▶     
+                 vu avec                  vu avec
+          source.ip 203.0.113.77    source.ip 10.0.0.5
+```
+
+Chaque machine n'écrit que ce qu'elle voit : l'adresse de **celui qui lui parle directement**. Pour `db-01`, c'est le bastion. Aucun journal de `db-01` ne contiendra jamais `203.0.113.77`.
+
+Conséquence pratique : dans une entreprise, l'adresse interne d'un bastion, d'un VPN ou d'un proxy apparaît dans des milliers d'événements. Quand tu la rencontres, elle veut dire « va voir là-bas, à la même heure ». Note ces adresses, avec leur rôle. C'est la première chose à demander en arrivant dans une équipe.
+
+## Est-ce vraiment karim ?
+
+Un compte n'est pas une personne. Avant d'accuser, ou d'innocenter, on compare avec son **habitude**. Cherche les connexions réussies de `karim` :
+
+```text
+user.name : karim and event.action : logged-in
+```
+
+| Heure | Machine | Depuis | Méthode | |
+| --- | --- | --- | --- | --- |
+| 13:33 | bastion | `198.51.100.37` | clé | habituel |
+| 02:33 | bastion | `203.0.113.77` | mot de passe | **?** |
+| 02:43 | db-01 | `10.0.0.5` | mot de passe | **?** |
+| 06:33 | bastion | `198.51.100.37` | clé | habituel |
+| 08:33 | bastion | `203.0.113.91` | mot de passe | **?** |
+
+Deux `karim` se dessinent. L'un vient toujours de la même adresse, avec une clé. L'autre change d'adresse, tape un mot de passe et travaille la nuit. À 06:33, le vrai se connecte comme d'habitude, sans se douter de rien.
+
+Chaque différence est un indice, et un indice seul ne prouve rien : on voyage, on perd une clé, on travaille tard. C'est leur **réunion**, avec trente échecs juste avant, qui convainc.
+
+<Encadre type="attention" title="Ne juge pas la personne">
+Dans ton rapport, écris « le compte karim a été utilisé depuis 203.0.113.77 », pas « karim s'est connecté depuis… ». La première phrase est prouvée. La seconde est une accusation, et ici elle est fausse. Appelle d'ailleurs la personne par téléphone plutôt que par la messagerie de l'entreprise : l'intrus la lit peut-être.
+</Encadre>
+
+## Construire la chronologie
+
+Une enquête se termine par une chronologie. Écris-la **pendant** la recherche, pas après. Trois colonnes suffisent : l'heure, le fait, la preuve.
+
+| Heure (Paris) | Fait | Preuve |
+| --- | --- | --- |
+| 23:33 → 02:30 | 30 essais sur `bastion`, comptes `lea`, `karim`, `nadia`, depuis `203.0.113.77` | `authentication-failure` |
+| 02:33 | Entrée avec `karim`, par mot de passe | `Accepted password`, bastion |
+| 02:43 | Rebond vers `db-01` | `source.ip 10.0.0.5` |
+| 02:46 | Archive de la base dans `/tmp/.cache.tgz` | `sudo`, `process.command_line` |
+| 02:50 | Création de `svc-backup` | `user-created` |
+| 02:51 | `svc-backup` ajouté à `wheel` | `user-added-to-group` |
+| 03:05 | Départ de `db-01` | `session-ended` |
+| 08:33 | Retour avec `karim`, depuis `203.0.113.91` | `Accepted password`, bastion |
+| 08:39 | Connexion de `svc-backup` à `db-01` | `Accepted password` |
+| 08:42 | Seconde archive, `/tmp/.cache2.tgz` | `sudo` |
+
+Pour produire le squelette d'un coup, crée un filtre « Traces de l'intrus » avec les deux adresses et le nouveau compte, comme à la leçon 4, trie du plus ancien au plus récent, puis utilise **Download as CSV**. Il restera à y ajouter les actions faites sous le nom de `karim`, à la main, puisque le vrai `karim` y est mêlé.
+
+### Ce qui manque compte aussi
+
+Une bonne chronologie dit ce qu'on **ignore**. Ici :
+
+- **L'archive est-elle sortie ?** Aucun journal de la journée ne montre de transfert. Cela ne prouve pas qu'il n'a pas eu lieu : nous ne collectons pas les flux réseau.
+- **Comment le mot de passe a-t-il été obtenu ?** Dix essais par compte, c'est très peu pour deviner. Il était sans doute faible, ou déjà connu. L'enquête doit continuer ailleurs.
+- **Que s'est-il passé dans la session ?** On voit les commandes passées avec `sudo`, pas les autres. Le chapitre 7 montrera comment les collecter avec auditd.
+
+Écrire « je ne sais pas » avec précision est plus utile que dix suppositions. Cela dit à l'équipe quoi vérifier, et au chef de projet quoi collecter.
+
+## Élargir : est-ce arrivé ailleurs ?
+
+Une fois l'histoire comprise, on retourne les indices contre toutes les machines :
+
+- `source.ip : (203.0.113.77 or 203.0.113.91)`, sans filtre de machine ;
+- `related.user : svc-backup`, partout ;
+- `process.command_line : *bin/tar*`, le geste plutôt que l'auteur (avec `*tar*` seul, tu attraperais aussi « res**tar**t ») ;
+- `event.reason : "Accepted password"`, l'habitude rompue.
+
+Les deux premières cherchent **cet** intrus. Les deux dernières cherchent **quelqu'un comme lui**, et restent valables quand il change d'adresse et de compte. Ce sont elles qui deviendront des vues, puis des règles.
+
+## Essaie
+
+1. Refais les cinq pivots sans regarder la leçon. En combien de temps ?
+2. Fais la fiche d'habitudes de `lea` : adresses, méthode, machines, heures. Une connexion sort-elle du lot ?
+3. `deploy` se connecte toutes les quatre heures à `web-01` et `web-02`. Écris la vue qui serait vide tant que tout est normal.
+4. Quelqu'un propose de supprimer `svc-backup` tout de suite. Que réponds-tu ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. Dix minutes est un bon premier temps. 2. Rien d'anormal : une adresse, une clé, le bastion, en journée. Les échecs sur son compte viennent de l'intrus. 3. `user.name : deploy and event.action : logged-in and not source.ip : 10.0.0.40`. 4. Le désactiver, oui, vite. Mais note d'abord ce qui existe : ses fichiers, ses sessions, son dossier personnel. Et surtout, changer le mot de passe de `karim` et fermer ses sessions au même moment. Retirer un seul des deux accès prévient l'intrus et lui laisse l'autre.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **S'accrocher au premier pivot** quand il n'apprend plus rien.
+- **Chercher une adresse extérieure sur une machine interne.** Elle n'y sera jamais.
+- **Suivre un compte dans `user.name` seulement.**
+- **Confondre le compte et la personne.**
+- **Reconstituer la chronologie de mémoire** à la fin.
+- **Taire ce qu'on ne sait pas.**
+
+## À retenir
+
+- Adresse pour l'arrivée, compte pour les actions, machine pour le contexte, heure pour relier.
+- Le champ nouveau du dernier événement utile est le prochain pivot.
+- Une machine n'écrit que l'adresse de son interlocuteur direct.
+- L'anormal se voit par rapport à l'habitude.
+- Une chronologie contient des faits, leurs preuves et les trous.

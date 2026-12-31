@@ -1,0 +1,146 @@
+# Les vues sont relues par l'API du dashboard. La vérification accepte la requête dans la barre de recherche ou dans un filtre.
+# « Commandes sudo » arrive avec deux défauts : une majuscule dans la valeur, et un filtre sur une machine qui n'existe pas (db01).
+environment: wazuh
+
+setup: |
+  (setsid rejouer-journee >/var/log/journee.log 2>&1 </dev/null &)
+  cat > /usr/local/bin/vue <<'FIN'
+  #!/bin/bash
+  # Usage : vue "Titre". Affiche la dernière vue enregistrée sous ce titre.
+  dash GET '/api/saved_objects/_find?type=search&per_page=500' | jq -e --arg titre "$1" '
+    [.saved_objects[] | select((.attributes.title | ascii_downcase | gsub("^\\s+|\\s+$"; "")) == ($titre | ascii_downcase))]
+    | sort_by(.updated_at) | last // error("aucune vue sous ce titre")
+    | (.attributes.kibanaSavedObjectMeta.searchSourceJSON | fromjson) as $source
+    | { titre: .attributes.title, index: ([.references[] | select(.name | endswith("searchSourceJSON.index")) | .id] | first),
+        requete: $source.query.query, filtres: [$source.filter[]? | select(.meta.disabled != true) | { champ: .meta.key, valeur: (.meta.params.query? // .meta.params), exclu: .meta.negate, requete: .query }],
+        colonnes: .attributes.columns }'
+  FIN
+  chmod +x /usr/local/bin/vue
+  jq -n '{
+    attributes: {
+      title: "Commandes sudo", description: "", hits: 0, version: 1, sort: [], columns: ["wazuh.agent.name", "user.name", "process.command_line"],
+      kibanaSavedObjectMeta: { searchSourceJSON: ({
+        query: { query: "event.action : Sudo", language: "kuery" }, highlightAll: true, version: true,
+        filter: [{
+          "$state": { store: "appState" }, query: { match_phrase: { "wazuh.agent.name": "db01" } },
+          meta: { alias: null, disabled: false, negate: false, type: "phrase", key: "wazuh.agent.name", params: { query: "db01" }, indexRefName: "kibanaSavedObjectMeta.searchSourceJSON.filter[0].meta.index" }
+        }],
+        indexRefName: "kibanaSavedObjectMeta.searchSourceJSON.index"
+      } | tojson) }
+    },
+    references: [
+      { name: "kibanaSavedObjectMeta.searchSourceJSON.index", type: "index-pattern", id: "wazuh-events-v5*" },
+      { name: "kibanaSavedObjectMeta.searchSourceJSON.filter[0].meta.index", type: "index-pattern", id: "wazuh-events-v5*" }
+    ]
+  }' | dash POST '/api/saved_objects/search/commandes-sudo?overwrite=true' -H 'content-type: application/json' -d @- >/dev/null
+
+tasks:
+  - title: "Crée la vue « SSH reussies » : toutes les connexions SSH acceptées, avec les quatre colonnes demandées."
+    hint: |
+      Piste : en vingt-quatre heures, 684 mots de passe ont été refusés, et 22 connexions acceptées, par clé ou par mot de passe.
+      Méthode : event.reason vaut « Accepted publickey » ou « Accepted password ». Un joker couvre les deux.
+      Commande : event.reason : Accepted*, puis le bouton + à côté de chaque champ, puis Save.
+    check: |
+      vue "SSH reussies" | jq -e '(.index == "wazuh-events-v5*")
+        and ((.requete + (.filtres | tostring)) | test("accepted|logged-in|(success.*source\\.ip)|(source\\.ip.*success)"; "i"))
+        and (["wazuh.agent.name", "user.name", "source.ip", "event.reason"] - .colonnes == [])'
+    solve: |
+      jq -n '{attributes: {title: "SSH reussies", description: "", hits: 0, version: 1, sort: [], columns: ["wazuh.agent.name", "user.name", "source.ip", "event.reason"],
+        kibanaSavedObjectMeta: {searchSourceJSON: ({query: {query: "event.reason : Accepted*", language: "kuery"}, filter: [], indexRefName: "kibanaSavedObjectMeta.searchSourceJSON.index"} | tojson)}},
+        references: [{name: "kibanaSavedObjectMeta.searchSourceJSON.index", type: "index-pattern", id: "wazuh-events-v5*"}]}' \
+        | dash POST /api/saved_objects/search -H 'content-type: application/json' -d @- >/dev/null
+    solution: |
+      # Discover, index wazuh-events-v5*
+      # Requête  : event.reason : Accepted*          → 22 résultats
+      # Colonnes : wazuh.agent.name, user.name, source.ip, event.reason
+      # Save     : SSH reussies
+
+  - title: "Crée la vue « Findings utiles » : tous les findings, sauf ceux du compte supervision."
+    hint: |
+      Piste : exclure se fait avec un filtre rouge (NOT), ou avec « not » dans la requête.
+      Méthode : change d'abord d'index (wazuh-findings-v5*), puis pars d'un finding de supervision et clique sur la loupe « moins ».
+      Commande : not user.name : supervision
+    check: |
+      vue "Findings utiles" | jq -e '(.index == "wazuh-findings-v5*")
+        and ((.requete | test("not\\s*\\(?\\s*(user\\.name|related\\.user)\\s*:\\s*\"?supervision"; "i"))
+          or any(.filtres[]; .exclu == true and (tostring | test("supervision"))))
+        and (["wazuh.agent.name", "wazuh.rule.level", "wazuh.rule.title"] - .colonnes == [])'
+    solve: |
+      jq -n '{attributes: {title: "Findings utiles", description: "", hits: 0, version: 1, sort: [], columns: ["wazuh.agent.name", "wazuh.rule.level", "wazuh.rule.title"],
+        kibanaSavedObjectMeta: {searchSourceJSON: ({query: {query: "not user.name : supervision", language: "kuery"}, filter: [], indexRefName: "kibanaSavedObjectMeta.searchSourceJSON.index"} | tojson)}},
+        references: [{name: "kibanaSavedObjectMeta.searchSourceJSON.index", type: "index-pattern", id: "wazuh-findings-v5*"}]}' \
+        | dash POST /api/saved_objects/search -H 'content-type: application/json' -d @- >/dev/null
+    solution: |
+      # Discover, index wazuh-findings-v5*
+      # Requête  : not user.name : supervision       → environ 697 résultats sur 840
+      # Colonnes : wazuh.agent.name, wazuh.rule.level, wazuh.rule.title
+      # Save     : Findings utiles
+
+  - title: "Crée la vue « Comptes modifies » : créations de comptes, mots de passe changés, ajouts à un groupe."
+    hint: |
+      Piste : ne liste pas les actions une par une, elles partagent une catégorie.
+      Méthode : ouvre un événement user-created et lis event.category.
+      Commande : event.category : iam
+    check: |
+      vue "Comptes modifies" | jq -e '(.index == "wazuh-events-v5*")
+        and ((.requete + (.filtres | tostring)) | (test("\\biam\\b") or (test("user-created") and test("password-changed") and test("user-added-to-group"))))
+        and (["wazuh.agent.name", "event.action", "user.target.name"] - .colonnes == [])'
+    solve: |
+      jq -n '{attributes: {title: "Comptes modifies", description: "", hits: 0, version: 1, sort: [], columns: ["wazuh.agent.name", "event.action", "user.target.name"],
+        kibanaSavedObjectMeta: {searchSourceJSON: ({query: {query: "event.category : iam", language: "kuery"}, filter: [], indexRefName: "kibanaSavedObjectMeta.searchSourceJSON.index"} | tojson)}},
+        references: [{name: "kibanaSavedObjectMeta.searchSourceJSON.index", type: "index-pattern", id: "wazuh-events-v5*"}]}' \
+        | dash POST /api/saved_objects/search -H 'content-type: application/json' -d @- >/dev/null
+    solution: |
+      # Discover, index wazuh-events-v5*
+      # Requête  : event.category : iam              → 5 résultats
+      # Colonnes : wazuh.agent.name, event.action, user.target.name
+      # Save     : Comptes modifies
+
+  - title: "La vue « Commandes sudo » est toujours vide. Répare-la, et enregistre-la sous le même titre : elle doit montrer les 9 commandes de la journée, sur toutes les machines."
+    hint: |
+      Piste : il y a deux défauts. Si tu n'en corriges qu'un, la vue reste vide.
+      Méthode : Open, ouvre la vue, puis enlève les conditions une par une jusqu'à voir des résultats.
+      Commande : compare « Sudo » avec la valeur réelle d'event.action, et « db01 » avec le vrai nom de la machine.
+    check: |
+      vue "Commandes sudo" | jq -e '(.index | startswith("wazuh-events-v5"))
+        and ((.requete + (.filtres | tostring)) | test("sudo") and (test("Sudo|SUDO") | not) and (test("db01") | not))
+        and (any(.filtres[]; .champ == "wazuh.agent.name" and .exclu != true) | not)'
+    solve: |
+      jq -n '{attributes: {title: "Commandes sudo", description: "", hits: 0, version: 1, sort: [], columns: ["wazuh.agent.name", "user.name", "process.command_line"],
+        kibanaSavedObjectMeta: {searchSourceJSON: ({query: {query: "event.action : sudo", language: "kuery"}, filter: [], indexRefName: "kibanaSavedObjectMeta.searchSourceJSON.index"} | tojson)}},
+        references: [{name: "kibanaSavedObjectMeta.searchSourceJSON.index", type: "index-pattern", id: "wazuh-events-v5*"}]}' \
+        | dash POST '/api/saved_objects/search/commandes-sudo?overwrite=true' -H 'content-type: application/json' -d @- >/dev/null
+    solution: |
+      # Open > Commandes sudo
+      # 1. Le filtre wazuh.agent.name: db01 vise une machine qui n'existe pas (elle s'appelle db-01). Supprime-le.
+      # 2. event.action : Sudo  →  event.action : sudo. La casse compte.
+      # 9 résultats. Save, en gardant « Save as new search » désactivé pour remplacer la vue.
+
+  - type: choice
+    title: "Ta collègue ouvre « SSH reussies » et voit 3 connexions au lieu de 22. La vue n'a pas changé. Quelle est l'explication la plus probable ?"
+    hint: |
+      Piste : qu'est-ce que la commande « vue » n'affiche pas, parce que la vue ne l'enregistre pas ?
+    options:
+      - Elle n'a pas les colonnes, donc les lignes sont masquées
+      - Sa période est différente, car une vue n'enregistre pas la période
+      - Une vue ne montre à chacun que ses propres événements
+      - Les résultats ont été figés au moment de l'enregistrement
+    answer: Sa période est différente, car une vue n'enregistre pas la période
+    solve: "true"
+    solution: |
+      # La vue garde l'index, la requête, les filtres et les colonnes. La période reste celle de l'écran de chacun.
+      # Quand la période compte, envoie un lien (Share), qui la contient, ou écris-la dans la description.
+
+  - title: "Sauvegarde les vues : exporte toutes les recherches enregistrées dans /root/vues.ndjson."
+    hint: |
+      Piste : l'API d'export répond un objet JSON par ligne, prêt à être rangé dans Git puis importé ailleurs.
+      Méthode : POST sur /api/saved_objects/_export, en demandant le type « search ».
+      Commande : dash POST /api/saved_objects/_export -H 'content-type: application/json' -d '{"type": "search"}'
+    check: |
+      test "$(jq -s '[.[] | select(.type == "search") | .attributes.title] | unique | length' /root/vues.ndjson)" -ge 4
+    solve: |
+      dash POST /api/saved_objects/_export -H 'content-type: application/json' -d '{"type": "search"}' > /root/vues.ndjson
+    solution: |
+      dash POST /api/saved_objects/_export -H 'content-type: application/json' -d '{"type": "search"}' > /root/vues.ndjson
+      jq -r '.attributes.title // empty' /root/vues.ndjson
+      # Le même export existe à l'écran : Dashboard management > Saved objects.

@@ -1,6 +1,6 @@
 # Programme du cours Wazuh
 
-**Plan validé le 29 décembre 2026, revu le 31 : le dashboard passe en tête (chapitres 2 à 4). Rédigé : chapitre 1.** Ce fichier n'est pas affiché sur le site.
+**Plan validé le 29 décembre 2026, revu le 31 : le dashboard passe en tête (chapitres 2 à 4). Rédigés : chapitres 1 et 2.** Ce fichier n'est pas affiché sur le site.
 
 De l'installation au niveau expert, sur **Wazuh 5.0.0** (sorti le 15 décembre 2026), figé pour tout le cours.
 Le lecteur connaît Linux, Docker et les bases de Kubernetes ; il ne connaît pas Wazuh.
@@ -51,8 +51,20 @@ Du journal brut au finding : qui fait quoi, et où regarder quand rien ne sort.
 
 Le poste de travail de l'analyste : partir d'une question, arriver à une réponse prouvée. Tout se fait à l'écran, sur de vraies attaques.
 
-📖 le tour du dashboard : quelle page répond à quelle question · Discover à fond (temps, champs, colonnes, document) · DQL sans pièges (mots, phrases, jokers, listes, champs absents) · filtres, épingles et sens de la recherche · lire un pic : de l'histogramme à la cause · recherches enregistrées : ses vues, celles de l'équipe · Threat Hunting et MITRE ATT&CK · suivre un compte, une adresse, une machine · de l'alerte au verdict : la méthode, chronomètre en main
-❓ `qcm-enqueter` · 🧪 `lab-trouver-l-attaquant` · 🧪 `lab-les-vues-de-l-equipe`
+| | Étape | Titre | Durée |
+| --- | --- | --- | --- |
+| 📖 | `le-tour-du-dashboard` | Le tour : quelle page répond à quelle question, et la journée à rejouer (`rejouer-journee`) | 15 |
+| 📖 | `discover-a-fond` | Discover : temps, histogramme, champs, colonnes, document et documents voisins | 20 |
+| 📖 | `dql-sans-pieges` | DQL et ses pièges, avec le nombre réel de résultats | 20 |
+| 📖 | `filtres-et-epingles` | Filtres, exclusions étroites et épingles | 14 |
+| 📖 | `lire-un-pic` | Un pic : cinq questions, puis ce qui n'a pas fait de pic | 16 |
+| 📖 | `recherches-enregistrees` | Les vues : ce qu'elles gardent, ce qu'elles oublient, export | 16 |
+| 📖 | `threat-hunting-et-mitre` | Threat Hunting et MITRE ATT&CK : ce que veut dire zéro | 17 |
+| 📖 | `suivre-une-piste` | Pivoter entre adresse, compte et machine ; chronologie | 18 |
+| 📖 | `de-l-alerte-au-verdict` | Du finding au verdict, puis au cas | 17 |
+| ❓ | `qcm-enqueter` | QCM · Enquêter dans le dashboard | 10 |
+| 🧪 | `lab-trouver-l-attaquant` | Lab : retrouver l'intrusion parmi 840 findings, et ouvrir le cas | 35 |
+| 🧪 | `lab-les-vues-de-l-equipe` | Lab : trois vues à créer, une à réparer, l'export | 35 |
 
 ## 03 · Construire ses tableaux de bord (`03-tableaux`)
 

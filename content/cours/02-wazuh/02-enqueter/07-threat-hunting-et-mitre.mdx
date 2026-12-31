@@ -1,0 +1,161 @@
+---
+title: Threat Hunting et MITRE ATT&CK
+description: Lire les findings d'une journée, les ranger par technique d'attaque, et comprendre ce qu'une case à zéro veut dire, et surtout ce qu'elle ne veut pas dire.
+duration: 17
+---
+
+Ton responsable passe derrière toi : « On est couverts contre les intrusions ? » Tu ouvres la page MITRE ATT&CK. Quinze tactiques, des compteurs, des couleurs. *Initial Access : 826. Lateral Movement : 0. Exfiltration : 0.* Il hoche la tête, rassuré : beaucoup de tentatives d'entrée, aucun déplacement, aucune fuite de données.
+
+Cette nuit-là, un intrus est passé du bastion à la base de données, et l'a archivée.
+
+La page n'a pas menti. Elle a répondu à une question que personne ne lui posait. Cette leçon t'apprend à lire les deux pages de détection de Wazuh sans tomber dans ce panneau.
+
+## Threat Hunting : la forme d'une journée
+
+Menu, **Threat intelligence**, **Threat Hunting**. Deux onglets.
+
+**Dashboard** résume. En haut, un compteur par niveau de gravité. Pour notre journée :
+
+| Niveau | Findings | Ce qu'il y a dedans |
+| --- | --- | --- |
+| critical | 0 | |
+| high | 60 | les injections SQL, toutes sans effet |
+| medium | 61 | 60 fois `sqlmap`, et **une fois** le groupe `wheel` |
+| low | 697 | mots de passe refusés, `sudo`, comptes créés |
+| informational | 22 | connexions réussies |
+
+Relis ce tableau à la lumière de ce que tu sais. Le niveau le plus haut contient l'attaque la moins grave. L'entrée de l'intrus, elle, est dans **informational** : une connexion réussie, avec un vrai compte et le bon mot de passe, est un événement parfaitement ordinaire pour une règle.
+
+<Encadre type="attention" title="La gravité trie, elle ne juge pas">
+« On ne regarde que les high » est une consigne courante. Appliquée ici, elle consacre la matinée à un robot qui a échoué et laisse l'intrus tranquille. Commence par les high si tu veux, mais finis toujours par les findings **rares**, quel que soit leur niveau.
+</Encadre>
+
+**Findings** donne la liste, avec la même barre de recherche que Discover. Tout ce que tu sais de DQL et des filtres s'y applique. La loupe à gauche d'une ligne ouvre **Document Details**, avec trois onglets : **Table**, **JSON** et **Case**. Le dernier n'existe pas pour un simple événement : on ouvre un cas à partir d'un finding.
+
+Deux boutons complètent la page. **Generate report** produit un PDF de l'écran, avec sa période et ses filtres. **Explore agent** restreint tout à une machine, à condition qu'elle ait un agent connu du manager. Les machines simulées de notre journée n'y sont donc pas : pour elles, utilise un filtre sur `wazuh.agent.name`.
+
+## MITRE ATT&CK en trois minutes
+
+Les attaquants changent d'outils sans cesse, mais leurs **gestes** changent peu : entrer, s'installer, monter en droits, se déplacer, prendre. MITRE, une organisation américaine à but non lucratif, tient un catalogue public de ces gestes, observés dans de vraies attaques. Il s'appelle ATT&CK.
+
+Il a deux niveaux :
+
+- une **tactique** est un but : *pourquoi* l'attaquant fait cela. « Obtenir un premier accès », « rester en place » ;
+- une **technique** est un moyen : *comment* il s'y prend. Elle a un numéro, comme `T1110` pour la force brute.
+
+L'intérêt est d'avoir des mots communs. « T1136 sur db-01 » se comprend dans toutes les équipes du monde, et permet de chercher aussitôt comment d'autres l'ont détectée.
+
+Dans Wazuh, ce classement vient de la **règle**. Celui qui a écrit la règle a indiqué la tactique et la technique. Le finding les reçoit dans `wazuh.rule.mitre.tactic.name` et `wazuh.rule.mitre.technique.id`. Personne n'analyse l'attaque sur le moment : c'est une étiquette collée d'avance. Garde cette idée, tout le reste en découle.
+
+## Lire la page MITRE
+
+Quatre onglets : **Dashboard** pour les graphiques, **Intelligence** pour l'encyclopédie, **Framework** pour la matrice, **Findings** pour la liste.
+
+<Schema title="L'onglet Framework, sur la journée complète" src="/schemas/wazuh/dashboard-mitre-framework.png" alt="L'onglet Framework de MITRE ATT&CK. À gauche, les tactiques : Initial Access 826, Credential Access 684, Privilege Escalation 10, Persistence 3, Impact 2, les autres à 0. À droite, les techniques : T1078 Valid Accounts 706, T1110 Brute Force 684, T1190 Exploit Public-Facing Application 120, T1548 9, T1531 2, T1136 2, T1098 1." />
+
+À gauche les tactiques, à droite les techniques. **Only with findings** cache les cases vides. Cliquer sur une technique ouvre sa fiche et ses findings.
+
+Lis maintenant ces chiffres avec méfiance. Trois d'entre eux trompent.
+
+### Un finding compte plusieurs fois
+
+826 + 684 + 10 + 3 + 2 font 1 525. Il n'y a pourtant que 840 findings. Un même mot de passe refusé est rangé à la fois sous *Initial Access* et sous *Credential Access*. **Ces compteurs ne s'additionnent pas.**
+
+### Un échec compte comme une réussite
+
+`T1078 - Valid Accounts` signifie « utiliser un compte valide », donc être entré avec un vrai compte. 706 findings portent cette étiquette, dont 684 sont des **échecs**. La règle les range là parce qu'ils visent cette technique, pas parce qu'elle a réussi. Ajoute `event.outcome : success` dans la barre de recherche : il en reste 22.
+
+### L'étiquette est générale, le cas est particulier
+
+*Impact* affiche 2, avec la technique `T1531 - Account Access Removal` : « priver quelqu'un de l'accès à son compte ». Inquiétant. Ouvre-les : ce sont les deux changements de mot de passe faits **juste après la création** de `stagiaire` et de `svc-backup`. Personne n'a perdu son accès. Changer un mot de passe *peut* servir à cela, donc la règle le signale. Ici, l'étiquette est fausse.
+
+## Ce que veut dire zéro
+
+Voici l'intrusion, étape par étape, face à ce que la page affiche :
+
+| Ce que l'intrus a fait | Tactique réelle | Vu par la page ? |
+| --- | --- | --- |
+| Essayer les mots de passe de trois administrateurs | Credential Access | oui, 30 parmi 684 |
+| Entrer avec le compte de `karim` | Initial Access | oui, 1 parmi 826 |
+| Passer de `bastion` à `db-01` | Lateral Movement | **non, 0** |
+| Archiver la base avec `sudo tar` | Collection | **non, 0** |
+| Créer `svc-backup` | Persistence | oui |
+| L'ajouter à `wheel` | Persistence, Privilege Escalation | oui |
+
+Le déplacement a bien été **enregistré** : c'est une connexion réussie à `db-01` depuis `10.0.0.5`. Mais aucune règle ne sait que le bastion ne se connecte pas, d'habitude, à la base de données. L'archive aussi est visible, dans une ligne « Sudo command executed », classée en élévation de droits. La règle a vu `sudo`, pas `tar`, ni le dossier copié.
+
+Un zéro peut donc avoir trois causes :
+
+1. il ne s'est rien passé ;
+2. il s'est passé quelque chose, et **aucune règle** ne le reconnaît ;
+3. il s'est passé quelque chose, et **le journal** n'est pas collecté.
+
+La page ne sait pas faire la différence. Toi non plus, tant que tu n'as pas cherché.
+
+<Encadre type="info" title="Une carte de ta détection, pas de l'attaquant">
+La bonne lecture de cette page : « voilà ce que mes règles savent nommer ». Les cases vides sont une liste de travail. Laquelle serait grave si elle arrivait chez moi ? Est-ce que je la verrais ? Le chapitre 14 en fera une méthode, avec des attaques rejouées pour vérifier chaque case.
+</Encadre>
+
+## S'en servir vraiment
+
+La matrice est mauvaise pour rassurer, excellente pour **orienter**.
+
+**Demander la suite.** Tu trouves une étape, la matrice suggère les suivantes. Un compte créé (Persistence) ? Quelqu'un est donc déjà entré : cherche *avant*. Un administrateur ajouté ? Cherche ce qu'il en a fait *après*.
+
+**Partir des tactiques tardives.** Une tentative d'entrée est banale. Une persistance ne l'est jamais. Dans la barre de recherche :
+
+```text
+wazuh.rule.mitre.tactic.name : Persistence
+```
+
+Trois findings sur 840 : `stagiaire` créé, `svc-backup` créé, `svc-backup` dans `wheel`. Trois lignes à lire, et l'intrusion est là. **Plus la tactique est tardive, plus chaque finding compte.** C'est sans doute la meilleure requête du matin.
+
+**Écrire un rapport.** Citer les numéros de techniques aide les autres équipes à comparer. Vérifie-les : tu viens de voir que l'étiquette posée par la règle peut être fausse.
+
+## La chasse, au sens propre
+
+Le nom de la page, *Threat Hunting*, désigne une activité : chercher une menace **qu'aucune règle n'a signalée**. On ne part pas d'une alerte, mais d'une hypothèse.
+
+<Etapes>
+<Etape title="Une hypothèse précise">
+« Si quelqu'un avait volé le mot de passe d'un administrateur, il se connecterait par mot de passe, alors que nous utilisons des clés. »
+</Etape>
+<Etape title="Ce qu'elle laisserait comme trace">
+Un événement `event.reason : "Accepted password"`.
+</Etape>
+<Etape title="La recherche">
+Dans Discover, sur les **événements**. Quatre résultats.
+</Etape>
+<Etape title="Une trace durable">
+L'hypothèse était bonne ? Elle devient une vue, puis une règle. Elle était fausse ? Note-la aussi, avec la date, pour ne pas la refaire dans un mois.
+</Etape>
+</Etapes>
+
+C'est plus modeste que l'image du « chasseur de pirates ». C'est aussi la seule façon de remplir les cases où la page affiche zéro.
+
+## Essaie
+
+1. Dans MITRE, clique sur `T1548`. Combien de findings ? Lesquels concernent `db-01` ?
+2. Trouve les findings `Persistence` dans Threat Hunting. Lequel est légitime, et comment le prouver ?
+3. Formule une hypothèse de chasse sur `db-01`, sachant que personne ne devrait s'y connecter.
+4. Quelle tactique manque pour décrire l'archive de la base ? Quel journal ou quelle règle faudrait-il ?
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. 9, dont 3 sur `db-01` : l'archive et la création du compte par `karim`, puis la seconde archive par `svc-backup`. 2. `stagiaire`, créé sur `web-02` en pleine journée. Les données ne le prouvent pas : aucun `sudo` ne précède la création, donc rien ne dit qui l'a faite. Il faut demander à l'équipe. (C'est `lea`, pour l'arrivée d'un stagiaire.) 3. « Toute connexion réussie à `db-01` est suspecte » : `wazuh.agent.name : "db-01" and event.reason : Accepted*`. Deux résultats, deux fois l'intrus. 4. *Collection*. Le journal existe déjà, `process.command_line` contient le `tar`. Il manque la règle, sujet du chapitre 9.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Additionner les compteurs** des tactiques.
+- **Montrer cette page comme une preuve de couverture.** Elle montre ce qui a été signalé, pas ce qui pourrait l'être.
+- **Trier par gravité et s'arrêter là.**
+- **Recopier une technique dans un rapport** sans ouvrir le finding.
+- **Confondre une tentative et une réussite**, surtout sous *Valid Accounts*.
+
+## À retenir
+
+- La gravité et la technique viennent de la règle, écrites d'avance.
+- Un finding peut compter dans plusieurs tactiques.
+- Zéro veut dire « rien de signalé », jamais « rien de fait ».
+- Les tactiques tardives, comme *Persistence*, sont rares et précieuses.
+- Chasser, c'est partir d'une hypothèse et la chercher dans les événements.

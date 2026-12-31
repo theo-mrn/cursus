@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { config } from "./config.ts";
@@ -121,6 +122,14 @@ certificat apid "$sujet/CN=manager" serverAuth DNS:manager,DNS:manager.lab,DNS:l
 certificat dashboard "$sujet/CN=dashboard" serverAuth DNS:dashboard,DNS:dashboard.lab,DNS:localhost
 for f in *.pem; do jq -n --arg nom "$f" --rawfile contenu "$f" '{($nom): $contenu}'; done | jq -s add`;
 
+const DASH = `#!/bin/bash
+# Usage : dash GET '/api/saved_objects/_find?type=search', ou dash POST /api/… -d '{…}'
+methode=$1 chemin=$2; shift 2
+exec curl -f -X "$methode" -H 'osd-xsrf: true' "BASE$chemin" "$@"
+`;
+
+const JOURNEE = readFileSync(new URL("../scenarios/journee.mjs", import.meta.url), "utf8");
+
 const SUR = `#!/bin/bash
 # Usage : sur agent 'commande'. Utilisé par les vérifications des labs.
 machine=$1; shift
@@ -144,7 +153,7 @@ async function until(id: string, script: string, seconds: number, error: string,
 }
 
 /** Pose certificats et mots de passe, règle le poste (curl sans options), puis lance indexer et manager. */
-export async function startWazuh(ids: Record<Machine, string>, workspaceId: string) {
+export async function startWazuh(ids: Record<Machine, string>, workspaceId: string, basePath: string) {
   const certs = JSON.parse(await run(workspaceId, CERTIFICATES, "Création des certificats")) as Record<string, string>;
   const secrets = { admin: password(), kibanaserver: password(), managerIndexer: password(), api: password(), wui: password() };
 
@@ -205,6 +214,11 @@ export async function startWazuh(ids: Record<Machine, string>, workspaceId: stri
       await writeFile(workspaceId, "/root/.curlrc", "netrc\nsilent\nshow-error\n", "644");
       // « sur agent '<commande>' » : exécute une commande sur la machine surveillée, sans laisser d'événement.
       await writeFile(workspaceId, "/usr/local/bin/sur", SUR, "755");
+      // « dash GET /api/… » : appelle l'API du dashboard, dont l'adresse dépend de la session.
+      await writeFile(workspaceId, "/usr/local/bin/dash", DASH.replace("BASE", `http://dashboard:5601${basePath}`), "755");
+      // « rejouer-journee » : 24 heures d'activité avec de vraies détections, pour les leçons et les labs du dashboard.
+      await writeFile(workspaceId, "/usr/local/lib/journee.mjs", JOURNEE, "644");
+      await writeFile(workspaceId, "/usr/local/bin/rejouer-journee", "#!/bin/sh\nexec /opt/openvscode-server/node /usr/local/lib/journee.mjs\n", "755");
       const key = await run(workspaceId, "mkdir -p /root/.lab && ssh-keygen -q -t ed25519 -N '' -C lab -f /root/.lab/cle && cat /root/.lab/cle.pub", "Clé des vérifications");
       await writeFile(ids.agent, "/etc/ssh/cle-du-lab", key, "644");
       await run(workspaceId, "update-ca-certificates >/dev/null 2>&1", "Autorité de certification du poste");

@@ -503,7 +503,7 @@ class SessionManager {
         }),
         this.createWorkspace(session, ctx),
       ]);
-      await startWazuh(ids, session.workspaceId!);
+      await startWazuh(ids, session.workspaceId!, dashboardPath(session.id));
     });
     await this.step(session, "indexer", () => waitForIndexer(session.workspaceId!, stopped));
     await this.step(session, "manager", () => startManager(ids, session.workspaceId!, stopped));

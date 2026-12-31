@@ -1,0 +1,148 @@
+# La journée est écrite en arrière-plan : le lab s'ouvre tout de suite, les données arrivent en une vingtaine de secondes.
+# Les « solve » des questions à réponse vérifient que la journée contient bien la réponse attendue.
+environment: wazuh
+
+setup: |
+  (setsid rejouer-journee >/var/log/journee.log 2>&1 </dev/null &)
+
+tasks:
+  - type: input
+    title: "Le bruit d'abord. Quelle adresse a essayé le plus de mots de passe ?"
+    hint: |
+      Piste : c'est elle que l'équipe de nuit a vue. Elle forme le plus gros pic de l'histogramme.
+      Méthode : dans Discover, sur wazuh-findings-v5*, clique sur le champ source.ip dans la colonne de gauche.
+      Commande : les cinq premières valeurs s'affichent. Celle du haut est la bonne.
+    answer: 203.0.113.12
+    solve: |
+      for i in $(seq 1 60); do
+        n=$(curl 'https://indexer:9200/wazuh-findings-v5-*/_count?q=source.ip:203.0.113.12' | jq .count); test "$n" = 420 && break; sleep 2
+      done
+      test "$n" = 420
+    solution: |
+      # Discover, index wazuh-findings-v5*, champ source.ip :
+      # 203.0.113.12, 420 findings, tous sur web-01.
+
+  - type: choice
+    title: "Cette adresse a-t-elle fini par entrer ?"
+    hint: |
+      Piste : une connexion SSH réussie est un événement comme un autre, avec un event.outcome différent.
+      Méthode : filtre sur l'adresse, puis regarde les valeurs du champ event.outcome.
+      Commande : source.ip : 203.0.113.12 and event.outcome : success
+    options:
+      - Oui, avec le compte root
+      - Oui, avec le compte postgres
+      - Non, aucune connexion réussie ne vient de cette adresse
+      - On ne peut pas le savoir avec ces données
+    answer: Non, aucune connexion réussie ne vient de cette adresse
+    solve: |
+      test "$(curl 'https://indexer:9200/wazuh-events-v5-*/_count?q=source.ip:203.0.113.12%20AND%20event.outcome:success' | jq .count)" = 0
+    solution: |
+      # source.ip : 203.0.113.12 and event.outcome : success   → aucun résultat
+      # Et la même requête sans event.outcome en donne 420 : la recherche est bien posée, le zéro est vrai.
+
+  - type: input
+    title: "Une autre adresse extérieure, elle, est entrée après trente échecs. Laquelle ?"
+    hint: |
+      Piste : pars des réussites, pas des échecs. Il n'y en a que 22 en vingt-quatre heures.
+      Méthode : dans wazuh-events-v5*, affiche les colonnes user.name, source.ip et event.reason. Qu'est-ce qui sort de l'habitude ?
+      Commande : event.reason : "Accepted password", puis compte les échecs de chaque adresse trouvée.
+    answer: 203.0.113.77
+    solve: |
+      test "$(curl 'https://indexer:9200/wazuh-events-v5-*/_count?q=source.ip:203.0.113.77%20AND%20event.outcome:failure' | jq .count)" = 30
+      test "$(curl 'https://indexer:9200/wazuh-events-v5-*/_count?q=source.ip:203.0.113.77%20AND%20event.outcome:success' | jq .count)" = 1
+    solution: |
+      # event.reason : "Accepted password"   → 4 connexions, alors que l'équipe utilise des clés.
+      # Deux adresses extérieures : 203.0.113.77 et 203.0.113.91.
+      # source.ip : 203.0.113.77 and event.outcome : failure   → 30
+      # source.ip : 203.0.113.91 and event.outcome : failure   → 0
+
+  - type: input
+    title: "Quel compte a-t-elle utilisé pour entrer ?"
+    hint: |
+      Piste : elle en a essayé trois, un seul a répondu.
+      Commande : source.ip : 203.0.113.77 and event.outcome : success, colonne user.name
+    answer: karim
+    solve: |
+      curl 'https://indexer:9200/wazuh-events-v5-*/_search?q=source.ip:203.0.113.77%20AND%20event.outcome:success' | jq -e '.hits.hits[0]._source.user.name == "karim"'
+    solution: |
+      # source.ip : 203.0.113.77 and event.outcome : success   → user.name karim, sur bastion
+
+  - type: input
+    title: "Dix minutes plus tard, ce compte ouvre une session sur une autre machine. Laquelle ?"
+    hint: |
+      Piste : change de pivot. Tu suivais une adresse, suis maintenant le compte.
+      Méthode : related.user retrouve le compte quel que soit son rôle dans l'événement.
+      Commande : related.user : karim, colonnes wazuh.agent.name et event.action, resserré autour de l'heure d'entrée.
+    answer: db-01
+    solve: |
+      test "$(curl 'https://indexer:9200/wazuh-events-v5-*/_count?q=user.name:karim%20AND%20source.ip:10.0.0.5%20AND%20wazuh.agent.name:db%5C-01' | jq .count)" = 1
+    solution: |
+      # related.user : karim and event.action : logged-in
+      # db-01, depuis 10.0.0.5 : l'adresse du bastion. L'attaquant rebondit.
+
+  - type: input
+    title: "Sur cette machine, l'attaquant crée un compte pour pouvoir revenir. Lequel ?"
+    hint: |
+      Piste : les créations de comptes et changements de groupes ont leur catégorie, iam.
+      Méthode : lis aussi les documents voisins (View surrounding documents) : toute l'histoire est là.
+      Commande : event.category : iam and wazuh.agent.name : "db-01"
+    answer: svc-backup
+    solve: |
+      curl 'https://indexer:9200/wazuh-events-v5-*/_search?q=event.action:user%5C-added%5C-to%5C-group' | jq -e '.hits.hits[0]._source.user.target.name == "svc-backup"'
+    solution: |
+      # event.category : iam and wazuh.agent.name : "db-01"
+      # user-created, password-changed, puis user-added-to-group : svc-backup entre dans wheel, donc devient administrateur.
+
+  - type: input
+    title: "Il revient quelques heures plus tard, depuis une adresse jamais vue. Laquelle ?"
+    hint: |
+      Piste : bloquer la première adresse n'aurait pas suffi.
+      Commande : user.name : karim and event.reason : "Accepted password", triés du plus récent au plus ancien
+    answer: 203.0.113.91
+    solve: |
+      curl 'https://indexer:9200/wazuh-events-v5-*/_search?q=source.ip:203.0.113.91' | jq -e '.hits.hits[0]._source.user.name == "karim"'
+    solution: |
+      # user.name : karim and event.reason : "Accepted password"
+      # La plus récente vient de 203.0.113.91. Quelques minutes après, svc-backup se connecte à db-01.
+
+  - type: choice
+    title: "Le compte « supervision » échoue 143 fois sur db-01. Que conclure ?"
+    hint: |
+      Piste : regarde la forme, pas le nombre. Affiche seulement ce compte, et observe l'histogramme.
+      Méthode : d'où viennent les essais, à quel rythme, et combien de comptes sont visés ?
+    options:
+      - C'est une attaque par force brute, à bloquer d'urgence
+      - C'est l'intrus de db-01 qui essaie un autre compte
+      - C'est une tâche automatique dont le mot de passe n'est plus bon
+      - C'est une erreur du détecteur, ces échecs n'ont pas eu lieu
+    answer: C'est une tâche automatique dont le mot de passe n'est plus bon
+    solve: "true"
+    solution: |
+      # Un seul compte, une seule adresse interne (10.0.0.9, la supervision), un essai toutes les dix minutes
+      # exactement, avant, pendant et après l'intrusion. Les échecs sont vrais, l'attaque non.
+      # À corriger quand même : ce bruit représente un finding sur six.
+
+  - title: "Ouvre un cas sur le finding « User added to privileged group wheel » : statut Acknowledged, gravité High ou Critical."
+    hint: |
+      Piste : un cas se crée depuis un finding, pas depuis la page Case Management.
+      Méthode : Threat Hunting, onglet Findings, cherche wazuh.rule.title : *wheel*, puis la loupe à gauche de la ligne.
+      Commande : dans le panneau de détail, onglet Case. Remplis Status et Severity, puis Create case.
+    check: |
+      test "$(curl 'https://indexer:9200/wazuh-findings-v5-*/_search' -H 'content-type: application/json' \
+        -d '{"query": {"term": {"wazuh.rule.title": "User added to privileged group wheel"}}}' \
+        | jq '[.hits.hits[]._source.wazuh.case // empty | select(.status == "acknowledged" and (.severity == "high" or .severity == "critical"))] | length')" -ge 1
+    solve: |
+      curl -X POST 'https://indexer:9200/wazuh-findings-v5-*/_update_by_query?refresh=true' -H 'content-type: application/json' -d @- <<'FIN' | jq -e '.updated >= 1'
+      {
+        "query": { "term": { "wazuh.rule.title": "User added to privileged group wheel" } },
+        "script": { "source": "ctx._source.wazuh.case = params.cas", "params": { "cas": { "title": "Intrusion via le compte karim", "status": "acknowledged", "severity": "critical" } } }
+      }
+      FIN
+    solution: |
+      # Menu > Threat intelligence > Threat Hunting > Findings
+      # Recherche : wazuh.rule.title : *wheel*
+      # Loupe à gauche de la ligne > onglet Case
+      #   Title    : Intrusion via le compte karim
+      #   Status   : Acknowledged (quelqu'un s'en occupe)
+      #   Severity : Critical (données clients copiées, accès administrateur)
+      # Create case. Il apparaît ensuite dans Security operations > Case Management.

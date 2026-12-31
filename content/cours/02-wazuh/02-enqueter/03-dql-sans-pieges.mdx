@@ -1,0 +1,213 @@
+---
+title: DQL sans pièges
+description: Le langage de la barre de recherche, avec le nombre de résultats réel de chaque requête, y compris celles qui répondent zéro alors que la réponse existe.
+duration: 20
+---
+
+Un collègue cherche les échecs de connexion de la journée. Il tape `wazuh.rule.title : Failed`. Zéro résultat. Il en conclut qu'il n'y a pas eu d'échec, et passe à autre chose.
+
+Il y en avait 684.
+
+Le dashboard ne lui a pas menti : il a répondu à la question posée, qui n'était pas celle qu'il croyait. Le langage de la barre de recherche, **DQL**, s'apprend en dix minutes. Ses pièges demandent un peu plus, et ce sont eux qui comptent.
+
+Toutes les requêtes ci-dessous ont été lancées sur la journée rejouée, dans `wazuh-findings-v5*`, sur vingt-quatre heures. Refais-les : tu dois retrouver ces nombres, à quelques unités près si ta journée a un peu vieilli.
+
+## La base
+
+```text
+user.name : karim
+```
+
+Un champ, deux points, une valeur. Les espaces autour des deux points sont libres. Pendant que tu tapes, le dashboard propose des champs, puis des valeurs qui existent vraiment. **Laisse-toi guider** : une valeur choisie dans la liste ne contient pas de faute.
+
+On combine avec `and`, `or` et `not` :
+
+| Requête | Résultats |
+| --- | --- |
+| `user.name : karim` | 19 |
+| `user.name : karim and source.ip : 203.0.113.77` | 11 |
+| `not user.name : supervision` | 697 |
+| `event.outcome : success and source.ip : *` | 22 |
+
+La dernière montre une forme très utile : `champ : *` signifie « ce champ existe ». Ici, elle ne garde que les réussites qui viennent du réseau.
+
+## Piège 1 : le mot n'est pas la phrase
+
+Reprenons l'erreur de départ. Le titre complet d'une détection est `Failed authentication attempt - root`.
+
+| Requête | Résultats | Pourquoi |
+| --- | --- | --- |
+| `wazuh.rule.title : Failed` | **0** | aucun titre ne vaut exactement « Failed » |
+| `wazuh.rule.title : Failed authentication attempt` | **0** | aucun titre ne vaut exactement cela non plus |
+| `wazuh.rule.title : Failed*` | 684 | tous les titres qui commencent ainsi |
+| `wazuh.rule.title : "Failed authentication attempt - root"` | 48 | le titre exact |
+| `wazuh.rule.title : *root` | 48 | tous les titres qui finissent ainsi |
+
+La raison tient au **type** du champ, vu au chapitre 1. `wazuh.rule.title` est de type `keyword` : l'indexer garde la valeur entière, comme une étiquette. Chercher un mot dedans n'a pas de sens pour lui, sauf avec un joker.
+
+Un champ de type texte, comme `message`, est découpé en mots. Là, `message : wheel` trouve bien le message `add 'svc-backup' to group 'wheel'`.
+
+Dans Wazuh, la grande majorité des champs sont des `keyword`. Pars donc du principe qu'il faut la **valeur entière** ou un **joker**.
+
+<Encadre type="info" title="Joker et guillemets ne vont pas ensemble">
+Entre guillemets, `*` devient un caractère ordinaire. `"Failed*"` cherche un titre qui contient vraiment une étoile. Pour un joker, enlève les guillemets.
+</Encadre>
+
+## Piège 2 : la majuscule
+
+| Requête | Résultats |
+| --- | --- |
+| `related.user : karim` | 19 |
+| `related.user : Karim` | **0** |
+
+Un `keyword` se compare lettre par lettre. Les noms de champs suivent la même règle.
+
+C'est particulièrement vicieux avec les valeurs que Wazuh normalise en minuscules, alors que ton rapport, ton annuaire ou ton collègue écrit une majuscule. Si tu doutes, clique sur une valeur affichée au lieu de la taper.
+
+## Piège 3 : la plage d'adresses
+
+`203.0.113.12`, `203.0.113.50`, `203.0.113.77`, `203.0.113.91` : quatre adresses du même réseau. On veut toutes les voir.
+
+| Requête | Résultats |
+| --- | --- |
+| `source.ip : 203.0.113.*` | **erreur** ou rien |
+| `source.ip : 203.0.113.0/24` | 572 |
+
+`source.ip` n'est pas du texte, c'est une adresse. Elle ne connaît pas l'étoile, mais comprend la notation réseau. `/24` couvre les 256 adresses qui commencent par `203.0.113`.
+
+Pour tes réseaux internes, la même écriture sert à exclure : `not source.ip : 10.0.0.0/8` ne garde que ce qui vient de l'extérieur, et aussi ce qui n'a pas d'adresse du tout. C'est le piège suivant.
+
+## Piège 4 : les champs absents
+
+```text
+not user.name : supervision
+```
+
+697 résultats. On lit cette requête comme « les findings d'un autre compte ». Elle dit en réalité « les findings dont le compte n'est pas `supervision` », y compris ceux **qui n'ont pas de compte** :
+
+| Requête | Résultats |
+| --- | --- |
+| `not user.name : supervision` | 697 |
+| `not user.name : *` | 125 |
+| `not user.name : supervision and user.name : *` | 572 |
+
+Les 125 findings sans compte sont les 120 des injections SQL (un visiteur du site n'a pas de compte) et les 5 modifications de comptes. Selon ta question, il faut les garder ou les exclure. L'important est de le décider, pas de le subir.
+
+### Le compte est parfois ailleurs
+
+Les créations de comptes n'ont pas de `user.name`, mais elles parlent bien d'un compte :
+
+| Requête | Résultats |
+| --- | --- |
+| `user.name : svc-backup` | 2 |
+| `related.user : svc-backup` | 5 |
+
+`user.name` est celui qui **agit**. Quand `svc-backup` est créé, il **subit** : son nom est dans `user.target.name`. Une enquête qui s'arrête à `user.name` rate la naissance du compte de l'attaquant.
+
+`related.user` rassemble tous les comptes cités dans un événement, quel que soit leur rôle. Ses cousins `related.ip` et `related.hosts` font de même pour les adresses et les machines. **Pour suivre quelqu'un, pars toujours de `related`.** Pour savoir ce qu'il a fait lui-même, resserre ensuite sur `user.name`.
+
+## Piège 5 : la liste sans parenthèses
+
+On veut les findings de gravité haute ou moyenne.
+
+| Requête | Résultats |
+| --- | --- |
+| `wazuh.rule.level : (high or medium)` | 121 |
+| `wazuh.rule.level : high or medium` | **60** |
+
+Dans la seconde, `or medium` est séparé du champ. DQL comprend : « le niveau vaut `high`, ou bien le mot *medium* apparaît quelque part ». Résultat : les 60 `high`, et aucun des 61 `medium`. Parmi eux, l'ajout de `svc-backup` au groupe des administrateurs.
+
+Rien ne signale l'erreur. Le nombre est plausible, la liste a l'air juste. Les **parenthèses autour des valeurs** ne sont pas une question de style.
+
+## Piège 6 : la priorité de `and`
+
+```text
+related.user : karim or user.name : lea and event.outcome : success
+```
+
+26 résultats. L'intention était « les réussites de karim ou de lea ». Mais `and` passe avant `or`, comme la multiplication avant l'addition. DQL a lu :
+
+```text
+related.user : karim or (user.name : lea and event.outcome : success)
+```
+
+Donc tout karim, échecs compris, plus les réussites de lea. Avec les parenthèses au bon endroit :
+
+```text
+(related.user : karim or user.name : lea) and event.outcome : success
+```
+
+16 résultats. Dès que `and` et `or` se croisent, mets des parenthèses, même si tu es sûr de la règle. Ton collègue ne l'est peut-être pas.
+
+## Comparer des nombres
+
+```text
+http.response.status_code >= 400
+```
+
+120 résultats. `>`, `>=`, `<` et `<=` fonctionnent sur les nombres et les dates, **sans** les deux points. Pour une tranche :
+
+```text
+http.response.status_code >= 400 and http.response.status_code < 500
+```
+
+Une adresse ou un texte n'accepte pas ces signes. Et pour les dates, le sélecteur de période est plus sûr que `@timestamp >= …`, puisque les deux s'additionnent : si tu écris une date hors de la période affichée, tu obtiens zéro.
+
+## Ce que DQL ne sait pas faire
+
+- **Relier deux événements.** « Les adresses qui ont échoué *puis* réussi » n'est pas une requête DQL. On fait deux recherches, et on compare. C'est ce que tu feras dans le lab.
+- **Compter ou regrouper.** « Plus de vingt échecs par adresse » est une agrégation. On passe par une visualisation, au chapitre 3.
+- **Tolérer les fautes.** `user.name : kraim` répond zéro, sans suggérer `karim`.
+- **Reconnaître une forme compliquée.** DQL n'a pas d'expressions régulières.
+
+Clique sur l'étiquette `DQL` à droite de la barre : tu peux passer à **Lucene**, l'ancien langage. Il connaît les expressions régulières, mais son écriture est différente et il ne prévient pas mieux de ses pièges. Un même texte peut donner deux résultats selon le langage choisi. Quand une requête copiée d'Internet répond n'importe quoi, vérifie cette étiquette.
+
+## La méthode quand la réponse est zéro
+
+« Zéro » a deux sens : il n'y a rien, ou la question est mauvaise. Pour trancher, quatre vérifications rapides :
+
+<Etapes>
+<Etape title="Élargir la période">
+Passe aux sept derniers jours. Si des résultats apparaissent, la requête est bonne, et l'absence récente est une vraie information.
+</Etape>
+<Etape title="Enlever les conditions une par une">
+Repars de la condition la plus large. Celle qui fait tomber le total à zéro est la coupable, ou la réponse.
+</Etape>
+<Etape title="Vérifier que le champ existe">
+`champ : *`. Zéro ici signifie que le champ est mal écrit, ou absent de cet index.
+</Etape>
+<Etape title="Regarder une vraie valeur">
+Clique sur le champ dans la colonne de gauche, et compare lettre par lettre.
+</Etape>
+</Etapes>
+
+Et surtout, **teste une requête sur un cas connu**. Avant de conclure « `svc-backup` n'a rien fait sur les serveurs web », vérifie que la même requête trouve quelque chose sur `db-01`. Une recherche qui n'a jamais rien trouvé ne prouve rien.
+
+## Essaie
+
+1. Trouve tous les findings venant de l'extérieur, c'est-à-dire avec une adresse qui n'est pas dans `10.0.0.0/8`.
+2. Quels comptes commencent par `s` ? Compare le nombre de résultats avec `user.name` et `related.user`.
+3. Écris une requête qui donne les findings `medium` sans ceux de `sqlmap`. Combien en reste-t-il ?
+4. Un collègue t'envoie `event.outcome : Success or failure`. Trouve ses deux erreurs.
+
+<Encadre type="astuce" title="Éléments de réponse">
+1. `source.ip : * and not source.ip : 10.0.0.0/8`. Sans la première partie, tu gardes aussi les findings sans adresse. 2. `user.name : s*` trouve `supervision` et `svc-backup`. `related.user : s*` ajoute `stagiaire`, créé et donc jamais auteur. 3. `wazuh.rule.level : medium and not wazuh.rule.title : *sqlmap*` : un seul, et c'est le plus important de la journée. 4. La majuscule de `Success`, et les parenthèses oubliées : `event.outcome : (success or failure)`.
+</Encadre>
+
+## Les erreurs fréquentes
+
+- **Conclure « il n'y a rien »** sans avoir vérifié la requête sur un cas connu.
+- **Taper une valeur de mémoire** au lieu de cliquer dessus.
+- **Étoile entre guillemets**, ou étoile sur une adresse IP.
+- **`or` sans parenthèses**, surtout dans une liste de valeurs.
+- **Oublier les documents sans le champ** quand on écrit `not`.
+- **Chercher un compte dans `user.name` seulement.**
+
+## À retenir
+
+- Un `keyword` se cherche en entier, à la lettre près, ou avec un joker.
+- Une adresse se cherche par réseau : `/24`, `/8`.
+- Liste de valeurs : `champ : (a or b)`. `and` passe avant `or`.
+- `not champ : x` garde aussi les documents sans ce champ.
+- `related.user` pour suivre quelqu'un, `user.name` pour ce qu'il a fait.
+- Zéro résultat est une question, pas une réponse.
