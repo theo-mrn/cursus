@@ -1,13 +1,13 @@
 # Programme du cours Wazuh
 
-**Plan validé le 29 décembre 2026. Rédigé : chapitre 1.** Ce fichier n'est pas affiché sur le site.
+**Plan validé le 29 décembre 2026, revu le 31 : le dashboard passe en tête (chapitres 2 à 4). Rédigé : chapitre 1.** Ce fichier n'est pas affiché sur le site.
 
 De l'installation au niveau expert, sur **Wazuh 5.0.0** (sorti le 15 décembre 2026), figé pour tout le cours.
 Le lecteur connaît Linux, Docker et les bases de Kubernetes ; il ne connaît pas Wazuh.
 
 Légende : 📖 leçon · 🎬 vidéo muette · ❓ quiz · 🧪 lab
 
-17 chapitres, 202 étapes : 147 leçons (dont une vidéo), 17 quiz, 38 labs.
+20 chapitres. Le détail des chapitres 2 à 4 sera ajusté après essai de chaque fonction sur la 5.0.0.
 
 ## Pourquoi la 5.0 change le plan
 
@@ -23,7 +23,7 @@ La plupart des tutoriels, y compris récents, décrivent la 4.x. Ils ne s'appliq
 | Agents | port 1514, enrôlement 1515 | HTTPS sur 1517, jetons d'enrôlement |
 | Mise à jour | sur place | nouvelle installation, puis migration |
 
-Le chapitre 16 traite la 4.x comme un sujet de migration. Le reste du cours ne l'enseigne pas.
+Le chapitre 19 traite la 4.x comme un sujet de migration. Le reste du cours ne l'enseigne pas.
 
 ---
 
@@ -47,84 +47,101 @@ Du journal brut au finding : qui fait quoi, et où regarder quand rien ne sort.
 | 🧪 | `lab-explorer-wazuh` | Lab : explorer une plateforme en marche (démons, ports, index, agent) | 20 |
 | 🧪 | `lab-suivre-un-evenement` | Lab : suivre un événement et trouver à quelle étape un autre se perd | 25 |
 
-## 02 · Déployer la plateforme (`02-deploiement`)
+## 02 · Enquêter dans le dashboard (`02-enqueter`)
+
+Le poste de travail de l'analyste : partir d'une question, arriver à une réponse prouvée. Tout se fait à l'écran, sur de vraies attaques.
+
+📖 le tour du dashboard : quelle page répond à quelle question · Discover à fond (temps, champs, colonnes, document) · DQL sans pièges (mots, phrases, jokers, listes, champs absents) · filtres, épingles et sens de la recherche · lire un pic : de l'histogramme à la cause · recherches enregistrées : ses vues, celles de l'équipe · Threat Hunting et MITRE ATT&CK · suivre un compte, une adresse, une machine · de l'alerte au verdict : la méthode, chronomètre en main
+❓ `qcm-enqueter` · 🧪 `lab-trouver-l-attaquant` · 🧪 `lab-les-vues-de-l-equipe`
+
+## 03 · Construire ses tableaux de bord (`03-tableaux`)
+
+📖 un tableau par question et par lecteur · index patterns et types de champs · agrégations : métriques et regroupements · choisir sa visualisation · tables, courbes, cartes, jauges · contrôles et filtres interactifs · du graphique au détail (drilldown) · tableau du SOC · tableau de conformité · tableau pour la direction · partager, exporter, planifier un rapport
+❓ `qcm-tableaux` · 🧪 `lab-tableau-ssh` · 🧪 `lab-tableau-soc` · 🧪 `lab-tableau-qui-ment` (des chiffres faux à corriger)
+
+## 04 · Tableaux de bord, niveau expert (`04-tableaux-expert`)
+
+📖 Vega et Vega-Lite · champs calculés et formats · TSVB et séries temporelles · croiser findings, événements et états · objets enregistrés : JSON, références, API · tableaux de bord dans Git, déployés et testés · droits par équipe et lecture seule · un tableau rapide sur de gros volumes · annoter, comparer deux périodes
+❓ `qcm-tableaux-expert` · 🧪 `lab-vega` · 🧪 `lab-dashboards-as-code` · 🧪 `lab-tableau-trop-lent`
+
+## 05 · Déployer la plateforme (`05-deploiement`)
 
 📖 choisir une architecture · dimensionner (CPU, tas Java, disque) · installation assistée, puis ce que l'assistant a fait · pas à pas · la PKI de Wazuh · résolution des identifiants · déployer avec Docker · déployer sur Kubernetes · durcir l'installation
 ❓ `qcm-deploiement` · 🧪 `lab-installer-a-la-main` · 🧪 `lab-certificats-casses`
 
-## 03 · Les agents (`03-agents`)
+## 06 · Les agents (`06-agents`)
 
 📖 cycle de vie d'un agent · jetons d'enrôlement · identité et vérification des deux côtés · le canal HTTPS 1517 · groupes et configuration centralisée · variables de déploiement et parc (Ansible) · anti-altération · mise à jour à distance · agents 4.x sur un manager 5.0
 ❓ `qcm-agents` · 🧪 `lab-enroler-un-parc` · 🧪 `lab-agents-deconnectes`
 
-## 04 · Collecter les journaux (`04-journaux`)
+## 07 · Collecter les journaux (`07-journaux`)
 
 📖 logcollector · fichiers, jokers et dates · journald · formats JSON, multiligne, audit · syslog et équipements sans agent · sorties de commandes · auditd en profondeur · file d'attente, limites et pertes · mesurer un débit (EPS)
 ❓ `qcm-journaux` · 🧪 `lab-collecter` · 🧪 `lab-journaux-perdus`
 
-## 05 · Les décodeurs (`05-decodeurs`)
+## 08 · Les décodeurs (`08-decodeurs`)
 
 📖 le moteur de normalisation · policy, spaces et promotion · intégrations et catégories · arbre de décodeurs et racine · expressions de parsing · `check`, `map`, `normalize` · fonctions d'aide · KVDB · filtres avant et après décodage · tester avec Log test
 ❓ `qcm-decodeurs` · 🧪 `lab-premier-decodeur` · 🧪 `lab-decodeur-maison` (application multiformat, sans modèle)
 
-## 06 · Règles et détecteurs (`06-regles`)
+## 09 · Règles et détecteurs (`09-regles`)
 
 📖 où tourne la détection · anatomie d'une règle · sélections et conditions · modificateurs, casse et pièges face à Sigma · niveaux, MITRE ATT&CK, conformité · détecteurs, planification et délai · règles `normalized-*` ou par produit · importer une règle Sigma · tester une règle comme du code
 ❓ `qcm-regles` · 🧪 `lab-premiere-regle` · 🧪 `lab-detecter-une-technique` · 🧪 `lab-regle-muette`
 
-## 07 · Régler les faux positifs (`07-reglage`)
+## 10 · Régler les faux positifs (`10-reglage`)
 
 📖 mesurer le bruit · filtrer, exclure ou accepter : où agir · remplacer un détecteur standard · exceptions par KVDB · niveaux et priorités · mesurer une règle (précision, couverture) · suivre les mises à jour du contenu CTI · documenter une exception
 ❓ `qcm-reglage` · 🧪 `lab-trop-de-bruit` · 🧪 `lab-exception-trop-large`
 
-## 08 · Intégrité des fichiers (`08-integrite`)
+## 11 · Intégrité des fichiers (`11-integrite`)
 
 📖 principe de FIM et état local · planifié, temps réel, whodata · whodata par audit ou eBPF · choisir quoi surveiller · différences de contenu · exclusions et performances · registre Windows · FIM et indicateurs de compromission
 ❓ `qcm-integrite` · 🧪 `lab-fim` · 🧪 `lab-persistance`
 
-## 09 · Configuration et inventaire (`09-configuration`)
+## 12 · Configuration et inventaire (`12-configuration`)
 
 📖 SCA et les benchmarks CIS · anatomie d'une politique · types de contrôles et conditions · écrire sa politique · distribuer des politiques · inventaire (Syscollector) · hygiène informatique · suivre une dérive · conformité (PCI DSS, NIS2, ISO 27001)
 ❓ `qcm-configuration` · 🧪 `lab-durcir-une-machine` · 🧪 `lab-politique-maison`
 
-## 10 · Vulnérabilités et renseignement (`10-vulnerabilites`)
+## 13 · Vulnérabilités et renseignement (`13-vulnerabilites`)
 
 📖 du paquet à la CVE · le flux CTI et sa synchronisation · premier scan, états et findings · prioriser (CVSS 4.0, EPSS, exposition) · faux positifs et correctifs rétroportés · indicateurs de compromission et enrichissement GeoIP · rootcheck et détection de malwares · fonctionner hors ligne
 ❓ `qcm-vulnerabilites` · 🧪 `lab-corriger-des-cve` · 🧪 `lab-indicateurs`
 
-## 11 · Alertes et corrélation (`11-alertes`)
+## 14 · Alertes et corrélation (`14-alertes`)
 
 📖 pourquoi la 5.0 n'a plus de règle de fréquence · monitors et déclencheurs · compter dans une fenêtre · agréger par source, utilisateur, machine · monitors composites · notifications · éviter la fatigue d'alerte · surveiller le silence (agent muet, source tarie)
 ❓ `qcm-alertes` · 🧪 `lab-force-brute` · 🧪 `lab-chaine-d-attaque`
 
-## 12 · Réponse active (`12-reponse-active`)
+## 15 · Réponse active (`15-reponse-active`)
 
 📖 du finding à l'action · réponses fournies (`block-ip`, `disable-account`) · avec ou sans retour arrière · allowlist et risques d'auto-blocage · écrire un script · tester sans danger · isoler une machine · audit des actions
 ❓ `qcm-reponse-active` · 🧪 `lab-bloquer-une-ip` · 🧪 `lab-reponse-maison`
 
-## 13 · Conteneurs et Kubernetes (`13-kubernetes`)
+## 16 · Conteneurs et Kubernetes (`16-kubernetes`)
 
 L'intégration `kubernetes` de la 5.0.0 a des décodeurs, mais aucune règle standard : on les écrit.
 
 📖 que surveiller, à quel niveau · le module Docker · agent en DaemonSet ou sur le nœud · journaux des conteneurs · journal d'audit de l'API : politique et volume · décodeurs `kubernetes-audit` · écrire des règles Kubernetes (exec, RBAC, Secrets, Pods privilégiés) · Falco et autres sources · corréler Pod, nœud et utilisateur
 ❓ `qcm-kubernetes` · 🧪 `lab-docker` · 🧪 `lab-audit-kubernetes` · 🧪 `lab-intrusion-cluster`
 
-## 14 · Indexer et tableaux de bord (`14-indexer`)
+## 17 · L'indexer en profondeur (`17-indexer`)
 
-📖 mappings et templates · requêtes DQL et DSL (le module PPL n'est pas livré avec l'indexer 5.0.0) · agrégations pour l'enquête · visualisations utiles · construire un tableau de bord par question · rétention et ISM · shards, tas et performances · utilisateurs, rôles et SSO · sauvegarder ses objets
-❓ `qcm-indexer` · 🧪 `lab-tableau-de-bord` · 🧪 `lab-disque-plein`
+📖 mappings et templates · requêtes DSL avancées (le module PPL n'est pas livré avec l'indexer 5.0.0) · agrégations imbriquées et pipelines · rétention et ISM · shards, tas et performances · utilisateurs, rôles et SSO · instantanés et restauration
+❓ `qcm-indexer` · 🧪 `lab-retention` · 🧪 `lab-disque-plein`
 
-## 15 · API et automatisation (`15-api`)
+## 18 · API et automatisation (`18-api`)
 
 📖 les deux API (manager, indexer) · jetons et RBAC · WQL · piloter les agents · l'API du Content Manager · détection en tant que code : Git, tests, promotion · intégrations sortantes · scripts robustes (limites, erreurs)
 ❓ `qcm-api` · 🧪 `lab-api` · 🧪 `lab-detection-as-code`
 
-## 16 · Exploiter en production (`16-exploitation`)
+## 19 · Exploiter en production (`19-exploitation`)
 
 📖 cluster de managers et répartiteur · cluster d'indexers · dimensionner par l'EPS mesuré · superviser Wazuh lui-même · sauvegarder : quoi et dans quel ordre · restaurer et le prouver · mises à jour · migrer de 4.x à 5.0 · rotation des certificats et mots de passe · méthode de dépannage
 ❓ `qcm-exploitation` · 🧪 `lab-sauvegarde-restauration` · 🧪 `lab-tout-est-casse`
 
-## 17 · Investigation et projet expert (`17-investigation`)
+## 20 · Investigation et projet expert (`20-investigation`)
 
 📖 méthode d'enquête (hypothèses, chronologie, périmètre) · pivoter d'un finding au contexte · chasse aux menaces avec ATT&CK · gestion de cas · préserver les preuves · rapport et retour d'expérience
 ❓ `qcm-expert` (20 questions) · 🧪 `lab-enquete-web` · 🧪 `lab-projet-socle` · 🧪 `lab-projet-detection` · 🧪 `lab-projet-nuit-d-astreinte`
@@ -137,7 +154,7 @@ Celles du cours Kubernetes : 12 à 25 minutes par leçon, le problème d'abord, 
 les erreurs fréquentes, « À retenir » ; 10 à 12 questions par quiz ; 2 ou 3 labs par chapitre. En plus :
 
 - Toute commande et toute sortie viennent d'une exécution sur 5.0.0. Rien n'est repris d'un tutoriel 4.x.
-- À partir du chapitre 5, les labs sont peu guidés et vérifient un comportement (un finding est sorti), pas un fichier.
+- À partir du chapitre 2, les labs sont peu guidés et vérifient un comportement (un finding est sorti), pas un fichier.
 - Adresses d'exemple prises dans les plages de documentation (`203.0.113.0/24`, `198.51.100.0/24`).
 
 ## Environnement des labs : ce qui a été mesuré
@@ -161,6 +178,6 @@ IOC et CVE. Le contenu est donc figé : un lab donnera le même résultat dans s
 
 - `packages/content` : un champ d'environnement dans `lab.yaml` (`kubeadm` par défaut, `wazuh`), et les machines qu'il ouvre.
 - `apps/sandbox` : un démarrage propre à Wazuh, à côté de celui de kubeadm ; l'instantané de l'assistant adapté.
-- Onglet « Navigateur » : il ne fait que des GET sans session, donc pas de dashboard Wazuh. Prévoir un relais comme celui de l'éditeur.
+- Onglet « Dashboard » : fait, par un relais propre (`apps/sandbox/src/dashboard.ts`).
 - `apps/web` : « Kubernetes 1.36 », prérequis, environnement et prompt de l'assistant sont écrits en dur ; à lire depuis `cours.yaml`.
 - Rien à changer pour la navigation ni la progression : elles dépendent des identifiants `cours/chapitre/étape`.
