@@ -4,7 +4,6 @@
 | --- | --- | --- |
 | Site (`cursus-web`) et base (`cursus-db`, CNPG) | `worker`, namespace `cursus` | Pods non privilégiés |
 | Labs (`cursus-sandbox` + Docker) | `sgp1`, namespace `cursus-labs` | conteneur Docker **privilégié**, plafonné à 7 Go et 4,5 CPU ; un Wazuh y tourne en réserve (~2,8 Go) |
-| Accès privé | `https://cursus.cluster.theomorin.com` | NetBird + SSO (groupe `admins`), certificat wildcard existant |
 | Accès public | `https://cursus.theomorin.com` | tunnel Cloudflare + Cloudflare Access (code par e-mail) |
 
 ## Avant de déployer
@@ -73,9 +72,7 @@ Toutes les commandes partent de la racine du dépôt.
    kubectl --context theomorin apply -k deploy/k3s-local
    ```
 
-7. Vérifier que `cursus.cluster.theomorin.com` se résout via NetBird, comme `argocd.cluster.theomorin.com`.
-
-8. Facultatif, pour l'accès sans NetBird, **dans cet ordre** :
+7. Pour l'accès via tunnel Cloudflare, **dans cet ordre** :
    1. dans Cloudflare Access, créer l'application `cursus.theomorin.com`, avec une règle limitée à ton adresse ;
    2. dans la config de `cloudflared` (dépôt GitOps), ajouter l'hôte avec `access.required: true`, le nom
       d'équipe et l'`audTag` de l'application ;
