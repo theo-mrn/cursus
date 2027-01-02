@@ -41,7 +41,7 @@ Toutes les commandes partent de la racine du dépôt.
 3. Si les images ghcr.io sont privées, créer le secret `ghcr` (type `docker-registry`, droit
    `read:packages`) dans `cursus` **et** `cursus-labs`. Sinon, rien à faire.
 
-4. Facultatif, pour l'assistant : créer le secret `cursus-assistant` (clé `api-key`) dans `cursus`,
+4. Facultatif, pour l'assistant : créer le secret `cursus-assistant` (clé `api-key` : ta clé DeepSeek) dans `cursus`,
    par exemple avec `kubeseal` comme pour les autres applis.
 
 5. Créer `deploy/k3s-local/kustomization.yaml` (ignoré par git), qui interdit aux labs de joindre les

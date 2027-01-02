@@ -51,7 +51,7 @@ export function pageContext(ctx: AssistantPageContext | null): string | null {
   const lines = [
     `La personne fait le lab « ${lab.title} »${lab.description ? ` : ${lab.description}` : ""}.`,
     lab.environment === "wazuh"
-      ? "Elle a un terminal sur un poste où curl et jq atteignent https://indexer:9200 et https://manager:55000 (identifiants dans ~/.netrc), un VS Code ouvert sur /root, et un shell sur chaque machine : indexer, manager, agent (la machine surveillée). Il n'y a pas de dashboard."
+      ? "Elle a un terminal sur un poste où curl et jq atteignent https://indexer:9200 et https://manager:55000 (identifiants dans ~/.netrc), un VS Code ouvert sur /root, et un shell sur chaque machine : indexer, manager, agent (la machine surveillée). L'onglet « Dashboard » ouvre le vrai dashboard Wazuh 5, déjà connecté : pour chercher ou enquêter, pars de lui (Explore > Discover, recherches en DQL) avant les commandes, sauf si la question porte sur le terminal ou l'API."
       : "Elle a un terminal avec kubectl configuré, un VS Code ouvert sur /root (onglet « éditeur »), un navigateur, et peut ouvrir un shell sur chaque nœud (onglets « ssh »).",
     "Les questions du lab :",
     ...lab.tasks.map((t, i) => `${i + 1}. [${t.type === "task" ? "tâche" : t.type === "choice" ? "QCM" : "réponse à saisir"}] ${t.title}${t.options ? ` (options : ${t.options.join(" / ")})` : ""}`),

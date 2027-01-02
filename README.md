@@ -107,7 +107,7 @@ Docker). Le service sandbox n'écoute que sur `127.0.0.1` : ne l'expose pas sur 
    solutions, terminal, éditeur de fichiers, navigateur vers les Services, playgrounds libres.
    Côté suivi : série de jours, page Progression, notes par leçon, page Réglages (thème, export JSON,
    remise à zéro, état des services). Outils de contenu : `pnpm content:check` et `pnpm lab:test`.
-3. **Assistant IA** ✅ : Claude (API Anthropic) en streaming, panneau ⌘J. Il lit la leçon ouverte ; dans un lab,
+3. **Assistant IA** ✅ : DeepSeek en streaming, panneau ⌘J. Il lit la leçon ouverte ; dans un lab,
    il voit la question en cours et un instantané en lecture seule du cluster (commandes `kubectl get` fixes),
-   et guide sans donner la solution d'emblée. Clé dans `apps/web/.env.local` (`ANTHROPIC_API_KEY`), voir `.env.example`.
+   et guide sans donner la solution d'emblée. Clé dans `apps/web/.env.local` (`DEEPSEEK_API_KEY`), voir `.env.example`.
 4. **Génération des cours** : pipeline IA qui produit des fichiers au format de `content/README.md`, plus les vidéos.
