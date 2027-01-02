@@ -31,14 +31,14 @@ export function StepTypeTag({ type }: { type: LessonType }) {
   );
 }
 
-function ChapterHeader({ module, done }: { module: ModuleMeta; done: number }) {
+function ChapterHeader({ module, done }: { module: ModuleMeta; done?: number }) {
   return (
     <span className="flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
       <ChapterProgressCircle done={done} total={module.lessons.length} />
       <span className="min-w-0 flex-1 overflow-hidden">
         <span className="block truncate leading-snug font-medium text-foreground">{module.title}</span>
         <span className="mt-0.5 block font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
-          {done}/{module.lessons.length} étapes
+          {done ?? "—"}/{module.lessons.length} étapes
         </span>
       </span>
     </span>
@@ -47,11 +47,11 @@ function ChapterHeader({ module, done }: { module: ModuleMeta; done: number }) {
 
 /**
  * Programme dans le lecteur : un accordéon par chapitre, le chapitre en cours déplié,
- * avec un filtre rapide « Tous | Labs ».
+ * avec un filtre rapide « Tous | Labs ». Sans `completed`, la progression n'est pas encore connue :
+ * elle s'affiche en attente, jamais à zéro.
  */
-export function Syllabus({ track, completed, currentId }: { track: TrackMeta; completed?: string[]; currentId?: string }) {
+export function Syllabus({ track, completed }: { track: TrackMeta; completed?: string[] }) {
   const done = new Set(completed ?? []);
-  const currentModule = currentModuleOf(track, currentId);
   const nextById = new Map<string, string>();
   track.lessons.forEach((l, i) => {
     const next = track.lessons[i + 1];
@@ -67,11 +67,10 @@ export function Syllabus({ track, completed, currentId }: { track: TrackMeta; co
       type: l.type,
       duration: l.duration,
       done: done.has(l.id),
-      current: l.id === currentId,
       nextHref: nextById.get(l.id),
     })),
   }));
-  return <SyllabusFiltered modules={modules} currentModule={currentModule} />;
+  return <SyllabusFiltered modules={modules} pending={!completed} />;
 }
 
 /** Programme de la page cours : chapitres repliables sur filets horizontaux, sans boîte lourde. */
@@ -85,7 +84,7 @@ export function CurriculumAccordion({ track, completed, currentId }: { track: Tr
         return (
           <AccordionItem key={module.slug} value={module.slug}>
             <AccordionTrigger className="items-center rounded-none px-1 py-3.5 hover:bg-muted/30 hover:no-underline">
-              <ChapterHeader module={module} done={module.lessons.filter((l) => done.has(l.id)).length} />
+              <ChapterHeader module={module} done={completed && module.lessons.filter((l) => done.has(l.id)).length} />
               <span className="mr-3 hidden font-mono text-xs font-normal text-muted-foreground tabular-nums sm:inline">
                 {pluralize(module.lessons.length, "étape")} · {formatDuration(duration)}
               </span>

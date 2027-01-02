@@ -22,19 +22,25 @@ function Lines({ widths }: { widths: string[] }) {
   );
 }
 
-/** Leçon, vidéo ou quiz : programme à gauche, texte au centre. */
+/** Programme d'un cours, à gauche du lecteur. */
+export function SidebarSkeleton() {
+  return (
+    <Loading className="hidden w-76 shrink-0 flex-col gap-6 border-r border-white/[0.08] bg-sidebar p-4 lg:flex">
+      <Skeleton className="h-5 w-32" />
+      <Skeleton className="h-1.5 w-full rounded-full" />
+      <div className="flex flex-col gap-5 pt-4">
+        {Array.from({ length: 10 }, (_, i) => (
+          <Skeleton key={i} className={cn("h-4", i % 3 ? "w-48" : "w-56")} />
+        ))}
+      </div>
+    </Loading>
+  );
+}
+
+/** Leçon, vidéo ou quiz : le texte seul, le programme restant affiché à gauche. */
 export function LessonSkeleton() {
   return (
     <Loading className="flex h-dvh overflow-hidden">
-      <div className="hidden w-76 shrink-0 flex-col gap-6 border-r border-white/[0.08] bg-sidebar p-4 lg:flex">
-        <Skeleton className="h-5 w-32" />
-        <Skeleton className="h-1.5 w-full rounded-full" />
-        <div className="flex flex-col gap-5 pt-4">
-          {Array.from({ length: 10 }, (_, i) => (
-            <Skeleton key={i} className={cn("h-4", i % 3 ? "w-48" : "w-56")} />
-          ))}
-        </div>
-      </div>
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex h-14 shrink-0 items-center gap-3 border-b px-5">
           <Skeleton className="h-4 w-40" />

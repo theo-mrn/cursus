@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useOptimistic, useState, useTransition } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Check } from "lucide-react";
 import { setLessonCompleted } from "@/app/actions";
 import { ChapterIcon, LabIcon, PlayIcon, QuizIcon } from "@/components/icons/cursus-icons";
@@ -18,7 +18,6 @@ export interface SyllabusStep {
   type: LessonType;
   duration: number;
   done: boolean;
-  current: boolean;
   nextHref?: string;
 }
 
@@ -35,14 +34,18 @@ function StepIcon({ type, active }: { type: LessonType; active: boolean }) {
 
 export function SyllabusFiltered({
   modules,
-  currentModule,
+  pending,
 }: {
   modules: SyllabusModule[];
-  currentModule?: string;
+  /** Progression pas encore connue : cases en attente, non cliquables. */
+  pending?: boolean;
 }) {
   const router = useRouter();
+  // L'étape ouverte vient de l'adresse : le programme reste monté quand on change d'étape.
+  const pathname = usePathname();
+  const currentModule = modules.find((m) => m.steps.some((s) => s.href === pathname))?.slug;
   const [filter, setFilter] = useState<"all" | "labs">("all");
-  const [overrides, setOverrides] = useState<Record<string, boolean>>({});
+  const [overrides, setOverride] = useOptimistic<Record<string, boolean>, { id: string; done: boolean }>({}, (prev, { id, done }) => ({ ...prev, [id]: done }));
   const [, startTransition] = useTransition();
 
   const isDone = (step: SyllabusStep) => overrides[step.id] ?? step.done;
@@ -57,18 +60,11 @@ export function SyllabusFiltered({
 
   function toggleStep(step: SyllabusStep) {
     const nextDone = !isDone(step);
-    setOverrides((prev) => ({ ...prev, [step.id]: nextDone }));
     startTransition(async () => {
+      setOverride({ id: step.id, done: nextDone });
       const res = await setLessonCompleted(step.id, nextDone);
-      if (!res.ok) {
-        setOverrides((prev) => {
-          const copy = { ...prev };
-          delete copy[step.id];
-          return copy;
-        });
-        return;
-      }
-      if (nextDone && step.current && step.nextHref) {
+      if (!res.ok) return;
+      if (nextDone && step.href === pathname && step.nextHref) {
         router.push(step.nextHref);
       } else {
         router.refresh();
@@ -115,11 +111,11 @@ export function SyllabusFiltered({
             <AccordionItem key={module.slug} value={module.slug} className="border-none">
               <AccordionTrigger className="items-center gap-2 rounded-none px-1.5 py-2.5 hover:bg-muted/40 hover:no-underline">
                 <span className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
-                  <ChapterProgressCircle done={doneCount} total={module.steps.length} />
+                  <ChapterProgressCircle done={pending ? undefined : doneCount} total={module.steps.length} />
                   <span className="min-w-0 flex-1 overflow-hidden">
                     <span className="block truncate leading-snug font-medium text-foreground">{module.title}</span>
                     <span className="mt-0.5 block font-mono text-[11px] font-normal text-muted-foreground tabular-nums">
-                      {doneCount}/{module.steps.length} {filter === "labs" ? "labs" : "étapes"}
+                      {pending ? "—" : doneCount}/{module.steps.length} {filter === "labs" ? "labs" : "étapes"}
                     </span>
                   </span>
                 </span>
@@ -128,23 +124,24 @@ export function SyllabusFiltered({
                 <ul className="flex flex-col gap-0.5">
                   {module.steps.map((s) => {
                     const checked = isDone(s);
+                    const current = s.href === pathname;
                     return (
                       <li
                         key={s.id}
                         className={cn(
                           "flex items-center gap-2 rounded-lg py-1.5 pr-1 pl-2 transition-colors",
-                          s.current ? "bg-white/[0.07]" : "hover:bg-muted/40",
+                          current ? "bg-white/[0.07]" : "hover:bg-muted/40",
                         )}
                       >
                         <Link
                           href={s.href}
-                          aria-current={s.current ? "page" : undefined}
+                          aria-current={current ? "page" : undefined}
                           className={cn(
                             "flex min-w-0 flex-1 items-center gap-2 text-[13px] no-underline!",
-                            s.current ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
+                            current ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
                           )}
                         >
-                          <StepIcon type={s.type} active={s.current} />
+                          <StepIcon type={s.type} active={current} />
                           <span className="min-w-0 flex-1 leading-snug">{s.title}</span>
                         </Link>
                         <span className="shrink-0 font-mono text-[11px] text-muted-foreground/75 tabular-nums">{s.duration}m</span>
@@ -154,14 +151,16 @@ export function SyllabusFiltered({
                           aria-checked={checked}
                           aria-label={checked ? `Marquer « ${s.title} » comme non terminée` : `Marquer « ${s.title} » comme terminée`}
                           onClick={() => toggleStep(s)}
+                          disabled={pending}
                           className="grid size-6 shrink-0 place-items-center rounded focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring"
                         >
                           <span
                             className={cn(
                               "grid size-4 place-items-center rounded-[4px] border transition-colors",
-                              checked
+                              pending && "animate-pulse border-transparent bg-muted",
+                              !pending && (checked
                                 ? "border-success bg-success text-[#071a11]"
-                                : "border-white/25 bg-transparent hover:border-white/55",
+                                : "border-white/25 bg-transparent hover:border-white/55"),
                             )}
                           >
                             {checked && <Check className="size-3" strokeWidth={2.75} />}

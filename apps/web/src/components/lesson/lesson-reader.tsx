@@ -12,6 +12,7 @@ import { ENVIRONMENTS } from "@/lib/environments";
 import { useNumberPref } from "@/lib/prefs";
 import { cn } from "@/lib/utils";
 import { AppBar } from "./app-bar";
+import { useSidebarPref } from "./reader-sidebar";
 
 type PlaygroundItem = Omit<LabInfo, "lesson">;
 
@@ -22,25 +23,23 @@ const PG_MAX = 75;
 const nodeLabel = (count: number) => `${count} ${count > 1 ? "nœuds" : "nœud"}`;
 
 /**
- * Lecteur de leçon : programme latéral repliable, barre haute, texte (+ sommaire) et,
+ * Lecteur de leçon : barre haute (avec le bouton qui replie le programme), texte (+ sommaire) et,
  * à la demande, un Playground (celui du cours) ouvert en écran partagé redimensionnable sans quitter la leçon.
  */
 export function LessonReader({
   title,
-  sidebar,
   outline,
   article,
   toc,
   playgrounds,
 }: {
   title: string;
-  sidebar: React.ReactNode;
   outline: React.ReactNode;
   article: React.ReactNode;
   toc: React.ReactNode;
   playgrounds: PlaygroundItem[];
 }) {
-  const [sidebarPref, setSidebarPref] = useNumberPref("lesson-sidebar", 1, 0, 1);
+  const [sidebarPref, setSidebarPref] = useSidebarPref();
   const sidebarOpen = sidebarPref === 1;
 
   const [pgWidth, setPgWidth] = useNumberPref("lesson-playground-split", PG_DEFAULT, PG_MIN, PG_MAX);
@@ -182,12 +181,6 @@ export function LessonReader({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-      {sidebarOpen && (
-        <aside className="hidden w-76 shrink-0 flex-col border-r border-white/[0.08] bg-sidebar lg:flex">
-          {sidebar}
-        </aside>
-      )}
-
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <AppBar
           title={title}

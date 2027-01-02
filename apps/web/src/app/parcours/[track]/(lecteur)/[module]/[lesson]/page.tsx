@@ -10,7 +10,7 @@ import { AppBar } from "@/components/lesson/app-bar";
 import { CompleteButton, type NextStepSummary } from "@/components/lesson/complete-button";
 import { LessonReader } from "@/components/lesson/lesson-reader";
 import { TableOfContents } from "@/components/lesson/table-of-contents";
-import { SyllabusWithProgress, TrackProgressBarLink, TrackProgressHeader, TrackProgressLine } from "@/components/lesson/track-progress";
+import { SyllabusWithProgress, TrackProgressLine } from "@/components/lesson/track-progress";
 import { VisitTracker } from "@/components/lesson/visit-tracker";
 import { getMdxComponents } from "@/components/mdx";
 import { Quiz } from "@/components/mdx/quiz";
@@ -74,8 +74,8 @@ function StepBar({ lesson, outlineMobileOnly }: { lesson: Lesson; outlineMobileO
         </Suspense>
       }
       outline={
-        <Suspense fallback={<Syllabus track={track} currentId={meta.id} />}>
-          <SyllabusWithProgress track={track} currentId={meta.id} />
+        <Suspense fallback={<Syllabus track={track} />}>
+          <SyllabusWithProgress track={track} />
         </Suspense>
       }
       progress={
@@ -165,27 +165,13 @@ async function LessonView({ params }: Pick<Props, "params">) {
       <VisitTracker lessonId={meta.id} />
       <AssistantContextSetter title={meta.title} page={{ kind: "lesson", lessonId: meta.id }} />
 
-      {/* Barre latérale pleine hauteur (repliable) + colonne de lecture + playground redimensionnable */}
+      {/* Colonne de lecture + playground redimensionnable (le programme, à gauche, est dans le layout) */}
       <LessonReader
         title={meta.title}
         playgrounds={playgrounds}
-        sidebar={
-          <>
-            <div className="shrink-0 border-b border-white/[0.07] px-4 pt-4 pb-3.5">
-              <Suspense fallback={<TrackProgressBarLink track={track} />}>
-                <TrackProgressHeader track={track} />
-              </Suspense>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
-              <Suspense fallback={<Syllabus track={track} currentId={meta.id} />}>
-                <SyllabusWithProgress track={track} currentId={meta.id} />
-              </Suspense>
-            </div>
-          </>
-        }
         outline={
-          <Suspense fallback={<Syllabus track={track} currentId={meta.id} />}>
-            <SyllabusWithProgress track={track} currentId={meta.id} />
+          <Suspense fallback={<Syllabus track={track} />}>
+            <SyllabusWithProgress track={track} />
           </Suspense>
         }
         article={

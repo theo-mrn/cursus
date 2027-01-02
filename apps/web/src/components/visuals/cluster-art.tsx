@@ -30,8 +30,9 @@ export function ProgressRing({ value, size = 34 }: { value: number; size?: numbe
   );
 }
 
-/** Cercle de progression compact pour un chapitre (check vert quand terminé, anneau ambre sinon). */
-export function ChapterProgressCircle({ done, total }: { done: number; total: number }) {
+/** Cercle de progression compact pour un chapitre (check vert quand terminé, anneau ambre sinon). `done` absent : progression pas encore connue. */
+export function ChapterProgressCircle({ done: known, total }: { done?: number; total: number }) {
+  const done = known ?? 0;
   const complete = total > 0 && done >= total;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const size = 30;
@@ -54,7 +55,7 @@ export function ChapterProgressCircle({ done, total }: { done: number; total: nu
   return (
     <span
       className="relative grid size-[30px] shrink-0 place-items-center"
-      aria-label={`${pct} % terminé`}
+      aria-label={known === undefined ? "Progression en cours de chargement" : `${pct} % terminé`}
     >
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="-rotate-90" aria-hidden>
         <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth={stroke} />
@@ -73,7 +74,7 @@ export function ChapterProgressCircle({ done, total }: { done: number; total: nu
         )}
       </svg>
       <span className={pct > 0 ? "absolute font-mono text-[9px] font-medium text-foreground tabular-nums" : "absolute font-mono text-[9px] font-medium text-muted-foreground tabular-nums"}>
-        {pct}%
+        {known !== undefined && `${pct}%`}
       </span>
     </span>
   );

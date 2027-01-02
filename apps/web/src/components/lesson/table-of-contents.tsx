@@ -9,6 +9,10 @@ interface TocItem {
   level: 2 | 3;
 }
 
+/** Titres de la leçon affichée : Next garde les pages précédentes dans le document, masquées, avec parfois les mêmes ids. */
+const visibleHeadings = () =>
+  Array.from(document.querySelectorAll<HTMLHeadingElement>(".lesson-content :is(h2, h3)[id]")).filter((el) => el.getClientRects().length > 0);
+
 /**
  * Sommaire flottant « Sur cette page » à droite de la leçon.
  * Scanne les titres h2/h3 avec id dans `.lesson-content` et suit la section active au défilement.
@@ -18,7 +22,7 @@ export function TableOfContents() {
   const [activeId, setActiveId] = useState<string>("");
 
   useEffect(() => {
-    const headings = Array.from(document.querySelectorAll<HTMLHeadingElement>(".lesson-content :is(h2, h3)[id]"));
+    const headings = visibleHeadings();
     const parsed: TocItem[] = headings
       .map((el) => ({
         id: el.id,
@@ -80,7 +84,14 @@ export function TableOfContents() {
             <li key={item.id}>
               <a
                 href={`#${item.id}`}
-                onClick={() => setActiveId(item.id)}
+                onClick={(e) => {
+                  setActiveId(item.id);
+                  const heading = visibleHeadings().find((el) => el.id === item.id);
+                  if (!heading || e.metaKey || e.ctrlKey || e.shiftKey) return;
+                  e.preventDefault();
+                  window.history.replaceState(null, "", `#${item.id}`);
+                  heading.scrollIntoView();
+                }}
                 aria-current={active ? "location" : undefined}
                 className={cn(
                   "-ml-px block border-l-2 py-1 text-[13px] leading-snug transition-colors",

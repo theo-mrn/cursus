@@ -24,9 +24,9 @@ export async function CurriculumAccordionWithProgress({ track }: { track: TrackM
   return <CurriculumAccordion track={track} completed={progress.available ? [...progress.completed] : undefined} currentId={step.lesson?.id} />;
 }
 
-export async function SyllabusWithProgress({ track, currentId }: { track: TrackMeta; currentId?: string }) {
+export async function SyllabusWithProgress({ track }: { track: TrackMeta }) {
   const progress = await getProgress();
-  return <Syllabus track={track} completed={[...progress.completed]} currentId={currentId} />;
+  return <Syllabus track={track} completed={progress.available ? [...progress.completed] : undefined} />;
 }
 
 /** Progression du cours en fine ligne sur le bord bas de la barre du lecteur. */
