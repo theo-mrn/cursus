@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { LabEnvironment } from "@cursus/content";
-import { Check, Circle, CircleAlert, Loader2, PowerOff, ServerCrash, X } from "lucide-react";
+import { Check, Circle, CircleAlert, Loader2, LogIn, PowerOff, ServerCrash, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -22,6 +22,7 @@ const STATUS: Record<Phase, { label: string; tone: "neutral" | "amber" | "succes
   ready: { label: "Connecté", tone: "success" },
   error: { label: "Erreur", tone: "danger" },
   unreachable: { label: "Service indisponible", tone: "danger" },
+  "signed-out": { label: "Connexion expirée", tone: "danger" },
   stopped: { label: "Arrêté", tone: "neutral" },
 };
 
@@ -73,6 +74,22 @@ function StepIcon({ state }: { state: string }) {
 }
 
 export function EnvironmentState({ environment, phase, session, error, onRetry }: { environment: LabEnvironment; phase: Phase; session: SandboxSession | null; error: string | null; onRetry: () => void }) {
+  if (phase === "signed-out") {
+    return (
+      <Empty>
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <LogIn />
+          </EmptyMedia>
+          <EmptyTitle>Ta connexion au site a expiré</EmptyTitle>
+          <EmptyDescription>Recharge la page pour t&apos;identifier de nouveau : tu reviendras ici.</EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>
+          <Button onClick={() => window.location.reload()}>Recharger la page</Button>
+        </EmptyContent>
+      </Empty>
+    );
+  }
   if (phase === "unreachable") {
     return (
       <Empty>
@@ -81,9 +98,13 @@ export function EnvironmentState({ environment, phase, session, error, onRetry }
             <ServerCrash />
           </EmptyMedia>
           <EmptyTitle>Le service des labs ne répond pas</EmptyTitle>
-          <EmptyDescription>
-            Lance <code className="font-mono text-foreground">pnpm dev</code> à la racine du projet et vérifie que Docker tourne.
-          </EmptyDescription>
+          {process.env.NODE_ENV === "development" ? (
+            <EmptyDescription>
+              Lance <code className="font-mono text-foreground">pnpm dev</code> à la racine du projet et vérifie que Docker tourne.
+            </EmptyDescription>
+          ) : (
+            <EmptyDescription>Vérifie ta connexion à Internet, puis réessaie. Après une mise à jour du site, le service met environ une minute à revenir.</EmptyDescription>
+          )}
         </EmptyHeader>
         <EmptyContent>
           <Button variant="outline" onClick={onRetry}>

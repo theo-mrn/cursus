@@ -37,9 +37,22 @@ export interface ExposedService {
   nodePort: number;
 }
 
+/** Connexion au site expirée (accès en ligne) : l'appel est renvoyé vers la page de connexion. */
+export class SignedOutError extends Error {}
+
+/**
+ * Le service sandbox ne redirige jamais ces appels : une redirection vient de la protection placée devant
+ * le site. Suivie, elle échouerait comme une panne réseau ; on la reconnaît donc sans la suivre.
+ */
+export async function sandboxFetch(path: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(`${PUBLIC_SANDBOX_URL}${path}`, { ...init, redirect: "manual" });
+  if (res.type === "opaqueredirect") throw new SignedOutError("Connexion expirée");
+  return res;
+}
+
 /** Appel JSON au service sandbox depuis le navigateur ; lève une erreur lisible en cas d'échec. */
 export async function sandboxApi<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${PUBLIC_SANDBOX_URL}${path}`, {
+  const res = await sandboxFetch(path, {
     ...init,
     headers: init?.body ? { "content-type": "application/json", ...init.headers } : init?.headers,
   });

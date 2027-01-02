@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PUBLIC_SANDBOX_URL, sandboxApi, type SandboxSession } from "@/lib/sandbox";
+import { PUBLIC_SANDBOX_URL, sandboxApi, sandboxFetch, SignedOutError, type SandboxSession } from "@/lib/sandbox";
 
 /** Signe de vie envoyé au service tant que la page du lab est ouverte (bail côté service : 2 min 30). */
 const HEARTBEAT_MS = 20_000;
@@ -16,7 +16,7 @@ function release(id: string) {
   void fetch(url, { method: "POST", keepalive: true }).catch(() => {});
 }
 
-export type Phase = "starting" | "provisioning" | "ready" | "error" | "unreachable" | "stopped";
+export type Phase = "starting" | "provisioning" | "ready" | "error" | "unreachable" | "signed-out" | "stopped";
 
 /**
  * Session de lab côté navigateur : création (ou reprise) auprès du service sandbox,
@@ -65,8 +65,8 @@ export function useSandboxSession(labId: string) {
             if (gen !== generation.current) return;
             track(next);
             schedule(id, next.status);
-          } catch {
-            if (gen === generation.current) setPhase("stopped");
+          } catch (e) {
+            if (gen === generation.current) setPhase(e instanceof SignedOutError ? "signed-out" : "stopped");
           }
         },
         status === "provisioning" ? 1000 : 60_000,
@@ -80,7 +80,7 @@ export function useSandboxSession(labId: string) {
       },
       (e: Error & { status?: number }) => {
         if (gen !== generation.current) return;
-        setPhase(e.status ? "error" : "unreachable");
+        setPhase(e instanceof SignedOutError ? "signed-out" : e.status ? "error" : "unreachable");
         setError(e.message);
       },
     );
@@ -103,7 +103,7 @@ export function useSandboxSession(labId: string) {
     const beat = setInterval(() => {
       const id = sessionId.current;
       if (!id) return;
-      fetch(`${PUBLIC_SANDBOX_URL}/sessions/${id}/heartbeat`, { method: "POST" })
+      sandboxFetch(`/sessions/${id}/heartbeat`, { method: "POST" })
         .then((res) => {
           if (res.status === 404 && sessionId.current === id) {
             sessionId.current = null;
@@ -111,7 +111,12 @@ export function useSandboxSession(labId: string) {
             setPhase("stopped");
           }
         })
-        .catch(() => {});
+        .catch((e) => {
+          if (e instanceof SignedOutError && sessionId.current === id) {
+            stopPolling();
+            setPhase("signed-out");
+          }
+        });
     }, HEARTBEAT_MS);
     return () => clearInterval(beat);
   }, [stopPolling]);
